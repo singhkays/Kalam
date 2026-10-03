@@ -737,6 +737,16 @@ final class AudioRecorder: @unchecked Sendable {
 
         var out = exchange.stopCapture(expectedGeneration: expectedGeneration)
 
+        // Fold in buffers the render thread deferred while a consumer held the
+        // capture lock (lossless capture, 2026-10-02). Without this they would
+        // be dropped at session end — the tail of a fast dictation is exactly
+        // when the waveform poll is most likely to collide.
+        let deferred = exchange.drainDeferredChunks(expectedGeneration: expectedGeneration)
+        if !deferred.isEmpty {
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Recovered deferred buffers samples=\(deferred.count, privacy: .public) durationMs=\(Int(Double(deferred.count) / 16_000.0 * 1000), privacy: .public)") }
+            out.append(contentsOf: deferred)
+        }
+
         // Stop the engine on the main thread to turn off the microphone indicator.
         // Bounded-start guard: while an off-main engine start holds the engine
         // (possibly wedged in the HAL), main must not touch it — the attempt's
