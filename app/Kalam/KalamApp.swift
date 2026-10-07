@@ -202,6 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// tap callbacks stop arriving mid-recording. Cancelled on every stop,
     /// cancel, wake-teardown, and terminate path alongside transcription work.
     private var micStallWatchdogTask: Task<Void, Never>?
+    /// Overlay watchdog (stranded-capsule backstop): armed on every lifecycle
+    /// transition, cancelled on terminal states. If the overlay shows a
+    /// non-idle state with no lifecycle event for the full timeout, the
+    /// capsule is stranded (every live session died without a terminal
+    /// presentation) and gets reset. See SessionRecoveryPolicy.OverlayWatchdog.
+    private var overlayWatchdogTask: Task<Void, Never>?
+    private var overlayWatchdogGeneration = 0
+    private var lastLifecycleEventAt: CFAbsoluteTime?
     /// Audio teardown for the current stop/cancel (post-roll + drain + engine stop).
     /// New recordings await its completion before collecting, so sessions never
     /// overlap in the audio layer even when the transcription task is cancelled.
@@ -1095,6 +1103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // lifecycle event in the vocabulary. The one sanctioned bypass of
         // dispatchLifecycle (logged alongside the wake line above).
         lifecycle = .idle
+        cancelOverlayWatchdog()
         pendingHeldNotice = false
         // wake handler PTT field reset: abandon (recordingDidStop + flag clear), NOT
         // resetForConfigurationChange — the latter keeps isRecording == true,
@@ -1434,6 +1443,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func cancelMicStallWatchdog() {
         micStallWatchdogTask?.cancel()
         micStallWatchdogTask = nil
+    }
+
+    /// (Re)arms the overlay watchdog after a lifecycle transition. Terminal
+    /// states cancel it — nothing can strand from idle/done/cancelled/failed.
+    private func updateOverlayWatchdog() {
+        overlayWatchdogTask?.cancel()
+        overlayWatchdogTask = nil
+        guard lifecycle.phase != nil else { return }
+        lastLifecycleEventAt = CFAbsoluteTimeGetCurrent()
+        overlayWatchdogGeneration &+= 1
+        let generation = overlayWatchdogGeneration
+        overlayWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(SessionRecoveryPolicy.OverlayWatchdog.timeoutSeconds * 1_000_000_000))
+            guard let self, generation == self.overlayWatchdogGeneration else { return }
+            let idleSeconds = CFAbsoluteTimeGetCurrent() - (self.lastLifecycleEventAt ?? 0)
+            guard SessionRecoveryPolicy.OverlayWatchdog.shouldReset(
+                isTerminalState: self.lifecycle.phase == nil,
+                isRecording: self.isRecording,
+                transcriptionActive: self.transcriptionWork != nil,
+                idleSeconds: idleSeconds
+            ) else { return }
+            // Stranded: every live session died without a terminal presentation
+            // (superseded stops return early by design, so nobody cleared the
+            // overlay). Reset to idle rather than leaving transcribing up until
+            // relaunch. Held transcripts survive — this only clears the chrome.
+            self.logger.warning("Overlay watchdog fired: no lifecycle event for \(Int(idleSeconds))s with a non-idle overlay; resetting to idle")
+            self.overlay.hide()
+            self.lifecycle = .idle
+            self.pendingHeldNotice = false
+            self.pttState.abandonActiveSession()
+        }
+    }
+
+    private func cancelOverlayWatchdog() {
+        overlayWatchdogTask?.cancel()
+        overlayWatchdogTask = nil
     }
 
     private func stopRecordingAndTranscribe(interruptedByDeviceChange: Bool = false) {
@@ -1925,6 +1970,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
         lifecycle = transition.next
+        // Every transition re-arms the stranded-capsule watchdog; terminal
+        // states cancel it (updateOverlayWatchdog no-ops on phase == nil).
+        updateOverlayWatchdog()
 
         for effect in transition.effects {
             switch effect {
