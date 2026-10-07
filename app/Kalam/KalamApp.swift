@@ -1291,7 +1291,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sessionID = recordingSessions.currentSessionID!
         let triggerMode = pttState.recordingTriggerMode ?? .hold
         audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
-        overlay.showRecording(isHoldMode: triggerMode == .hold)
+        // Present "recording" only once audio is actually flowing. The capsule is
+        // the user's "speak now" signal; showing it at engine-start invites
+        // speech into a ~90 ms blind window (tap install + buffer fill +
+        // converter prime on Bluetooth) and the opening fragment is lost. The
+        // lifecycle still advances immediately below — only the visual signal
+        // waits, bounded by a timeout so a dead mic can never suppress the UI
+        // forever (the stall watchdog owns that case).
+        do {
+            let presentedSession = sessionID
+            let presentedHoldMode = triggerMode == .hold
+            Task { @MainActor [weak self] in
+                let deadline = CFAbsoluteTimeGetCurrent() + 0.5
+                while self?.audio.lastSessionTiming.firstBufferAt == nil,
+                      CFAbsoluteTimeGetCurrent() < deadline {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    guard let self,
+                          self.recordingSessions.isCurrentSession(presentedSession),
+                          case .recording = self.lifecycle.phase else { return }
+                }
+                guard let self,
+                      self.recordingSessions.isCurrentSession(presentedSession),
+                      case .recording = self.lifecycle.phase else { return }
+                self.overlay.showRecording(isHoldMode: presentedHoldMode)
+                self.startLatencyProbe?.mark(.indicatorShown)
+                if UserDefaults.standard.bool(forKey: LatencyTuningOptions.startStageTimingKey),
+                   let line = self.startLatencyProbe?.summaryLine() {
+                    self.logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
+                }
+                self.startLatencyProbe = nil
+            }
+        }
         // K-52: the start committed — advance the machine (this is where a
         // superseded session's transcript gets preserved / its tasks killed).
         dispatchLifecycle(.keyDown(session: sessionID), context: "start")
@@ -1300,13 +1330,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // policy (abandon / Esc) stays exercised headlessly in the machine
         // tests; `locked` mirrors the PTT trigger mode (toggle = latched).
         dispatchLifecycle(.captureStarted(session: sessionID, locked: triggerMode == .toggle), context: "capture")
-        startLatencyProbe?.mark(.indicatorShown)
-        if UserDefaults.standard.bool(forKey: LatencyTuningOptions.startStageTimingKey),
-           let line = startLatencyProbe?.summaryLine() {
-            // Task 0: route tag lets Appendix-B baseline rows filter by mic transport.
-            logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
-        }
-        startLatencyProbe = nil
+        // NOTE: indicatorShown + the latency summary line now live in the
+        // first-buffer-gated presentation task above, so toIndicatorMs measures
+        // the honest "speak now" signal rather than engine start.
         // Mid-hold stall watchdog starts only on a committed recording (same
         // gate as the lifecycle machine advance below).
         startMicStallWatchdog(isHoldMode: triggerMode == .hold)
