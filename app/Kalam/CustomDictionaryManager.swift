@@ -2,11 +2,6 @@ import Foundation
 import OSLog
 import KalamTextEngine
 
-private func privacySafeErrorSummary(_ error: Error) -> String {
-    let nsError = error as NSError
-    return "\(nsError.domain)#\(nsError.code)"
-}
-
 @MainActor
 final class CustomDictionaryManager: ObservableObject {
     static let shared = CustomDictionaryManager()

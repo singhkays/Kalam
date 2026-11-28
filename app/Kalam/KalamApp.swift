@@ -11,11 +11,6 @@ import ServiceManagement
 import OSLog
 import KalamTextEngine
 
-private func privacySafeErrorSummary(_ error: Error) -> String {
-    let nsError = error as NSError
-    return "\(nsError.domain)#\(nsError.code)"
-}
-
 // MARK: - Fix: Missing Accessibility Attribute Constants
 // Some AX attributes aren't exposed in Swift headers, add them manually.
 // MARK: - App
