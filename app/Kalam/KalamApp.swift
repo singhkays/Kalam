@@ -197,9 +197,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var startLatencyProbe: RecordingStartLatencyProbe?
     private var napActivity: NSObjectProtocol?
     private var cachedOnboardingSnapshot: OnboardingStatusSnapshot?
-    private var cachedOnboardingSnapshotAt: Date?
+    private var cachedOnboardingSnapshotAt: ContinuousClock.Instant?
     /// Freshness backstop; event-driven invalidation below is the primary mechanism.
-    private static let onboardingSnapshotMaxAgeSeconds: TimeInterval = 2.0
+    private static let onboardingSnapshotMaxAge: Duration = .seconds(2)
     private var pttUpTime: CFAbsoluteTime = 0
     private var hotkeyConfiguration: PTTHotkeyConfiguration = .load()
     private var transcriptionTask: Task<Void, Never>?
@@ -620,12 +620,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func currentOnboardingSnapshot() -> OnboardingStatusSnapshot {
-        let now = Date()
+        let now = ContinuousClock().now
         if let cached = cachedOnboardingSnapshot,
            OnboardingSnapshotCacheDecision.shouldReuse(
             cachedAt: cachedOnboardingSnapshotAt,
             now: now,
-            maxAgeSeconds: Self.onboardingSnapshotMaxAgeSeconds) {
+            maxAge: Self.onboardingSnapshotMaxAge) {
             return cached
         }
         let snapshot = buildOnboardingSnapshot()
