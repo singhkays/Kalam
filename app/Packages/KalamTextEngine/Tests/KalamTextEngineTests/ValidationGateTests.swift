@@ -127,6 +127,29 @@ private enum GoldenCorpus {
     #expect(!ValidationGate.verdict(raw: "um call sam", cleaned: "ship today").isAccept)
 }
 
-@Test func tokenizerRetainsASCIIRunsAndNormalizesCase() {
-    #expect(ValidationGate.tokenize("Call Sam's café—Room 2B ✓") == ["call", "sam", "s", "caf", "room", "2b"])
+@Test func tokenizerKeepsUnicodeLettersMarksAndNumbers() {
+    #expect(ValidationGate.tokenize("Call Sam's café—Room 2B، हिंदी ٢ ✓") ==
+            ["call", "sam", "s", "café", "room", "2b", "हिंदी", "٢"])
+}
+
+@Test func unrelatedCyrillicPhrasesRejectOnContainment() {
+    let raw = "доброе утро"
+    let cleaned = "совсем иное"
+    let metrics = ValidationGate.metrics(raw: raw, cleaned: cleaned)
+    #expect(metrics.tokenContainment == 0)
+    #expect(!ValidationGate.verdict(raw: raw, cleaned: cleaned, metrics: metrics).isAccept)
+}
+
+@Test func legitimateAccentedCleanupAccepts() {
+    #expect(ValidationGate.verdict(raw: "um je bois du café", cleaned: "je bois du café") == .accept)
+    #expect(!ValidationGate.verdict(raw: "café", cleaned: "cafè").isAccept)
+}
+
+@Test func canonicallyEquivalentAccentsPreserveContainmentAndTrigrams() {
+    let raw = "CAFÉ crème brûlée"
+    let cleaned = "cafe\u{301} cre\u{300}me bru\u{302}le\u{301}e"
+    let metrics = ValidationGate.metrics(raw: raw, cleaned: cleaned)
+    #expect(metrics.tokenContainment == 1)
+    #expect(metrics.trigramOverlap == 1)
+    #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned, metrics: metrics) == .accept)
 }
