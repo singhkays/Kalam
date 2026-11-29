@@ -84,6 +84,60 @@ final class KeyChordFormatterTests: XCTestCase {
         XCTAssertEqual(capture.handle(try flagsChanged(61, [])), .waiting)
     }
 
+    func testPersistedInvalidNumericCodesFallBackWithoutTruncation() throws {
+        try withShortcutDefaults { defaults, fallback in
+            for code in [NSNumber(value: 65_632), NSNumber(value: -65_440),
+                         NSNumber(value: 96.5), NSNumber(value: UInt64.max)] {
+                defaults.set(code, forKey: "pttHotkey.customKeyCode")
+                XCTAssertEqual(PTTHotkeyConfiguration.load(from: defaults), fallback, "Stored code \(code)")
+            }
+        }
+    }
+
+    func testPersistedUnregistrableChordsMatchLiveCaptureRejection() throws {
+        try withShortcutDefaults { defaults, fallback in
+            let rejected: [(UInt16, NSEvent.ModifierFlags)] = [
+                (1, []), (18, []), (49, []), (48, .command),
+                (53, .command), (56, .shift), (40, .capsLock), (40, .function),
+            ]
+            for (code, flags) in rejected {
+                XCTAssertNil(KeyChordFormatter.chord(from: keyDown(code, flags: flags)), "Key code \(code)")
+                defaults.set(Int(code), forKey: "pttHotkey.customKeyCode")
+                defaults.set(flags.rawValue, forKey: "pttHotkey.customModifiersRaw")
+                XCTAssertEqual(PTTHotkeyConfiguration.load(from: defaults), fallback, "Key code \(code)")
+            }
+        }
+    }
+
+    func testCapturedSupportedChordsRoundTripThroughPreferences() throws {
+        try withShortcutDefaults { defaults, fallback in
+            let accepted: [(UInt16, NSEvent.ModifierFlags, KeySide)] = [
+                (61, .option, .right), (58, .option, .left), (96, [], .either), (40, .command, .either),
+            ]
+            for (code, flags, side) in accepted {
+                let chord = try XCTUnwrap(KeyChordFormatter.chord(from: keyDown(code, flags: flags)))
+                XCTAssertEqual(chord.side, side)
+                var custom = fallback
+                custom.customChord = chord
+                custom.save(to: defaults)
+                XCTAssertEqual(PTTHotkeyConfiguration.load(from: defaults), custom)
+            }
+        }
+    }
+
+    private func withShortcutDefaults(
+        _ body: (UserDefaults, PTTHotkeyConfiguration) throws -> Void
+    ) throws {
+        let suite = "KeyChordFormatterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var fallback = PTTHotkeyConfiguration.defaults
+        fallback.activationMode = .toggle
+        fallback.apply(keyCombination: .rightOption)
+        fallback.save(to: defaults)
+        try body(defaults, fallback)
+    }
+
     // MARK: - Accepted chords
 
     func testModifierPlusLetter() {
