@@ -69,3 +69,30 @@ private func config(grammarMode: TextCleanupGrammarMode = .off, grammarTimeoutMs
     #expect(TextCleanupEngine.isProtectedTerm("hello") == false)
     #expect(TextCleanupEngine.isProtectedTerm("openai.com") == true)   // contains "."
 }
+
+@Test func grammarPunctuationProtectsEmailAndURL() {
+    let url = "https://example.com/a,b?q=x..y"
+    let input = "hello,world. Contact pat@example.com or visit \(url)."
+    var configuration = config(grammarMode: .light, grammarTimeoutMs: 400)
+    configuration.punctuation = false
+    let result = TextCleanupEngine().clean(input, configuration: configuration)
+    if result.stats.grammarTimedOut {
+        #expect(result.text == input)
+    } else {
+        #expect(result.text == "hello, world. Contact pat@example.com or visit \(url).")
+        #expect(result.stats.grammarEdits > 0)
+    }
+}
+
+@Test func fullGrammarCapitalizationPreservesAnInitialEmail() {
+    let result = TextCleanupEngine().normalizeSentenceStarts(in: "pat@example.com is the contact! hello.")
+    #expect(result.0 == "pat@example.com is the contact! Hello.")
+    #expect(result.1 == 1)
+}
+
+@Test func fullGrammarCapitalizesDecomposedInitialAndFollowingSentences() {
+    let input = "e\u{301}lan! ßeta! also hello."
+    let result = TextCleanupEngine().normalizeSentenceStarts(in: input)
+    #expect(Array(result.0.utf16) == Array("E\u{301}lan! SSeta! Also hello.".utf16))
+    #expect(result.1 == 3)
+}

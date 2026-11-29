@@ -98,18 +98,12 @@ import Foundation
     #expect(result.stats.listItemsFormatted == 0)
 }
 
-@Test func numberedListFormattingTruncatesOnBadItem() {
-    // Previously, one invalid item (too long) caused the entire list to be
-    // aborted (listItemsFormatted == 0). Now the list is truncated at the
-    // first bad item, preserving valid items collected before it.
+@Test func numberedListFormattingPreservesDictationWhenThirdItemIsInvalid() {
     let longItem = "this item has way too many words to be a valid list item because it exceeds the twenty word limit set by the code"
     let input = "plan is one first valid item two second valid item three \(longItem) four fourth valid item"
     let result = TextCleanupEngine().clean(input, configuration: config())
-    // Items 1 and 2 are valid and should be formatted; item 3 is too long
-    // and causes truncation, so item 4 is never reached.
-    #expect(result.stats.listItemsFormatted == 2)
-    #expect(result.text.contains("1. first valid item"))
-    #expect(result.text.contains("2. second valid item"))
+    #expect(result.text == input)
+    #expect(result.stats.listItemsFormatted == 0)
 }
 
 @Test func numberedListFormattingShortSequence() {
@@ -154,7 +148,7 @@ import Foundation
     #expect(result.stats.listItemsFormatted == 3)
 }
 
-@Test func numberedListFormattingStillTruncatesOnDanglingConjunction() {
+@Test func numberedListFormattingSkipsDanglingConjunction() {
     // The guard keeps working for genuinely incomplete items.
     let result = TextCleanupEngine().clean("One, pack socks and Two, bring boots", configuration: config())
     #expect(result.stats.listItemsFormatted == 0)
@@ -215,6 +209,15 @@ From Star Trek in 1966 to Siri in 2011 we have come far.
 }
 
 // MARK: - decimal and time punctuation corruption: decimals, clock times, and versions must survive punctuation normalization
+
+@Test func punctuationProtectsEmailAndURLWhileFixingSurroundingProse() {
+    let url = "https://example.com:8080/a,b/c;d?q=x..y??z&next=x:y#tag"
+    let input = "hello,world. Email:pat@example.com or see \(url). Thanks,friend."
+    let expected = "hello, world. Email: pat@example.com or see \(url). Thanks, friend."
+    let result = TextCleanupEngine().clean(input, configuration: config())
+    #expect(result.text == expected)
+    #expect(result.stats.punctuationEdits == 3)
+}
 
 @Test func punctuationDoesNotSplitDecimalsOrMoney() {
     let result = TextCleanupEngine().clean("it costs $3.50 today", configuration: config())
