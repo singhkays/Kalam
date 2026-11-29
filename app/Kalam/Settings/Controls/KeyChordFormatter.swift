@@ -1,4 +1,5 @@
 import AppKit
+import HotKey
 
 /// Maps NSEvent → KeyChord (settings redesign: real formatter — the stub's placeholder tables are gone).
 /// Accepts the registered bare modifiers and key chords over the live
@@ -18,6 +19,17 @@ enum KeyChordFormatter {
         }
     }
 
+    static func accepts(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        bareModifierFlag(for: keyCode) != nil || registrableKey(for: keyCode, modifiers: modifiers) != nil
+    }
+
+    private static func registrableKey(for keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> PTTHotkeyKey? {
+        // HotKey drops flags such as Fn and Caps Lock when it registers a Carbon chord.
+        guard let key = PTTHotkeyKey.fromKeyCode(keyCode),
+              key.isFunctionKey || modifiers.carbonFlags != 0 else { return nil }
+        return key
+    }
+
     static func chord(from event: NSEvent) -> KeyChord? {
         let code = event.keyCode
         guard code != 53 else { return nil } // Escape — caller cancels capture
@@ -33,10 +45,7 @@ enum KeyChordFormatter {
             )
         }
 
-        guard let pttKey = PTTHotkeyKey.fromKeyCode(code) else { return nil }
-        // Bare letters/digits/Space would swallow typing globally — require a modifier
-        // unless the key is a function key (same rule as PTTHotkeyConfiguration.normalized()).
-        guard !mods.isEmpty || pttKey.isFunctionKey else { return nil }
+        guard let pttKey = registrableKey(for: code, modifiers: mods) else { return nil }
 
         let keyName: String
         if pttKey.isFunctionKey {

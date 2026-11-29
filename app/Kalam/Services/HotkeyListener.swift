@@ -67,8 +67,8 @@ final class HotkeyListener {
     // MARK: - settings redesign custom chord registration ("Record shortcut…")
 
     private func registerCustom(_ chord: KeyChord) {
-        if Self.isModifierKeyCode(chord.keyCode) {
-            startCustomModifierMonitoring(keyCode: chord.keyCode)
+        if let flag = KeyChordFormatter.bareModifierFlag(for: chord.keyCode) {
+            startCustomModifierMonitoring(keyCode: chord.keyCode, flag: flag)
             logger.info("Hotkey registered custom modifier \(chord.displayVerbose, privacy: .public)")
             return
         }
@@ -86,23 +86,8 @@ final class HotkeyListener {
         logger.info("Hotkey registered custom \(chord.displayVerbose, privacy: .public)")
     }
 
-    /// Modifier virtual key codes: right/left cmd, opt, ctrl, shift (fn removed 2026-10-02 — unreliable trigger).
-    private static func isModifierKeyCode(_ keyCode: UInt16) -> Bool {
-        [54, 55, 58, 59, 60, 61, 62].contains(keyCode)
-    }
-
-    private static func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags {
-        switch keyCode {
-        case 54, 55: return .command
-        case 61, 58: return .option
-        case 60, 56: return .shift
-        case 62, 59: return .control
-        default: return []
-        }
-    }
-
-    private func startCustomModifierMonitoring(keyCode: UInt16) {
-        activeModifierFlags = Self.modifierFlag(for: keyCode)
+    private func startCustomModifierMonitoring(keyCode: UInt16, flag: NSEvent.ModifierFlags) {
+        activeModifierFlags = flag
         activePreset = nil
         activeCustomModifierKeyCode = keyCode
         modifierHotkeyIsDown = false
