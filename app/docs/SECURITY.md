@@ -31,6 +31,12 @@ Runtime behavior still depends on macOS permission grants and target-app support
 - The app logs timing and performance metrics for debugging
 - Paste diagnostics record delivery stages, counts, and timings. Transcript text, document contents, and destination identities are excluded.
 
+### Copy diagnostics
+
+In Settings → Maintenance, Copy diagnostics replaces the clipboard with an allowlisted snapshot of app, macOS, model, and ITN versions, model and dictionary counts, microphone transport and channel counts, and settings, permission, and entitlement flags.
+
+The bundle contains no log excerpts, audio, transcripts, paths, device identifiers, dictionary contents, or shortcut text. It omits failure history and last-dictation fields because the export has no source for them.
+
 ## Security Measures
 
 - **Hardened Runtime**: Enabled to prevent code injection and tampering

@@ -426,9 +426,12 @@ struct PTTHotkeyConfiguration: Equatable {
     func normalized() -> PTTHotkeyConfiguration {
         var resolved = self
 
-        if resolved.customChord != nil {
-            // Custom chord wins; legacy preset fields stay inert but stable.
-            return resolved
+        if let custom = resolved.customChord {
+            let modifiers = NSEvent.ModifierFlags(rawValue: custom.modifiersRaw)
+            if KeyChordFormatter.accepts(keyCode: custom.keyCode, modifiers: modifiers) {
+                return resolved
+            }
+            resolved.customChord = nil
         }
 
         if resolved.keyCombination != .notSpecified {
@@ -512,8 +515,8 @@ struct PTTHotkeyConfiguration: Equatable {
 
         // settings redesign: custom captured chord (additive keys — absent = preset-only).
         var customChord: KeyChord?
-        if let storedCode = defaults.object(forKey: Self.userDefaultsCustomKeyCodeKey) as? NSNumber {
-            let keyCode = UInt16(truncating: storedCode)
+        if let storedCode = defaults.object(forKey: Self.userDefaultsCustomKeyCodeKey) as? NSNumber,
+           let keyCode = UInt16(exactly: storedCode) {
             let modifiersRaw = (defaults.object(forKey: Self.userDefaultsCustomModifiersKey) as? NSNumber)?.uintValue ?? 0
             let side = defaults.string(forKey: Self.userDefaultsCustomSideKey).flatMap(KeySide.init(rawValue:)) ?? .either
             let verbose = defaults.string(forKey: Self.userDefaultsCustomDisplayVerboseKey) ?? ""

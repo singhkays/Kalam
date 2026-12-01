@@ -103,7 +103,7 @@ Supporting cast:
 | `PasteService.swift` | 679 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert. `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` (:158) picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AudioDeviceMonitor.swift` | 177 | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
 | `SystemAudioDucker.swift` | 142 | CoreAudio virtual-main ducking with fade; `Float.clamped(to:)`. Runtime-verified because sandboxed CoreAudio varies. |
-| `DiagnosticsSnapshot.swift` | 225 | Privacy-safe support bundle for the Updates-pane "Copy diagnostics" row (allowlisted counts/timings/versions/flags only — never transcript, audio, names, or paths). |
+| `DiagnosticsSnapshot.swift` | 69 | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
 | `AccessibilityWaker.swift` | 42 | Prefetches AX access for the dictation target PID while the user is still speaking. |
 | `AppQuirks.swift` | 34 | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
 | `SecureInput.swift` | 98 | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
@@ -123,7 +123,7 @@ no tabbed settings UI anymore; `SettingsUI.swift` was deleted in the settings re
 | `Destination.swift` | 103 | Six destinations (beingHeard/trigger/cleanup/dictionary/engine/updates); journey vs maintenance split. |
 | `MapView.swift` 172 / `DiveView.swift` 86 / `ContentsNav.swift` 94 / `SettingsScrollView.swift` 91 | | Navigation chrome. |
 | `Panes/` | | One dive pane per destination: `TriggerPane` 148, `BeingHeardPane` 477 (behavior + indicator rows + mic priority), `CleanupPane` 208, `DictionaryPane` 495 (editor phase machine + Covers preview), `EnginePane` 77 + `EngineGetTheModelCard` 1050 (Setup wizard) + `EngineActiveCard` 485 (model selector), `UpdatesPane` 231 (release + diagnostics export). |
-| `Controls/` (`HotkeyControl` 302, `KeyCapture` 205, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20) | | Shared controls incl. chord capture. |
+| `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20) | | Shared controls incl. chord capture. |
 | `SettingsTokens.swift` | 545 | Typography (`SettingsFont`: Instrument Serif display-only, New York book with opsz pinned to point size, SF Pro/SF Mono body) + color/radius tokens + `nsWeight` anchor-piecewise CSS→AppKit mapping. Fonts lazy-registered once per process. |
 
 The authoritative visual values live in `SettingsTokens.swift` (typography,

@@ -27,6 +27,15 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertGreaterThan(out.stats.punctuationEdits, 0)
     }
 
+    func testShortDictationReachesDictionaryAfterFillerRemoval() {
+        let entry = DictionaryEntry(trigger: "sam", replacement: "Sam Rivera", caseInsensitive: false, preserveCase: false)
+        XCTAssertEqual(makeProcessor().process("um call sam").text, "call sam")
+        let out = makeProcessor(entries: [entry]).process("um call sam")
+        XCTAssertEqual(out.text, "call Sam Rivera")
+        XCTAssertEqual(out.replacements, 1)
+        XCTAssertFalse(out.gateRawFallback)
+    }
+
     func testAppliesDictionaryReplacementsFromSnapshot() {
         let entry = DictionaryEntry(trigger: "open ai", replacement: "OpenAI")
         let out = makeProcessor(entries: [entry]).process("i use open ai daily")
@@ -97,6 +106,28 @@ final class TranscriptPostProcessorTests: XCTestCase {
     func testTerminalPeriodSurvivesTimeAndDecimalConversion() {
         XCTAssertEqual(makeProcessor().process("Meeting at ten thirty.").text, "Meeting at 10:30.")
         XCTAssertEqual(makeProcessor().process("The version is two point five.").text, "The version is 2.5.")
+    }
+
+    func testSpokenTimeAndSpanCollisionsThroughFullPipeline() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
+        var config = TextCleanupConfiguration.defaults
+        config.grammarMode = .off // Keep the system spellchecker from rewriting the ITN fixtures.
+        let processor = makeProcessor(config: config)
+        let cases = [
+            ("At ten thirty", "At 10:30", 1),
+            ("at ten sixty", "at ten sixty", 1),
+            ("at ten thirtysomething", "at ten thirtysomething", 1),
+            ("XXKALAMSPAN0XX and one of us", "XXKALAMSPAN0XX and one of us", 1),
+            ("At ten thirty we agreed one of us should check with five to ten people.",
+             "At 10:30 we agreed one of us should check with five to ten people.", 3),
+        ]
+        for (input, expected, maskedSpans) in cases {
+            let result = processor.process(input)
+            XCTAssertTrue(result.itnEnabled, input)
+            XCTAssertFalse(result.gateRawFallback, input)
+            XCTAssertEqual(result.text, expected, input)
+            XCTAssertEqual(result.itnSpansMasked, maskedSpans, input)
+        }
     }
 
     // 2026-10-08: cleanup's list rule ate the decimal ("one point two" became

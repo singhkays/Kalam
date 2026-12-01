@@ -3,11 +3,6 @@ import Foundation
 import CoreAudio
 import OSLog
 
-private func privacySafeErrorSummary(_ error: Error) -> String {
-    let nsError = error as NSError
-    return "\(nsError.domain)#\(nsError.code)"
-}
-
 // MARK: - Secure Memory Zeroing
 extension Array where Element == Float {
     mutating func secureZero() {

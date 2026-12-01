@@ -147,7 +147,7 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    backstop). Anything that can change readiness MUST call
    `invalidateOnboardingSnapshot()` — the wired paths are the models/general/hotkey/
    mic-priority config notifications, app activation, wake, device change,
-   `updateASRStatus`, and `refreshOnboardingState`. New readiness inputs need a new hook.
+   ASR readiness updates, and `refreshOnboardingState`. New readiness inputs need a new hook.
 2. `prepareAudioForRecording()` normally early-returns (`AudioPrepareDecision`) because
    launch-time preparation walks the SAME priority-ordered microphone candidates.
 3. `startCollecting()` (engine start) -> PTT state sync -> overlay shown with a fast
@@ -169,6 +169,13 @@ timings only), gated by `LatencyTuningOptions.startStageTimingKey` and now appen
 `Recording timing` line (`SessionTimingMarks`). The engine-start floor
 (~85-110 ms measured) is HAL spin-up and stays by design: the engine stops after each
 session so the macOS mic indicator turns off.
+
+## Model selection
+
+The manifest checks the selected model directory inside the bookmarked library.
+A partial install lists the files missing from that directory. Identical load
+requests share an in-flight load. A newer selection owns readiness and errors,
+so a superseded load cannot replace the active model or clear its status.
 
 ## Stop-to-Paste Latency
 
@@ -241,6 +248,14 @@ offset-invariant, so normalization cannot change its verdict.
 ## Dictionary Behavior
 
 - **Storage**: `~/Library/Application Support/Kalam/user_dictionary.json`
+- Settings edits one entry by ID. Each edit compiles one replacement snapshot and
+  schedules a save. Pending edits flush during orderly termination and before
+  the replacement process starts on relaunch.
+- Opening Settings leaves a valid empty dictionary on disk. The one-time
+  migration still enables legacy disabled rules.
+- Recovery prepares a sibling backup and installs it atomically. If the backup
+  fails, the current process preserves the original file and keeps subsequent
+  dictionary edits in memory.
 - **Smart Match (Default)**: Automatically handles capitalization mimicry, plurals, and possessives.
 - **Rules Pipeline**:
   - Phrase rules first (longest trigger first)

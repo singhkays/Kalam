@@ -280,9 +280,7 @@ final class DictationOverlayController {
         indicatorDiag.debug("SwiftUI indicator presented style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public) ring=\(ringOn, privacy: .public) glow=\(glowOn, privacy: .public)")
         w.alphaValue = 0.0
         w.orderFrontRegardless()
-        // Visibility heartbeat (INFO, persisted): geometry only, never content.
-        // This is what proves a sticky-overlay in production bundles — the
-        // debug line above never reaches OSLogStore.
+        // Log geometry at INFO for local troubleshooting of a stuck overlay.
         let f = w.frame
         indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
         let presentDuration = isRecordingState(state) ? recordingFadeDuration : fadeDuration
