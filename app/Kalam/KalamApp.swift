@@ -1548,7 +1548,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.finishEmptyStop(
                     session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
                     cancelled: cancelled, interrupted: captureWasInterrupted,
-                    dispatch: self.dispatchLifecycle, showInfo: self.overlay.showInfoAndAutoHide,
+                    dispatch: { _ = self.dispatchLifecycle($0, context: $1) },
+                    showInfo: self.overlay.showInfoAndAutoHide,
                     showError: self.overlay.showError
                 )
                 return
@@ -1705,13 +1706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !trimmedText.isEmpty else {
                     // User-visible no-paste outcome: one info line with the reason.
                     self.logger.info("Empty transcription result; skipping paste")
-                    await MainActor.run {
-                        if self.pendingPreserveSession == stopSessionID {
-                            self.pendingPreserveSession = nil
-                        }
-                        self.dispatchLifecycle(.asrFinished(session: stopSessionID, result: .empty), context: "asr-empty")
-                        self.overlay.showInfoAndAutoHide("No speech detected")
-                    }
+                    self.finishTranscription(.asrEmpty, session: stopSessionID)
                     return
                 }
                 // K-52 P0 #1 (manual-gate finding): text is COMMITTED the
@@ -1752,16 +1747,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                 )
                 let post = await Self.postProcessTranscript(processor, trimmedText)
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("cleanup+itn+dictionary")
                 // Post-processing (cleanup gate fallback aside) can empty the text:
                 // rest the machine instead of stranding it in inserting.
                 if post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // User-visible no-paste outcome: one info line with the reason.
                     self.logger.info("Post-processed transcript empty; skipping paste")
-                    await MainActor.run {
-                        self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .empty), context: "post-empty")
-                        self.overlay.showInfoAndAutoHide("No speech detected")
-                    }
+                    self.finishTranscription(.postProcessEmpty, session: stopSessionID)
                     return
                 }
                 if KalamDiagnosticFlags.verboseAudio {
@@ -1849,18 +1842,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             } catch {
                 self.logger.warning("Transcription failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
-                await MainActor.run {
-                    // K-52: failure routed by phase — ASR-unfinished maps to
-                    // asrFailed (no transcript existed); a paste-stage failure
-                    // parks the committed transcript instead of dropping it.
-                    if case .transcribing = self.lifecycle {
-                        self.dispatchLifecycle(.asrFinished(session: stopSessionID, result: .failed), context: "asr-fail")
-                    } else {
-                        self.dispatchLifecycle(.insertFailed(session: stopSessionID), context: "insert-fail")
-                    }
-                    self.overlay.showError("Transcription failed", action: nil, autoHideAfter: 4.0)
-                }
+                self.finishTranscription(.asrFailed, session: stopSessionID)
             }
+        }
+    }
+
+    enum TranscriptionOutcome {
+        case asrEmpty
+        case asrFailed
+        case postProcessEmpty
+    }
+
+    private func finishTranscription(_ outcome: TranscriptionOutcome, session: SessionID) {
+        Self.finishTranscription(
+            outcome, session: session, currentSession: recordingSessions.currentSessionID,
+            cancelled: Task.isCancelled, clearPendingPreservation: {
+                if self.pendingPreserveSession == session { self.pendingPreserveSession = nil }
+            },
+            dispatch: dispatchLifecycle, showInfo: overlay.showInfoAndAutoHide, showError: overlay.showError
+        )
+    }
+
+    static func finishTranscription(
+        _ outcome: TranscriptionOutcome,
+        session: SessionID, currentSession: SessionID?, cancelled: Bool,
+        clearPendingPreservation: () -> Void,
+        dispatch: (DictationEvent, String) -> Bool,
+        showInfo: (String) -> Void,
+        showError: (String, DictationOverlayController.OverlayAction?, TimeInterval?) -> Void
+    ) {
+        // A superseded ASR task can still finish normally. Without text,
+        // its deferred preservation has nothing left to materialize.
+        switch outcome {
+        case .asrEmpty, .asrFailed:
+            clearPendingPreservation()
+        case .postProcessEmpty:
+            break
+        }
+
+        guard !cancelled, session == currentSession else { return }
+        switch outcome {
+        case .asrEmpty:
+            guard dispatch(.asrFinished(session: session, result: .empty), "asr-empty") else { return }
+            showInfo("No speech detected")
+        case .asrFailed:
+            guard dispatch(.asrFinished(session: session, result: .failed), "asr-fail") else { return }
+            showError("Transcription failed", nil, 4.0)
+        case .postProcessEmpty:
+            guard dispatch(.insertSucceeded(session: session, outcome: .empty), "post-empty") else { return }
+            showInfo("No speech detected")
         }
     }
 
@@ -1919,14 +1949,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Single mutation point for the dictation lifecycle: applies the pure
     /// machine, then realizes its ordered effects against app state. Illegal
     /// and stale events change nothing (machine contract).
-    private func dispatchLifecycle(_ event: DictationEvent, context: String) {
+    @discardableResult
+    private func dispatchLifecycle(_ event: DictationEvent, context: String) -> Bool {
         let diagnostics = UserDefaults.standard.bool(forKey: LatencyTuningOptions.enableStageTimingKey)
         let before = lifecycle
         guard let transition = DictationStateMachine.transition(lifecycle, event) else {
             if diagnostics {
                 logger.debug("Lifecycle drop ctx=\(context, privacy: .public) state=\(before, privacy: .public) event=\(event, privacy: .public)")
             }
-            return
+            return false
         }
         lifecycle = transition.next
 
@@ -1965,6 +1996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if diagnostics {
             logger.info("Lifecycle ctx=\(context, privacy: .public) \(before, privacy: .public) -> \(self.lifecycle, privacy: .public) effects=\(transition.effects.count, privacy: .public)")
         }
+        return true
     }
 
     /// Completes a deferred preserve: the interrupted task's ASR returned
