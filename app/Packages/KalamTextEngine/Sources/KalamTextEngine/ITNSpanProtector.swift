@@ -71,11 +71,16 @@ public struct ITNSpanProtector: Sendable {
         var spans: [ProtectedSpan] = []
         var masked = ""
         var cursor = text.startIndex
-        for (index, item) in merged.enumerated() {
+        var nextTokenIndex = 0
+        for item in merged {
             guard let swiftRange = Range(item.range, in: text) else { continue }
             masked += text[cursor..<swiftRange.lowerBound]
             let original = String(text[swiftRange])
-            let token = "XXKALAMSPAN\(index)XX"
+            var token: String
+            repeat {
+                token = "XXKALAMSPAN\(nextTokenIndex)XX"
+                nextTokenIndex += 1
+            } while text.contains(token)
             let rendered = item.temporal ? (Self.renderClockTime(original) ?? original) : original
             spans.append(ProtectedSpan(token: token, original: original, rendered: rendered))
             masked += token
@@ -118,14 +123,12 @@ public struct ITNSpanProtector: Sendable {
     /// "at ten twenty five" -> "at 10:25" (preposition preserved). Nil for
     /// anything else — caller restores verbatim (fail-open, never corrupts).
     static func renderClockTime(_ spoken: String) -> String? {
-        var tokens = spoken.lowercased()
-            .split(whereSeparator: { ",. ".contains($0) })
-            .map(String.init)
+        var words = spoken.split(whereSeparator: { $0.isWhitespace || ",.".contains($0) })
         var prefix = ""
-        if let first = tokens.first, timePrepositions.contains(first) {
-            prefix = first + " "
-            tokens.removeFirst()
+        if let first = words.first, timePrepositions.contains(first.lowercased()) {
+            prefix = String(words.removeFirst()) + " "
         }
+        let tokens = words.map { $0.lowercased() }
         guard (2...3).contains(tokens.count),
               let hour = hourWords[tokens[0]]
         else { return nil }
@@ -145,6 +148,7 @@ public struct ITNSpanProtector: Sendable {
         } else {
             return nil
         }
+        guard minutes < 60 else { return nil }
         return prefix + String(format: "%02d:%02d", hour, minutes)
     }
 
@@ -167,7 +171,6 @@ public struct ITNSpanProtector: Sendable {
     /// Dictation separators: spaces, commas, periods (Parakeet punctuates
     /// sequences: "five, five, five, ...").
     private static let sep = "[,\\s.]+"
-    private static let optSep = "[,\\s.]?"
     /// Run tokens: simple words or short standalone digits (mixed sequences).
     private static let runToken = "(?:" + simpleNumberWord + "|\\d{1,2})"
     /// Bare-conjunction left/right words: full cardinals WITHOUT the
@@ -191,11 +194,16 @@ public struct ITNSpanProtector: Sendable {
     /// ("02:53"), so the mask stops after tens/teens minutes and refuses
     /// when another number word follows — those stay with Nemo's correct
     /// time handler. Hour one-twelve keeps phone sequences and years out.
+    private static let clockPrefix = "(?i)\\b(?:at|until|by|around)\\s+" + simpleNumberWord + "[,\\s.]"
+    private static let clockMinuteWord = "(?:" + tensWord + "|" + teensWord + ")"
     private static let temporalPattern = try! NSRegularExpression(
-        pattern: "(?i)\\b(?:at|until|by|around)\\s+" + simpleNumberWord + optSep +
-            "(?:" + tensWord + "|" + teensWord + ")" +
-            "(?![,\\s.]?" + numberWord + "\\b)",
-        options: []
+        pattern: clockPrefix + clockMinuteWord + "\\b(?![,\\s.]?" + numberWord + "\\b)"
+    )
+
+    /// A minute prefix inside a longer word is not a time. Keep the phrase
+    /// verbatim because Nemo would still convert its standalone hour word.
+    private static let clockLookalikePattern = try! NSRegularExpression(
+        pattern: clockPrefix + clockMinuteWord + "\\w+\\b"
     )
 
     /// "two to three", "twelve through fourteen" — ITN reads these as times.
@@ -234,6 +242,6 @@ public struct ITNSpanProtector: Sendable {
     )
 
     private static let protectionPatterns: [NSRegularExpression] = [
-        temporalPattern, rangePattern, andPattern, idiomPattern, runPattern
+        temporalPattern, clockLookalikePattern, rangePattern, andPattern, idiomPattern, runPattern
     ]
 }
