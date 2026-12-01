@@ -297,10 +297,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Dead keys from removed features must not linger (see above).
         Self.removeLegacyDefaults()
 
-        // App Nap guard: defeats timer coalescing so hotkey handling stays
-        // immediate. userInitiated ONLY - never block system/display sleep.
+        // App Nap guard: defeats timer coalescing while allowing idle system sleep
+        // (plain .userInitiated disables idle system sleep).
         napActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated],
+            options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "Dictation hotkey responsiveness"
         )
 
@@ -540,6 +540,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let globalKeyDownMonitor {
             NSEvent.removeMonitor(globalKeyDownMonitor)
             self.globalKeyDownMonitor = nil
+        }
+        if let napActivity {
+            ProcessInfo.processInfo.endActivity(napActivity)
+            self.napActivity = nil
         }
     }
     
@@ -1073,16 +1077,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // abandon it (self-cleans) so the first post-wake press starts fresh.
         cancelPendingStartIfActive(reason: "wake")
         stopRecordingDucking()
-        if isRecording {
+        let wasLifecycleActive = lifecycle.isActive
+        if isRecording || wasLifecycleActive {
             transcriptionWork?.task.cancel()
             transcriptionWork = nil
+            overlay.hide()
+        }
+        if isRecording {
             cancelMicStallWatchdog()
             dictationDestination = nil
             dictationTargetElement = nil
             // K-52: heldTranscript survives — same never-destroyed policy as
             // Escape (a parked transcript is a settled session's).
             discardRecordingAudio()
-            overlay.hide()
         }
         // K-52: out-of-band reset — system wake tore the session down with no
         // lifecycle event in the vocabulary. The one sanctioned bypass of

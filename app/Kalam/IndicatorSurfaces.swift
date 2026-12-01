@@ -35,6 +35,7 @@ struct IndicatorRing: View {
     let period: Double?
     let cornerRadius: CGFloat
     let reduceMotion: Bool
+    var isAnimating: Bool = true
 
     private var strokeShape: some InsettableShape {
         let inset = IndicatorTokens.ringLineWidth / 2
@@ -54,7 +55,7 @@ struct IndicatorRing: View {
                     // Deterministic sweep, clockwise on screen: SwiftUI positive
                     // rotation is clockwise, so the angle applies directly
                     // (mirrors the approved AppKit clockwise spin).
-                    TimelineView(.animation) { timeline in
+                    TimelineView(.animation(paused: !isAnimating)) { timeline in
                         let elapsed = timeline.date.timeIntervalSinceReferenceDate
                         let angle = elapsed.truncatingRemainder(dividingBy: period) / period * 360
                         arcAndGlow(sweepAngle: angle)
@@ -326,29 +327,34 @@ struct IndicatorCapsuleRootView: View {
     }
 
     var body: some View {
-        Group {
-            if isCompact {
-                IndicatorPillSurface(
-                    presentation: state.presentation,
-                    session: state.session,
-                    elapsed: state.elapsed,
-                    waveform: state.waveform
-                )
-            } else {
-                IndicatorDeckSurface(
-                    presentation: state.presentation,
-                    session: state.session,
-                    elapsed: state.elapsed,
-                    waveform: state.waveform
-                )
+        if state.isVisible {
+            Group {
+                if isCompact {
+                    IndicatorPillSurface(
+                        presentation: state.presentation,
+                        session: state.session,
+                        elapsed: state.elapsed,
+                        waveform: state.waveform
+                    )
+                } else {
+                    IndicatorDeckSurface(
+                        presentation: state.presentation,
+                        session: state.session,
+                        elapsed: state.elapsed,
+                        waveform: state.waveform
+                    )
+                }
             }
-        }
-        .overlay(
-            IndicatorRing(
-                period: ringPeriod,
-                cornerRadius: isCompact ? IndicatorTokens.pillCornerRadius : IndicatorTokens.cornerRadius,
-                reduceMotion: state.session.reduceMotion
+            .overlay(
+                IndicatorRing(
+                    period: ringPeriod,
+                    cornerRadius: isCompact ? IndicatorTokens.pillCornerRadius : IndicatorTokens.cornerRadius,
+                    reduceMotion: state.session.reduceMotion,
+                    isAnimating: state.isAnimating
+                )
             )
-        )
+        } else {
+            Color.clear
+        }
     }
 }
