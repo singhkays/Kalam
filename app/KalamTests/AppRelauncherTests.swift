@@ -74,6 +74,20 @@ final class AppRelauncherTests: XCTestCase {
         wait(for: [mustNotTerminate], timeout: 1)
     }
 
+    func testPrivacySafeErrorSummaryOmitsPrivatePath() {
+        let path = "/Users/example/private/Kalam.app"
+        let error = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileReadNoPermissionError,
+            userInfo: [
+                NSFilePathErrorKey: path,
+                NSLocalizedDescriptionKey: "Could not open \(path)"
+            ]
+        )
+
+        XCTAssertEqual(privacySafeErrorSummary(error), "NSCocoaErrorDomain#257")
+    }
+
     func testRelaunchLaunchesTheMainBundleURL() {
         let launched = expectation(description: "launch called")
         let capture = URLCapture()

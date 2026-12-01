@@ -56,7 +56,7 @@ enum AppRelauncher {
         let bundleURL = Bundle.main.bundleURL
         strategy.launchNewInstance(bundleURL) { error in
             if let error {
-                logger.error("Failed to relaunch app automatically: \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
                 return
             }
             // NSWorkspace does not document the completion thread; hop to
