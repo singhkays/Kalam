@@ -48,9 +48,7 @@ struct SettingsScrollView<Content: View>: View {
             offset = metrics.offset
             guard moved, contentHeight > viewportHeight + 1 else { return }
             indicatorVisible = true
-            hideTask?.cancel()
-            hideTask = Task {
-                try? await Task.sleep(nanoseconds: 600_000_000)
+            hideTask = SettingsScrollIndicatorTimer.restart(replacing: hideTask) {
                 indicatorVisible = false
             }
         }
@@ -72,6 +70,26 @@ struct SettingsScrollView<Content: View>: View {
                     .animation(.easeOut(duration: 0.12), value: fraction)
                     .allowsHitTesting(false)
             }
+        }
+    }
+}
+
+@MainActor
+enum SettingsScrollIndicatorTimer {
+    static func restart(
+        replacing previous: Task<Void, Never>?,
+        sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        hide: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never> {
+        previous?.cancel()
+        return Task {
+            do {
+                try await sleep(.milliseconds(600))
+                try Task.checkCancellation()
+            } catch {
+                return
+            }
+            hide()
         }
     }
 }
