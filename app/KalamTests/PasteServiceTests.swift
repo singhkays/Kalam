@@ -189,6 +189,127 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), original)
     }
 
+    func testOverlappingClipboardFallbacksKeepEachPayloadThroughItsGracePeriod() async throws {
+        try await checkOverlappingClipboardFallbacks(externalCopy: nil)
+    }
+
+    func testOverlappingClipboardFallbacksPreserveAnExternalCopyOfTheSameText() async throws {
+        try await checkOverlappingClipboardFallbacks(externalCopy: "first transcript")
+    }
+
+    private func checkOverlappingClipboardFallbacks(externalCopy: String?) async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        let first = "first transcript"
+        let second = "second transcript"
+        let secondReachedFallback = expectation(description: "Second paste reached clipboard fallback")
+        var restores: [@MainActor () -> Void] = []
+        var posted: [String?] = []
+        strategies.postUnicodeText = { text in
+            if text == second { secondReachedFallback.fulfill() }
+            return false
+        }
+        strategies.postCmdV = {
+            posted.append(pasteboard.string(forType: .string))
+            return true
+        }
+        strategies.scheduleClipboardRestore = { _, restore in restores.append(restore) }
+        let service = PasteService(strategies: strategies)
+
+        try await service.paste(first)
+        let secondPaste = Task { try await service.paste(second) }
+        await fulfillment(of: [secondReachedFallback], timeout: 1)
+        XCTAssertEqual(posted, [first])
+        XCTAssertEqual(pasteboard.string(forType: .string), first)
+        XCTAssertEqual(restores.count, 1)
+
+        if let externalCopy {
+            pasteboard.clearContents()
+            pasteboard.setString(externalCopy, forType: .string)
+        }
+        while !restores.isEmpty { restores.removeFirst()() }
+
+        try await secondPaste.value
+        XCTAssertEqual(posted, [first, second])
+        XCTAssertEqual(pasteboard.string(forType: .string), second)
+        XCTAssertEqual(restores.count, 1)
+        while !restores.isEmpty { restores.removeFirst()() }
+        XCTAssertEqual(pasteboard.string(forType: .string), externalCopy ?? "original")
+    }
+
+    func testCancelingQueuedClipboardFallbackCompletesDuringFirstGracePeriod() async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        let secondReachedFallback = expectation(description: "Second paste reached clipboard fallback")
+        let secondFinished = expectation(description: "Canceled paste finished")
+        var restore: (@MainActor () -> Void)?
+        var posts = 0
+        strategies.postUnicodeText = { text in
+            if text == "second" { secondReachedFallback.fulfill() }
+            return false
+        }
+        strategies.postCmdV = { posts += 1; return true }
+        strategies.scheduleClipboardRestore = { _, action in restore = action }
+        let service = PasteService(strategies: strategies)
+
+        try await service.paste("first")
+        let second = Task {
+            defer { secondFinished.fulfill() }
+            try await service.paste("second")
+        }
+        await fulfillment(of: [secondReachedFallback], timeout: 1)
+        second.cancel()
+        await fulfillment(of: [secondFinished], timeout: 1)
+        XCTAssertEqual(pasteboard.string(forType: .string), "first")
+        try XCTUnwrap(restore)()
+        restore = nil
+        do {
+            try await second.value
+            XCTFail("Canceling a queued paste must abort delivery")
+        } catch is CancellationError {}
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+    }
+
+    func testQueuedClipboardFallbackRevalidatesDestinationAfterRestore() async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        let secondReachedFallback = expectation(description: "Second paste reached clipboard fallback")
+        var frontmost: pid_t = 99
+        var restore: (@MainActor () -> Void)?
+        var clipboardWrites: [String?] = []
+        var postedPIDs: [pid_t] = []
+        strategies.frontmostPID = { frontmost }
+        strategies.postUnicodeText = { text in
+            if text == "second" { secondReachedFallback.fulfill() }
+            return false
+        }
+        strategies.afterClipboardWrite = { clipboardWrites.append(pasteboard.string(forType: .string)) }
+        strategies.postCmdV = { postedPIDs.append(frontmost); return true }
+        strategies.scheduleClipboardRestore = { _, action in restore = action }
+        let service = PasteService(strategies: strategies)
+
+        try await service.paste("first")
+        let second = Task { try await service.paste("second", preferPid: 99, pidPostingEnabled: false) }
+        await fulfillment(of: [secondReachedFallback], timeout: 1)
+        frontmost = 100
+        try XCTUnwrap(restore)()
+        restore = nil
+        do {
+            try await second.value
+            XCTFail("A queued paste must abort if its destination changed")
+        } catch PasteServiceError.frontmostChanged {}
+        XCTAssertEqual(clipboardWrites, ["first"])
+        XCTAssertEqual(postedPIDs, [99])
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+    }
+
     /// pasteboard exposure minimization: the AX path never hands the pasteboard to the target app, so the
     /// snapshot restore must be immediate — no grace delay. RED on the pre-fix
     /// code, where every path waits `restoreDelay` (injected 0.3 s here).

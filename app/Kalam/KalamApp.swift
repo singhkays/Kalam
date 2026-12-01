@@ -180,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingHeldNotice = false
     /// Preserve effect fired BEFORE the text existed (interrupt during the
     /// ASR await): remember whose transcript to materialize when the task
-    /// returns with text — even though the task was cancelled meanwhile.
+    /// returns with text after the superseding recording starts.
     private var pendingPreserveSession: SessionID?
 
     private var isRecording: Bool { pttState.isRecording }
@@ -197,10 +197,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let onboardingSnapshotMaxAge: Duration = .seconds(2)
     private var pttUpTime: CFAbsoluteTime = 0
     private var pressedHotkeyActivationMode: PTTActivationMode?
-    private var transcriptionTask: Task<Void, Never>?
+    private var transcriptionWork: (session: SessionID, task: Task<Void, Never>)?
     /// Mid-hold stall watchdog (Bluetooth-dropout hardening): warns live when
     /// tap callbacks stop arriving mid-recording. Cancelled on every stop,
-    /// cancel, wake-teardown, and terminate path alongside transcriptionTask.
+    /// cancel, wake-teardown, and terminate path alongside transcription work.
     private var micStallWatchdogTask: Task<Void, Never>?
     /// Audio teardown for the current stop/cancel (post-roll + drain + engine stop).
     /// New recordings await its completion before collecting, so sessions never
@@ -507,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // that can hang, and process death reclaims the mic indicator anyway.
         cancelPendingStartIfActive(reason: "terminate")
         stopRecordingDucking()
-        transcriptionTask?.cancel()
+        transcriptionWork?.task.cancel()
         cancelMicStallWatchdog()
         if let modelsConfigObserver {
             NotificationCenter.default.removeObserver(modelsConfigObserver)
@@ -880,24 +880,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func handleEscapeEvent(_ event: NSEvent) {
+    func handleEscapeEvent(_ event: NSEvent, defaults: UserDefaults = .standard) {
         guard event.keyCode == 53 else { return } // Escape
-        // A pending bounded start is not yet a committed recording: abandon it
-        // regardless of the escapeCancelsRecording setting (that setting gates
-        // committed sessions only). The PTT machine was never advanced.
+        // Abandon a bounded start even when cancellation of committed sessions is disabled.
         if cancelPendingStartIfActive(reason: "escDuringPending") { return }
-        // off-main post-processing: cheap checks FIRST — the global monitor fires on every
-        // Escape keystroke system-wide, so the defaults load must sit
-        // behind the isRecording gate.
-        guard isRecording else { return }
-        let settings = GeneralSettingsConfiguration.load()
-        guard settings.escapeCancelsRecording else { return }
-        // K-52: policy FIRST — the machine records the cancel for whatever is
-        // live (P0 #2: Esc is no longer a silent no-op during transcription;
-        // its cancelWork effect kills the in-flight ASR task) and, if text was
-        // already delivered, parks it in the hold chip instead of destroying.
-        dispatchLifecycle(.escPressed, context: "esc")
-        cancelRecording()
+        guard let phase = lifecycle.phase,
+              GeneralSettingsConfiguration.load(from: defaults).escapeCancelsRecording else { return }
+
+        let willShowDeferredHold = pendingHeldNotice && heldTranscript != nil
+        guard dispatchLifecycle(.escPressed, context: "esc") else { return }
+        dictationDestination = nil
+        dictationTargetElement = nil
+
+        switch phase {
+        case .recording:
+            pttState.recordingDidStop()
+            cancelMicStallWatchdog()
+            stopRecordingDucking()
+            playRecordingChime()
+            discardRecordingAudio()
+        case .finalizing:
+            // Interrupt post-roll. The existing stop task still owns the drain and teardown.
+            recordingStopTask?.cancel()
+        default:
+            break
+        }
+
+        // The lifecycle dispatch presents preserved text as the session settles.
+        if case .cancelled = lifecycle, !willShowDeferredHold {
+            overlay.showInfoAndAutoHide("Recording canceled")
+        }
     }
 
     private func logITNStatusOnStartup() {
@@ -1062,13 +1074,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelPendingStartIfActive(reason: "wake")
         stopRecordingDucking()
         if isRecording {
-            transcriptionTask?.cancel()
-            transcriptionTask = nil
+            transcriptionWork?.task.cancel()
+            transcriptionWork = nil
             cancelMicStallWatchdog()
             dictationDestination = nil
             dictationTargetElement = nil
             // K-52: heldTranscript survives — same never-destroyed policy as
-            // cancelRecording (a parked transcript is a settled session's).
+            // Escape (a parked transcript is a settled session's).
             discardRecordingAudio()
             overlay.hide()
         }
@@ -1494,8 +1506,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         // Run as an actor-inherited task instead of Task.detached so Swift 6 does not
         // send MainActor app state into an unisolated closure. Add post-roll to preserve trailing phonemes.
-        transcriptionTask = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, generation, stopTask, stopSessionID, destination, targetElement] in
-            guard let self = self else { return }
+        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, generation, stopTask, stopSessionID, destination, targetElement] in
+            guard let self else { return }
+            defer {
+                if self.transcriptionWork?.session == stopSessionID { self.transcriptionWork = nil }
+            }
             guard !Task.isCancelled else { return }
             let defaults = UserDefaults.standard
             let stageTimingEnabled = defaults.bool(forKey: LatencyTuningOptions.enableStageTimingKey)
@@ -1650,6 +1665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 swap(&normalized, &prepared.samples)
                 let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                 let text = try await self.asr.transcribe(samples: consume normalized)
+                guard !Task.isCancelled else { return }
                 let asrEnd = CFAbsoluteTimeGetCurrent()
                 let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Empty/whitespace-only ASR output is NOT committed: committing it
@@ -1663,29 +1679,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.finishTranscription(.asrEmpty, session: stopSessionID)
                     return
                 }
-                // K-52 P0 #1 (manual-gate finding): text is COMMITTED the
-                // moment ASR returns it — even if the task was cancelled
-                // during the await. The old `guard !Task.isCancelled` here
-                // discarded finished ASR output, which was the exact
-                // destruction this machine exists to prevent. Cancellation
-                // now only stops the paste leg, never the record of text.
-                await MainActor.run {
-                    self.committedTranscript = CommittedTranscript(session: stopSessionID, text: text, destination: destination)
-                    self.dispatchLifecycle(.asrFinished(session: stopSessionID, result: .text(text)), context: "asr-done")
-                    self.fulfillPendingPreservation(session: stopSessionID)
-                }
+                // This task is already MainActor-isolated. Commit and check
+                // delivery eligibility together before the next suspension.
+                guard self.acceptTranscribedText(text, session: stopSessionID, destination: destination) else { return }
                 defer {
                     if self.committedTranscript?.session == stopSessionID {
                         self.committedTranscript = nil
                     }
                 }
-                // K-52 (round-3 finding): the PASTE leg dies here, never the
-                // record of text. Esc cancels the task (guard below stops
-                // the leg); a re-record supersession no longer cancels —
-                // instead the session-currency check diverts this stale leg
-                // to the hold already fulfilled above.
-                guard !Task.isCancelled,
-                      recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("asr")
                 
                 // off-main post-processing: snapshot Sendable inputs on-main, run cleanup+ITN+
@@ -1724,6 +1725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) grammarEdits=\(post.stats.grammarEdits, privacy: .public) grammarAttempted=\(post.stats.grammarAttempted, privacy: .public) grammarTimedOut=\(post.stats.grammarTimedOut, privacy: .public) grammarSkippedForLength=\(post.stats.grammarSkippedForLength, privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
                 }
 
+                self.committedTranscript = CommittedTranscript(session: stopSessionID, text: post.text, destination: destination)
                 let route = PasteService.PasteRouting.target(
                     capturedPID: destination?.pid,
                     capturedElement: targetElement,
@@ -1760,7 +1762,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         try await self.paster.pasteAfterActivation(post.text, destination: destination,
                                                                    bringToFront: self.bringDestinationToFront)
                     }
-                    if self.heldTranscript?.session == stopSessionID { self.heldTranscript = nil }
+                    if self.heldTranscript?.session == stopSessionID {
+                        self.heldTranscript = nil
+                        // Delivery may have completed before Escape was observed.
+                        if self.lifecycle == .done(session: stopSessionID, outcome: .held) {
+                            self.overlay.hide()
+                        }
+                    }
                     guard self.recordingSessions.isCurrentSession(stopSessionID), !Task.isCancelled else { return }
                     self.dictationTargetElement = nil
                     self.dictationDestination = nil
@@ -1785,8 +1793,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.dictationDestination = nil
                         self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
                         self.showHeldTranscript(held)
-                    } else if self.heldTranscript?.session == stopSessionID {
-                        // Supersession may already have parked the raw text.
+                    } else if unconfirmed, self.heldTranscript?.session == stopSessionID {
+                        // A write may already have happened. Keep the held
+                        // transcript and warn before the user explicitly retries.
                         self.heldTranscript = held
                         if self.lifecycle.phase == nil { self.showHeldTranscript(held) }
                     }
@@ -1799,6 +1808,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.finishTranscription(.asrFailed, session: stopSessionID)
             }
         }
+        transcriptionWork = (session: stopSessionID, task: task)
+    }
+
+    /// Returns true when this result may continue through automatic delivery.
+    /// A superseded recognizer can still supply text for an explicit held paste.
+    func acceptTranscribedText(_ text: String, session: SessionID, destination: PasteService.Destination?) -> Bool {
+        guard !Task.isCancelled else { return false }
+        let transcript = CommittedTranscript(session: session, text: text, destination: destination)
+        if lifecycle == .transcribing(session: session) {
+            committedTranscript = transcript
+            return dispatchLifecycle(.asrFinished(session: session, result: .text(text)), context: "asr-done")
+        }
+        if pendingPreserveSession == session {
+            fulfillPendingPreservation(transcript)
+        }
+        return false
     }
 
     enum TranscriptionOutcome {
@@ -1863,27 +1888,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func cancelRecording() {
-        guard isRecording else { return }
-        pttState.recordingDidStop()
-        cancelMicStallWatchdog()
-
-        // record-time paste target capture: a canceled session must not retain its paste target.
-        // K-52: heldTranscript is deliberately NOT cleared here — a preserved
-        // transcript from a superseded session must survive a later cancel
-        // (the machine's never-destroyed policy).
-        dictationDestination = nil
-        dictationTargetElement = nil
-
-        stopRecordingDucking()
-
-        playRecordingChime()
-
-        transcriptionTask?.cancel()
-        discardRecordingAudio()
-        overlay.showInfoAndAutoHide("Recording canceled")
-    }
-
     private func stopRecordingDucking() {
         duckingStartWorkItem?.cancel()
         duckingStartWorkItem = nil
@@ -1922,7 +1926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // destroy. Text lives app-side (`committedTranscript`); if it
                 // has not landed yet (interrupt during the ASR await), record
                 // the intent — `fulfillPendingPreservation` completes it when
-                // the task returns with text despite being cancelled.
+                // the superseded ASR task returns.
                 // Defense-in-depth for the empty-transcript phantom: whitespace-only
                 // commits are never materialized and never arm a notice.
                 if let committed = committedTranscript, committed.session == session {
@@ -1936,8 +1940,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     pendingPreserveSession = session
                     if notice != .never { pendingHeldNotice = true }
                 }
-            case .cancelWork:
-                transcriptionTask?.cancel()
+            case .cancelWork(let sessions):
+                if let work = transcriptionWork, sessions.contains(work.session) {
+                    work.task.cancel()
+                }
             case .discardAudio:
                 // Buffers are session-scoped inside the recorder and never
                 // persisted; nothing is retained across sessions to wipe.
@@ -1955,14 +1961,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Completes a deferred preserve: the interrupted task's ASR returned
     /// text after the preserve effect already fired. Runs on MainActor.
-    private func fulfillPendingPreservation(session: SessionID) {
-        guard pendingPreserveSession == session,
-              let committed = committedTranscript, committed.session == session else { return }
+    private func fulfillPendingPreservation(_ transcript: CommittedTranscript) {
         pendingPreserveSession = nil
-        committedTranscript = nil
-        guard !committed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         heldTranscript = PasteService.HeldTranscript(
-            session: session, text: committed.text, destination: committed.destination)
+            session: transcript.session, text: transcript.text, destination: transcript.destination)
         pendingHeldNotice = true
         settlePendingHeldNotice()
     }
@@ -2080,3 +2082,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 }
+
+#if DEBUG
+extension AppDelegate {
+    /// Sets up the real lifecycle without starting the microphone or loading a model.
+    func beginDictationForTesting(phase: DictationPhase) -> SessionID {
+        recordingSessions.beginNewRecording()
+        let session = recordingSessions.currentSessionID!
+        dispatchLifecycle(.keyDown(session: session), context: "test")
+        dispatchLifecycle(.captureStarted(session: session, locked: false), context: "test")
+        if phase == .finalizing || phase == .transcribing {
+            dispatchLifecycle(.keyUp(session: session), context: "test")
+        }
+        if phase == .transcribing {
+            dispatchLifecycle(.captureEnded(session: session, result: .delivered), context: "test")
+        }
+        return session
+    }
+
+    func setPendingStartForTesting(_ task: Task<Void, Never>) {
+        pttState.beginPending(.hold)
+        pendingStartTask = task
+    }
+
+    func setDictationWorkForTesting(session: SessionID, transcription: Task<Void, Never>, stop: Task<CapturedPCM, Never>? = nil) {
+        transcriptionWork = (session: session, task: transcription)
+        recordingStopTask = stop
+    }
+
+    var dictationStateForTesting: DictationState { lifecycle }
+    var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
+}
+#endif

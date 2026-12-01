@@ -58,6 +58,9 @@ final class PasteService {
         /// Cmd+V path uses this; AX/failure paths restore immediately (pasteboard exposure minimization).
         var restoreDelay: TimeInterval = 0.15
         var afterClipboardWrite: (() async -> Void)?
+        var scheduleClipboardRestore: (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, restore in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { restore() }
+        }
 
         // MARK: Task 5 additions — Tier-1 hardening
         var getElementRole: (AXUIElement) -> String? = { PasteService.stringAttribute(kAXRoleAttribute, of: $0) }
@@ -78,6 +81,8 @@ final class PasteService {
     }
 
     private let strategies: PasteStrategies
+    private var clipboardInUse = false
+    private var clipboardWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     init(strategies: PasteStrategies = PasteStrategies()) {
         self.strategies = strategies
@@ -230,6 +235,19 @@ final class PasteService {
             return
         }
 
+        try await acquireClipboard()
+        var restoration: (snapshot: PasteboardSnapshot, inserted: InsertedPasteboardState)?
+        var outcome = PasteOutcome.failed
+        defer {
+            if let restoration {
+                restoreClipboardIfNeeded(restoration.snapshot, insertedState: restoration.inserted,
+                                         outcome: outcome, completion: releaseClipboard)
+            } else {
+                releaseClipboard()
+            }
+        }
+
+        try validateFrontmost()
         let pasteboard = strategies.pasteboard
         let snapshotChangeCount = pasteboard.changeCount
         let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
@@ -237,9 +255,9 @@ final class PasteService {
         guard pasteboard.changeCount == snapshotChangeCount else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before the write.")
         }
+        try Task.checkCancellation()
         let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: text)
-        var outcome = PasteOutcome.failed
-        defer { restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: outcome) }
+        restoration = (snapshot, inserted)
         await strategies.afterClipboardWrite?()
         let committed = await waitForPasteboardCommit(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
         let currentElement = try resolveAndValidateFocus()
@@ -247,6 +265,7 @@ final class PasteService {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
         }
         try validateFrontmost()
+        try Task.checkCancellation()
         if pidPostingEnabled, let preferPid, strategies.postCmdVToPid(preferPid) {
             outcome = .cmdV
             logLeg("cmd-v-pid", count: text.count)
@@ -256,6 +275,7 @@ final class PasteService {
         guard pasteboardMatches(inserted) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
         }
+        try Task.checkCancellation()
         if strategies.postCmdV() {
             outcome = .cmdV
             logLeg("cmd-v", count: text.count)
@@ -349,6 +369,37 @@ final class PasteService {
         return false
     }
 
+    // Hold ownership until restoration finishes, even though Cmd+V returns at posting.
+    private func acquireClipboard() async throws {
+        try Task.checkCancellation()
+        guard clipboardInUse else {
+            clipboardInUse = true
+            return
+        }
+
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { continuation in
+                clipboardWaiters.append((id, continuation))
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let index = self.clipboardWaiters.firstIndex(where: { $0.id == id }) {
+                    self.clipboardWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+    }
+
+    private func releaseClipboard() {
+        if clipboardWaiters.isEmpty {
+            clipboardInUse = false
+        } else {
+            clipboardWaiters.removeFirst().continuation.resume()
+        }
+    }
+
     struct InsertedPasteboardState {
         let text: String
         let changeCount: Int
@@ -357,7 +408,8 @@ final class PasteService {
     func restoreClipboardIfNeeded(
         _ snapshot: PasteboardSnapshot,
         insertedState: InsertedPasteboardState,
-        outcome: PasteOutcome
+        outcome: PasteOutcome,
+        completion: @escaping @MainActor () -> Void = {}
     ) {
         // pasteboard exposure minimization: only the Cmd+V path hands the pasteboard to the target app, so
         // only it keeps a (short) grace delay for the app to read it. The AX
@@ -376,21 +428,23 @@ final class PasteService {
         func attemptRestore(attempt: Int) {
             let pasteboard = self.strategies.pasteboard
             guard self.pasteboardMatches(insertedState) else {
-                guard attempt < maxAttempts else {
+                guard pasteboard.changeCount <= insertedState.changeCount, attempt < maxAttempts else {
                     if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restore skipped: pasteboard no longer matches Kalam's write") }
+                    completion()
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + retryInterval) {
+                strategies.scheduleClipboardRestore(retryInterval) {
                     attemptRestore(attempt: attempt + 1)
                 }
                 return
             }
             snapshot.restore(to: pasteboard)
             if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restored after paste") }
+            completion()
         }
 
         if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            strategies.scheduleClipboardRestore(delay) {
                 attemptRestore(attempt: 0)
             }
         } else {
