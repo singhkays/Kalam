@@ -1512,19 +1512,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let interruptedDuringDrain = self.interruptedDrainGeneration == audioGeneration
             if interruptedDuringDrain { self.interruptedDrainGeneration = nil }
             let captureWasInterrupted = interruptedByDeviceChange || interruptedDuringDrain
-            guard !Task.isCancelled else { return }
-            // A stale stop (superseded by a rapid re-record) returns no audio;
-            // the newer session's overlay state owns the indicator from here.
+            let cancelled = Task.isCancelled
             guard !samples.isEmpty else {
-                if captureWasInterrupted, self.recordingSessions.isCurrentSession(stopSessionID) {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "device-change-empty")
-                    self.overlay.showError("Microphone disconnected before it captured audio", action: .openMicrophoneSettings, autoHideAfter: 5.0)
-                }
-                if KalamDiagnosticFlags.verboseAudio {
-                    self.logger.debug("Stop superseded by a newer recording; skipping transcription")
-                }
+                Self.finishEmptyStop(
+                    session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
+                    cancelled: cancelled, interrupted: captureWasInterrupted,
+                    dispatch: self.dispatchLifecycle, showInfo: self.overlay.showInfoAndAutoHide,
+                    showError: self.overlay.showError
+                )
                 return
             }
+            guard !cancelled else { return }
             let afterStop = CFAbsoluteTimeGetCurrent()
             let keyDownToUp = pttUp - pttDown
             let upToSamples = afterStop - keyUpToStopStart
@@ -1832,6 +1830,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.overlay.showError("Transcription failed", action: nil, autoHideAfter: 4.0)
                 }
             }
+        }
+    }
+
+    static func finishEmptyStop(
+        session: SessionID, currentSession: SessionID?, cancelled: Bool, interrupted: Bool,
+        dispatch: (DictationEvent, String) -> Void,
+        showInfo: (String) -> Void,
+        showError: (String, DictationOverlayController.OverlayAction?, TimeInterval?) -> Void
+    ) {
+        guard !cancelled, session == currentSession else { return }
+        dispatch(.captureEnded(session: session, result: .noSpeech), interrupted ? "device-change-empty" : "capture-empty")
+        if interrupted {
+            showError("Microphone disconnected before it captured audio", .openMicrophoneSettings, 5.0)
+        } else {
+            showInfo("No audio captured")
         }
     }
 
