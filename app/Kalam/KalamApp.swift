@@ -149,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var setupMenuItem: NSMenuItem!
     private let asr = ASRService()
     private let audio = AudioRecorder()
+    private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
     private let overlay = DictationOverlayController()
     private let hotkeys = HotkeyListener()
@@ -1497,9 +1498,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pipelineStart = CFAbsoluteTimeGetCurrent()
             var mark = pipelineStart
             
-            func stageMark(_ label: String) {
+            func stageMark(_ label: String, at timestamp: CFAbsoluteTime? = nil) {
                 guard stageTimingEnabled else { return }
-                let now = CFAbsoluteTimeGetCurrent()
+                let now = timestamp ?? CFAbsoluteTimeGetCurrent()
                 let deltaMs = Int((now - mark) * 1000.0)
                 let cumulativeMs = Int((now - pipelineStart) * 1000.0)
                 self.logger.info("Latency stage label=\(label, privacy: .public) deltaMs=\(deltaMs, privacy: .public) cumulativeMs=\(cumulativeMs, privacy: .public)")
@@ -1517,12 +1518,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.finishEmptyStop(
                     session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
                     cancelled: cancelled, interrupted: captureWasInterrupted,
-                    dispatch: self.dispatchLifecycle, showInfo: self.overlay.showInfoAndAutoHide,
+                    dispatch: { _ = self.dispatchLifecycle($0, context: $1) },
+                    showInfo: self.overlay.showInfoAndAutoHide,
                     showError: self.overlay.showError
                 )
                 return
             }
-            guard !cancelled else { return }
+            guard !cancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
             let afterStop = CFAbsoluteTimeGetCurrent()
             let keyDownToUp = pttUp - pttDown
             let upToSamples = afterStop - keyUpToStopStart
@@ -1584,8 +1586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard captureAssessment.healthy else {
                 // User-visible no-paste outcome: one info line with the reason.
                 self.logger.info("Capture pathological reason=\(captureAssessment.reason?.logName ?? "unknown", privacy: .public) capturedMs=\(captureAssessment.capturedMs, privacy: .public) holdMs=\(captureAssessment.holdMs, privacy: .public) nonZeroPct=\(Int(captureAssessment.nonZeroRatio * 100), privacy: .public)")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology") {
                     self.overlay.showError("Microphone delivered no usable audio", action: .openMicrophoneSettings, autoHideAfter: 5.0)
                 }
                 return
@@ -1598,45 +1599,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // start threshold and the 300ms pad can't reach it back. Give
             // Bluetooth a 1000ms pad (both edges; the trailing cost is ~30ms
             // of ASR) so immediate speech survives the ramp.
-            let isBluetoothCapture = captureTransport == "bluetooth"
-            var trimmed = SilenceTrimmer.trimAndNormalize(
-                samples: samples, sampleRate: 16_000,
-                padMs: isBluetoothCapture ? 1000 : 300)
-            // Pipeline telemetry (counts/timings only, never content): correlates
-            // the SilenceTrimmer-category trim decision with this session so
-            // user-provided logs can distinguish "trimmer cut speech" (low
-            // keepPct on a short hold) from "mic delivered silence".
-            let originalMs = Int(Double(samples.count) / 16_000.0 * 1000)
-            let trimmedMs = Int(Double(trimmed.count) / 16_000.0 * 1000)
-            let keepPct = samples.isEmpty ? 0 : Int(Double(trimmed.count) / Double(samples.count) * 100)
+            let padMs = captureTransport == "bluetooth" ? 1000 : 300
+            var preparationInput: [Float] = []
+            swap(&preparationInput, &samples)
+            guard var prepared = await self.audioPreparation.prepare(samples: consume preparationInput, padMs: padMs) else { return }
+            defer { prepared.samples.secureZero() }
+            guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+            // The worker timestamps trim before the quality check so these
+            // measurements keep their previous boundaries.
+            stageMark("trim", at: prepared.trimCompletedAt)
+            let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
             if KalamDiagnosticFlags.verboseAudio {
-                self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(isBluetoothCapture ? 1000 : 300, privacy: .public)")
+                let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
+                let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(prepared.originalSampleCount) * 100)
+                self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
             }
-            samples.secureZero()
-            samples.removeAll(keepingCapacity: false)
-            defer { trimmed.secureZero() }
-            stageMark("trim")
-            guard !trimmed.isEmpty else {
-                // User-visible no-paste outcome: one info line with the reason.
+            guard let guardDiag = prepared.quality else {
                 self.logger.info("No speech detected after trimming")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
                     self.overlay.showInfoAndAutoHide("No speech detected")
                 }
                 return
             }
 
-            // noise-clip ASR rejection: never feed noise-only clips to ASR — Parakeet TDT
-            // hallucinates filler words ("yeah") on boosted room tone.
-            // Telemetry reports the guard's floor/threshold/run so a rejected
-            // quiet-voice clip (small floor-to-peak delta) reads differently
-            // from true silence in user-provided logs. Counts/levels only.
-            let guardDiag = SpeechQualityGuard.diagnose(samples: trimmed, sampleRate: 16_000)
+            // The guard rejects noise-only clips before model inference and
+            // reports levels and window counts without logging audio.
             guard guardDiag.verdict else {
                 // User-visible no-paste outcome: one info line with the reason.
                 self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
                     self.overlay.showInfoAndAutoHide("No speech detected")
                 }
                 return
@@ -1647,21 +1639,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             
             do {
                 // K-52: capture delivered → transcribing, then the ASR marker.
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in")
-                    self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
-                }
-                // Normalize before ASR without spawning an extra child task; this keeps the
-                // transcription flow inside one actor-inherited task for Swift 6 safety.
+                guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else { return }
+                self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
                 let asrStart = CFAbsoluteTimeGetCurrent()
                 var normalized: [Float] = []
-                swap(&normalized, &trimmed)
-                
-                // Ensure audio is at least 300ms (4800 samples at 16kHz) to avoid FluidAudio short-utterance rejection
-                if normalized.count < 4800 {
-                    normalized.append(contentsOf: [Float](repeating: 0.0, count: 4800 - normalized.count))
-                }
-                
+                swap(&normalized, &prepared.samples)
                 let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                 let text = try await self.asr.transcribe(samples: consume normalized)
                 let asrEnd = CFAbsoluteTimeGetCurrent()
@@ -1674,13 +1656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !trimmedText.isEmpty else {
                     // User-visible no-paste outcome: one info line with the reason.
                     self.logger.info("Empty transcription result; skipping paste")
-                    await MainActor.run {
-                        if self.pendingPreserveSession == stopSessionID {
-                            self.pendingPreserveSession = nil
-                        }
-                        self.dispatchLifecycle(.asrFinished(session: stopSessionID, result: .empty), context: "asr-empty")
-                        self.overlay.showInfoAndAutoHide("No speech detected")
-                    }
+                    self.finishTranscription(.asrEmpty, session: stopSessionID)
                     return
                 }
                 // K-52 P0 #1 (manual-gate finding): text is COMMITTED the
@@ -1721,16 +1697,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                 )
                 let post = await Self.postProcessTranscript(processor, trimmedText)
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("cleanup+itn+dictionary")
                 // Post-processing (cleanup gate fallback aside) can empty the text:
                 // rest the machine instead of stranding it in inserting.
                 if post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // User-visible no-paste outcome: one info line with the reason.
                     self.logger.info("Post-processed transcript empty; skipping paste")
-                    await MainActor.run {
-                        self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .empty), context: "post-empty")
-                        self.overlay.showInfoAndAutoHide("No speech detected")
-                    }
+                    self.finishTranscription(.postProcessEmpty, session: stopSessionID)
                     return
                 }
                 if KalamDiagnosticFlags.verboseAudio {
@@ -1818,18 +1792,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             } catch {
                 self.logger.warning("Transcription failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
-                await MainActor.run {
-                    // K-52: failure routed by phase — ASR-unfinished maps to
-                    // asrFailed (no transcript existed); a paste-stage failure
-                    // parks the committed transcript instead of dropping it.
-                    if case .transcribing = self.lifecycle {
-                        self.dispatchLifecycle(.asrFinished(session: stopSessionID, result: .failed), context: "asr-fail")
-                    } else {
-                        self.dispatchLifecycle(.insertFailed(session: stopSessionID), context: "insert-fail")
-                    }
-                    self.overlay.showError("Transcription failed", action: nil, autoHideAfter: 4.0)
-                }
+                self.finishTranscription(.asrFailed, session: stopSessionID)
             }
+        }
+    }
+
+    enum TranscriptionOutcome {
+        case asrEmpty
+        case asrFailed
+        case postProcessEmpty
+    }
+
+    private func finishTranscription(_ outcome: TranscriptionOutcome, session: SessionID) {
+        Self.finishTranscription(
+            outcome, session: session, currentSession: recordingSessions.currentSessionID,
+            cancelled: Task.isCancelled, clearPendingPreservation: {
+                if self.pendingPreserveSession == session { self.pendingPreserveSession = nil }
+            },
+            dispatch: dispatchLifecycle, showInfo: overlay.showInfoAndAutoHide, showError: overlay.showError
+        )
+    }
+
+    static func finishTranscription(
+        _ outcome: TranscriptionOutcome,
+        session: SessionID, currentSession: SessionID?, cancelled: Bool,
+        clearPendingPreservation: () -> Void,
+        dispatch: (DictationEvent, String) -> Bool,
+        showInfo: (String) -> Void,
+        showError: (String, DictationOverlayController.OverlayAction?, TimeInterval?) -> Void
+    ) {
+        // A superseded ASR task can still finish normally. Without text,
+        // its deferred preservation has nothing left to materialize.
+        switch outcome {
+        case .asrEmpty, .asrFailed:
+            clearPendingPreservation()
+        case .postProcessEmpty:
+            break
+        }
+
+        guard !cancelled, session == currentSession else { return }
+        switch outcome {
+        case .asrEmpty:
+            guard dispatch(.asrFinished(session: session, result: .empty), "asr-empty") else { return }
+            showInfo("No speech detected")
+        case .asrFailed:
+            guard dispatch(.asrFinished(session: session, result: .failed), "asr-fail") else { return }
+            showError("Transcription failed", nil, 4.0)
+        case .postProcessEmpty:
+            guard dispatch(.insertSucceeded(session: session, outcome: .empty), "post-empty") else { return }
+            showInfo("No speech detected")
         }
     }
 
@@ -1888,14 +1899,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Single mutation point for the dictation lifecycle: applies the pure
     /// machine, then realizes its ordered effects against app state. Illegal
     /// and stale events change nothing (machine contract).
-    private func dispatchLifecycle(_ event: DictationEvent, context: String) {
+    @discardableResult
+    private func dispatchLifecycle(_ event: DictationEvent, context: String) -> Bool {
         let diagnostics = UserDefaults.standard.bool(forKey: LatencyTuningOptions.enableStageTimingKey)
         let before = lifecycle
         guard let transition = DictationStateMachine.transition(lifecycle, event) else {
             if diagnostics {
                 logger.debug("Lifecycle drop ctx=\(context, privacy: .public) state=\(before, privacy: .public) event=\(event, privacy: .public)")
             }
-            return
+            return false
         }
         lifecycle = transition.next
 
@@ -1934,6 +1946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if diagnostics {
             logger.info("Lifecycle ctx=\(context, privacy: .public) \(before, privacy: .public) -> \(self.lifecycle, privacy: .public) effects=\(transition.effects.count, privacy: .public)")
         }
+        return true
     }
 
     /// Completes a deferred preserve: the interrupted task's ASR returned
