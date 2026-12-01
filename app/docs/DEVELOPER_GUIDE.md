@@ -53,7 +53,7 @@ Core files:
 
 - `KalamApp.swift`
   - App entry point and `AppDelegate` (pure orchestration since god-file extraction)
-  - Hotkey event handling/state machine (delegates to `Services/HotkeyListener.swift`)
+  - Hotkey event handling and PTT state transitions
   - Recording orchestration (delegates to `Services/AudioRecorder.swift` + `Services/SilenceTrimmer.swift`)
   - ASR service integration
   - Paste service
@@ -85,8 +85,12 @@ Core files:
   - stale-recording paste guard: monotonic recording generations; a stale transcription task never pastes
 - `Services/SystemAudioDucker.swift`
   - CoreAudio virtual-main-volume ducking restores the original output only while it still has Kalam’s muted volume
-- `Services/HotkeyListener.swift`
-  - Global hotkey registration (HotKey package + modifier-only side-key monitoring), PTT callbacks
+- `Services/HotkeyListener.swift` / `Services/CarbonHotkeyRegistrar.swift`
+  - Exclusive Carbon registration for key chords, AppKit monitoring for modifier-only shortcuts, and balanced PTT press and release callbacks
+- `Services/HotkeyRegistrationController.swift`
+  - Registers the saved shortcut at launch and commits Settings or onboarding changes only after registration succeeds
+  - Keeps the previous shortcut active if macOS rejects a replacement and reports the failure in the shortcut picker
+  - Releases the exclusive chord for a requested relaunch and restores it if launching the replacement fails
 - `OnboardingFlow.swift` / `OnboardingActionStyles.swift`
   - Live onboarding state source: `OnboardingConfiguration`, `OnboardingStatusSnapshot`, and `OnboardingFlowController`
   - Permission handling (Microphone, Accessibility), hotkey progress, microphone selection, and model setup actions

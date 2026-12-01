@@ -171,6 +171,8 @@ struct OnboardingStatusSnapshot: Equatable {
     let microphoneStatus: OnboardingRequirementStatus
     let accessibilityStatus: OnboardingRequirementStatus
     let hotkeyStatus: OnboardingRequirementStatus
+    let hasRegisteredHotkey: Bool
+    let hotkeyRegistrationError: String?
     let storageFolderStatus: OnboardingRequirementStatus
     let modelStatus: OnboardingRequirementStatus
     
@@ -250,6 +252,8 @@ struct OnboardingStatusSnapshot: Equatable {
         hasAttemptedAccessibilitySetup: Bool,
         hotkeyConfig: PTTHotkeyConfiguration,
         hasPickedHotkey: Bool,
+        hasRegisteredHotkey: Bool = true,
+        hotkeyRegistrationError: String? = nil,
         selectedModelVersion: ASRModelVersion,
         modelLibraryURL: URL?,
         selectedModelAvailability: ASRModelAvailability,
@@ -280,10 +284,14 @@ struct OnboardingStatusSnapshot: Equatable {
                 : .actionRequired(message: "Required to type text into other applications.")
             )
 
-        let hotkeyStatus: OnboardingRequirementStatus =
-            hasPickedHotkey
-            ? .ready(message: "Shortcut: \(hotkeyConfig.displayString)")
-            : .actionRequired(message: "Choose a key combination to trigger dictation.")
+        let hotkeyStatus: OnboardingRequirementStatus
+        if hasPickedHotkey && hasRegisteredHotkey {
+            hotkeyStatus = .ready(message: "Shortcut: \(hotkeyConfig.displayString)")
+        } else if !hasRegisteredHotkey, let hotkeyRegistrationError {
+            hotkeyStatus = .actionRequired(message: hotkeyRegistrationError)
+        } else {
+            hotkeyStatus = .actionRequired(message: "Choose a key combination to trigger dictation.")
+        }
 
         let storageFolderStatus: OnboardingRequirementStatus
         if let modelLibraryURL = modelLibraryURL {
@@ -311,6 +319,8 @@ struct OnboardingStatusSnapshot: Equatable {
             microphoneStatus: microphoneStatus,
             accessibilityStatus: accessibilityStatus,
             hotkeyStatus: hotkeyStatus,
+            hasRegisteredHotkey: hasRegisteredHotkey,
+            hotkeyRegistrationError: hotkeyRegistrationError,
             storageFolderStatus: storageFolderStatus,
             modelStatus: modelStatus,
             selectedMicrophoneName: selectedMicrophoneName,
@@ -343,6 +353,8 @@ struct OnboardingStatusSnapshot: Equatable {
             microphoneStatus: microphoneStatus,
             accessibilityStatus: accessibilityStatus,
             hotkeyStatus: hotkeyStatus,
+            hasRegisteredHotkey: hasRegisteredHotkey,
+            hotkeyRegistrationError: hotkeyRegistrationError,
             storageFolderStatus: storageFolderStatus,
             modelStatus: newModelStatus,
             selectedMicrophoneName: selectedMicrophoneName,
@@ -407,7 +419,7 @@ final class OnboardingFlowController: ObservableObject {
     private let clearMicrophoneSelectionAction: () -> Void
     private let availableMicrophoneDevicesAction: () -> [MicrophoneDeviceDescriptor]
     private let loadHotkeyConfiguration: () -> PTTHotkeyConfiguration
-    private let saveHotkeyConfiguration: (PTTHotkeyConfiguration) -> Void
+    private let saveHotkeyConfiguration: (PTTHotkeyConfiguration) -> Bool
     let loadOnboardingConfiguration: () -> OnboardingConfiguration
     var availableMicrophones: [MicrophoneDeviceDescriptor] {
         availableMicrophoneDevicesAction()
@@ -467,10 +479,7 @@ final class OnboardingFlowController: ObservableObject {
         loadHotkeyConfiguration: @escaping () -> PTTHotkeyConfiguration = {
             PTTHotkeyConfiguration.load()
         },
-        saveHotkeyConfiguration: @escaping (PTTHotkeyConfiguration) -> Void = { config in
-            config.save()
-            NotificationCenter.default.post(name: .pttHotkeyConfigurationDidChange, object: nil)
-        },
+        saveHotkeyConfiguration: @escaping (PTTHotkeyConfiguration) -> Bool,
         startDictationAction: @escaping () -> Void
     ) {
         self.snapshot = snapshot
@@ -604,7 +613,7 @@ final class OnboardingFlowController: ObservableObject {
     }
 
     func updateHotkeyConfiguration(_ configuration: PTTHotkeyConfiguration, markPicked: Bool = false) {
-        saveHotkeyConfiguration(configuration)
+        guard saveHotkeyConfiguration(configuration) else { return }
         if markPicked {
             var onboardingConfiguration = loadOnboardingConfiguration()
             onboardingConfiguration.hasPickedHotkey = true
@@ -613,11 +622,14 @@ final class OnboardingFlowController: ObservableObject {
         refreshAction()
     }
 
-    func confirmHotkey() {
+    @discardableResult
+    func confirmHotkey() -> Bool {
+        guard snapshot.hasRegisteredHotkey else { return false }
         var config = loadOnboardingConfiguration()
         config.hasPickedHotkey = true
         saveOnboardingConfiguration(config)
         refreshAction()
+        return true
     }
 
     func confirmHFCLIInstalled() {

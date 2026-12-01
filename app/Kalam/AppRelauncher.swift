@@ -46,16 +46,19 @@ enum AppRelauncher {
         }
     )
 
-    static func relaunch(strategy: Strategy = AppRelauncher.live) {
-        let bundleURL = Bundle.main.bundleURL
-        strategy.launchNewInstance(bundleURL) { error in
-            if let error {
-                logger.error("Failed to relaunch app automatically: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-            // NSWorkspace does not document the completion thread; hop to
-            // main before touching NSApp.
+    @MainActor
+    static func relaunch(
+        strategy: Strategy = AppRelauncher.live,
+        onLaunchFailure: @escaping @MainActor () -> Void = {}
+    ) {
+        strategy.launchNewInstance(Bundle.main.bundleURL) { error in
+            // Launch Services can call back off the main thread.
             DispatchQueue.main.async {
+                if let error {
+                    logger.error("Failed to relaunch app automatically: \(error.localizedDescription, privacy: .public)")
+                    onLaunchFailure()
+                    return
+                }
                 strategy.terminate()
             }
         }

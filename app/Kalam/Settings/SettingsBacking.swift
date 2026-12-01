@@ -31,6 +31,7 @@ protocol SettingsBacking: AnyObject {
     // Trigger
     var activation: ActivationMode { get set }
     var hotkey: KeyChord? { get set }
+    var hotkeyRegistrationError: String? { get }
 
     // Cleanup (American: normalizePunctuation)
     var cleanupEnabled: Bool { get set }

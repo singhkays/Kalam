@@ -15,6 +15,7 @@ import KalamTextEngine
 final class LiveSettingsBacking: SettingsBacking {
     private let manager: CustomDictionaryManager
     private let defaults: UserDefaults
+    private let hotkeyRegistration: HotkeyRegistrationController
     private var continuations: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var notificationObservers: [NSObjectProtocol] = []
     private var dictionarySink: AnyCancellable?
@@ -28,6 +29,7 @@ final class LiveSettingsBacking: SettingsBacking {
     init(
         manager: CustomDictionaryManager = .shared,
         defaults: UserDefaults = .standard,
+        hotkeyRegistration: HotkeyRegistrationController,
         wakeExecutor: @escaping @Sendable (_ uid: String) async -> Bool = {
             await BluetoothMicWaker.openMicStream(forUID: $0)
         }
@@ -35,6 +37,7 @@ final class LiveSettingsBacking: SettingsBacking {
         self.wakeExecutor = wakeExecutor
         self.manager = manager
         self.defaults = defaults
+        self.hotkeyRegistration = hotkeyRegistration
         // The old settings shell seeded the dictionary on appear; the new shell owns it here
         // (runs once per backing — the isFirstLaunch guard makes repeats no-ops).
         if manager.isFirstLaunch {
@@ -48,7 +51,6 @@ final class LiveSettingsBacking: SettingsBacking {
         let center = NotificationCenter.default
         for name in [
             Notification.Name.generalSettingsConfigurationDidChange,
-            Notification.Name.pttHotkeyConfigurationDidChange,
             Notification.Name.modelsConfigurationDidChange,
             Notification.Name.microphonePriorityDidChange,
         ] {
@@ -59,6 +61,11 @@ final class LiveSettingsBacking: SettingsBacking {
                 }
             )
         }
+        notificationObservers.append(
+            center.addObserver(forName: .pttHotkeyConfigurationDidChange, object: hotkeyRegistration, queue: .main) { [weak self] _ in
+                self?.ping()
+            }
+        )
         // Audio topology changes must RE-ENUMERATE, not just ping: `microphones`
         // serves a cached one-shot CoreAudio enumeration, so a device connecting
         // while settings is open would otherwise show OFFLINE until the window
@@ -223,7 +230,7 @@ final class LiveSettingsBacking: SettingsBacking {
 
     var activation: ActivationMode {
         get {
-            switch PTTHotkeyConfiguration.load(from: defaults).activationMode {
+            switch hotkeyRegistration.configuration.activationMode {
             case .holdOrToggle: return .holdOrToggle
             case .toggle: return .toggle
             case .hold: return .hold
@@ -231,7 +238,7 @@ final class LiveSettingsBacking: SettingsBacking {
             }
         }
         set {
-            var config = PTTHotkeyConfiguration.load(from: defaults)
+            var config = hotkeyRegistration.configuration
             let mode: PTTActivationMode
             switch newValue {
             case .holdOrToggle: mode = .holdOrToggle
@@ -240,15 +247,13 @@ final class LiveSettingsBacking: SettingsBacking {
             case .doubleTap: mode = .doubleTap
             }
             config.activationMode = mode
-            config.save(to: defaults)
-            NotificationCenter.default.post(name: .pttHotkeyConfigurationDidChange, object: nil)
-            ping()
+            hotkeyRegistration.update(configuration: config)
         }
     }
 
     var hotkey: KeyChord? {
         get {
-            let config = PTTHotkeyConfiguration.load(from: defaults)
+            let config = hotkeyRegistration.configuration
             if let custom = config.customChord { return custom }
             guard config.keyCombination != .notSpecified else { return nil }
             guard let preset = HotkeyPreset.allCases.first(where: { $0.liveCombination == config.keyCombination }) else {
@@ -257,26 +262,13 @@ final class LiveSettingsBacking: SettingsBacking {
             return preset.makeChord()
         }
         set {
-            var config = PTTHotkeyConfiguration.load(from: defaults)
-            defer {
-                config.save(to: defaults)
-                NotificationCenter.default.post(name: .pttHotkeyConfigurationDidChange, object: nil)
-                ping()
-            }
-            guard let chord = newValue else {
-                config.keyCombination = .notSpecified
-                config.customChord = nil
-                return
-            }
-            if let preset = HotkeyPreset.preset(matching: chord) {
-                config.keyCombination = preset.liveCombination ?? .notSpecified
-                config.customChord = nil
-            } else {
-                config.keyCombination = .notSpecified
-                config.customChord = chord
-            }
+            var config = hotkeyRegistration.configuration
+            config.selectShortcut(newValue)
+            hotkeyRegistration.update(configuration: config)
         }
     }
+
+    var hotkeyRegistrationError: String? { hotkeyRegistration.registrationError }
 
     // MARK: - Cleanup (maps onto ModelsConfiguration.textCleanup)
 

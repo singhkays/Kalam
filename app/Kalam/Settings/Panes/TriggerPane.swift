@@ -42,7 +42,11 @@ struct TriggerPane: View {
                         // Helper reserves no space once a key is set: an
                         // opacity-hidden line still centers the title against
                         // a two-line block and floats it above the chip.
-                        if model.hotkey == nil {
+                        if let error = model.hotkeyRegistrationError {
+                            Text(error)
+                                .font(SettingsType.styleRowDetail)
+                                .foregroundStyle(Color.kInk2)
+                        } else if model.hotkey == nil {
                             Text("Pick a preset or record a shortcut.")
                                 .font(SettingsType.styleRowDetail)
                                 .foregroundStyle(Color.kInk2)
