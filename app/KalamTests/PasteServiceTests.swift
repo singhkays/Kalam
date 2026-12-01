@@ -11,6 +11,37 @@ import XCTest
 @MainActor
 final class PasteServiceTests: XCTestCase {
 
+    func testUnicodeEventChunksKeepEmojiTogetherAfter63ASCIIUnits() {
+        let prefix = String(repeating: "a", count: 63)
+        let text = prefix + "😀"
+
+        assertUnicodeEventChunks(text, lengths: [63, 2])
+    }
+
+    func testUnicodeEventChunksSplitASCIIAt64Units() {
+        let text = String(repeating: "abcdefghij", count: 13)
+
+        assertUnicodeEventChunks(text, lengths: [64, 64, 2])
+    }
+
+    func testUnicodeEventChunksUseThe200UTF16UnitCutoff() {
+        let prefix = String(repeating: "a", count: 197)
+        assertUnicodeEventChunks(prefix + "😀", lengths: [64, 64, 64, 7])
+        assertUnicodeEventChunks(prefix + "a😀", lengths: [64, 64, 64, 8])
+        XCTAssertTrue(PasteService.unicodeEventChunks((prefix + "aa😀").utf16).isEmpty)
+        XCTAssertTrue(PasteService.unicodeEventChunks("".utf16).isEmpty)
+    }
+
+    private func assertUnicodeEventChunks(_ text: String, lengths: [Int]) {
+        let chunks = PasteService.unicodeEventChunks(text.utf16)
+        XCTAssertEqual(chunks.map(\.count), lengths)
+        XCTAssertEqual(chunks.flatMap { $0 }, Array(text.utf16))
+        for chunk in chunks {
+            XCTAssertEqual(Array(String(decoding: chunk, as: UTF16.self).utf16), chunk,
+                           "Every event must carry independently valid UTF-16")
+        }
+    }
+
     private func makeIsolatedPasteboard() -> NSPasteboard {
         NSPasteboard(name: NSPasteboard.Name("KalamPasteTests.\(UUID().uuidString)"))
     }

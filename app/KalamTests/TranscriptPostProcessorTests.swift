@@ -108,6 +108,28 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(makeProcessor().process("The version is two point five.").text, "The version is 2.5.")
     }
 
+    func testSpokenTimeAndSpanCollisionsThroughFullPipeline() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
+        var config = TextCleanupConfiguration.defaults
+        config.grammarMode = .off // Keep the system spellchecker from rewriting the ITN fixtures.
+        let processor = makeProcessor(config: config)
+        let cases = [
+            ("At ten thirty", "At 10:30", 1),
+            ("at ten sixty", "at ten sixty", 1),
+            ("at ten thirtysomething", "at ten thirtysomething", 1),
+            ("XXKALAMSPAN0XX and one of us", "XXKALAMSPAN0XX and one of us", 1),
+            ("At ten thirty we agreed one of us should check with five to ten people.",
+             "At 10:30 we agreed one of us should check with five to ten people.", 3),
+        ]
+        for (input, expected, maskedSpans) in cases {
+            let result = processor.process(input)
+            XCTAssertTrue(result.itnEnabled, input)
+            XCTAssertFalse(result.gateRawFallback, input)
+            XCTAssertEqual(result.text, expected, input)
+            XCTAssertEqual(result.itnSpansMasked, maskedSpans, input)
+        }
+    }
+
     // 2026-10-08: cleanup's list rule ate the decimal ("one point two" became
     // "1. Point / 2. …") before ITN could render "1.2". With the decimal guard
     // in place, the full pipeline delivers the decimal.

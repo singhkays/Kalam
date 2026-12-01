@@ -520,13 +520,30 @@ final class PasteService {
         return true
     }
 
-    private static func postUnicodeTextIfPossible(_ text: String, validate: () throws -> Void) throws -> Bool {
-        let utf16Array = Array(text.utf16)
-        if utf16Array.isEmpty {
-            return false
+    static func unicodeEventChunks(_ utf16: String.UTF16View) -> [[UInt16]] {
+        guard utf16.count <= 200 else { return [] }
+        let units = Array(utf16)
+        var chunks: [[UInt16]] = []
+        var offset = 0
+        while offset < units.count {
+            var end = min(offset + 64, units.count)
+            // Move a high surrogate at the boundary into the next event with its pair.
+            if end < units.count, (0xD800...0xDBFF).contains(units[end - 1]) {
+                end -= 1
+            }
+            chunks.append(Array(units[offset..<end]))
+            offset = end
         }
-        if utf16Array.count > 200 {
-            if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("CGEvent unicode skipped due to length=\(utf16Array.count)") }
+        return chunks
+    }
+
+    private static func postUnicodeTextIfPossible(_ text: String, validate: () throws -> Void) throws -> Bool {
+        let utf16 = text.utf16
+        let chunks = unicodeEventChunks(utf16)
+        guard !chunks.isEmpty else {
+            if !utf16.isEmpty, KalamDiagnosticFlags.verboseAudio {
+                Self.logger.debug("CGEvent unicode skipped due to length=\(utf16.count)")
+            }
             return false
         }
 
@@ -537,18 +554,13 @@ final class PasteService {
         // bursts mimicking keystrokes, with a 4ms gap so the runloop drains.
         // Total main-block stays under ~15ms; the paste path already sleeps
         // 50-80ms around this call.
-        let chunkSize = 64
         let gapMicros: useconds_t = 4_000
-        var offset = 0
-        var chunks = 0
-        while offset < utf16Array.count {
-            let end = min(offset + chunkSize, utf16Array.count)
-            let chunk = Array(utf16Array[offset..<end])
+        for (index, chunk) in chunks.enumerated() {
             guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
                   let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
             else {
                 Self.logger.warning("Failed to create CGEvent unicode events")
-                if chunks > 0 { throw PasteServiceError.deliveryUnconfirmed }
+                if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                 return false
             }
             keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
@@ -556,18 +568,18 @@ final class PasteService {
             do {
                 try validate()
             } catch {
-                if chunks > 0 { throw PasteServiceError.deliveryUnconfirmed }
+                if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                 throw error
             }
             keyDown.post(tap: .cghidEventTap)
             keyUp.post(tap: .cghidEventTap)
-            chunks += 1
-            offset = end
-            if offset < utf16Array.count {
+            if index + 1 < chunks.count {
                 usleep(gapMicros)
             }
         }
-        if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("CGEvent unicode posted chunks=\(chunks, privacy: .public) length=\(utf16Array.count, privacy: .public)") }
+        if KalamDiagnosticFlags.verboseAudio {
+            Self.logger.debug("CGEvent unicode posted chunks=\(chunks.count, privacy: .public) length=\(utf16.count, privacy: .public)")
+        }
         return true
     }
 
