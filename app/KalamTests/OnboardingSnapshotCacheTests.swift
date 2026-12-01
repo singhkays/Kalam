@@ -2,31 +2,31 @@ import XCTest
 @testable import Kalam_test
 
 final class OnboardingSnapshotCacheTests: XCTestCase {
+    private let cachedAt = ContinuousClock().now
+    private let maxAge: Duration = .seconds(2)
+
     func testNilTimestampAlwaysRebuilds() {
         XCTAssertFalse(OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: nil, now: Date(), maxAgeSeconds: 2.0))
+            cachedAt: nil, now: cachedAt, maxAge: maxAge))
     }
 
-    func testFreshCacheReused() {
+    func testCacheReusesImmediatelyBeforeExpiry() {
         XCTAssertTrue(OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: Date(timeIntervalSinceNow: -0.5), now: Date(), maxAgeSeconds: 2.0))
+            cachedAt: cachedAt, now: cachedAt.advanced(by: maxAge - .nanoseconds(1)), maxAge: maxAge))
     }
 
-    func testExpiredCacheRebuilds() {
+    func testCacheRebuildsAtExpiry() {
         XCTAssertFalse(OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: Date(timeIntervalSinceNow: -2.1), now: Date(), maxAgeSeconds: 2.0))
+            cachedAt: cachedAt, now: cachedAt.advanced(by: maxAge), maxAge: maxAge))
+    }
+
+    func testCacheRebuildsImmediatelyAfterExpiry() {
+        XCTAssertFalse(OnboardingSnapshotCacheDecision.shouldReuse(
+            cachedAt: cachedAt, now: cachedAt.advanced(by: maxAge + .nanoseconds(1)), maxAge: maxAge))
     }
 
     func testZeroMaxAgeNeverReuses() {
-        let now = Date()
         XCTAssertFalse(OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: now, now: now, maxAgeSeconds: 0))
-    }
-
-    func testFutureCachedAtReusesUntilMaxAge() {
-        // Clock stepped back: negative age is conservative-reuse; pin it.
-        let now = Date()
-        XCTAssertTrue(OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: now.addingTimeInterval(10), now: now, maxAgeSeconds: 2.0))
+            cachedAt: cachedAt, now: cachedAt, maxAge: .zero))
     }
 }
