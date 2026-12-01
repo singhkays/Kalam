@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var setupMenuItem: NSMenuItem!
     private let asr = ASRService()
     private let audio = AudioRecorder()
+    private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
     private let overlay = DictationOverlayController()
     private let hotkeys = HotkeyListener()
@@ -1528,9 +1529,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pipelineStart = CFAbsoluteTimeGetCurrent()
             var mark = pipelineStart
             
-            func stageMark(_ label: String) {
+            func stageMark(_ label: String, at timestamp: CFAbsoluteTime? = nil) {
                 guard stageTimingEnabled else { return }
-                let now = CFAbsoluteTimeGetCurrent()
+                let now = timestamp ?? CFAbsoluteTimeGetCurrent()
                 let deltaMs = Int((now - mark) * 1000.0)
                 let cumulativeMs = Int((now - pipelineStart) * 1000.0)
                 self.logger.info("Latency stage label=\(label, privacy: .public) deltaMs=\(deltaMs, privacy: .public) cumulativeMs=\(cumulativeMs, privacy: .public)")
@@ -1554,7 +1555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 return
             }
-            guard !cancelled else { return }
+            guard !cancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
             let afterStop = CFAbsoluteTimeGetCurrent()
             let keyDownToUp = pttUp - pttDown
             let upToSamples = afterStop - keyUpToStopStart
@@ -1616,8 +1617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard captureAssessment.healthy else {
                 // User-visible no-paste outcome: one info line with the reason.
                 self.logger.info("Capture pathological reason=\(captureAssessment.reason?.logName ?? "unknown", privacy: .public) capturedMs=\(captureAssessment.capturedMs, privacy: .public) holdMs=\(captureAssessment.holdMs, privacy: .public) nonZeroPct=\(Int(captureAssessment.nonZeroRatio * 100), privacy: .public)")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology") {
                     self.overlay.showError("Microphone delivered no usable audio", action: .openMicrophoneSettings, autoHideAfter: 5.0)
                 }
                 return
@@ -1630,45 +1630,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // start threshold and the 300ms pad can't reach it back. Give
             // Bluetooth a 1000ms pad (both edges; the trailing cost is ~30ms
             // of ASR) so immediate speech survives the ramp.
-            let isBluetoothCapture = captureTransport == "bluetooth"
-            var trimmed = SilenceTrimmer.trimAndNormalize(
-                samples: samples, sampleRate: 16_000,
-                padMs: isBluetoothCapture ? 1000 : 300)
-            // Pipeline telemetry (counts/timings only, never content): correlates
-            // the SilenceTrimmer-category trim decision with this session so
-            // user-provided logs can distinguish "trimmer cut speech" (low
-            // keepPct on a short hold) from "mic delivered silence".
-            let originalMs = Int(Double(samples.count) / 16_000.0 * 1000)
-            let trimmedMs = Int(Double(trimmed.count) / 16_000.0 * 1000)
-            let keepPct = samples.isEmpty ? 0 : Int(Double(trimmed.count) / Double(samples.count) * 100)
+            let padMs = captureTransport == "bluetooth" ? 1000 : 300
+            var preparationInput: [Float] = []
+            swap(&preparationInput, &samples)
+            guard var prepared = await self.audioPreparation.prepare(samples: consume preparationInput, padMs: padMs) else { return }
+            defer { prepared.samples.secureZero() }
+            guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+            // The worker timestamps trim before the quality check so these
+            // measurements keep their previous boundaries.
+            stageMark("trim", at: prepared.trimCompletedAt)
+            let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
             if KalamDiagnosticFlags.verboseAudio {
-                self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(isBluetoothCapture ? 1000 : 300, privacy: .public)")
+                let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
+                let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(prepared.originalSampleCount) * 100)
+                self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
             }
-            samples.secureZero()
-            samples.removeAll(keepingCapacity: false)
-            defer { trimmed.secureZero() }
-            stageMark("trim")
-            guard !trimmed.isEmpty else {
-                // User-visible no-paste outcome: one info line with the reason.
+            guard let guardDiag = prepared.quality else {
                 self.logger.info("No speech detected after trimming")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
                     self.overlay.showInfoAndAutoHide("No speech detected")
                 }
                 return
             }
 
-            // noise-clip ASR rejection: never feed noise-only clips to ASR — Parakeet TDT
-            // hallucinates filler words ("yeah") on boosted room tone.
-            // Telemetry reports the guard's floor/threshold/run so a rejected
-            // quiet-voice clip (small floor-to-peak delta) reads differently
-            // from true silence in user-provided logs. Counts/levels only.
-            let guardDiag = SpeechQualityGuard.diagnose(samples: trimmed, sampleRate: 16_000)
+            // The guard rejects noise-only clips before model inference and
+            // reports levels and window counts without logging audio.
             guard guardDiag.verdict else {
                 // User-visible no-paste outcome: one info line with the reason.
                 self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject")
+                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
                     self.overlay.showInfoAndAutoHide("No speech detected")
                 }
                 return
@@ -1679,21 +1670,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             
             do {
                 // K-52: capture delivered → transcribing, then the ASR marker.
-                await MainActor.run {
-                    self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in")
-                    self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
-                }
-                // Normalize before ASR without spawning an extra child task; this keeps the
-                // transcription flow inside one actor-inherited task for Swift 6 safety.
+                guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else { return }
+                self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
                 let asrStart = CFAbsoluteTimeGetCurrent()
                 var normalized: [Float] = []
-                swap(&normalized, &trimmed)
-                
-                // Ensure audio is at least 300ms (4800 samples at 16kHz) to avoid FluidAudio short-utterance rejection
-                if normalized.count < 4800 {
-                    normalized.append(contentsOf: [Float](repeating: 0.0, count: 4800 - normalized.count))
-                }
-                
+                swap(&normalized, &prepared.samples)
                 let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                 let text = try await self.asr.transcribe(samples: consume normalized)
                 let asrEnd = CFAbsoluteTimeGetCurrent()

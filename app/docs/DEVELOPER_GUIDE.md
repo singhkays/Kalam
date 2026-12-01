@@ -232,7 +232,9 @@ tests + launch/active/Karabiner observers + `OverlayAction.openKeyboardSettings`
 protected Fn users). Stale `fnAdvisor.*` defaults keys are inert. Restore via
 git history if ever reconsidered.
 
-**Fused trim stage.** `SilenceTrimmer.trimAndNormalize` performs endpointing + peak
+**Fused trim stage.** `AudioPreparation` takes ownership of the captured PCM and runs
+trimming, normalization, and the speech-quality check off the main actor.
+`SilenceTrimmer.trimAndNormalize` performs endpointing + peak
 normalization in one output pass via vDSP (`vDSP_maxmgv` peak scan, scale + clamp),
 semantically identical to the legacy two-pass `normalizePeak(trim(...))` and parity-pinned.
 `SpeechQualityGuard` runs on the normalized clip; its window-vs-percentile comparisons are
