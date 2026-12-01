@@ -152,3 +152,55 @@ import Foundation
     #expect(count == 6)
     #expect(entries[2].exampleMatches == ["cat → lynx"])
 }
+
+@Test(arguments: [false, true], [false, true])
+func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
+    let composed = "café" + (phrase ? " au lait" : "")
+    let decomposed = "cafe\u{301}" + (phrase ? " au lait" : "")
+    let prefix = "💡 Nai\u{308}ve:"
+    let tail = " — A\u{30A}ngstro\u{308}m caféine."
+    for (trigger, match) in [(composed, decomposed), (decomposed, composed)] {
+        let entry = DictionaryEntry(
+            trigger: trigger, replacement: "bistro",
+            caseInsensitive: !literal, preserveCase: !literal
+        )
+        let engine = ReplacementCompiler.compile(entries: [entry])
+        let (out, count) = engine.apply(to: "\(prefix) \(match)\(tail)")
+        #expect(Array(out.utf8) == Array("\(prefix) bistro\(tail)".utf8))
+        #expect(count == 1)
+    }
+}
+
+@Test func canonicalLiteralStillRequiresExactCaseAndWholeWord() {
+    let entry = DictionaryEntry(
+        trigger: "café", replacement: "bistro",
+        caseInsensitive: false, preserveCase: false
+    )
+    let engine = ReplacementCompiler.compile(entries: [entry])
+    let input = "CAFE\u{301} cafe\u{301}s cafe\u{301}’s cafe\u{301}"
+    let (out, count) = engine.apply(to: input)
+    #expect(Array(out.utf8) == Array("CAFE\u{301} cafe\u{301}s cafe\u{301}’s bistro".utf8))
+    #expect(count == 1)
+
+    let unmatched = "💡 CAFE\u{301} cafe\u{301}s"
+    let (unchanged, unmatchedCount) = engine.apply(to: unmatched)
+    #expect(Array(unchanged.utf8) == Array(unmatched.utf8))
+    #expect(unmatchedCount == 0)
+}
+
+@Test func canonicalSmartMatchesKeepSuffixCaseAndRuleOrdering() {
+    let engine = ReplacementCompiler.compile(entries: [
+        DictionaryEntry(trigger: "café", replacement: "bistro"),
+        DictionaryEntry(trigger: "café au", replacement: "latte"),
+        DictionaryEntry(trigger: "café au lait", replacement: "flat white"),
+    ])
+    let inputs = [
+        "café au lait, CAFÉ’s, Cafés and déjà vu",
+        "cafe\u{301} au lait, CAFE\u{301}’s, Cafe\u{301}s and déjà vu",
+    ]
+    for input in inputs {
+        let (out, count) = engine.apply(to: input)
+        #expect(Array(out.utf8) == Array("flat white, BISTRO’s, Bistros and déjà vu".utf8))
+        #expect(count == 3)
+    }
+}
