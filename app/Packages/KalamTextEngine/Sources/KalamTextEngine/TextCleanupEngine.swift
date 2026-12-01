@@ -224,7 +224,7 @@ public struct TextCleanupEngine: Sendable {
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = Self.numberMarkerPattern.matches(in: text, options: [], range: nsRange)
 
-        var validMarkers: [NSTextCheckingResult] = []
+        var validMarkers: [(range: Range<String.Index>, number: Int)] = []
         var expectedNumber = 1
         for match in matches {
             guard let markerRange = Range(match.range, in: text) else { continue }
@@ -242,15 +242,14 @@ public struct TextCleanupEngine: Sendable {
                 if Self.isFalsePositiveMarker(match: match, in: text) {
                     continue
                 }
-                validMarkers.append(match)
+                validMarkers.append((markerRange, number))
                 expectedNumber += 1
             }
         }
 
-        guard validMarkers.count >= 2 else { return (text, 0) }
-        guard let firstRange = Range(validMarkers[0].range, in: text) else { return (text, 0) }
+        guard let first = validMarkers.first, validMarkers.count >= 2 else { return (text, 0) }
 
-        let prefixRaw = String(text[..<firstRange.lowerBound])
+        let prefixRaw = String(text[..<first.range.lowerBound])
         let prefix = prefixRaw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let maxPrefixCount = validMarkers.count >= 3 ? 200 : 40
@@ -260,45 +259,18 @@ public struct TextCleanupEngine: Sendable {
 
         var items: [(number: Int, item: String)] = []
 
-        for index in 0..<validMarkers.count {
-            guard let markerRange = Range(validMarkers[index].range, in: text) else { break }
-            let marker = String(text[markerRange]).lowercased()
-            let number: Int
-            if let mapped = Self.numberWords[marker] {
-                number = mapped
-            } else if let parsed = Int(marker.filter { $0.isNumber }) {
-                number = parsed
-            } else {
-                break
-            }
-
-            let nextStart: String.Index = {
-                if index + 1 < validMarkers.count, let nextRange = Range(validMarkers[index + 1].range, in: text) {
-                    return nextRange.lowerBound
-                }
-                return text.endIndex
-            }()
-
-            var item = String(text[markerRange.upperBound..<nextStart])
-            item = item.trimmingCharacters(in: Self.listTrimSet)
-
+        for index in validMarkers.indices {
+            let (markerRange, number) = validMarkers[index]
+            let next = index + 1
+            let nextStart = next < validMarkers.count ? validMarkers[next].range.lowerBound : text.endIndex
+            let item = String(text[markerRange.upperBound..<nextStart])
+                .trimmingCharacters(in: Self.listTrimSet)
             let wordCount = item.split(whereSeparator: { $0.isWhitespace }).count
-            guard !item.isEmpty, wordCount > 0, wordCount <= 20 else {
-                // Truncate the list at the first invalid item rather than
-                // aborting the entire list. This preserves valid items
-                // collected so far.
-                break
+            guard (1...20).contains(wordCount), !Self.isLikelyContinuationFragment(item) else {
+                // An incomplete list must leave all of the dictation available.
+                return (text, 0)
             }
-            guard !Self.isLikelyContinuationFragment(item) else {
-                break
-            }
-
             items.append((number, item))
-        }
-
-        // A list needs at least two valid items to be worth formatting.
-        guard items.count >= 2 else {
-            return (text, 0)
         }
 
         var parts: [String] = []
@@ -326,13 +298,48 @@ public struct TextCleanupEngine: Sendable {
             (Self.multiSpacePattern, " ")
         ]
 
+        var links: [NSRange]?
         for (regex, template) in transformations {
-            let (updated, count) = replacingMatches(in: out, regex: regex, with: template)
-            out = updated
-            edits += count
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            let matches = regex.matches(in: out, range: range)
+            guard !matches.isEmpty else { continue }
+
+            let protected = links ?? Self.linkRanges(in: out)
+            var shiftedLinks = protected
+            let replacements = matches.filter { match in
+                !protected.contains { NSIntersectionRange($0, match.range).length > 0 }
+            }
+            links = protected
+            guard !replacements.isEmpty else { continue }
+
+            let updated = NSMutableString(string: out)
+            for match in replacements.reversed() {
+                let replacement = regex.replacementString(for: match, in: out, offset: 0, template: template)
+                updated.replaceCharacters(in: match.range, with: replacement)
+                Self.shiftLinkRanges(&shiftedLinks, after: match.range, replacementLength: replacement.utf16.count)
+            }
+            out = String(updated)
+            edits += replacements.count
+            links = shiftedLinks
         }
 
         return (out, edits)
+    }
+
+    private static let linkDetector = try! NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    private static func linkRanges(in text: String) -> [NSRange] {
+        guard text.contains(".") || text.contains("@") || text.contains("://") else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return linkDetector.matches(in: text, range: range).map(\.range)
+    }
+
+    private static func shiftLinkRanges(_ links: inout [NSRange], after edit: NSRange, replacementLength: Int) {
+        let delta = replacementLength - edit.length
+        guard delta != 0 else { return }
+        for index in links.indices where links[index].location >= NSMaxRange(edit) {
+            links[index].location += delta
+        }
     }
 
     // MARK: - Grammar pass (AppKit-only)
@@ -357,6 +364,7 @@ public struct TextCleanupEngine: Sendable {
         var out = text
         var edits = 0
 
+        var links = Self.linkRanges(in: out)
         let correctionCap = mode == .light ? 12 : 28
         let passCap = mode == .light ? 1 : 2
 
@@ -369,12 +377,16 @@ public struct TextCleanupEngine: Sendable {
                 if CFAbsoluteTimeGetCurrent() >= deadline {
                     return (text, 0, true)
                 }
-                let misspelledRange = checker.checkSpelling(of: out, startingAt: location)
+                let misspelledRange = checker.checkSpelling(
+                    of: out, startingAt: location, language: nil, wrap: false,
+                    inSpellDocumentWithTag: docTag, wordCount: nil
+                )
                 guard misspelledRange.location != NSNotFound else { break }
 
                 let nsOut = out as NSString
                 let originalWord = nsOut.substring(with: misspelledRange)
-                if Self.isProtectedTerm(originalWord) {
+                if Self.isProtectedTerm(originalWord) ||
+                    links.contains(where: { NSIntersectionRange($0, misspelledRange).length > 0 }) {
                     location = misspelledRange.location + misspelledRange.length
                     continue
                 }
@@ -403,7 +415,9 @@ public struct TextCleanupEngine: Sendable {
 
                 out = nsOut.replacingCharacters(in: misspelledRange, with: replacement)
                 edits += 1
-                location = misspelledRange.location + (replacement as NSString).length
+                let replacementLength = replacement.utf16.count
+                Self.shiftLinkRanges(&links, after: misspelledRange, replacementLength: replacementLength)
+                location = misspelledRange.location + replacementLength
             }
         }
 
@@ -426,7 +440,7 @@ public struct TextCleanupEngine: Sendable {
         return (out, edits, false)
     }
 
-    private func normalizeSentenceStarts(in text: String) -> (String, Int) {
+    func normalizeSentenceStarts(in text: String) -> (String, Int) {
         guard !text.isEmpty else { return (text, 0) }
 
         let tokenizer = NLTokenizer(unit: .sentence)
@@ -434,25 +448,24 @@ public struct TextCleanupEngine: Sendable {
 
         var output = text
         var editCount = 0
-        var offsets = 0
+        var offset = 0
+        let links = Self.linkRanges(in: text)
 
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let sentence = String(text[range])
+            let sentence = text[range]
             guard let letterIndex = sentence.firstIndex(where: { $0.isLetter }) else { return true }
             let ch = sentence[letterIndex]
             guard ch.isLowercase else { return true }
 
-            guard let utf16Position = letterIndex.samePosition(in: sentence.utf16) else { return true }
-            let utf16Offset = sentence.utf16.distance(from: sentence.utf16.startIndex, to: utf16Position)
-            let nsRangeOriginal = NSRange(range, in: text)
-            let nsLocation = nsRangeOriginal.location + utf16Offset + offsets
-            let replaceRange = NSRange(location: nsLocation, length: 1)
+            let originalRange = NSRange(letterIndex..<text.index(after: letterIndex), in: text)
+            guard !links.contains(where: { NSIntersectionRange($0, originalRange).length > 0 }) else { return true }
+            let replaceRange = NSRange(location: originalRange.location + offset, length: originalRange.length)
 
             let nsOutput = output as NSString
             let replacement = String(ch).uppercased()
             output = nsOutput.replacingCharacters(in: replaceRange, with: replacement)
             editCount += 1
-            offsets += (replacement as NSString).length - 1
+            offset += replacement.utf16.count - originalRange.length
             return true
         }
 
