@@ -24,6 +24,7 @@ enum AppRelauncher {
         var launchNewInstance: @Sendable (URL, @escaping @Sendable (NSError?) -> Void) -> Void
         /// Orderly termination of the current instance.
         var terminate: @Sendable () -> Void
+        var prepareForLaunch: @MainActor @Sendable () -> Void = {}
     }
 
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "AppRelauncher")
@@ -43,6 +44,9 @@ enum AppRelauncher {
         },
         terminate: {
             NSApp.terminate(nil)
+        },
+        prepareForLaunch: {
+            CustomDictionaryManager.shared.flushPendingSave()
         }
     )
 
@@ -51,11 +55,14 @@ enum AppRelauncher {
         strategy: Strategy = AppRelauncher.live,
         onLaunchFailure: @escaping @MainActor () -> Void = {}
     ) {
-        strategy.launchNewInstance(Bundle.main.bundleURL) { error in
-            // Launch Services can call back off the main thread.
+        strategy.prepareForLaunch()
+        let bundleURL = Bundle.main.bundleURL
+        strategy.launchNewInstance(bundleURL) { error in
+            // NSWorkspace does not document the completion thread; hop to
+            // main before touching NSApp or MainActor callbacks.
             DispatchQueue.main.async {
                 if let error {
-                    logger.error("Failed to relaunch app automatically: \(error.localizedDescription, privacy: .public)")
+                    logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
                     onLaunchFailure()
                     return
                 }

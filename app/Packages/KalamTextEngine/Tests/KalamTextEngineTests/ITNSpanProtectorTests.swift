@@ -222,3 +222,38 @@ private func restored(_ text: String) -> String {
     // Raw ITN drops "and" ("one and 4" -> "1 4") — mask it verbatim.
     #expect(masked("one and 4").contains("XXKALAMSPAN0XX"))
 }
+
+@Test func clockTimePreservesCapitalizedPreposition() {
+    #expect(restored("At ten thirty") == "At 10:30")
+    #expect(restored("UNTIL twelve fifteen") == "UNTIL 12:15")
+}
+
+@Test func invalidMinutesStaySpoken() {
+    let spans = ITNSpanProtector().protect("at ten sixty").spans
+    #expect(spans.map(\.original) == ["at ten sixty"])
+    #expect(restored("at ten sixty") == "at ten sixty")
+}
+
+@Test func clockTimeRequiresAWholeMinuteWord() {
+    let text = "at ten thirtysomething"
+    let result = ITNSpanProtector().protect(text)
+    #expect(result.spans.map(\.original) == [text])
+    #expect(restored(text) == text)
+}
+
+@Test func placeholdersSkipLiteralTokensAndRestoreMultipleSpans() {
+    let protector = ITNSpanProtector()
+    let original = "XXKALAMSPAN0XX and one of us"
+    let single = protector.protect(original)
+    #expect(single.spans.count == 1)
+    #expect(protector.restore(single.text, spans: single.spans) == original)
+
+    let text = "XXKALAMSPAN0XX, XXKALAMSPAN2XX. At ten thirty, one of us saw two to three people."
+    let result = protector.protect(text)
+    #expect(result.spans.map(\.original) == ["At ten thirty", "one of", "two to three"])
+    #expect(Set(result.spans.map(\.token)).count == 3)
+    #expect(result.spans.allSatisfy { !text.contains($0.token) })
+    #expect(protector.protect(text).spans == result.spans)
+    #expect(protector.restore(result.text, spans: result.spans) ==
+            "XXKALAMSPAN0XX, XXKALAMSPAN2XX. At 10:30, one of us saw two to three people.")
+}

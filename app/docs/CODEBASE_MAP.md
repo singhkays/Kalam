@@ -103,7 +103,7 @@ Supporting cast:
 | `PasteService.swift` | 679 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert. `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` (:158) picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AudioDeviceMonitor.swift` | 177 | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
 | `SystemAudioDucker.swift` | 142 | CoreAudio virtual-main ducking with fade; `Float.clamped(to:)`. Runtime-verified because sandboxed CoreAudio varies. |
-| `DiagnosticsSnapshot.swift` | 225 | Privacy-safe support bundle for the Updates-pane "Copy diagnostics" row (allowlisted counts/timings/versions/flags only — never transcript, audio, names, or paths). |
+| `DiagnosticsSnapshot.swift` | 69 | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
 | `AccessibilityWaker.swift` | 42 | Prefetches AX access for the dictation target PID while the user is still speaking. |
 | `AppQuirks.swift` | 34 | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
 | `SecureInput.swift` | 98 | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
