@@ -138,8 +138,10 @@ final class EscapeCancellationTests: XCTestCase {
     }
 
     private func makeDefaults(escapeCancels: Bool) -> UserDefaults {
-        let defaults = UserDefaults(suiteName: "EscapeCancellationTests.\(UUID())")!
-        defaults.register(defaults: [GeneralSettingsKeys.escapeCancelsRecording: escapeCancels])
+        let suite = "EscapeCancellationTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(escapeCancels, forKey: GeneralSettingsKeys.escapeCancelsRecording)
         return defaults
     }
 }
