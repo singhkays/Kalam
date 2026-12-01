@@ -671,7 +671,8 @@ private struct HotkeyCardContent: View {
             // hotkey onboarding card UX Option A cleanup: once confirmed, the status message is the
             // same chord the chip already shows ("Shortcut: Right ⌥" twice on
             // one card). Disclosure lives ON the state — suppress the echo.
-            message: hotkeyStatusEchoesChip ? nil : controller.snapshot.hotkeyStatus.message
+            message: controller.snapshot.hotkeyRegistrationError
+                ?? (hotkeyStatusEchoesChip ? nil : controller.snapshot.hotkeyStatus.message)
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 // hotkey onboarding card UX final composition: the key row mirrors the
@@ -720,11 +721,13 @@ private struct HotkeyCardContent: View {
                 // "Continue" (confirmed, e.g. repair-mode revisit) — the
                 // button press is the gate's explicit acknowledgment.
                 Button(controller.snapshot.hotkeyStatus.isReady ? "Continue" : "Use this shortcut", action: {
-                    controller.confirmHotkey()
-                    onAdvance()
+                    if controller.confirmHotkey() {
+                        onAdvance()
+                    }
                 })
                 .buttonStyle(OnboardingActionButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
+                .disabled(!controller.snapshot.hasRegisteredHotkey)
             }
         }
     }
@@ -767,23 +770,10 @@ private struct HotkeyCardContent: View {
                 return preset.makeChord()
             },
             set: { chord in
+                guard let chord else { return }
                 var config = controller.hotkeyConfiguration
-                guard let chord else {
-                    config.keyCombination = .notSpecified
-                    config.customChord = nil
-                    return
-                }
-                if let preset = HotkeyPreset.preset(matching: chord) {
-                    config.apply(keyCombination: preset.liveCombination ?? .notSpecified)
-                    config.customChord = nil
-                } else {
-                    config.keyCombination = .notSpecified
-                    config.customChord = chord
-                }
-                // hotkey onboarding card UX follow-up: markPicked: false — selecting persists the
-                // choice but does NOT confirm the gate (that made the card
-                // auto-advance). Continue is the explicit acknowledgment.
-                controller.updateHotkeyConfiguration(config, markPicked: false)
+                config.selectShortcut(chord)
+                controller.updateHotkeyConfiguration(config)
             }
         )
     }

@@ -3,7 +3,6 @@ import AppKit
 @preconcurrency import AVFoundation
 @preconcurrency import FluidAudio
 import Foundation
-import HotKey
 import ApplicationServices
 import CoreAudio
 import AudioToolbox
@@ -152,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
     private let overlay = DictationOverlayController()
-    private let hotkeys = HotkeyListener()
+    private let hotkeyRegistration = HotkeyRegistrationController()
     private let paster = PasteService()
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
 
@@ -197,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Freshness backstop; event-driven invalidation below is the primary mechanism.
     private static let onboardingSnapshotMaxAge: Duration = .seconds(2)
     private var pttUpTime: CFAbsoluteTime = 0
-    private var hotkeyConfiguration: PTTHotkeyConfiguration = .load()
+    private var pressedHotkeyActivationMode: PTTActivationMode?
     private var transcriptionTask: Task<Void, Never>?
     /// Mid-hold stall watchdog (Bluetooth-dropout hardening): warns live when
     /// tap callbacks stop arriving mid-recording. Cancelled on every stop,
@@ -223,7 +222,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWC: NSWindowController?
     private var onboardingWC: NSWindowController?
     private var onboardingController: OnboardingFlowController?
-    private var hotkeyObserver: NSObjectProtocol?
     private var modelsConfigObserver: NSObjectProtocol?
     private var modelsConfigCoalesceTask: Task<Void, Never>?
     private var generalSettingsObserver: NSObjectProtocol?
@@ -355,32 +353,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logITNStatusOnStartup()
         warmupPostProcessing()
         
-        hotkeyConfiguration = PTTHotkeyConfiguration.load()
         selectedInputUID = UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID)
 
-        hotkeys.onPTTChanged = { [weak self] isDown in
-            guard let self = self else { return }
-            self.handleHotkeyEvent(isDown: isDown)
+        hotkeyRegistration.onPTTChanged = { [weak self] isDown in
+            self?.handleHotkeyEvent(isDown: isDown)
         }
-        hotkeys.update(configuration: hotkeyConfiguration)
-
-        hotkeyObserver = NotificationCenter.default.addObserver(
-            forName: .pttHotkeyConfigurationDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
+        hotkeyRegistration.start()
+        hotkeyRegistration.onChange = { [weak self] configurationChanged in
             guard let self else { return }
-            Task { @MainActor in
-                // hotkeyConfig feeds the onboarding snapshot (hotkeyStatus,
-                // selectedHotkeyDisplay) — keep the cache net symmetric.
-                self.invalidateOnboardingSnapshot()
-                let configuration = PTTHotkeyConfiguration.load()
-                self.hotkeyConfiguration = configuration
+            if configurationChanged, self.pressedHotkeyActivationMode == nil {
                 self.pttState.resetForConfigurationChange()
-                self.hotkeys.update(configuration: configuration)
             }
+            self.refreshOnboardingState(reopenIfNeeded: false)
         }
-        
+
         modelsConfigObserver = NotificationCenter.default.addObserver(
             forName: .modelsConfigurationDidChange,
             object: nil,
@@ -495,7 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // observers below were advisor-only and go too.
         applyGeneralSettings()
         installEscapeMonitor()
-        refreshOnboardingState(reopenIfNeeded: false)
+        refreshOnboardingState(reopenIfNeeded: hotkeyRegistration.registrationError != nil)
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.prepareRuntimeIfPossible()
@@ -523,10 +509,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopRecordingDucking()
         transcriptionTask?.cancel()
         cancelMicStallWatchdog()
-        if let hotkeyObserver {
-            NotificationCenter.default.removeObserver(hotkeyObserver)
-            self.hotkeyObserver = nil
-        }
         if let modelsConfigObserver {
             NotificationCenter.default.removeObserver(modelsConfigObserver)
             self.modelsConfigObserver = nil
@@ -583,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Settings redesign: the settings window is a fixed 980×660 borderless custom NSWindow
         // hosted in an AppDelegate NSWindow (no WindowGroup scene — user decision 2026-08-13).
-        let root = SettingsRoot(store: LiveSettingsBacking()) { [weak self] in
+        let root = SettingsRoot(store: LiveSettingsBacking(hotkeyRegistration: hotkeyRegistration)) { [weak self] in
             self?.settingsWC?.window?.close()
         }
         let vc = NSHostingController(rootView: root)
@@ -639,7 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildOnboardingSnapshot() -> OnboardingStatusSnapshot {
         let config = ModelsConfiguration.load()
         let onboardingConfig = OnboardingConfiguration.load()
-        let hotkeyConfig = PTTHotkeyConfiguration.load()
+        let hotkeyConfig = hotkeyRegistration.configuration
         let installedModels = ModelSetupSupport.installedModelVersions(in: config)
         let selectedAvailability = config.availability(for: config.asrVersion)
         
@@ -653,6 +635,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hasAttemptedAccessibilitySetup: onboardingConfig.hasAttemptedAccessibilitySetup,
             hotkeyConfig: hotkeyConfig,
             hasPickedHotkey: onboardingConfig.hasPickedHotkey,
+            hasRegisteredHotkey: hotkeyRegistration.activeConfiguration != nil,
+            hotkeyRegistrationError: hotkeyRegistration.registrationError,
             selectedModelVersion: config.asrVersion,
             modelLibraryURL: config.modelLibraryURL,
             selectedModelAvailability: selectedAvailability,
@@ -728,11 +712,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.openSettingsWindow(selectModelsTab: false)
             },
-            relaunchAppAction: {
-                AppRelauncher.relaunch()
+            relaunchAppAction: { [hotkeyRegistration] in
+                guard hotkeyRegistration.prepareForRelaunch() else { return }
+                AppRelauncher.relaunch {
+                    hotkeyRegistration.restoreAfterFailedRelaunch()
+                }
             },
             saveOnboardingConfiguration: { config in
                 config.save()
+            },
+            loadHotkeyConfiguration: { [hotkeyRegistration] in
+                hotkeyRegistration.configuration
+            },
+            saveHotkeyConfiguration: { [hotkeyRegistration] in
+                hotkeyRegistration.update(configuration: $0)
             },
             startDictationAction: { [weak self] in
                 self?.completeOnboarding()
@@ -844,7 +837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onboardingWC?.window?.close()
         let snapshot = currentOnboardingSnapshot()
         if snapshot.canStartDictating {
-            let hotkeyLabel = hotkeyConfiguration.normalized().displayString
+            let hotkeyLabel = snapshot.selectedHotkeyDisplay
             overlay.showInfoAndAutoHide("Kalam is ready. Press \(hotkeyLabel) to speak.")
         }
     }
@@ -1095,13 +1088,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleHotkeyEvent(isDown: Bool) {
+        guard let configuredMode = hotkeyRegistration.activeConfiguration?.activationMode else { return }
         let now = CFAbsoluteTimeGetCurrent()
+        if isDown {
+            pressedHotkeyActivationMode = configuredMode
+        }
+        let pressMode = pressedHotkeyActivationMode ?? configuredMode
         let events = ptt.handle(
             isDown: isDown,
             now: now,
-            activationMode: hotkeyConfiguration.normalized().activationMode,
+            activationMode: pressMode,
             state: &pttState
         )
+        if !isDown {
+            pressedHotkeyActivationMode = nil
+            if pressMode != configuredMode {
+                pttState.resetForConfigurationChange()
+            }
+        }
         for event in events {
             switch event {
             case .start(let triggerMode):

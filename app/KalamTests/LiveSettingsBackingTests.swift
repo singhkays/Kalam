@@ -30,8 +30,15 @@ final class LiveSettingsBackingTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeBacking() -> LiveSettingsBacking {
-        LiveSettingsBacking(manager: manager, defaults: suite)
+    private func makeBacking(
+        register: SyntheticHotkeyRegistrar = SyntheticHotkeyRegistrar(),
+        wakeExecutor: @escaping @Sendable (String) async -> Bool = { _ in false }
+    ) -> LiveSettingsBacking {
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: register.register(_:onChange:))
+        )
+        return LiveSettingsBacking(manager: manager, defaults: suite, hotkeyRegistration: registration, wakeExecutor: wakeExecutor)
     }
 
     // MARK: - Indicator migration
@@ -86,6 +93,71 @@ final class LiveSettingsBackingTests: XCTestCase {
     }
 
     // MARK: - Hotkey
+
+    func testRejectedSettingsShortcutKeepsTheSavedChoiceAndHeldRegistration() throws {
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        let old = try XCTUnwrap(KeyChordFormatter.chord(from: XCTUnwrap(.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control, .shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a",
+            isARepeat: false, keyCode: 0
+        ))))
+        var saved = PTTHotkeyConfiguration.defaults
+        saved.selectShortcut(old)
+        saved.save(to: suite)
+        let model = SettingsModel(store: LiveSettingsBacking(
+            manager: manager, defaults: suite, hotkeyRegistration: registration
+        ))
+        var pressEvents: [Bool] = []
+        registration.onPTTChanged = { pressEvents.append($0) }
+        registration.start()
+        XCTAssertEqual(registrar.attempts.count, 1)
+        let original = try XCTUnwrap(registrar.active.values.first)
+        original(true)
+
+        var blocked = old
+        blocked.keyCode = 1
+        blocked.displayVerbose = "Control + Shift + S"
+        blocked.displayCompact = "⌃ + ⇧ S"
+        registrar.blockedKeyCode = blocked.keyCode
+        model.hotkey = blocked
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite), saved.normalized())
+        XCTAssertEqual(model.hotkey, old)
+        XCTAssertTrue(try XCTUnwrap(model.hotkeyRegistrationError).contains(blocked.displayVerbose))
+        XCTAssertEqual(registrar.active.count, 1)
+
+        model.activation = .hold
+        XCTAssertEqual(registrar.attempts.count, 2, "Updating only the mode must reuse the registration.")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).activationMode, .hold)
+        XCTAssertNil(model.hotkeyRegistrationError)
+        original(false)
+        XCTAssertEqual(pressEvents, [true, false])
+
+        // Carbon ignores Fn on a chord. A label or equivalent mask change can
+        // be saved while the same underlying registration stays active.
+        var equivalent = old
+        equivalent.modifiersRaw |= NSEvent.ModifierFlags.function.rawValue
+        equivalent.displayVerbose = "Control + Shift + A"
+        model.hotkey = equivalent
+        XCTAssertEqual(registrar.attempts.count, 2)
+        XCTAssertEqual(model.hotkey, equivalent)
+
+        original(true)
+        registrar.blockedKeyCode = nil
+        model.hotkey = blocked
+        XCTAssertEqual(pressEvents, [true, false, true, false], "Replacing a held chord balances the press.")
+        XCTAssertEqual(registrar.active.count, 1)
+        XCTAssertEqual(registrar.active.keys.first?.keyCode, blocked.keyCode)
+        XCTAssertEqual(model.hotkey, blocked)
+        XCTAssertNil(model.hotkeyRegistrationError)
+        let replacement = try XCTUnwrap(registrar.active.values.first)
+        replacement(true)
+        replacement(false)
+        XCTAssertEqual(pressEvents, [true, false, true, false, true, false])
+    }
 
     func testHotkeyPresetRoundTrip() {
         var config = PTTHotkeyConfiguration.load(from: suite)
@@ -412,7 +484,7 @@ final class LiveSettingsBackingTests: XCTestCase {
     /// waker exactly once per tap, then refresh (+ping onChange).
     func testWakeMicrophoneDelegatesAndRefreshesWithPing() async throws {
         let recorder = WakeCallRecorder()
-        let backing = LiveSettingsBacking(manager: manager, defaults: suite) { uid in
+        let backing = makeBacking { uid in
             recorder.record(uid)
             return true
         }

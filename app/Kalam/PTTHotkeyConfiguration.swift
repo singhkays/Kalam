@@ -465,6 +465,16 @@ struct PTTHotkeyConfiguration: Equatable {
         }
     }
 
+    mutating func selectShortcut(_ chord: KeyChord?) {
+        if let chord, let preset = HotkeyPreset.preset(matching: chord), let combination = preset.liveCombination {
+            apply(keyCombination: combination)
+            customChord = nil
+        } else {
+            keyCombination = .notSpecified
+            customChord = chord
+        }
+    }
+
     var displayString: String {
         if let custom = normalized().customChord {
             return custom.displayVerbose

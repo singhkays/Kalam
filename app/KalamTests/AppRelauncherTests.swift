@@ -74,6 +74,48 @@ final class AppRelauncherTests: XCTestCase {
         wait(for: [mustNotTerminate], timeout: 1)
     }
 
+    func testFailedRelaunchRestoresReleasedShortcut() throws {
+        let suiteName = "RelaunchHotkeyTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let registrar = SyntheticHotkeyRegistrar()
+        var saved = PTTHotkeyConfiguration.defaults
+        saved.selectShortcut(KeyChord(
+            keyCode: 1,
+            modifiersRaw: NSEvent.ModifierFlags.control.rawValue,
+            side: .either,
+            displayVerbose: "Control + S",
+            displayCompact: "⌃ S"
+        ))
+        saved.save(to: defaults)
+        let registration = HotkeyRegistrationController(
+            defaults: defaults,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        registration.start()
+        XCTAssertEqual(registrar.active.count, 1)
+
+        XCTAssertTrue(registration.prepareForRelaunch())
+        XCTAssertFalse(registration.prepareForRelaunch())
+        XCTAssertTrue(registrar.active.isEmpty)
+        XCTAssertFalse(registration.update(configuration: saved), "Changes during launch must not reclaim the chord.")
+
+        let restored = expectation(description: "failed relaunch restored the shortcut")
+        let strategy = AppRelauncher.Strategy(
+            launchNewInstance: { _, completion in completion(NSError(domain: "KalamTests", code: 1)) },
+            terminate: { XCTFail("The old app should stay open on launch failure.") }
+        )
+        AppRelauncher.relaunch(strategy: strategy) {
+            registration.restoreAfterFailedRelaunch()
+            restored.fulfill()
+        }
+        wait(for: [restored], timeout: 2)
+        XCTAssertEqual(registrar.attempts.count, 2)
+        XCTAssertEqual(registrar.active.count, 1)
+        XCTAssertEqual(registration.activeConfiguration, saved.normalized())
+        XCTAssertEqual(registration.configuration, saved.normalized())
+    }
+
     func testPrivacySafeErrorSummaryOmitsPrivatePath() {
         let path = "/Users/example/private/Kalam.app"
         let error = NSError(

@@ -23,6 +23,7 @@ final class InMemorySettingsStore: SettingsBacking {
     var microphonePermission: MicrophonePermission = .granted { didSet { ping() } }
 
     var activation: ActivationMode = .holdOrToggle { didSet { ping() } }
+    let hotkeyRegistrationError: String? = nil
     var hotkey: KeyChord? = KeyChord(
         keyCode: 54,
         modifiersRaw: 0,

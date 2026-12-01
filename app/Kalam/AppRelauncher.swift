@@ -51,17 +51,21 @@ enum AppRelauncher {
     )
 
     @MainActor
-    static func relaunch(strategy: Strategy = AppRelauncher.live) {
+    static func relaunch(
+        strategy: Strategy = AppRelauncher.live,
+        onLaunchFailure: @escaping @MainActor () -> Void = {}
+    ) {
         strategy.prepareForLaunch()
         let bundleURL = Bundle.main.bundleURL
         strategy.launchNewInstance(bundleURL) { error in
-            if let error {
-                logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
-                return
-            }
             // NSWorkspace does not document the completion thread; hop to
-            // main before touching NSApp.
+            // main before touching NSApp or MainActor callbacks.
             DispatchQueue.main.async {
+                if let error {
+                    logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+                    onLaunchFailure()
+                    return
+                }
                 strategy.terminate()
             }
         }

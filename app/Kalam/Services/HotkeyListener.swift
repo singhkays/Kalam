@@ -1,20 +1,20 @@
 import Foundation
 import AppKit
 import HotKey
-import OSLog
 
 // MARK: - Global Hotkey (press-to-talk)
 
 final class HotkeyListener {
-    private let logger = Logger(subsystem: "singhkays.Kalam", category: "Hotkey")
-    private var hotKey: HotKey?
+    private let registerChord: CarbonHotkeyRegistrar.Register
+    private var registration: AnyObject?
+    private var registeredChord: CarbonHotkeyRegistrar.Chord?
     private var localFlagsMonitor: Any?
     private var globalFlagsMonitor: Any?
     private var activeModifierFlags: NSEvent.ModifierFlags = []
     private var activePreset: KeyCombination?
     /// settings redesign: custom bare-modifier hotkey — active while THIS keyCode is down.
     private var activeCustomModifierKeyCode: UInt16?
-    private var modifierHotkeyIsDown = false
+    private var isDown = false
     private var lastRelevantFlags: NSEvent.ModifierFlags = []
     private var leftCommandDown = false
     private var rightCommandDown = false
@@ -26,71 +26,71 @@ final class HotkeyListener {
     private var rightControlDown = false
     var onPTTChanged: ((Bool) -> Void)?
     
-    func start() {
-        update(configuration: PTTHotkeyConfiguration.load())
+    init() {
+        let registrar = CarbonHotkeyRegistrar()
+        registerChord = registrar.register(_:onChange:)
     }
 
-    func update(configuration: PTTHotkeyConfiguration) {
+    init(registerChord: @escaping CarbonHotkeyRegistrar.Register) {
+        self.registerChord = registerChord
+    }
+
+    func update(configuration: PTTHotkeyConfiguration) throws {
+        let safe = configuration.normalized()
+        if let custom = safe.customChord,
+           let flag = KeyChordFormatter.bareModifierFlag(for: custom.keyCode) {
+            guard activeCustomModifierKeyCode != custom.keyCode else { return }
+            clearRegistration()
+            startCustomModifierMonitoring(keyCode: custom.keyCode, flag: flag)
+            return
+        }
+        if safe.customChord == nil, let flags = safe.keyCombination.modifierOnlyFlags {
+            guard activePreset != safe.keyCombination else { return }
+            clearRegistration()
+            startModifierMonitoring(requiredFlags: flags, preset: safe.keyCombination)
+            return
+        }
+
+        let resolved = safe.resolvedHotkey
+        let chord = CarbonHotkeyRegistrar.Chord(
+            keyCode: resolved.key.keyCode,
+            modifiers: resolved.modifiers.carbonFlags
+        )
+        guard registeredChord != chord else { return }
+
+        // A rejected chord must leave the previous registration and any held press intact.
+        let replacement = try registerChord(chord) { [weak self] isDown in
+            guard let self, self.registeredChord == chord else { return }
+            self.handleHotkeyChange(isDown: isDown)
+        }
+        clearRegistration()
+        registeredChord = chord
+        registration = replacement
+    }
+
+    func relinquishRegisteredChord() -> Bool {
+        guard registration != nil else { return false }
+        clearRegistration()
+        return true
+    }
+
+    private func clearRegistration() {
         stopModifierMonitoring()
-        hotKey = nil
-
-        let safeConfiguration = configuration.normalized()
-        // Mode telemetry: the effective activation mode decides the whole PTT
-        // contract — log it next to the key so a settings/mode mismatch can
-        // never hide in a behavior report again (holdOrToggle double-press
-        // regression, 2026-09-10).
-        logger.info("PTT activation mode=\(safeConfiguration.activationMode.rawValue, privacy: .public)")
-        if let custom = safeConfiguration.customChord {
-            registerCustom(custom)
-            return
-        }
-        if let modifierOnlyFlags = safeConfiguration.keyCombination.modifierOnlyFlags {
-            startModifierMonitoring(requiredFlags: modifierOnlyFlags, preset: safeConfiguration.keyCombination)
-            logger.info("Hotkey registered \(safeConfiguration.keyCombination.displayName, privacy: .public)")
-            return
-        }
-
-        // Use HotKey for key+modifier combinations.
-        let resolved = safeConfiguration.resolvedHotkey
-        hotKey = HotKey(key: resolved.key.hotKeyValue, modifiers: resolved.modifiers)
-
-        hotKey?.keyDownHandler = { [weak self] in
-            self?.onPTTChanged?(true)
-        }
-        hotKey?.keyUpHandler = { [weak self] in
-            self?.onPTTChanged?(false)
-        }
-
-        logger.info("Hotkey registered \(safeConfiguration.displayString, privacy: .public)")
+        registeredChord = nil
+        registration = nil
+        handleHotkeyChange(isDown: false)
     }
 
-    // MARK: - settings redesign custom chord registration ("Record shortcut…")
-
-    private func registerCustom(_ chord: KeyChord) {
-        if let flag = KeyChordFormatter.bareModifierFlag(for: chord.keyCode) {
-            startCustomModifierMonitoring(keyCode: chord.keyCode, flag: flag)
-            logger.info("Hotkey registered custom modifier \(chord.displayVerbose, privacy: .public)")
-            return
-        }
-        guard let key = Key(carbonKeyCode: UInt32(chord.keyCode)) else {
-            logger.warning("Hotkey custom chord unsupported keyCode=\(chord.keyCode, privacy: .public)")
-            return
-        }
-        hotKey = HotKey(key: key, modifiers: NSEvent.ModifierFlags(rawValue: chord.modifiersRaw))
-        hotKey?.keyDownHandler = { [weak self] in
-            self?.onPTTChanged?(true)
-        }
-        hotKey?.keyUpHandler = { [weak self] in
-            self?.onPTTChanged?(false)
-        }
-        logger.info("Hotkey registered custom \(chord.displayVerbose, privacy: .public)")
+    private func handleHotkeyChange(isDown: Bool) {
+        guard self.isDown != isDown else { return }
+        self.isDown = isDown
+        onPTTChanged?(isDown)
     }
 
     private func startCustomModifierMonitoring(keyCode: UInt16, flag: NSEvent.ModifierFlags) {
         activeModifierFlags = flag
         activePreset = nil
         activeCustomModifierKeyCode = keyCode
-        modifierHotkeyIsDown = false
         lastRelevantFlags = []
         leftCommandDown = false
         rightCommandDown = false
@@ -115,7 +115,6 @@ final class HotkeyListener {
         activeModifierFlags = requiredFlags.intersection([.command, .option, .shift, .control, .function])
         activePreset = preset
         activeCustomModifierKeyCode = nil
-        modifierHotkeyIsDown = false
         lastRelevantFlags = []
         leftCommandDown = false
         rightCommandDown = false
@@ -148,7 +147,6 @@ final class HotkeyListener {
         activeModifierFlags = []
         activePreset = nil
         activeCustomModifierKeyCode = nil
-        modifierHotkeyIsDown = false
         lastRelevantFlags = []
         leftCommandDown = false
         rightCommandDown = false
@@ -165,11 +163,7 @@ final class HotkeyListener {
         let relevant = event.modifierFlags.intersection([.command, .option, .shift, .control, .function])
         updateSideState(for: event.keyCode, flags: relevant)
         lastRelevantFlags = relevant
-        let isDown = isPresetCurrentlyActive(relevantFlags: relevant)
-
-        if isDown == modifierHotkeyIsDown { return }
-        modifierHotkeyIsDown = isDown
-        onPTTChanged?(isDown)
+        handleHotkeyChange(isDown: isPresetCurrentlyActive(relevantFlags: relevant))
     }
 
     private func updateSideState(for keyCode: UInt16, flags: NSEvent.ModifierFlags) {

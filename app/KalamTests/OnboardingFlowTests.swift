@@ -318,7 +318,10 @@ final class OnboardingFlowTests: XCTestCase {
             saveOnboardingConfiguration: { savedOnboardingConfiguration = $0 },
             refreshAction: { refreshCount += 1 },
             loadHotkeyConfiguration: { savedHotkeyConfiguration },
-            saveHotkeyConfiguration: { savedHotkeyConfiguration = $0 }
+            saveHotkeyConfiguration: {
+                savedHotkeyConfiguration = $0
+                return true
+            }
         )
 
         controller.updateHotkeyConfiguration(updatedHotkeyConfiguration, markPicked: true)
@@ -326,6 +329,87 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(savedHotkeyConfiguration, updatedHotkeyConfiguration)
         XCTAssertTrue(savedOnboardingConfiguration.hasPickedHotkey)
         XCTAssertEqual(refreshCount, 1)
+    }
+
+    @MainActor
+    func testRejectedLaunchShortcutRequiresOnboardingRepairAndCannotBeConfirmed() throws {
+        let suiteName = "OnboardingHotkeyTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let registrar = SyntheticHotkeyRegistrar()
+        var saved = PTTHotkeyConfiguration.defaults
+        saved.selectShortcut(KeyChord(
+            keyCode: 1,
+            modifiersRaw: NSEvent.ModifierFlags.control.rawValue,
+            side: .either,
+            displayVerbose: "Control + S",
+            displayCompact: "⌃ S"
+        ))
+        saved.save(to: defaults)
+        registrar.blockedKeyCode = 1
+        let registration = HotkeyRegistrationController(
+            defaults: defaults,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        registration.start()
+        XCTAssertEqual(registrar.attempts.count, 1)
+        XCTAssertEqual(registration.configuration, saved.normalized())
+        XCTAssertNil(registration.activeConfiguration)
+        XCTAssertTrue(registrar.active.isEmpty)
+
+        var onboarding = OnboardingConfiguration.defaults
+        onboarding.hasCompletedRequiredSetup = true
+        onboarding.hasPickedHotkey = true
+
+        func snapshot() -> OnboardingStatusSnapshot {
+            makeSnapshot(
+                microphoneAuthorization: .authorized,
+                accessibilityTrusted: true,
+                hasAttemptedAccessibilitySetup: true,
+                selectedModelVersion: .v2,
+                modelLibraryURL: URL(fileURLWithPath: "/tmp/models", isDirectory: true),
+                selectedModelAvailability: .installed(path: "/tmp/models/parakeet-tdt-0.6b-v2"),
+                installedModelVersions: [.v2],
+                hasCompletedRequiredSetup: true,
+                isAudioReady: true,
+                isASRReady: true,
+                hotkeyConfig: registration.configuration,
+                hasPickedHotkey: onboarding.hasPickedHotkey,
+                hasRegisteredHotkey: registration.activeConfiguration != nil,
+                hotkeyRegistrationError: registration.registrationError
+            )
+        }
+
+        let launchSnapshot = snapshot()
+        XCTAssertEqual(launchSnapshot.brokenRequirements, [.hotkey])
+        XCTAssertEqual(initialDeckRoute(mode: .repair, snapshot: launchSnapshot), .hotkey)
+        XCTAssertFalse(launchSnapshot.canStartDictating)
+        XCTAssertTrue(launchSnapshot.hotkeyStatus.message.contains("Control + S"))
+
+        // An unconfirmed user also cannot bypass the blocked registration.
+        onboarding.hasPickedHotkey = false
+        let controller = makeController(
+            snapshot: snapshot(),
+            loadOnboardingConfiguration: { onboarding },
+            saveOnboardingConfiguration: { onboarding = $0 },
+            loadHotkeyConfiguration: { registration.configuration },
+            saveHotkeyConfiguration: { registration.update(configuration: $0) }
+        )
+        registration.onChange = { _ in controller.apply(snapshot: snapshot()) }
+        controller.updateHotkeyConfiguration(saved, markPicked: true)
+        XCTAssertFalse(controller.confirmHotkey())
+        XCTAssertFalse(onboarding.hasPickedHotkey)
+
+        var replacement = saved
+        replacement.selectShortcut(HotkeyPreset.rightCmd.makeChord())
+        controller.updateHotkeyConfiguration(replacement)
+        XCTAssertTrue(controller.snapshot.hasRegisteredHotkey)
+        XCTAssertFalse(controller.snapshot.hotkeyStatus.isReady, "Selecting still requires explicit confirmation.")
+        XCTAssertEqual(registration.configuration, replacement.normalized())
+        XCTAssertNil(controller.snapshot.hotkeyRegistrationError)
+        XCTAssertTrue(controller.confirmHotkey())
+        XCTAssertTrue(onboarding.hasPickedHotkey)
+        XCTAssertTrue(snapshot().canStartDictating)
     }
 
     @MainActor
@@ -438,7 +522,7 @@ final class OnboardingFlowTests: XCTestCase {
         selectMicrophoneAction: @escaping (MicrophoneDeviceDescriptor) -> Void = { _ in },
         availableMicrophoneDevicesAction: @escaping () -> [MicrophoneDeviceDescriptor] = { [] },
         loadHotkeyConfiguration: @escaping () -> PTTHotkeyConfiguration = { .defaults },
-        saveHotkeyConfiguration: @escaping (PTTHotkeyConfiguration) -> Void = { _ in },
+        saveHotkeyConfiguration: @escaping (PTTHotkeyConfiguration) -> Bool = { _ in true },
         copyFeedbackScheduler: @escaping OnboardingFlowController.CopyFeedbackScheduler = { _, _ in },
         copyCommand: @escaping @MainActor (String) -> Void = { _ in }
     ) -> OnboardingFlowController {
@@ -523,7 +607,9 @@ final class OnboardingFlowTests: XCTestCase {
         isASRReady: Bool,
         selectedMicrophoneName: String? = nil,
         hotkeyConfig: PTTHotkeyConfiguration = .defaults,
-        hasPickedHotkey: Bool = false
+        hasPickedHotkey: Bool = false,
+        hasRegisteredHotkey: Bool = true,
+        hotkeyRegistrationError: String? = nil
     ) -> OnboardingStatusSnapshot {
         OnboardingStatusSnapshot.evaluate(
             microphoneAuthorization: microphoneAuthorization,
@@ -532,6 +618,8 @@ final class OnboardingFlowTests: XCTestCase {
             hasAttemptedAccessibilitySetup: hasAttemptedAccessibilitySetup,
             hotkeyConfig: hotkeyConfig,
             hasPickedHotkey: hasPickedHotkey,
+            hasRegisteredHotkey: hasRegisteredHotkey,
+            hotkeyRegistrationError: hotkeyRegistrationError,
             selectedModelVersion: selectedModelVersion,
             modelLibraryURL: modelLibraryURL,
             selectedModelAvailability: selectedModelAvailability,

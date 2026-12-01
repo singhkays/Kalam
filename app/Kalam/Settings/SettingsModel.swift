@@ -136,6 +136,8 @@ final class SettingsModel {
         set { store.hotkey = newValue }
     }
 
+    var hotkeyRegistrationError: String? { _ = revision; return store.hotkeyRegistrationError }
+
     var cleanupEnabled: Bool {
         get { _ = revision; return store.cleanupEnabled }
         set { store.cleanupEnabled = newValue }
