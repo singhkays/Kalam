@@ -192,7 +192,9 @@ the worst case to the old behavior plus that allowance. Between them, the stop f
 after 3 consecutive silent polls of 20 ms analysis windows, under an absolute −35 dBFS cap
 so a uniformly loud tail can never self-classify as silent. The generation contract is
 unchanged — pin before the first suspension and finish via `finishStop(expectedGeneration:)`
-— and `cancelRecording()` still tears down immediately.
+— Escape during an active recording tears down capture immediately. Escape during
+post-roll interrupts the wait and leaves the existing stop task responsible for
+draining and stopping the engine.
 
 **SNR-aware carry-over (K-54).** When `internal.latency.snrAwareEnabled` (default ON)
 the ceiling and quiet gate extend per estimated room SNR and segment duration
@@ -206,6 +208,12 @@ room SNR, and configured `postRollMs` are appended to the `Recording timing` inf
 kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 `internal.latency.snrTrustDb` / `snrAbsoluteCapMs` / `snrQuietToStopMs` / `snrRelativeCap` /
 `snrFloorMarginDb` (restart required).
+
+**Escape cancellation.** With the Escape preference enabled, either keyboard monitor
+can cancel a recording, finalization, or transcription. A late result from a canceled
+recognizer cannot reach automatic paste or become a held transcript. If text was already
+committed, Escape stops automatic delivery and presents the held transcript for the
+recorded destination. Escape always abandons a pending microphone start.
 
 **Destination-safe delivery.** At key-up, the session retains the app captured when
 recording began and its AX element when available. The frontmost route settles for
