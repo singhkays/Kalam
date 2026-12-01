@@ -84,6 +84,13 @@ final class DictationOverlayController {
     /// Phase 2/3: published presentation for the (sole) SwiftUI surfaces.
     private let presentationState = IndicatorPresentationState()
     private var capsuleHostingView: NSHostingView<IndicatorCapsuleRootView>?
+    /// Monotonic generation bumped on every show transition and hide request so
+    /// a stale fade-out completion handler cannot hide or wipe a newer session.
+    private var visibilityGeneration: UInt64 = 0
+
+    var presentationStateForTesting: IndicatorPresentationState { presentationState }
+    var isWindowVisibleForTesting: Bool { window?.isVisible ?? false }
+    var visibilityGenerationForTesting: UInt64 { visibilityGeneration }
 
     func setWaveformProvider(_ provider: @escaping () -> [Float]) {
         waveformProvider = provider
@@ -198,31 +205,42 @@ final class DictationOverlayController {
     }
 
     func hide() {
+        visibilityGeneration &+= 1
+        let hideGeneration = visibilityGeneration
         stateTask?.cancel()
         stateTask = nil
         stopWaveformUpdates()
         stopTimerUpdates()
-        // No session-scoped CAAnimation teardown needed: the SwiftUI surfaces
-        // carry no infinitely-running Core Animation layers (animations are
-        // view-lifetime scoped there); the old hideGreenRing/
-        // removeSessionAnimations guards belonged to the deleted AppKit views.
+        // Pause frame-driven SwiftUI animations (TimelineView) immediately
+        // during the fade, then reset presentationState to `.idle` when the
+        // window orders out so retained NSHostingView surfaces cannot leak
+        // CVDisplayLink / repeatForever CPU work at idle.
         // placementScreen is deliberately PERSISTED across sessions: nil-ing it
         // here forced every session start to re-walk AX for placement before the
         // capsule could show. refinePlacementIfMoved corrects it if the user
         // moved to another screen mid-session.
-        guard let w = window else { return }
+        presentationState.pauseAnimations()
+        guard let w = window, w.isVisible else {
+            window?.alphaValue = 0.0
+            window?.orderOut(nil)
+            presentationState.resetToIdle()
+            return
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = fadeDuration
             w.animator().alphaValue = 0.0
-        } completionHandler: {
+        } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
+                guard let self, self.visibilityGeneration == hideGeneration else { return }
                 w.orderOut(nil)
+                self.presentationState.resetToIdle()
             }
         }
     }
 
     private func transition(to state: OverlayState, autoHideAfter: TimeInterval?,
                             targetAppName: String = "", targetAppIcon: NSImage? = nil) {
+        visibilityGeneration &+= 1
         stateTask?.cancel()
         stateTask = nil
         ensureWindow()

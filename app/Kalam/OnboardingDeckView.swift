@@ -10,7 +10,7 @@ struct OnboardingDeckView: View {
     @State private var route: OnboardingDeckRoute
 #if DEBUG
     @State private var isOptionKeyPressed = false
-    private let modifierTimer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+    @State private var modifierMonitor: Any?
 #endif
 
     init(controller: OnboardingFlowController, onClose: @escaping () -> Void) {
@@ -88,6 +88,14 @@ struct OnboardingDeckView: View {
             // would otherwise re-run the hold against the stale snapshot
             // (2026-08-22 acknowledgment stop).
             controller.onAdvanceAfterModelConfirmation = advanceRoute
+#if DEBUG
+            installModifierMonitor()
+#endif
+        }
+        .onDisappear {
+#if DEBUG
+            removeModifierMonitor()
+#endif
         }
         .onChange(of: controller.snapshot) { _, snapshot in
             // Welcome stays pinned until the user begins setup — snapshot
@@ -103,11 +111,13 @@ struct OnboardingDeckView: View {
             focusHeading()
         }
 #if DEBUG
-        .onReceive(modifierTimer) { _ in
-            let isPressed = NSEvent.modifierFlags.contains(.option)
-            if isPressed != isOptionKeyPressed {
-                isOptionKeyPressed = isPressed
-            }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
+            installModifierMonitor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
+            removeModifierMonitor()
         }
 #endif
         .onExitCommand(perform: onClose)
@@ -142,6 +152,26 @@ struct OnboardingDeckView: View {
         .allowsHitTesting(isOptionKeyPressed)
         .accessibilityHidden(!isOptionKeyPressed)
         .animation(.easeInOut, value: isOptionKeyPressed)
+    }
+
+    private func installModifierMonitor() {
+        isOptionKeyPressed = NSEvent.modifierFlags.contains(.option)
+        guard modifierMonitor == nil else { return }
+        modifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+            let isPressed = event.modifierFlags.contains(.option)
+            if isPressed != isOptionKeyPressed {
+                isOptionKeyPressed = isPressed
+            }
+            return event
+        }
+    }
+
+    private func removeModifierMonitor() {
+        if let monitor = modifierMonitor {
+            NSEvent.removeMonitor(monitor)
+            modifierMonitor = nil
+        }
+        isOptionKeyPressed = false
     }
 #endif
 

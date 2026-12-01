@@ -38,16 +38,47 @@ final class IndicatorPresentationState: ObservableObject {
     @Published private(set) var presentation = Presentation()
     @Published private(set) var session = Session()
     @Published private(set) var elapsed = "00:00"
+    @Published private(set) var isVisible = false
+    @Published private(set) var isAnimating = false
     let waveform = IndicatorWaveformState()
 
     func publish(presentation: Presentation, session: Session) {
         self.presentation = presentation
         self.session = session
+        self.isVisible = true
+        self.isAnimating = true
         revision += 1
     }
 
     func publishElapsed(_ text: String) {
         elapsed = text
+    }
+
+    /// Stops live frame-driven animations (such as `TimelineView`) during a
+    /// hide fade-out without wiping the visible presentation text mid-fade.
+    func pauseAnimations() {
+        guard isAnimating else { return }
+        isAnimating = false
+    }
+
+    /// Returns the indicator to `.idle` and unmounts animated SwiftUI surfaces
+    /// once the overlay window is ordered out. Idempotent so repeated `hide()`
+    /// calls do not spuriously bump `revision`.
+    func resetToIdle() {
+        guard isVisible
+                || isAnimating
+                || presentation.canonicalState != nil
+                || presentation.isRecording
+                || !presentation.message.isEmpty
+                || elapsed != "00:00" else {
+            return
+        }
+        presentation = .idle
+        isVisible = false
+        isAnimating = false
+        elapsed = "00:00"
+        waveform.reset()
+        revision += 1
     }
 }
 
