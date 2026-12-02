@@ -60,9 +60,9 @@ Core files:
   - System audio ducking (delegates to `Services/SystemAudioDucker.swift`)
   - Dictionary engine/persistence
 - `DictationOverlayController.swift`
-  - Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry). Content is SwiftUI — see the `Indicator*` files below.
+  - Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry, and style-gated 30 Hz waveform/glyph ingestion). Content is SwiftUI — see the `Indicator*` files below.
 - `IndicatorSurfaces.swift` / `IndicatorTokens.swift` / `IndicatorWaveformView.swift`
-  - SwiftUI indicator surfaces, design tokens, waveform view (the AppKit content layer was deleted at the SwiftUI cutover `556d70a`)
+  - SwiftUI indicator surfaces (`IndicatorDeckSurface` / `IndicatorPillSurface`), leaf-scoped waveform/glyph observers (`IndicatorWaveformView` / `IndicatorLiveLevelGlyph`), 30 fps `IndicatorRing` `TimelineView` cap, design tokens (the AppKit content layer was deleted at the SwiftUI cutover `556d70a`)
 - `IndicatorStateModel.swift` / `IndicatorStyle.swift`
   - Pure 5-state model + fallback law; persisted style enum (`machined`/`whisper`; the at-the-caret chip was rejected and removed 2026-09-12)
 - `IndicatorWaveformMath.swift`
@@ -147,16 +147,24 @@ Current ordering in code:
 The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
 
 1. Hotkey event -> stale-transcription cancel -> readiness guards. Readiness comes
-   from a **cached onboarding snapshot** (`OnboardingSnapshotCacheDecision`, 2 s TTL
-   backstop). Anything that can change readiness MUST call
+   from a **cached onboarding snapshot** (`OnboardingSnapshotCacheDecision.effectiveMaxAge`:
+   **30 s TTL** when ready with live fast TCC checks on mic + AX trust, **2 s TTL** when
+   incomplete). Anything that can change readiness MUST call
    `invalidateOnboardingSnapshot()` — the wired paths are the models/general/hotkey/
    mic-priority config notifications, app activation, wake, device change,
    ASR readiness updates, and `refreshOnboardingState`. New readiness inputs need a new hook.
-2. `prepareAudioForRecording()` normally early-returns (`AudioPrepareDecision`) because
-   launch-time preparation walks the SAME priority-ordered microphone candidates.
-3. `startCollecting()` (engine start) -> PTT state sync -> overlay shown with a fast
-   recording-state fade from a prewarmed window (`overlay.prewarm()` at launch;
-   placement screen persists across sessions so warm sessions place with no AX work).
+   At launch, `prepareRuntimeIfPossible()` starts `asr.initialize(using:)` concurrently
+   (`async let`) so CoreML/ANE model loading overlaps audio graph prewarm.
+2. `prepareAudioForRecording()` checks `AudioPrepareDecision.shouldReconfigure(...)`
+   **before** consulting `WarmEnginePool.takeIfFresh`, so steady-state same-mic presses
+   reuse the prepared graph, `AVAudioSinkNode`, and prebuilt `AVAudioConverter` in ~11 µs
+   without churning a 100+ ms background rebuild; the warm spare is reserved for initial
+   prepare, device switch, sleep/wake, or invalidation.
+3. `startCollecting()` (engine start) -> PTT state sync -> overlay shown via
+   event-driven first-buffer wakeup (`audio.waitForNextBufferOrTimeout`, replacing 10 ms
+   sleep polling) with a fast recording-state fade from a prewarmed window
+   (`overlay.prewarm()` at launch; placement screen persists across sessions so warm
+   sessions place with no AX work).
 4. ONLY THEN: chime + duck scheduling, then the record-time paste-target AX capture
    (every AX reference is messaging-timeout-bounded in `AccessibilityFocusResolver`,
    including returned elements) and a silent `refinePlacementIfMoved` correction.
@@ -820,3 +828,4 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
 - Grammar/cleanup unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
 - Startup logs print ITN status/version and a smoke normalization example.
+- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 2 (2A–2C) + 3A + 4 (4A–4B): Track 1F (`1F-1` optimistic `t=0` falling-energy decode + 4 s clause chunking, `1F-2` multifunction `encoderLadder` 3s/7s/15s for `0.6b-v2`, `1F-3` conservative Bluetooth chunking + post-codec overlap), Track 2D (`WarmEnginePool` prebuilt converter metadata), Track 3B (~29 s warm ANE model-load profiling/parallelization), and Track 4C (pre-rasterized `IndicatorRing` glow / lighter `machined` render). (`1E-5` / `parakeet-tdt-ctc-110m` is intentionally deferred to preserve full `0.6b` accuracy.)

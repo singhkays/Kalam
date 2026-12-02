@@ -213,6 +213,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cachedOnboardingSnapshotAt: ContinuousClock.Instant?
     /// Freshness backstop; event-driven invalidation below is the primary mechanism.
     private static let onboardingSnapshotMaxAge: Duration = .seconds(2)
+    /// Ready-state TTL: steady-state presses reuse cached model/mic enumeration for 30 s
+    /// while live TCC checks run cheaply per press and config listeners invalidate immediately.
+    private static let onboardingSnapshotReadyMaxAge: Duration = .seconds(30)
     private var pttUpTime: CFAbsoluteTime = 0
     private var pressedHotkeyActivationMode: PTTActivationMode?
     private var transcriptionWork: (session: SessionID, task: Task<Void, Never>)?
@@ -574,12 +577,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func currentOnboardingSnapshot() -> OnboardingStatusSnapshot {
         let now = ContinuousClock().now
-        if let cached = cachedOnboardingSnapshot,
-           OnboardingSnapshotCacheDecision.shouldReuse(
-            cachedAt: cachedOnboardingSnapshotAt,
-            now: now,
-            maxAge: Self.onboardingSnapshotMaxAge) {
-            return cached
+        if let cached = cachedOnboardingSnapshot {
+            let maxAge = OnboardingSnapshotCacheDecision.effectiveMaxAge(
+                isReady: cached.canStartDictating,
+                readyMaxAge: Self.onboardingSnapshotReadyMaxAge,
+                incompleteMaxAge: Self.onboardingSnapshotMaxAge
+            )
+            let fastPermissionsValid = !cached.canStartDictating || (
+                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
+                AccessibilityHelper.isTrusted
+            )
+            if fastPermissionsValid,
+               OnboardingSnapshotCacheDecision.shouldReuse(
+                cachedAt: cachedOnboardingSnapshotAt,
+                now: now,
+                maxAge: maxAge) {
+                return cached
+            }
         }
         let snapshot = buildOnboardingSnapshot()
         cachedOnboardingSnapshot = snapshot
@@ -942,6 +956,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func prepareRuntimeIfPossible() async {
         runtimePrepGeneration += 1
         let generation = runtimePrepGeneration
+
+        let config = ModelsConfiguration.load()
+        let selection = config.asrSelection
+        if requestedASRSelection != selection {
+            isASRReady = false
+            isASRSetupIssue = false
+            asrRecordingBlockMessage = "Model loading..."
+        }
+        requestedASRSelection = selection
+
+        // Track 3A: overlap ASR initialization with launch-time audio graph preparation.
+        async let asrInitError: Error? = {
+            do {
+                try await self.asr.initialize(using: config)
+                return nil
+            } catch {
+                return error
+            }
+        }()
+
         let microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
         if microphoneAuthorization != .authorized {
             isAudioReady = false
@@ -959,19 +993,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let config = ModelsConfiguration.load()
-        let selection = config.asrSelection
-        if requestedASRSelection != selection {
-            isASRReady = false
-            isASRSetupIssue = false
-            asrRecordingBlockMessage = "Model loading..."
-        }
-        requestedASRSelection = selection
-        do {
-            try await asr.initialize(using: config)
-        } catch is CancellationError {
-            return
-        } catch {
+        if let error = await asrInitError {
+            if error is CancellationError { return }
             logger.warning("ASR init failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
         }
         let status = await asr.status
@@ -1265,16 +1288,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let presentedSession = sessionID
             let presentedHoldMode = triggerMode == .hold
             Task { @MainActor [weak self] in
+                guard let self else { return }
                 let deadline = CFAbsoluteTimeGetCurrent() + 0.5
-                while self?.audio.lastSessionTiming.firstBufferAt == nil,
-                      CFAbsoluteTimeGetCurrent() < deadline {
-                    try? await Task.sleep(nanoseconds: 10_000_000)
-                    guard let self,
-                          self.recordingSessions.isCurrentSession(presentedSession),
+                var lastCallbacks = self.audio.publishedCallbackCount()
+                while self.audio.lastSessionTiming.firstBufferAt == nil {
+                    let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                    guard remaining > 0 else { break }
+                    await self.audio.waitForNextBufferOrTimeout(
+                        afterCallbackCount: lastCallbacks,
+                        timeoutNanoseconds: UInt64(max(1, Int(remaining * 1_000_000_000)))
+                    )
+                    lastCallbacks = self.audio.publishedCallbackCount()
+                    guard self.recordingSessions.isCurrentSession(presentedSession),
                           case .recording = self.lifecycle.phase else { return }
                 }
-                guard let self,
-                      self.recordingSessions.isCurrentSession(presentedSession),
+                guard self.recordingSessions.isCurrentSession(presentedSession),
                       case .recording = self.lifecycle.phase else { return }
                 self.overlay.showRecording(isHoldMode: presentedHoldMode)
                 self.startLatencyProbe?.mark(.indicatorShown)

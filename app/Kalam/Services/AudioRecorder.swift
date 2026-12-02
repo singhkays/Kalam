@@ -340,9 +340,23 @@ final class AudioRecorder: @unchecked Sendable {
     ///   enumerations; when nil, falls back to resolving from the device ID
     ///   (one enumeration, old behavior).
     func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil, warmPool: WarmEnginePool? = nil) throws {
-        // Task-1: consult pool first — a fresh spare can be adopted
-        // without rebuilding the graph inline (device-change win). Single
-        // atomic take (K-61); misses log one line naming both UIDs (K-60).
+        // Track 2A: steady-state same-device presses reuse the already-prepared
+        // graph (preserving attached AVAudioSinkNode + prebuilt AVAudioConverter)
+        // without consuming the warm pool spare or scheduling a background
+        // CoreAudio rebuild on every session. The pool spare is reserved for
+        // first prepare, device switches, sleep/wake, or invalidations.
+        if !AudioPrepareDecision.shouldReconfigure(
+            isPrepared: isPrepared,
+            lastDeviceID: preparedInputDeviceID,
+            preferredDeviceID: preferredInputDeviceID,
+            invalidated: preparedStateInvalidated
+        ) {
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
+            return
+        }
+        // Task-1: consult pool when reconfiguration is needed — a fresh spare
+        // can be adopted without rebuilding the graph inline (device-change win).
+        // Single atomic take (K-61); misses log one line naming both UIDs (K-60).
         if let pool = warmPool {
             let uid = preferredUID ?? pool.resolveUID(for: preferredInputDeviceID)
             if let graph = pool.takeIfFresh(for: uid) {
@@ -355,15 +369,6 @@ final class AudioRecorder: @unchecked Sendable {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph for deviceID=\(preferredInputDeviceID.map { String($0) } ?? "nil", privacy: .public)") }
                 return
             }
-        }
-        if !AudioPrepareDecision.shouldReconfigure(
-            isPrepared: isPrepared,
-            lastDeviceID: preparedInputDeviceID,
-            preferredDeviceID: preferredInputDeviceID,
-            invalidated: preparedStateInvalidated
-        ) {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
-            return
         }
         preparedStateInvalidated = false
 

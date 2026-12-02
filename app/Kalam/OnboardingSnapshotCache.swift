@@ -2,6 +2,10 @@
 /// Headless-testable; the AppDelegate owns the actual cached value and
 /// invalidation wiring.
 enum OnboardingSnapshotCacheDecision {
+    static func effectiveMaxAge(isReady: Bool, readyMaxAge: Duration, incompleteMaxAge: Duration) -> Duration {
+        isReady ? readyMaxAge : incompleteMaxAge
+    }
+
     static func shouldReuse(
         cachedAt: ContinuousClock.Instant?, now: ContinuousClock.Instant, maxAge: Duration
     ) -> Bool {

@@ -55,7 +55,7 @@ struct IndicatorRing: View {
                     // Deterministic sweep, clockwise on screen: SwiftUI positive
                     // rotation is clockwise, so the angle applies directly
                     // (mirrors the approved AppKit clockwise spin).
-                    TimelineView(.animation(paused: !isAnimating)) { timeline in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isAnimating)) { timeline in
                         let elapsed = timeline.date.timeIntervalSinceReferenceDate
                         let angle = elapsed.truncatingRemainder(dividingBy: period) / period * 360
                         arcAndGlow(sweepAngle: angle)
@@ -223,7 +223,7 @@ struct IndicatorDeckSurface: View {
     let presentation: IndicatorPresentationState.Presentation
     let reduceMotion: Bool
     let elapsed: String
-    @ObservedObject var waveform: IndicatorWaveformState
+    let waveform: IndicatorWaveformState
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.cornerRadius) {
@@ -281,13 +281,22 @@ struct IndicatorDeckSurface: View {
     }
 }
 
+private struct IndicatorLiveLevelGlyph: View {
+    @ObservedObject var waveform: IndicatorWaveformState
+    let barWidth: CGFloat
+
+    var body: some View {
+        IndicatorLevelGlyph(levels: waveform.glyph.smoothed, barWidth: barWidth)
+    }
+}
+
 /// Whisper pill: the compact surface. Listening/pausing show icon + name +
 /// glyph + timer; transcribing shows the label + shimmer.
 struct IndicatorPillSurface: View {
     let presentation: IndicatorPresentationState.Presentation
     let reduceMotion: Bool
     let elapsed: String
-    @ObservedObject var waveform: IndicatorWaveformState
+    let waveform: IndicatorWaveformState
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.pillCornerRadius) {
@@ -306,7 +315,7 @@ struct IndicatorPillSurface: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 6)
-                    IndicatorLevelGlyph(levels: waveform.glyph.smoothed, barWidth: IndicatorTokens.glyphBarWidth)
+                    IndicatorLiveLevelGlyph(waveform: waveform, barWidth: IndicatorTokens.glyphBarWidth)
                         .frame(width: IndicatorTokens.glyphSize.width, height: IndicatorTokens.glyphSize.height)
                     Text(elapsed)
                         .font(IndicatorTokens.timerFont(compact: true))
