@@ -828,14 +828,10 @@ final class AudioRecorder: @unchecked Sendable {
     /// Ring read-back helper: estimate room SNR from the recent waveform
     /// ring (256 ms capacity). Best-effort: empty ring → 0 dB. Pure via
     /// `PostRollDecision.estimatedSNR`. Never logs content.
-    func estimateRoomSNR() -> Float {
-        let cap = exchange.recentWaveformCapacity
-        var snapshot = exchange.waveform(sampleCount: cap)
-        defer { snapshot.secureZero() }
-        // Ring read-back: cap (4096) is 256 ms at 16 kHz — enough windows for
-        // stable p05/p95. Falls back to whatever is available early.
-        guard !snapshot.isEmpty else { return 0 }
-        return PostRollDecision.estimatedSNR(samples: snapshot, sampleRate: 16_000)
+    func estimateRoomSNR(expectedGeneration: Int) -> Float {
+        guard var snapshot = recentRingSnapshot(expectedGeneration: expectedGeneration) else { return 0 }
+        defer { snapshot.samples.secureZero() }
+        return PostRollDecision.estimatedSNR(samples: snapshot.samples, sampleRate: 16_000)
     }
 
     /// K-49: adaptive post-roll with energy-polled early exit. Polls the
@@ -861,17 +857,23 @@ final class AudioRecorder: @unchecked Sendable {
             var minPostKeyUpChecks: Int
         }
 
+        var lastObservedCallbacks = exchange.stats().callbacks
+        var lastAnalyzedCallbacks = lastObservedCallbacks
+
         // SNR-aware path needs both a policy and a segment estimate to compute
         // the per-segment relative cap. Fall back to the fixed loop otherwise.
         var snrContext: SNRPollingContext? = {
             guard case .snrAware(let c) = config.extensionPolicy, let segmentMs = segmentEstimateMs else { return nil }
-            var snapshot = exchange.waveform(sampleCount: exchange.recentWaveformCapacity)
-            defer { snapshot.secureZero() }
-            let ringAnalysis: PostRollDecision.KeyUpRingAnalysis = snapshot.isEmpty
-                ? PostRollDecision.KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0)
-                : PostRollDecision.analyzeRingAtKeyUp(
-                    samples: snapshot, sampleRate: 16_000, floorMarginDb: c.floorMarginDb
+            let ringAnalysis: PostRollDecision.KeyUpRingAnalysis
+            if var snapshot = recentRingSnapshot(expectedGeneration: pinnedGeneration) {
+                lastAnalyzedCallbacks = max(lastAnalyzedCallbacks, snapshot.callbackCount)
+                ringAnalysis = PostRollDecision.analyzeRingAtKeyUp(
+                    samples: snapshot.samples, sampleRate: 16_000, floorMarginDb: c.floorMarginDb
                 )
+                snapshot.samples.secureZero()
+            } else {
+                ringAnalysis = PostRollDecision.KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0)
+            }
             setLastPostRollSNR(ringAnalysis.snrDb)
             let isBluetooth = timingMarks.snapshot().transportTag == "bluetooth"
             let credit = PostRollDecision.preKeyUpCredit(
@@ -897,8 +899,10 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll fixed start minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) pollMs=\(config.pollIntervalMs, privacy: .public) requiredSilentPolls=\(config.requiredSilentPolls, privacy: .public)") }
         }
 
+        let maxMs = snrContext.map {
+            PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
+        } ?? config.maxMs
         let start = CFAbsoluteTimeGetCurrent()
-        var lastObservedCallbacks = exchange.stats().callbacks
         var quietSince: CFAbsoluteTime? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
         var postKeyUpQuietChecks = 0
         var consecutiveSilent = 0
@@ -913,9 +917,38 @@ final class AudioRecorder: @unchecked Sendable {
             let now = CFAbsoluteTimeGetCurrent()
             let elapsedMs = Int((now - start) * 1000)
             lastObservedCallbacks = exchange.stats().callbacks
-            var tail = exchange.waveform(sampleCount: 960)
-            defer { tail.secureZero() }
             let done: Bool
+            if elapsedMs >= maxMs {
+                done = true
+            } else if var snapshot = exchange.freshWaveform(
+                sampleCount: 960,
+                expectedGeneration: pinnedGeneration,
+                afterCallbackCount: lastAnalyzedCallbacks
+            ) {
+                lastAnalyzedCallbacks = snapshot.callbackCount
+                defer { snapshot.samples.secureZero() }
+                done = evaluateTail(snapshot.samples, now: now, elapsedMs: elapsedMs)
+            } else {
+                // Timer wakeups and contended reads contribute no silence evidence.
+                // The fixed policy also supports a time-only stop at its minimum.
+                done = snrContext == nil && config.requiredSilentPolls == 0 && elapsedMs >= config.minMs
+            }
+            if done {
+                let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+                if KalamDiagnosticFlags.verboseAudio {
+                    if let snr = snrContext {
+                        let mode = snr.snrDb < snr.constants.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
+                        logger.debug("PostRoll SNR-aware done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) snrDb=\(snr.snrDb, privacy: .public) mode=\(mode, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
+                    } else {
+                        logger.debug("PostRoll fixed done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
+                    }
+                }
+                break
+            }
+        }
+        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
+
+        func evaluateTail(_ tail: [Float], now: CFAbsoluteTime, elapsedMs: Int) -> Bool {
             if var snr = snrContext {
                 let tailStatus = PostRollDecision.analyzeTail(
                     samples: tail, sampleRate: 16_000, floorMarginDb: snr.constants.floorMarginDb
@@ -940,7 +973,7 @@ final class AudioRecorder: @unchecked Sendable {
                     snrContext = snr
                 }
                 let continuousQuietMs = quietSince.map { snr.creditedQuietMs + Int((now - $0) * 1000) } ?? 0
-                done = PostRollDecision.shouldFinishWithSilenceDuration(
+                return PostRollDecision.shouldFinishWithSilenceDuration(
                     config: config,
                     segmentEstimateMs: snr.segmentMs,
                     snrDb: snr.snrDb,
@@ -956,24 +989,11 @@ final class AudioRecorder: @unchecked Sendable {
             } else {
                 let isSilent = PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000)
                 consecutiveSilent = isSilent ? consecutiveSilent + 1 : 0
-                done = PostRollDecision.shouldFinish(
+                return PostRollDecision.shouldFinish(
                     config: config, elapsedMs: elapsedMs, consecutiveSilentPolls: consecutiveSilent
                 )
             }
-            if done {
-                let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-                if KalamDiagnosticFlags.verboseAudio {
-                    if let snr = snrContext {
-                        let mode = snr.snrDb < snr.constants.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
-                        logger.debug("PostRoll SNR-aware done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) snrDb=\(snr.snrDb, privacy: .public) mode=\(mode, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
-                    } else {
-                        logger.debug("PostRoll fixed done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
-                    }
-                }
-                break
-            }
         }
-        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
     }
 
     /// Test-only: activate capture state without touching the audio engine
@@ -1016,8 +1036,15 @@ final class AudioRecorder: @unchecked Sendable {
         exchange.snapshotSamples(expectedGeneration: expectedGeneration, range: range)
     }
 
-    func recentRingSnapshot() -> [Float] {
-        exchange.waveform(sampleCount: exchange.recentWaveformCapacity)
+    func recentRingSnapshot(
+        expectedGeneration: Int,
+        afterCallbackCount: Int? = nil
+    ) -> AudioCaptureExchange.WaveformSnapshot? {
+        exchange.freshWaveform(
+            sampleCount: exchange.recentWaveformCapacity,
+            expectedGeneration: expectedGeneration,
+            afterCallbackCount: afterCallbackCount
+        )
     }
 
     func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async {

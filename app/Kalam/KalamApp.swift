@@ -1546,6 +1546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         speculativeWatcherTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var lastCallbacks = self.audio.publishedCallbackCount()
+            var lastAnalyzedCallbacks = lastCallbacks
             var lastSpeculatedCount: Int?
             var pauseTracker = ChunkedASRPolicy.PauseTracker()
             while !Task.isCancelled,
@@ -1560,20 +1561,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       self.recordingSessions.isCurrentSession(sessionID) else { return }
                 lastCallbacks = self.audio.publishedCallbackCount()
 
-                var ring = self.audio.recentRingSnapshot()
+                guard var snapshot = self.audio.recentRingSnapshot(
+                    expectedGeneration: audioGeneration, afterCallbackCount: lastAnalyzedCallbacks
+                ) else { continue }
+                lastAnalyzedCallbacks = snapshot.callbackCount
                 let analysis = PostRollDecision.analyzeRingAtKeyUp(
-                    samples: ring,
+                    samples: snapshot.samples,
                     sampleRate: 16_000,
                     floorMarginDb: snrConstants.floorMarginDb
                 )
-                ring.secureZero()
+                snapshot.samples.secureZero()
 
                 if let existing = self.pendingSpeculativeASR, analysis.trailingQuietMs == 0 {
                     existing.task.cancel()
                     self.pendingSpeculativeASR = nil
                 }
 
-                let count = self.audio.capturedSampleCount(expectedGeneration: audioGeneration)
+                let count = snapshot.capturedSampleCount
                 let committedOffset = self.sealedCommittedOffset
                 let sustainedQuietMs = pauseTracker.observe(
                     capturedSamples: count,
@@ -1891,7 +1895,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let keyUpStartedAt = keyUpToStopStart
                 postKeyUpSpecTask = Task<PendingSpeculativeASR?, Never>(priority: .userInitiated) { [weak self, audioGeneration, committedOffset, prePostPadMs, snrConstantsForStop, preProcessor, keyUpStartedAt, stopSessionID, isBluetoothStop] in
                     guard let self else { return nil }
-                    var lastCallbacks = self.audio.publishedCallbackCount()
+                    var lastCallbacks: Int?
+                    var lastAnalyzedCallbacks: Int?
                     let minDelayMs = isBluetoothStop
                         ? SpeculativeASRPolicy.bluetoothPostKeyUpTriggerDelayMs
                         : SpeculativeASRPolicy.postKeyUpTriggerDelayMs
@@ -1899,14 +1904,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         ? SpeculativeASRPolicy.bluetoothPostKeyUpMinTrailingQuietMs
                         : SpeculativeASRPolicy.postKeyUpMinTrailingQuietMs
                     while !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) {
-                        var ring = self.audio.recentRingSnapshot()
+                        if let lastCallbacks {
+                            await self.audio.waitForNextBufferOrTimeout(
+                                afterCallbackCount: lastCallbacks,
+                                timeoutNanoseconds: 15_000_000
+                            )
+                        }
+                        guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return nil }
+                        lastCallbacks = self.audio.publishedCallbackCount()
+                        guard var snapshot = self.audio.recentRingSnapshot(
+                            expectedGeneration: audioGeneration, afterCallbackCount: lastAnalyzedCallbacks
+                        ) else { continue }
+                        lastAnalyzedCallbacks = snapshot.callbackCount
                         let analysis = PostRollDecision.analyzeRingAtKeyUp(
-                            samples: ring,
+                            samples: snapshot.samples,
                             sampleRate: 16_000,
                             floorMarginDb: snrConstantsForStop.floorMarginDb
                         )
-                        ring.secureZero()
-                        let count = self.audio.capturedSampleCount(expectedGeneration: audioGeneration)
+                        snapshot.samples.secureZero()
+                        let count = snapshot.capturedSampleCount
                         let uncommitted = count - committedOffset
                         if uncommitted > SpeculativeASRPolicy.maxSpeculativeSamples {
                             return nil
@@ -1948,11 +1964,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 postProcessor: preProcessor
                             )
                         }
-                        await self.audio.waitForNextBufferOrTimeout(
-                            afterCallbackCount: lastCallbacks,
-                            timeoutNanoseconds: 15_000_000
-                        )
-                        lastCallbacks = self.audio.publishedCallbackCount()
                     }
                     return nil
                 }

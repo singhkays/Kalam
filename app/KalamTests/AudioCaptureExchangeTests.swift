@@ -232,17 +232,17 @@ final class AudioCaptureExchangeTests: XCTestCase {
         let expected = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
         exchange.resetForNewSession()
         let old = exchange.currentGeneration()
-        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+        withCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
 
         exchange.resetForNewSession()
         let current = exchange.currentGeneration()
         XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: current).isEmpty)
-        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+        withCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
         exchange.discardCapture(expectedGeneration: old)
         XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: old).isEmpty)
         XCTAssertEqual(exchange.drainDeferredChunks(expectedGeneration: current), expected)
 
-        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+        withCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
         exchange.discardCapture(expectedGeneration: current)
         XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: current).isEmpty)
         XCTAssertTrue(exchange.stopCapture(expectedGeneration: current).isEmpty)
@@ -282,7 +282,7 @@ final class AudioCaptureExchangeTests: XCTestCase {
                 let deferredRange = drainAtStop ? 1..<buffers.count : 1..<(buffers.count - 1)
                 XCTAssertTrue(publish(exchange, buffers[0]))
 
-                publishWhileCaptureLockHeld(exchange) {
+                withCaptureLockHeld(exchange) {
                     for index in deferredRange {
                         XCTAssertTrue(publish(exchange, buffers[index]))
                     }
@@ -305,7 +305,7 @@ final class AudioCaptureExchangeTests: XCTestCase {
         }
     }
 
-    private func publishWhileCaptureLockHeld(_ exchange: AudioCaptureExchange, publish: () -> Void) {
+    private func withCaptureLockHeld(_ exchange: AudioCaptureExchange, body: () -> Void) {
         let held = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
@@ -313,7 +313,7 @@ final class AudioCaptureExchangeTests: XCTestCase {
             exchange.withExclusiveAccess { _ in
                 held.signal()
                 if release.wait(timeout: .now() + 5) != .success {
-                    XCTFail("Publish blocked while the capture lock was held")
+                    XCTFail("Operation blocked while the capture lock was held")
                 }
             }
             finished.signal()
@@ -322,7 +322,7 @@ final class AudioCaptureExchangeTests: XCTestCase {
             release.signal()
             return XCTFail("Consumer did not acquire the capture lock")
         }
-        publish()
+        body()
         release.signal()
         XCTAssertEqual(finished.wait(timeout: .now() + 5), .success, "Consumer did not release the capture lock")
     }
@@ -500,6 +500,98 @@ final class AudioCaptureExchangeTests: XCTestCase {
         let wave = exchange.waveform(sampleCount: 512)
         XCTAssertEqual(wave.count, 512)
         XCTAssertFalse(wave.allSatisfy { $0 == 0 })
+    }
+
+    func testWaveformFallbackIsClearedAtCaptureBoundaries() {
+        enum Boundary: String, CaseIterable { case stop, discard, reset }
+
+        for boundary in Boundary.allCases {
+            let exchange = AudioCaptureExchange()
+            exchange.resetForNewSession()
+            let generation = exchange.currentGeneration()
+            XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
+            let displayed = exchange.waveform(sampleCount: 512)
+            XCTAssertFalse(displayed.isEmpty)
+            withCaptureLockHeld(exchange) {
+                XCTAssertEqual(exchange.waveform(sampleCount: 512), displayed)
+                if boundary == .stop {
+                    XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
+                }
+            }
+
+            switch boundary {
+            case .stop:
+                _ = exchange.stopCapture(expectedGeneration: generation)
+                XCTAssertEqual(exchange.drainDeferredChunks(expectedGeneration: generation).count, 1024)
+            case .discard: exchange.discardCapture(expectedGeneration: generation)
+            case .reset: exchange.resetForNewSession()
+            }
+            // A successful read would refresh the cache with an empty ring and
+            // conceal a lifecycle path that left stale PCM in the fallback.
+            withCaptureLockHeld(exchange) {
+                XCTAssertTrue(exchange.waveform(sampleCount: 512).isEmpty, boundary.rawValue)
+            }
+            XCTAssertTrue(exchange.waveform(sampleCount: 512).isEmpty, boundary.rawValue)
+        }
+    }
+
+    func testAnalysisSkipsContendedAndUnchangedReads() throws {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
+        let buffer = makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)
+        XCTAssertTrue(exchange.publish(buffer))
+        let display = exchange.waveform(sampleCount: 512)
+        let first = try XCTUnwrap(exchange.freshWaveform(sampleCount: 512, expectedGeneration: generation))
+        XCTAssertEqual(first.samples, display)
+        XCTAssertEqual(first.capturedSampleCount, 1024)
+
+        withCaptureLockHeld(exchange) {
+            XCTAssertEqual(exchange.waveform(sampleCount: 512), display)
+            XCTAssertNil(exchange.freshWaveform(sampleCount: 512, expectedGeneration: generation))
+        }
+        XCTAssertNil(exchange.freshWaveform(
+            sampleCount: 512, expectedGeneration: generation, afterCallbackCount: first.callbackCount
+        ))
+
+        // An arrival that produced no PCM must not make the previous ring fresh.
+        buffer.frameLength = 0
+        XCTAssertTrue(exchange.publish(buffer))
+        XCTAssertGreaterThan(exchange.stats().callbacks, first.callbackCount)
+        XCTAssertNil(exchange.freshWaveform(
+            sampleCount: 512, expectedGeneration: generation, afterCallbackCount: first.callbackCount
+        ))
+
+        buffer.frameLength = 1024
+        XCTAssertTrue(exchange.publish(buffer))
+        let next = try XCTUnwrap(exchange.freshWaveform(
+            sampleCount: 512, expectedGeneration: generation, afterCallbackCount: first.callbackCount
+        ))
+        XCTAssertEqual(next.callbackCount, exchange.stats().callbacks)
+        XCTAssertEqual(next.capturedSampleCount, 2048)
+    }
+
+    func testAnalysisChecksGenerationEvenWhenCallbackCountsRepeat() throws {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let firstGeneration = exchange.currentGeneration()
+        let buffer = makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)
+        XCTAssertTrue(exchange.publish(buffer))
+        let first = try XCTUnwrap(exchange.freshWaveform(sampleCount: 512, expectedGeneration: firstGeneration))
+
+        exchange.resetForNewSession()
+        let secondGeneration = exchange.currentGeneration()
+        XCTAssertNil(exchange.freshWaveform(sampleCount: 512, expectedGeneration: secondGeneration))
+        XCTAssertTrue(exchange.publish(buffer))
+        XCTAssertNil(exchange.freshWaveform(sampleCount: 512, expectedGeneration: firstGeneration))
+        let second = try XCTUnwrap(exchange.freshWaveform(sampleCount: 512, expectedGeneration: secondGeneration))
+        XCTAssertEqual(second.callbackCount, first.callbackCount)
+
+        _ = exchange.stopCapture(expectedGeneration: firstGeneration)
+        exchange.discardCapture(expectedGeneration: firstGeneration)
+        XCTAssertNotNil(exchange.freshWaveform(sampleCount: 512, expectedGeneration: secondGeneration))
+        exchange.discardCapture(expectedGeneration: secondGeneration)
+        XCTAssertNil(exchange.freshWaveform(sampleCount: 512, expectedGeneration: secondGeneration))
     }
 
     // MARK: - Session-generation guard (rapid re-record; 2026-08-15)
