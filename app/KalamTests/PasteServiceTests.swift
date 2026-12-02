@@ -55,7 +55,7 @@ final class PasteServiceTests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { false }                                   // Cmd+V fails
+        strategies.postCmdV = { _ in false }                                   // Cmd+V fails
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0.05
         // Force the clipboard path so failed posting exercises restoration.
@@ -161,7 +161,7 @@ final class PasteServiceTests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { true }                                     // Cmd+V succeeds
+        strategies.postCmdV = { _ in true }                                     // Cmd+V succeeds
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0.3
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "no field")) }
@@ -211,7 +211,7 @@ final class PasteServiceTests: XCTestCase {
             if text == second { secondReachedFallback.fulfill() }
             return false
         }
-        strategies.postCmdV = {
+        strategies.postCmdV = { _ in
             posted.append(pasteboard.string(forType: .string))
             return true
         }
@@ -252,7 +252,7 @@ final class PasteServiceTests: XCTestCase {
             if text == "second" { secondReachedFallback.fulfill() }
             return false
         }
-        strategies.postCmdV = { posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
         strategies.scheduleClipboardRestore = { _, action in restore = action }
         let service = PasteService(strategies: strategies)
 
@@ -291,7 +291,7 @@ final class PasteServiceTests: XCTestCase {
             return false
         }
         strategies.afterClipboardWrite = { clipboardWrites.append(pasteboard.string(forType: .string)) }
-        strategies.postCmdV = { postedPIDs.append(frontmost); return true }
+        strategies.postCmdV = { _ in postedPIDs.append(frontmost); return true }
         strategies.scheduleClipboardRestore = { _, action in restore = action }
         let service = PasteService(strategies: strategies)
 
@@ -323,7 +323,7 @@ final class PasteServiceTests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { false }                                    // Cmd+V fails
+        strategies.postCmdV = { _ in false }                                    // Cmd+V fails
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0.3                                      // long grace — must NOT apply here
         // Task 5: Tier-1 verified path is now primary; mock it to succeed directly.
@@ -446,7 +446,7 @@ final class PasteServiceTests: XCTestCase {
         let pasteboard = strategies.pasteboard
         pasteboard.clearContents()
         pasteboard.setString("original", forType: .string)
-        strategies.postCmdV = { XCTFail("Canceled paste posted Cmd+V"); return true }
+        strategies.postCmdV = { _ in XCTFail("Canceled paste posted Cmd+V"); return true }
         strategies.afterClipboardWrite = {
             XCTAssertEqual(pasteboard.string(forType: .string), "transcript")
             withUnsafeCurrentTask { $0?.cancel() }
@@ -472,8 +472,8 @@ final class PasteServiceTests: XCTestCase {
             XCTAssertEqual(pasteboard.string(forType: .string), "private")
             frontmost = 100
         }
-        strategies.postCmdV = { posts += 1; return true }
-        strategies.postCmdVToPid = { _ in posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
+        strategies.postCmdVToPid = { _, _ in posts += 1; return true }
         let service = PasteService(strategies: strategies)
         do {
             try await service.paste("private", preferPid: 99, pidPostingEnabled: true)
@@ -487,7 +487,7 @@ final class PasteServiceTests: XCTestCase {
         var strategies = makeFailingUnicodeStrategies()
         var posts = 0
         var activations = 0
-        strategies.postCmdV = { posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
         let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { false })
         let held = PasteService.HeldTranscript(session: UUID(), text: "retained", destination: destination)
         do {
@@ -509,7 +509,7 @@ final class PasteServiceTests: XCTestCase {
         var postedTo: [pid_t] = []
         var attempts: [pid_t] = []
         strategies.frontmostPID = { frontmost }
-        strategies.postCmdV = { postedTo.append(frontmost); return postedTo.count == 2 }
+        strategies.postCmdV = { _ in postedTo.append(frontmost); return postedTo.count == 2 }
         let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
         let owner = UUID()
         let held = PasteService.HeldTranscript(session: owner, text: "retained", destination: destination)
@@ -709,7 +709,7 @@ final class PasteServiceTests: XCTestCase {
                 resolveCount += 1
                 return .failure(AccessibilityFocusResolutionError(reason: "no element"))
             }
-            strategies.postCmdV = { true }
+            strategies.postCmdV = { _ in true }
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false)
             XCTAssertEqual(resolveCount, 1, "uncontended fallback must resolve focus only once")
@@ -727,7 +727,7 @@ final class PasteServiceTests: XCTestCase {
             strategies.axGetPid = { _ in 99 }
             strategies.getElementRole = { _ in "AXTextField" }
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
-            strategies.postCmdV = { true }
+            strategies.postCmdV = { _ in true }
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false)
             XCTAssertEqual(resolveCount, 1, "uncontended Tier-1 refusal fallback must resolve focus only once")
@@ -758,7 +758,7 @@ final class PasteServiceTests: XCTestCase {
             if text == "second" { secondReachedFallback.fulfill() }
             return false
         }
-        strategies.postCmdV = { posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
         strategies.scheduleClipboardRestore = { _, action in restore = action }
 
         let service = PasteService(strategies: strategies)
@@ -798,7 +798,7 @@ final class PasteServiceTests: XCTestCase {
                 noCrawlResolveCalls += 1
                 return .failure(AccessibilityFocusResolutionError(reason: "no crawl"))
             }
-            strategies.postCmdV = { true }
+            strategies.postCmdV = { _ in true }
 
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: true)
@@ -819,7 +819,7 @@ final class PasteServiceTests: XCTestCase {
                 noCrawlResolveCalls += 1
                 return .failure(AccessibilityFocusResolutionError(reason: "no crawl"))
             }
-            strategies.postCmdV = { true }
+            strategies.postCmdV = { _ in true }
 
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: false)
@@ -831,8 +831,8 @@ final class PasteServiceTests: XCTestCase {
     func testPidPostingDisabledGoesStraightToGlobalCmdV() async throws {
         var strategies = makeFailingUnicodeStrategies()
         var pidCalls = 0
-        strategies.postCmdVToPid = { _ in pidCalls += 1; return true }
-        strategies.postCmdV = { true }
+        strategies.postCmdVToPid = { _, _ in pidCalls += 1; return true }
+        strategies.postCmdV = { _ in true }
         let service = PasteService(strategies: strategies)
         try await service.paste("hello", preferPid: 99, pidPostingEnabled: false)
         XCTAssertEqual(pidCalls, 0)
@@ -842,34 +842,49 @@ final class PasteServiceTests: XCTestCase {
         var strategies = makeFailingUnicodeStrategies()
         var pidCalls = 0
         var globalCalls = 0
-        strategies.postCmdVToPid = { pid in
+        strategies.postCmdVToPid = { pid, _ in
             pidCalls += 1
             XCTAssertEqual(pid, 99)
             return true
         }
-        strategies.postCmdV = { globalCalls += 1; return true }
+        strategies.postCmdV = { _ in globalCalls += 1; return true }
         let service = PasteService(strategies: strategies)
         try await service.paste("hello", preferPid: 99, pidPostingEnabled: true)
         XCTAssertEqual(pidCalls, 1)
         XCTAssertEqual(globalCalls, 0)
     }
 
-    func testFailedPidPostFallsBackToGlobalCmdV() async throws {
+    func testFailedPidPostFallsBackToGlobalCmdVWithSameKey() async throws {
         var strategies = makeFailingUnicodeStrategies()
-        var globalCalls = 0
-        strategies.postCmdVToPid = { _ in false }           // event creation/post refused
-        strategies.postCmdV = { globalCalls += 1; return true }
+        var keyCode: CGKeyCode = 47
+        var keyReads = 0
+        var postedKeys: [CGKeyCode] = []
+        strategies.pasteKeyCode = {
+            keyReads += 1
+            return keyCode
+        }
+        strategies.postCmdVToPid = { pid, key in
+            XCTAssertEqual(pid, 99)
+            postedKeys.append(key)
+            keyCode = 9
+            return false
+        }
+        strategies.postCmdV = { key in
+            postedKeys.append(key)
+            return true
+        }
         let service = PasteService(strategies: strategies)
         try await service.paste("hello", preferPid: 99, pidPostingEnabled: true)
-        XCTAssertEqual(globalCalls, 1)                      // automatic fallback fired
+        XCTAssertEqual(postedKeys, [47, 47])
+        XCTAssertEqual(keyReads, 1)
     }
 
     func testNilPidFallsBackToGlobalCmdV() async throws {
         var strategies = makeFailingUnicodeStrategies()
         var pidCalls = 0
         var globalCalls = 0
-        strategies.postCmdVToPid = { _ in pidCalls += 1; return true }
-        strategies.postCmdV = { globalCalls += 1; return true }
+        strategies.postCmdVToPid = { _, _ in pidCalls += 1; return true }
+        strategies.postCmdV = { _ in globalCalls += 1; return true }
         let service = PasteService(strategies: strategies)
         try await service.paste("hello", preferPid: nil, pidPostingEnabled: true)
         XCTAssertEqual(pidCalls, 0)
@@ -882,7 +897,7 @@ final class PasteServiceTests: XCTestCase {
         pasteboard.clearContents()
         pasteboard.setString("before-prefetch", forType: .string)
         let posted = expectation(description: "cmdV posted")
-        strategies.postCmdV = { posted.fulfill(); return true }
+        strategies.postCmdV = { _ in posted.fulfill(); return true }
         strategies.restoreDelay = 0
         let service = PasteService(strategies: strategies)
 
@@ -908,7 +923,7 @@ final class PasteServiceTests: XCTestCase {
         pasteboard.clearContents()
         pasteboard.setString("updated-clipboard", forType: .string)
         let posted2 = expectation(description: "cmdV2 posted")
-        strategies.postCmdV = { posted2.fulfill(); return true }
+        strategies.postCmdV = { _ in posted2.fulfill(); return true }
         let service2 = PasteService(strategies: strategies)
         try await service2.paste(longText, preferPid: nil, pidPostingEnabled: false, prefetchedClipboard: prefetched)
         await fulfillment(of: [posted2], timeout: 1.0)

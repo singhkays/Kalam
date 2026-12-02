@@ -604,6 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         return OnboardingStatusSnapshot.evaluate(
             microphoneAuthorization: AVCaptureDevice.authorizationStatus(for: .audio),
+            selectedMicrophoneUID: selectedInputUID,
             selectedMicrophoneName: selectedMicName,
             accessibilityTrusted: AccessibilityHelper.isTrusted,
             hasAttemptedAccessibilitySetup: onboardingConfig.hasAttemptedAccessibilitySetup,
@@ -673,11 +674,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             refreshAction: { [weak self] in
                 guard let self else { return }
+                self.refreshOnboardingState(reopenIfNeeded: false)
                 Task { @MainActor in
-                    // Same ordering as the modelsConfig observer: refresh the
-                    // snapshot first (fast), run the slow ASR prep, then
-                    // refresh again so isASRReady reaches the UI.
-                    self.refreshOnboardingState(reopenIfNeeded: false)
                     await self.prepareRuntimeIfPossible()
                     self.refreshOnboardingState(reopenIfNeeded: false)
                 }
@@ -690,6 +688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             saveOnboardingConfiguration: { config in
                 config.save()
+            },
+            canStartMicrophoneCheck: { [weak self] in
+                guard let self, self.onboardingWC?.window?.isKeyWindow == true else { return false }
+                return !self.isRecording && !self.pttState.isPending
+                    && !self.audio.isStartInFlight && self.recordingStopTask == nil
             },
             loadHotkeyConfiguration: { [hotkeyRegistration] in
                 hotkeyRegistration.configuration
@@ -980,6 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshAudioInputAfterDeviceChange() {
+        onboardingController?.microphoneCheck.stop()
         NotificationCenter.default.post(name: .audioDevicesDidChange, object: nil)
         invalidateOnboardingSnapshot()
         inputRefreshPending = true
@@ -1076,6 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let configuredMode = hotkeyRegistration.activeConfiguration?.activationMode else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if isDown {
+            onboardingController?.microphoneCheck.stop()
             pressedHotkeyActivationMode = configuredMode
         }
         let pressMode = pressedHotkeyActivationMode ?? configuredMode
@@ -1176,6 +1181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A failed start leaves the machine idle — the pre-hardening contract.
 
     private func performStartRecording(pendingGeneration: Int, frontmost: NSRunningApplication?) async -> Bool {
+        guard !isRecording, pendingStartGeneration == pendingGeneration, !Task.isCancelled else { return false }
+        await onboardingController?.microphoneCheck.stopAndWait()
         guard !isRecording, pendingStartGeneration == pendingGeneration, !Task.isCancelled else { return false }
         let onboardingSnapshot = currentOnboardingSnapshot()
         guard !onboardingSnapshot.hasIncompleteRequirements else {

@@ -146,6 +146,7 @@ struct OnboardingStatusSnapshot: Equatable {
     let hotkeyRegistrationError: String?
     let modelStatus: OnboardingRequirementStatus
     
+    let selectedMicrophoneUID: String?
     let selectedMicrophoneName: String?
     let selectedHotkeyDisplay: String
     let selectedModelVersion: ASRModelVersion
@@ -217,6 +218,7 @@ struct OnboardingStatusSnapshot: Equatable {
 
     static func evaluate(
         microphoneAuthorization: AVAuthorizationStatus,
+        selectedMicrophoneUID: String? = nil,
         selectedMicrophoneName: String?,
         accessibilityTrusted: Bool,
         hasAttemptedAccessibilitySetup: Bool,
@@ -274,6 +276,7 @@ struct OnboardingStatusSnapshot: Equatable {
             hasRegisteredHotkey: hasRegisteredHotkey,
             hotkeyRegistrationError: hotkeyRegistrationError,
             modelStatus: modelStatus,
+            selectedMicrophoneUID: selectedMicrophoneUID,
             selectedMicrophoneName: selectedMicrophoneName,
             selectedHotkeyDisplay: hotkeyConfig.displayString,
             selectedModelVersion: selectedModelVersion,
@@ -295,6 +298,7 @@ struct OnboardingStatusSnapshot: Equatable {
             hasRegisteredHotkey: hasRegisteredHotkey,
             hotkeyRegistrationError: hotkeyRegistrationError,
             modelStatus: Self.modelRequirementStatus(for: availability),
+            selectedMicrophoneUID: selectedMicrophoneUID,
             selectedMicrophoneName: selectedMicrophoneName,
             selectedHotkeyDisplay: selectedHotkeyDisplay,
             selectedModelVersion: version,
@@ -375,11 +379,17 @@ final class OnboardingFlowController: ObservableObject {
     private let selectMicrophoneAction: (MicrophoneDeviceDescriptor) -> Void
     private let clearMicrophoneSelectionAction: () -> Void
     private let availableMicrophoneDevicesAction: () -> [MicrophoneDeviceDescriptor]
+    private let canStartMicrophoneCheck: () -> Bool
+    let microphoneCheck: MicrophoneSetupCheck
     private let loadHotkeyConfiguration: () -> PTTHotkeyConfiguration
     private let saveHotkeyConfiguration: (PTTHotkeyConfiguration) -> Bool
     let loadOnboardingConfiguration: () -> OnboardingConfiguration
     var availableMicrophones: [MicrophoneDeviceDescriptor] {
         availableMicrophoneDevicesAction()
+    }
+
+    var microphoneRows: [OnboardingMicrophoneRow] {
+        OnboardingMicrophoneRow.makeRows(devices: availableMicrophones, selectedUID: snapshot.selectedMicrophoneUID)
     }
 
     var hotkeyConfiguration: PTTHotkeyConfiguration {
@@ -432,6 +442,8 @@ final class OnboardingFlowController: ObservableObject {
         availableMicrophoneDevicesAction: @escaping () -> [MicrophoneDeviceDescriptor] = {
             MicrophoneDeviceService.availableInputDevices()
         },
+        canStartMicrophoneCheck: @escaping () -> Bool = { true },
+        microphoneCheck: MicrophoneSetupCheck = MicrophoneSetupCheck(),
         loadHotkeyConfiguration: @escaping () -> PTTHotkeyConfiguration = {
             PTTHotkeyConfiguration.load()
         },
@@ -455,6 +467,8 @@ final class OnboardingFlowController: ObservableObject {
         self.selectMicrophoneAction = selectMicrophoneAction
         self.clearMicrophoneSelectionAction = clearMicrophoneSelectionAction
         self.availableMicrophoneDevicesAction = availableMicrophoneDevicesAction
+        self.canStartMicrophoneCheck = canStartMicrophoneCheck
+        self.microphoneCheck = microphoneCheck
         self.loadHotkeyConfiguration = loadHotkeyConfiguration
         self.saveHotkeyConfiguration = saveHotkeyConfiguration
         self.startDictationAction = startDictationAction
@@ -463,6 +477,9 @@ final class OnboardingFlowController: ObservableObject {
     }
 
     func apply(snapshot: OnboardingStatusSnapshot) {
+        if snapshot.selectedMicrophoneUID != self.snapshot.selectedMicrophoneUID || !snapshot.microphoneStatus.isReady {
+            microphoneCheck.stop()
+        }
         self.snapshot = snapshot
         if !snapshot.installedModelVersions.contains(selectedDownloadVersion) && snapshot.modelLibraryURL == nil {
             selectedDownloadVersion = snapshot.selectedModelVersion
@@ -571,6 +588,7 @@ final class OnboardingFlowController: ObservableObject {
     }
 
     func beginHotkeyChange() {
+        microphoneCheck.stop()
         var config = loadOnboardingConfiguration()
         config.hasPickedHotkey = false
         saveOnboardingConfiguration(config)
@@ -624,6 +642,8 @@ final class OnboardingFlowController: ObservableObject {
     var onAdvanceAfterModelConfirmation: (() -> Void)?
 
     func selectMicrophone(_ descriptor: MicrophoneDeviceDescriptor) {
+        guard descriptor.uid != snapshot.selectedMicrophoneUID else { return }
+        microphoneCheck.stop()
         selectMicrophoneAction(descriptor)
         refreshAction()
     }
@@ -631,12 +651,19 @@ final class OnboardingFlowController: ObservableObject {
     /// Drops the microphone override so Kalam follows the Mac's default input.
     /// The selection card's "unselect" destination.
     func clearMicrophoneSelection() {
+        microphoneCheck.stop()
         clearMicrophoneSelectionAction()
         refreshAction()
     }
 
+    func startMicrophoneCheck() {
+        guard snapshot.microphoneStatus.isReady, canStartMicrophoneCheck() else { return }
+        microphoneCheck.start(selectedUID: snapshot.selectedMicrophoneUID)
+    }
+
     #if DEBUG
     func resetAllOnboardingState() {
+        microphoneCheck.stop()
         logger.info("Onboarding state reset (DEBUG-only)")
         OnboardingConfiguration.reset()
 

@@ -200,23 +200,22 @@ struct OnboardingDeckCards: View {
             title: "Which microphone should Kalam use?",
             message: "Choose the input you want Kalam to prioritize. The selected device can be changed later without resetting setup."
         ) {
-            let devices = controller.availableMicrophones
+            let rows = controller.microphoneRows
             VStack(alignment: .leading, spacing: 8) {
-                if devices.isEmpty {
+                if rows.isEmpty {
                     OnboardingStatusCallout(
                         title: "No microphone found",
                         message: "Connect an input device, then check again. Kalam will not continue until macOS exposes a usable microphone.",
                         tone: .warning
                     )
                 } else {
-                    // Carried-over disclosure lives ON THE ROW (2026-08-22,
-                    // user option A): the selected row's sublabel reads "Last
-                    // used input", so the honesty sits where the state is
-                    // declared. The old banner above the list double-declared
-                    // the state (check icon + SELECTED INPUT already said it)
-                    // in machine-voiced meta text.
-                    ForEach(devices) { device in
-                        micRow(device: device)
+                    MicrophoneCheckControl(
+                        check: controller.microphoneCheck,
+                        isAuthorized: controller.snapshot.microphoneStatus.isReady,
+                        start: controller.startMicrophoneCheck
+                    )
+                    ForEach(rows) { row in
+                        micRow(row)
                     }
                     // "Unselect" destination: drop the override so Kalam
                     // follows the Mac's own default input (nil is a supported
@@ -245,30 +244,27 @@ struct OnboardingDeckCards: View {
     /// Sublabels use the deck's mono meta voice (uppercase + tracking), like
     /// kickers and the rail counter — machine state, not body text.
     @ViewBuilder
-    private func micRow(device: MicrophoneDeviceDescriptor) -> some View {
-        let isSelected = device.name == controller.snapshot.selectedMicrophoneName
+    private func micRow(_ row: OnboardingMicrophoneRow) -> some View {
+        let status = row.isSelected ? "Last used input" : "Available input"
         Button {
-            if !isSelected {
-                controller.selectMicrophone(device)
-            }
-            // Tapping the already-selected row is a no-op; Continue is armed.
+            controller.selectMicrophone(row.device)
         } label: {
             selectionRowLabel(
-                icon: isSelected ? "checkmark.circle.fill" : "mic",
-                iconTint: isSelected ? OnboardingDeckTokens.accent : OnboardingDeckTokens.ink3,
-                title: device.name,
-                subtitle: isSelected ? "Last used input" : "Available input",
-                isHighlighted: isSelected
+                icon: row.isSelected ? "checkmark.circle.fill" : "mic",
+                iconTint: row.isSelected ? OnboardingDeckTokens.accent : OnboardingDeckTokens.ink3,
+                title: row.device.name,
+                subtitle: [row.detail, status].compactMap { $0 }.joined(separator: " · "),
+                isHighlighted: row.isSelected
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Use \(device.name)")
-        .accessibilityValue(isSelected ? "Last used input" : "Available input")
+        .accessibilityLabel(["Use \(row.device.name)", row.detail].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue(row.isSelected ? "Selected" : "Available input")
     }
 
     @ViewBuilder
     private var defaultInputRow: some View {
-        let isDefaultActive = controller.snapshot.selectedMicrophoneName == nil
+        let isDefaultActive = controller.snapshot.selectedMicrophoneUID == nil
         Button {
             controller.clearMicrophoneSelection()
         } label: {

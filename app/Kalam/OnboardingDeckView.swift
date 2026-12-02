@@ -87,6 +87,7 @@ struct OnboardingDeckView: View {
 #endif
         }
         .onDisappear {
+            controller.microphoneCheck.stop()
 #if DEBUG
             removeModifierMonitor()
 #endif
@@ -101,17 +102,24 @@ struct OnboardingDeckView: View {
             // touched. Both pins live in routeAfterSnapshotUpdate (tested);
             // permission cards intentionally keep snapshot-following —
             // "Check again" depends on it.
-            route = routeAfterSnapshotUpdate(current: route, snapshot: snapshot)
+            setRoute(routeAfterSnapshotUpdate(current: route, snapshot: snapshot))
             focusHeading()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
+            controller.microphoneCheck.stop()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
+            controller.microphoneCheck.stop()
+#if DEBUG
+            removeModifierMonitor()
+#endif
         }
 #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
             installModifierMonitor()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-            guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamOnboardingWindow") else { return }
-            removeModifierMonitor()
         }
 #endif
         .onExitCommand(perform: onClose)
@@ -160,7 +168,7 @@ struct OnboardingDeckView: View {
 #endif
 
     private func advanceRoute() {
-        route = nextDeckRoute(after: route, snapshot: controller.snapshot)
+        setRoute(nextDeckRoute(after: route, snapshot: controller.snapshot))
         focusHeading()
     }
 
@@ -168,8 +176,15 @@ struct OnboardingDeckView: View {
         // Back skips satisfied gates (2026-08-22): the forward router holds
         // the model card open for first-run acknowledgment, so returning to
         // the naive predecessor would snapshot-advance straight back here.
-        route = previousDeckRoute(before: route, snapshot: controller.snapshot)
+        setRoute(previousDeckRoute(before: route, snapshot: controller.snapshot))
         focusHeading()
+    }
+
+    private func setRoute(_ destination: OnboardingDeckRoute) {
+        if route == .microphoneSelection && destination != route {
+            controller.microphoneCheck.stop()
+        }
+        route = destination
     }
 
     private func focusHeading() {

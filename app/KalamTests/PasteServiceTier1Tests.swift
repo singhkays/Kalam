@@ -25,7 +25,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.axSetSelectedText = { _, _ in setCalls += 1; return .success }
         strategies.getElementValue = { _ in "hello verified was already here" }
         strategies.postUnicodeText = { _ in posts += 1; return false }
-        strategies.postCmdV = { posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
         let service = PasteService(strategies: strategies)
         do {
             try await service.paste("hello verified", preferPid: 42, pidPostingEnabled: false)
@@ -84,7 +84,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var posts = 0
         strategies.axSetSelectedText = { _, _ in sets += 1; return .attributeUnsupported }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { posts += 1; return true }
+        strategies.postCmdV = { _ in posts += 1; return true }
         try await PasteService(strategies: strategies).paste("dictation", preferPid: 42, pidPostingEnabled: false)
         XCTAssertEqual(sets, 1)
         XCTAssertEqual(posts, 1)
@@ -105,7 +105,7 @@ final class PasteServiceTier1Tests: XCTestCase {
             .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
         }
         strategies.postUnicodeText = { _ in XCTFail("Unexpected global unicode post"); return false }
-        strategies.postCmdV = { XCTFail("Unexpected Cmd+V"); return false }
+        strategies.postCmdV = { _ in XCTFail("Unexpected Cmd+V"); return false }
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0
         return strategies
@@ -122,7 +122,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("unicode must not be attempted on secure field"); return false }
-        strategies.postCmdV = { XCTFail("CmdV must not be posted on secure field"); return false }
+        strategies.postCmdV = { _ in XCTFail("CmdV must not be posted on secure field"); return false }
         strategies.pasteboard = pasteboard
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SecureApp", strategy: "test")) }
         strategies.getElementRole = { _ in "AXTextField" }
@@ -178,7 +178,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("must not post unicode on PID mismatch"); return false }
-        strategies.postCmdV = { XCTFail("must not CmdV on PID mismatch"); return false }
+        strategies.postCmdV = { _ in XCTFail("must not CmdV on PID mismatch"); return false }
         strategies.pasteboard = pasteboard
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
         strategies.axGetPid = { _ in 999 }
@@ -209,7 +209,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("must not unicode after frontmost changed"); return false }
-        strategies.postCmdV = { XCTFail("must not CmdV after frontmost changed"); return false }
+        strategies.postCmdV = { _ in XCTFail("must not CmdV after frontmost changed"); return false }
         strategies.pasteboard = pasteboard
         // Tier-1 will fail verification (so we reach frontmost check)
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
@@ -245,7 +245,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { cmdVCalls += 1; return true }
+        strategies.postCmdV = { _ in cmdVCalls += 1; return true }
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SlowApp", strategy: "test")) }
@@ -295,7 +295,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = PasteService.PasteStrategies()
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
-        strategies.postCmdV = { cmdVCalls += 1; return true }
+        strategies.postCmdV = { _ in cmdVCalls += 1; return true }
         strategies.pasteboard = isolatedPasteboard()
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "TextEdit", strategy: "test")) }
         strategies.axSetSelectedText = { _, _ in axSetCalls += 1; return .success }

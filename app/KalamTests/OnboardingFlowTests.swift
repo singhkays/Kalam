@@ -434,6 +434,85 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(refreshCount, 1)
     }
 
+    @MainActor
+    func testSameNameMicrophonesSelectAndActivateByUID() {
+        let usb = MicrophoneDeviceDescriptor(
+            uid: "usb-private-uid", name: "Desk Mic", deviceID: 1, isAvailable: true, channelCount: 1, transportTag: "usb"
+        )
+        let bluetooth = MicrophoneDeviceDescriptor(
+            uid: "bluetooth-private-uid", name: "Desk Mic", deviceID: 2, isAvailable: true, channelCount: 1, transportTag: "bluetooth"
+        )
+        var selected: [String] = []
+        let snapshot = baseSnapshot(selectedMicrophoneUID: usb.uid, selectedMicrophoneName: usb.name)
+        let controller = makeController(
+            snapshot: snapshot.updatingModelStatus(version: .ultra, availability: .modelLibraryNotConfigured),
+            selectMicrophoneAction: { selected.append($0.uid) },
+            availableMicrophoneDevicesAction: { [usb, bluetooth] }
+        )
+
+        XCTAssertEqual(controller.microphoneRows.filter(\.isSelected).map(\.id), [usb.uid])
+        XCTAssertEqual(controller.microphoneRows.map(\.detail), ["USB · 1 channel", "Bluetooth · 1 channel"])
+        controller.selectMicrophone(usb)
+        controller.selectMicrophone(bluetooth)
+        XCTAssertEqual(selected, [bluetooth.uid])
+
+        controller.apply(snapshot: baseSnapshot(selectedMicrophoneUID: bluetooth.uid, selectedMicrophoneName: bluetooth.name))
+        XCTAssertEqual(controller.microphoneRows.filter(\.isSelected).map(\.id), [bluetooth.uid])
+    }
+
+    func testIdenticalMicrophoneMetadataUsesDistinctLabelsWithoutUIDs() {
+        let devices = [
+            MicrophoneDeviceDescriptor(uid: "private-b", name: "Desk Mic", deviceID: 70, isAvailable: true, channelCount: 2),
+            MicrophoneDeviceDescriptor(uid: "private-a", name: "Desk Mic", deviceID: 80, isAvailable: true, channelCount: 2)
+        ]
+        let rows = OnboardingMicrophoneRow.makeRows(devices: devices, selectedUID: nil)
+        XCTAssertEqual(rows.map(\.detail), ["2 channels · Input 2", "2 channels · Input 1"])
+        XCTAssertFalse(rows.contains(where: \.isSelected))
+        XCTAssertEqual(
+            OnboardingMicrophoneRow.makeRows(devices: devices.reversed(), selectedUID: "absent").map(\.detail),
+            rows.reversed().map(\.detail)
+        )
+    }
+
+    @MainActor
+    func testMicrophoneCheckStopsOnSelectionPermissionAndShortcutChanges() async {
+        let device = MicrophoneDeviceDescriptor(
+            uid: "mic", name: "Desk Mic", deviceID: 1, isAvailable: true, channelCount: 1
+        )
+        let check = MicrophoneSetupCheck(isAuthorized: { true })
+        let controller = makeController(microphoneCheck: check)
+        let deniedSnapshot = makeSnapshot(
+            microphoneAuthorization: .denied,
+            accessibilityTrusted: false,
+            hasAttemptedAccessibilitySetup: false,
+            selectedModelVersion: .v2,
+            modelLibraryURL: nil,
+            selectedModelAvailability: .modelLibraryNotConfigured,
+            installedModelVersions: [],
+            hasCompletedRequiredSetup: false,
+            isAudioReady: false,
+            isASRReady: false
+        )
+
+        let changes: [() -> Void] = [
+            { controller.selectMicrophone(device) },
+            { controller.clearMicrophoneSelection() },
+            { controller.apply(snapshot: self.baseSnapshot(selectedMicrophoneUID: device.uid)) },
+            { controller.apply(snapshot: deniedSnapshot) },
+            { controller.beginHotkeyChange() }
+        ]
+        for change in changes {
+            controller.apply(snapshot: baseSnapshot())
+            controller.startMicrophoneCheck()
+            XCTAssertEqual(check.phase, .starting)
+            // Deliver the event before the queued start can reach capture.
+            change()
+            XCTAssertEqual(check.phase, .stopping)
+            await check.stopAndWait()
+            XCTAssertEqual(check.phase, .idle)
+        }
+    }
+
     func testOnboardingResetPreservesRealUserConfiguration() {
         defaults.set(true, forKey: "internal.hasCompletedRequiredSetup")
         defaults.set(true, forKey: "internal.hasAttemptedAccessibilitySetup")
@@ -519,7 +598,9 @@ final class OnboardingFlowTests: XCTestCase {
         saveOnboardingConfiguration: @escaping (OnboardingConfiguration) -> Void = { _ in },
         refreshAction: @escaping () -> Void = {},
         selectMicrophoneAction: @escaping (MicrophoneDeviceDescriptor) -> Void = { _ in },
+        clearMicrophoneSelectionAction: @escaping () -> Void = {},
         availableMicrophoneDevicesAction: @escaping () -> [MicrophoneDeviceDescriptor] = { [] },
+        microphoneCheck: MicrophoneSetupCheck = MicrophoneSetupCheck(),
         loadHotkeyConfiguration: @escaping () -> PTTHotkeyConfiguration = { .defaults },
         saveHotkeyConfiguration: @escaping (PTTHotkeyConfiguration) -> Bool = { _ in true },
         copyFeedbackScheduler: @escaping OnboardingFlowController.CopyFeedbackScheduler = { _, _ in },
@@ -536,7 +617,9 @@ final class OnboardingFlowTests: XCTestCase {
             loadOnboardingConfiguration: loadOnboardingConfiguration,
             saveOnboardingConfiguration: saveOnboardingConfiguration,
             selectMicrophoneAction: selectMicrophoneAction,
+            clearMicrophoneSelectionAction: clearMicrophoneSelectionAction,
             availableMicrophoneDevicesAction: availableMicrophoneDevicesAction,
+            microphoneCheck: microphoneCheck,
             loadHotkeyConfiguration: loadHotkeyConfiguration,
             saveHotkeyConfiguration: saveHotkeyConfiguration,
             copyFeedbackScheduler: copyFeedbackScheduler,
@@ -545,7 +628,10 @@ final class OnboardingFlowTests: XCTestCase {
         )
     }
 
-    private func baseSnapshot() -> OnboardingStatusSnapshot {
+    private func baseSnapshot(
+        selectedMicrophoneUID: String? = nil,
+        selectedMicrophoneName: String? = nil
+    ) -> OnboardingStatusSnapshot {
         makeSnapshot(
             microphoneAuthorization: .authorized,
             accessibilityTrusted: false,
@@ -556,7 +642,9 @@ final class OnboardingFlowTests: XCTestCase {
             installedModelVersions: [],
             hasCompletedRequiredSetup: false,
             isAudioReady: false,
-            isASRReady: false
+            isASRReady: false,
+            selectedMicrophoneUID: selectedMicrophoneUID,
+            selectedMicrophoneName: selectedMicrophoneName
         )
     }
 
@@ -603,6 +691,7 @@ final class OnboardingFlowTests: XCTestCase {
         hasConfirmedModelLocation: Bool = false,
         isAudioReady: Bool,
         isASRReady: Bool,
+        selectedMicrophoneUID: String? = nil,
         selectedMicrophoneName: String? = nil,
         hotkeyConfig: PTTHotkeyConfiguration = .defaults,
         hasPickedHotkey: Bool = false,
@@ -611,6 +700,7 @@ final class OnboardingFlowTests: XCTestCase {
     ) -> OnboardingStatusSnapshot {
         OnboardingStatusSnapshot.evaluate(
             microphoneAuthorization: microphoneAuthorization,
+            selectedMicrophoneUID: selectedMicrophoneUID,
             selectedMicrophoneName: selectedMicrophoneName,
             accessibilityTrusted: accessibilityTrusted,
             hasAttemptedAccessibilitySetup: hasAttemptedAccessibilitySetup,

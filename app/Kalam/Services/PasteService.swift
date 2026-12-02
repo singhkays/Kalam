@@ -50,12 +50,13 @@ final class PasteService {
     struct PasteStrategies {
         var isProcessTrusted: () -> Bool = { AXIsProcessTrusted() }
         var postUnicodeText: ((String) -> Bool)?
-        var postCmdV: () -> Bool = { PasteService.postCmdV() }
+        var pasteKeyCode: () -> CGKeyCode = { [layout = PasteKeyboardLayout.shared] in layout.pasteKeyCode }
+        var postCmdV: (CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $0) }
         /// K-50 experiment: deliver the Cmd+V chord directly to a PID instead
         /// of posting globally. Some apps drop unfocused injected events —
         /// gated behind `internal.latency.pidPasteEnabled` (default OFF) with
         /// automatic fallback to the global post.
-        var postCmdVToPid: (pid_t) -> Bool = { PasteService.postCmdV(toPid: $0) }
+        var postCmdVToPid: (pid_t, CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $1, toPid: $0) }
         var pasteboard: NSPasteboard = .general
         /// Grace delay before restoring the user's clipboard after a Cmd+V
         /// paste, giving the target app time to read the pasteboard. Only the
@@ -343,8 +344,9 @@ final class PasteService {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
         }
         try Task.checkCancellation()
+        let pasteKeyCode = strategies.pasteKeyCode()
         if pidPostingEnabled, let preferPid {
-            if strategies.postCmdVToPid(preferPid) {
+            if strategies.postCmdVToPid(preferPid, pasteKeyCode) {
                 outcome = .cmdV
                 logLeg("cmd-v-pid", count: text.count)
                 return
@@ -355,7 +357,7 @@ final class PasteService {
             }
             try Task.checkCancellation()
         }
-        if strategies.postCmdV() {
+        if strategies.postCmdV(pasteKeyCode) {
             outcome = .cmdV
             logLeg("cmd-v", count: text.count)
             return
@@ -671,21 +673,12 @@ final class PasteService {
 
     /// K-50 experiment: when `pid` is non-nil, post the Cmd+V chord directly to that PID
     /// instead of `.cghidEventTap`. Returning `true` means events were posted, not consumed.
-    private static func postCmdV(toPid pid: pid_t? = nil) -> Bool {
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let cmdKey: CGKeyCode = 55
-        let vKey: CGKeyCode = 9
-        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: true),
-              let vDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
-              let vUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false),
-              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: false)
-        else {
+    private static func postCmdV(keyCode: CGKeyCode, toPid pid: pid_t? = nil) -> Bool {
+        guard let events = cmdVEvents(keyCode: keyCode) else {
             Self.logger.warning("Failed to create \(pid == nil ? "Cmd+V" : "PID-posted Cmd+V", privacy: .public) CGEvents")
             return false
         }
-        vDown.flags = .maskCommand
-        vUp.flags = .maskCommand
-        for event in [cmdDown, vDown, vUp, cmdUp] {
+        for event in events {
             if let pid {
                 event.postToPid(pid)
             } else {
@@ -693,6 +686,19 @@ final class PasteService {
             }
         }
         return true
+    }
+
+    static func cmdVEvents(keyCode: CGKeyCode) -> [CGEvent]? {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let cmdKey: CGKeyCode = 55
+        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: true),
+              let vDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let vUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false),
+              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: false)
+        else { return nil }
+        vDown.flags = .maskCommand
+        vUp.flags = .maskCommand
+        return [cmdDown, vDown, vUp, cmdUp]
     }
 
     static func unicodeEventChunks(_ utf16: String.UTF16View) -> [[UInt16]] {

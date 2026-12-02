@@ -36,10 +36,56 @@ import Foundation
     #expect(result.stats.fillerRemovals >= 2)
 }
 
+@Test(arguments: [
+    ("Um, I think, uh, we should ship it.", "I think we should ship it.", 2),
+    ("We should, you know, ship it.", "We should ship it.", 1),
+    ("If it works, uh ship it.", "If it works, ship it.", 1),
+    ("Keep this. Um, Ship it; log the result.", "Keep this. Ship it; log the result.", 1),
+    ("Um, uh, ship it.", "ship it.", 2),
+    ("Ship it uh.", "Ship it.", 1),
+    ("Um, Ship it!", "Ship it!", 1)
+])
+func fillerRemovalDropsOnlyFillerCommas(input: String, expected: String, count: Int) {
+    let result = TextCleanupEngine().clean(input, configuration: config())
+    #expect(result.text == expected)
+    #expect(result.stats.fillerRemovals == count)
+    #expect(!result.stats.grammarAttempted)
+}
+
 @Test func backtrackScratchThatRemovesPriorClause() {
     let result = TextCleanupEngine().clean("send this now scratch that send it tomorrow", configuration: config())
     #expect(result.text == "send it tomorrow")
     #expect(result.stats.backtrackEdits > 0)
+}
+
+@Test(arguments: [
+    ("Send it today. Scratch that. Send it tomorrow.", "Send it tomorrow.", 1),
+    ("Send it today scratch that. Send it tomorrow.", "Send it tomorrow.", 1),
+    ("Keep this. Send it today. Scratch that, send it tomorrow.", "Keep this. send it tomorrow.", 1),
+    ("keep this. send it today. scratch that. send it tomorrow.", "keep this. send it tomorrow.", 1),
+    ("Keep this. Send it today! Scratch that.", "Keep this.", 1),
+    ("Keep this; send it today. Scratch that. Send it tomorrow.", "Keep this; Send it tomorrow.", 1),
+    ("Keep this. Use v1.2. Scratch that. Use v1.3.", "Keep this. Use v1.3.", 1),
+    ("Keep this. Ask Dr. Rivera. Scratch that. Ask Sam.", "Keep this. Ask Sam.", 1),
+    ("Keep this. Send it today — scratch that — send it tomorrow.", "Keep this. send it tomorrow.", 1),
+    ("Send it today - scratch that - send it tomorrow.", "send it tomorrow.", 1),
+    ("Keep this. Send it today. Scratch that. Delete that. Send it tomorrow.", "Keep this. Send it tomorrow.", 2),
+    ("Keep this. Send it today. Scratch that. Send it Monday. Scratch that. Send it Friday.", "Keep this. Send it Friday.", 2),
+    ("Keep this.\nScratch that. Send it tomorrow.", "Keep this.\nSend it tomorrow.", 1),
+    ("We scratched that plan. Send it tomorrow.", "We scratched that plan. Send it tomorrow.", 0),
+    ("plan is one get the logs two check the output. Scratch that. Two investigate the crash three ship the fix",
+     "plan is:\n1. get the logs\n2. investigate the crash\n3. ship the fix", 1)
+])
+func backtrackRespectsCuePunctuation(input: String, expected: String, count: Int) {
+    let result = TextCleanupEngine().clean(input, configuration: config())
+    #expect(result.text == expected)
+    #expect(result.stats.backtrackEdits == count)
+    #expect(!result.stats.grammarAttempted)
+}
+
+@Test func backtrackCueWithFollowingWordsDoesNotCrossSentenceBoundary() {
+    let result = TextCleanupEngine().clean("Keep this. Delete that file.", configuration: config())
+    #expect(result.text.hasPrefix("Keep this."))
 }
 
 @Test func backtrackNoCueDoesNotDestroyNormalSentence() {
