@@ -10,7 +10,6 @@ struct ModelAcquisitionPanel: View {
     let installCommand: String
     let installCommandCopied: Bool
     let onChooseFolder: () -> Void
-    let onChangeFolder: () -> Void
     let onOpenInFinder: () -> Void
     let onClearFolder: () -> Void
     var selectedRepo: ASRModelVersion?
@@ -39,7 +38,7 @@ struct ModelAcquisitionPanel: View {
             isActive: wizardState.currentStep == .folder,
             summary: folderStepSummary,
             trailingActionTitle: wizardState.isFolderComplete && wizardState.currentStep != .folder ? "Change" : nil,
-            trailingAction: wizardState.isFolderComplete && wizardState.currentStep != .folder ? onChangeFolder : nil
+            trailingAction: wizardState.isFolderComplete && wizardState.currentStep != .folder ? onChooseFolder : nil
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Choose the folder where Kalam will store your local speech models. Kalam keeps these files on your Mac and checks this folder when loading dictation.")
@@ -55,7 +54,7 @@ struct ModelAcquisitionPanel: View {
                         .textSelection(.enabled)
 
                     HStack(spacing: 10) {
-                        Button("Change", action: onChangeFolder)
+                        Button("Change", action: onChooseFolder)
                             .buttonStyle(OnboardingGlassButtonStyle())
 
                         folderOverflowMenu
@@ -150,7 +149,6 @@ struct ModelAcquisitionPanel: View {
                     disclosureTitle: "Download command",
                     helpText: "Run this after the CLI is installed to download the selected model into your folder.",
                     isCopied: downloadCommandCopied,
-                    buttonPlacement: .prominent,
                     copyAction: onCopyDownloadCommand
                 )
             }
@@ -170,7 +168,7 @@ struct ModelAcquisitionPanel: View {
 
     private var folderStepSummary: String {
         if let folderURL, selectedRepo == nil {
-            return folderURL.lastPathComponent.isEmpty ? folderURL.path : folderURL.path
+            return folderURL.path
         }
         if selectedRepo != nil {
             return "Choose the parent folder for your model library."
@@ -241,36 +239,32 @@ struct ModelAcquisitionPanel: View {
         trailingAction: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: isActive ? 3 : 0) {
-            HStack(alignment: .top, spacing: 12) {
-                stepBadge(number: number, isComplete: isComplete, isLocked: isLocked)
+        HStack(alignment: .top, spacing: 12) {
+            stepBadge(number: number, isComplete: isComplete, isLocked: isLocked)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(title)
-                            .font(.subheadline.bold())
-                            .foregroundStyle(isLocked ? .tertiary : .primary)
-                    }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(isLocked ? .tertiary : .primary)
 
-                    if !isActive {
-                        Text(summary)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        content()
-                            .padding(.top, 2)
-                            .padding(.bottom, 4)
-                    }
+                if !isActive {
+                    Text(summary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    content()
+                        .padding(.top, 2)
+                        .padding(.bottom, 4)
                 }
+            }
 
-                Spacer(minLength: 0)
+            Spacer(minLength: 0)
 
-                if !isActive, let trailingActionTitle, let trailingAction {
-                    Button(trailingActionTitle, action: trailingAction)
-                        .buttonStyle(OnboardingGlassButtonStyle())
-                }
+            if !isActive, let trailingActionTitle, let trailingAction {
+                Button(trailingActionTitle, action: trailingAction)
+                    .buttonStyle(OnboardingGlassButtonStyle())
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

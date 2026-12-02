@@ -72,7 +72,7 @@ enum ModelSetupSupport {
     }
 
     static func installedModelVersions(in config: ModelsConfiguration) -> [ASRModelVersion] {
-        ASRModelVersion.allCases.filter { config.availability(for: $0).isInstalled }
+        config.installedVersions
     }
 
     // MARK: - Per-file manifest (v3 adoption, Task 6)
@@ -156,22 +156,6 @@ enum ModelSetupSupport {
             normalized.save(to: defaults)
         }
         return normalized
-    }
-
-    static func availabilityMessage(for availability: ASRModelAvailability) -> String {
-        switch availability {
-        case .modelLibraryNotConfigured:
-            return "Choose a model library folder, then install the selected model files into it."
-        case .missingModelFolder(let expectedPath):
-            return "Missing model folder for the selected model:\n\(expectedPath)"
-        case .invalidModelFolder(let expectedPath):
-            return "Model folder exists but required files are missing or invalid:\n\(expectedPath)"
-        case .partial(_, let missing, let total):
-            let names = missing.map { "• \($0)" }.joined(separator: "\n")
-            return "\(total - missing.count) of \(total) model files arrived. Still missing:\n\(names)"
-        case .installed:
-            return "Installed"
-        }
     }
 
     static func selectedModelRepoFolderVersion(for currentURL: URL?) -> ASRModelVersion? {

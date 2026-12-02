@@ -5,35 +5,16 @@ struct TriggerPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("The trigger")
-                .font(SettingsType.styleDiveKicker)
-                .compassTracking(SettingsType.trackDiveKicker)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kGreen)
-                .accessibilityAddTraits(.isHeader)
-
-            (
-                Text("One key, ").font(SettingsType.styleDiveDisplay).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk)
-                    + Text("two ways to press it.").font(SettingsType.styleDiveDisplayItalic).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk2)
+            SettingsDiveHeader(
+                kicker: "The trigger",
+                titlePrefix: "One key, ",
+                titleItalic: "two ways to press it.",
+                lede: lede
             )
-            .padding(.top, 9)
-
-            Text(lede)
-                .font(SettingsType.styleLede)
-                .foregroundStyle(Color.kInk2)
-                .padding(.top, 10)
 
             // Key card
             VStack(spacing: 0) {
-                HStack {
-                    Text("Key")
-                        .font(SettingsType.styleCardHeaderLabel)
-                        .compassTracking(SettingsType.trackCardHeaderLabel)
-                        .textCase(.uppercase)
-                        .foregroundStyle(Color.kInk3)
-                    Spacer()
-                }
-                .padding(SettingsLayout.diveCardHeaderPad)
+                SettingsCardHeader(title: "Key")
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -58,29 +39,12 @@ struct TriggerPane: View {
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: true)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 18)
 
             // Modes as radio list (not a dropdown)
             VStack(spacing: 0) {
-                HStack {
-                    Text("When you press it")
-                        .font(SettingsType.styleCardHeaderLabel)
-                        .compassTracking(SettingsType.trackCardHeaderLabel)
-                        .textCase(.uppercase)
-                        .foregroundStyle(Color.kInk3)
-                    Spacer()
-                }
-                .padding(SettingsLayout.diveCardHeaderPad)
-                // Header casts its own shadow into its bottom padding: it sits
-                // above all row paint, so it shows in every selection state
-                // and never stacks with a selected row's ring (wash-on-row
-                // could not survive the ring; padding-gap alternatives jump).
-                .overlay(alignment: .bottom) {
-                    HeaderWash()
-                }
+                SettingsCardHeader(title: "When you press it", showsWash: true)
 
                 let lastIndex = ActivationMode.allCases.count - 1
                 ForEach(Array(ActivationMode.allCases.enumerated()), id: \.element) { index, mode in
@@ -93,9 +57,7 @@ struct TriggerPane: View {
                         .padding(.top, index == 0 ? 8 : 0)
                 }
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 18)
         }
     }

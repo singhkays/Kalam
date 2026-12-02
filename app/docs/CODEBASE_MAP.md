@@ -123,7 +123,7 @@ no tabbed settings UI anymore; `SettingsUI.swift` was deleted in the settings re
 | `Destination.swift` | 103 | Six destinations (beingHeard/trigger/cleanup/dictionary/engine/updates); journey vs maintenance split. |
 | `MapView.swift` 172 / `DiveView.swift` 86 / `ContentsNav.swift` 94 / `SettingsScrollView.swift` 91 | | Navigation chrome. |
 | `Panes/` | | One dive pane per destination: `TriggerPane` 148, `BeingHeardPane` 477 (behavior + indicator rows + mic priority), `CleanupPane` 208, `DictionaryPane` 495 (editor phase machine + Covers preview), `EnginePane` 77 + `EngineGetTheModelCard` 1050 (Setup wizard) + `EngineActiveCard` 485 (model selector), `UpdatesPane` 231 (release + diagnostics export). |
-| `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20) | | Shared controls incl. chord capture. |
+| `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20, `SettingsChrome`) | | Shared controls, chord capture, and Settings chrome/model display helpers. |
 | `SettingsTokens.swift` | 545 | Typography (`SettingsFont`: Instrument Serif display-only, New York book with opsz pinned to point size, SF Pro/SF Mono body) + color/radius tokens + `nsWeight` anchor-piecewise CSS→AppKit mapping. Fonts lazy-registered once per process. |
 
 The authoritative visual values live in `SettingsTokens.swift` (typography,
@@ -153,8 +153,7 @@ truth for settings styling.
 | `AppMetadata.swift` | 48 | Release URL + version display. |
 | `RuntimeCapabilities.swift` | 42 | Entitlement introspection (`isNetworkConstrained`). |
 | `NemoTextProcessing.swift` | 182 | Swift wrapper over `CNemoTextProcessing` (xcframework). Compile-time gated; unavailable ⇒ ITN skipped. |
-| `KalamTheme.swift` `CommandCopyRow.swift` `SetupDropdownField.swift` `OnboardingActionStyles.swift` | | Shared UI components/styles. |
-| `KalamTestRunner.swift` | 90 | DEBUG special-mode pipeline harness (text through all engine stages). |
+| `CommandCopyRow.swift` `SetupDropdownField.swift` `OnboardingActionStyles.swift` | | Shared UI components/styles. |
 | `PrivacyInfo.xcprivacy`, `Assets.xcassets`, `Resources/Fonts/` | | Bundle resources. Only Instrument Serif ships (the settings v1.2 visual alignment trimmed the Plex/Jakarta families). |
 
 ## KalamTextEngine package (`app/Packages/KalamTextEngine/`)

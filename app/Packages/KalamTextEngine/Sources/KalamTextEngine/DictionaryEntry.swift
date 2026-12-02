@@ -35,14 +35,6 @@ public struct DictionaryEntry: Identifiable, Codable, Equatable, Sendable {
         self.userAdded = userAdded
     }
 
-    public var nonDefaultOptions: [String] {
-        var options: [String] = []
-        if !caseInsensitive { options.append("Case Sensitive") }
-        if !preserveCase { options.append("Ignore Case") }
-        if isPhrase { options.append("Phrase") }
-        return options
-    }
-
     public var exampleMatches: [String] {
         guard !trigger.isEmpty && !replacement.isEmpty else { return [] }
         if isLiteral { return ["\(trigger) → \(replacement)"] }
@@ -79,10 +71,8 @@ public struct DictionaryEntry: Identifiable, Codable, Equatable, Sendable {
 
         if caseInsensitive || preserveCase {
             variants.append(trigger.lowercased())
-            if trigger.count > 0 {
-                let title = trigger.prefix(1).uppercased() + trigger.dropFirst().lowercased()
-                variants.append(title)
-            }
+            let title = trigger.prefix(1).uppercased() + trigger.dropFirst().lowercased()
+            variants.append(title)
             if trigger.count > 1 {
                 variants.append(trigger.uppercased())
             }

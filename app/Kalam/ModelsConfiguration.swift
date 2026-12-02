@@ -215,17 +215,7 @@ struct ModelsConfiguration: Equatable, Sendable {
             modelLibraryBookmarkData = nil
             return
         }
-        let bookmark = try url.standardizedFileURL.bookmarkData(
-            options: [.withSecurityScope],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-        modelLibraryBookmarkData = bookmark
-    }
-
-    func modelDirectoryURL(for version: ASRModelVersion) -> URL? {
-        guard let modelLibraryURL else { return nil }
-        return version.directory(in: modelLibraryURL)
+        modelLibraryBookmarkData = try Self.makeSecurityScopedBookmark(for: url)
     }
 
     func availability(for version: ASRModelVersion) -> ASRModelAvailability {

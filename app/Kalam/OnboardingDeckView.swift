@@ -16,21 +16,13 @@ struct OnboardingDeckView: View {
     init(controller: OnboardingFlowController, onClose: @escaping () -> Void) {
         self.controller = controller
         self.onClose = onClose
-        // Fresh-start flag is no longer load-bearing for routing (firstRun
-        // always opens welcome); retained for the DEBUG reset ceremony.
-        let freshStart = Self.peekDebugFreshStart()
-        _route = State(initialValue: initialDeckRoute(mode: controller.snapshot.mode, snapshot: controller.snapshot, isFreshStart: freshStart))
+        _route = State(initialValue: initialDeckRoute(mode: controller.snapshot.mode, snapshot: controller.snapshot))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                switch route {
-                case .welcome:
-                    OnboardingDeckCards(route: route, controller: controller, onAdvance: advanceRoute, onBack: goBack, headingFocused: $headingFocused)
-                case .microphone, .microphoneSelection, .accessibility, .modelFolder, .modelAcquisition, .hotkey, .ready:
-                    OnboardingDeckCards(route: route, controller: controller, onAdvance: advanceRoute, onBack: goBack, headingFocused: $headingFocused)
-                }
+                OnboardingDeckCards(route: route, controller: controller, onAdvance: advanceRoute, onBack: goBack, headingFocused: $headingFocused)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Option B (2026-08-21): no horizontal/top padding — the card IS
@@ -75,11 +67,13 @@ struct OnboardingDeckView: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
         }
+#if DEBUG
         .overlay(alignment: .topTrailing) {
-            closeButton
+            debugResetButton
                 .padding(.top, 14)
                 .padding(.trailing, 14)
         }
+#endif
         .onAppear {
             SettingsFont.ensureBrandFontRegistered()
             focusHeading()
@@ -125,16 +119,6 @@ struct OnboardingDeckView: View {
         .accessibilityLabel("Kalam onboarding")
     }
 
-    private var closeButton: some View {
-        HStack(spacing: 10) {
-#if DEBUG
-            debugResetButton
-#endif
-        }
-        // No visible close affordance (matches the mockup): Escape closes via
-        // onExitCommand + .cancelAction. The ✕ that used to sit here is gone.
-    }
-
 #if DEBUG
     private var debugResetButton: some View {
         Button {
@@ -176,10 +160,6 @@ struct OnboardingDeckView: View {
 #endif
 
     private func advanceRoute() {
-        // Leaving welcome clears the fresh-start flag (DEBUG reset ceremony).
-        if route == .welcome {
-            Self.clearDebugFreshStart()
-        }
         route = nextDeckRoute(after: route, snapshot: controller.snapshot)
         focusHeading()
     }
@@ -194,16 +174,6 @@ struct OnboardingDeckView: View {
 
     private func focusHeading() {
         headingFocused = true
-    }
-
-    /// Peeks the fresh-start flag WITHOUT clearing it (DEBUG reset ceremony).
-    private static func peekDebugFreshStart() -> Bool {
-        OnboardingConfiguration.peekDebugFreshStart()
-    }
-
-    /// Clears the fresh-start flag once setup has actually begun.
-    private static func clearDebugFreshStart() {
-        OnboardingConfiguration.clearDebugFreshStart()
     }
 }
 

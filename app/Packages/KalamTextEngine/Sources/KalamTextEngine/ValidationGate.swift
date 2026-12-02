@@ -32,10 +32,6 @@ public struct GateMetrics: Sendable, Equatable {
 public enum GateVerdict: Sendable, Equatable {
     case accept
     case reject(reason: String)
-    public var isAccept: Bool {
-        if case .accept = self { return true }
-        return false
-    }
 }
 
 public struct ValidationGate: Sendable {
@@ -65,12 +61,7 @@ public struct ValidationGate: Sendable {
         if raw.isEmpty && cleaned.isEmpty {
             return GateMetrics(lengthRatio: 1.0, tokenContainment: 1.0, trigramOverlap: nil)
         }
-        let lengthRatio: Double
-        if raw.isEmpty {
-            lengthRatio = cleaned.isEmpty ? 1.0 : Double(cleaned.count) / 1.0
-        } else {
-            lengthRatio = Double(cleaned.count) / Double(max(1, raw.count))
-        }
+        let lengthRatio = Double(cleaned.count) / Double(max(1, raw.count))
 
         let rawTokens = tokenize(raw)
         let cleanedTokens = tokenize(cleaned)
@@ -111,20 +102,6 @@ public struct ValidationGate: Sendable {
         // and instead be judged by length band (0 outside 0.18...1.65) so the edge test for
         // whitespace divergence correctly rejects.
         if raw.isEmpty && cleaned.isEmpty {
-            return .accept
-        }
-        let rawTrim = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedTrim = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rawTrim.isEmpty && cleanedTrim.isEmpty {
-            // Both whitespace-only but non-empty strings that trim to empty:
-            // keep the trimmed pair as empty-equivalent content-wise but still
-            // expose length divergence via metrics (raw "   " cleaned "" => ratio 0).
-            // Only accept when the metrics themselves would accept — i.e. same-length
-            // whitespace (e.g. "   " vs "  ") is not divergent. "   " vs "" is length 0.
-            if !thresholds.lengthBand.contains(metrics.lengthRatio) {
-                return .reject(reason: "length:\(String(format: "%.2f", metrics.lengthRatio)) not in \(thresholds.lengthBand)")
-            }
-            // Containment/trigram are both 1.0/nil for whitespace-only, so accept after length passes.
             return .accept
         }
         // Length band check first (cheapest, catches filler burst / runaway collapse)

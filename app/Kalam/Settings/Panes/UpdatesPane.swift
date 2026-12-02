@@ -42,9 +42,7 @@ struct UpdatesPane: View {
                 .buttonStyle(SettingsPrimaryButtonStyle())
             }
             .padding(SettingsLayout.diveRowPad)
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 16)
 
             HStack {
@@ -73,26 +71,11 @@ struct UpdatesPane: View {
                 .buttonStyle(SettingsPrimaryButtonStyle())
             }
             .padding(SettingsLayout.diveRowPad)
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 14)
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Why there is no auto update")
-                        .font(SettingsType.styleCardHeaderLabel)
-                        .compassTracking(SettingsType.trackCardHeaderLabel)
-                        .textCase(.uppercase)
-                        .foregroundStyle(Color.kInk3)
-                    Spacer()
-                }
-                .padding(SettingsLayout.diveCardHeaderPad)
-                // Header casts its own shadow into its bottom padding
-                // (v1.3.8): matches the Setup / Active model / Key headers.
-                .overlay(alignment: .bottom) {
-                    HeaderWash()
-                }
+                SettingsCardHeader(title: "Why there is no auto update", showsWash: true)
 
                 Text("Kalam makes no outbound requests for telemetry, crash reports, license checks, or update pings. Audio and transcripts stay on this Mac, which is simpler to guarantee with no network code in the app. Release notes open in the browser so you can read what changed before you replace the build.")
                     .font(SettingsFont.body(12.5))
@@ -102,9 +85,7 @@ struct UpdatesPane: View {
                     .padding(.top, 8)
                     .padding(.bottom, 14)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 14)
         }
     }

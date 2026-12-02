@@ -155,13 +155,16 @@ final class WarmEnginePool: @unchecked Sendable {
         lock.unlock()
         if recording {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm deferred: recording active uid=\(target ?? "nil", privacy: .public)") }
-            if alreadyFresh { return }
             return
         }
         if let s = spare, s.deviceUID == target {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm skipped: already fresh for uid=\(target ?? "nil", privacy: .public)") }
             return
         }
+        buildAndInstallSpare(for: target, context: "prewarm", successVerb: "spare READY")
+    }
+
+    private func buildAndInstallSpare(for target: String?, context: String, successVerb: String) {
         do {
             let engine = try engineFactory(target)
             if engine.isRunning {
@@ -169,9 +172,9 @@ final class WarmEnginePool: @unchecked Sendable {
                 engine.stop()
             }
             spare = PreparedGraph(deviceUID: target, engine: engine)
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool spare READY uid=\(target ?? "nil", privacy: .public)") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public) uid=\(target ?? "nil", privacy: .public)") }
         } catch {
-            logger.warning("WarmEnginePool prewarm failed errorSummary=\((error as NSError).domain)#\((error as NSError).code, privacy: .public)")
+            logger.warning("WarmEnginePool \(context, privacy: .public) failed errorSummary=\((error as NSError).domain)#\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -218,17 +221,6 @@ final class WarmEnginePool: @unchecked Sendable {
     /// path only — prefer passing the UID down so the hot path enumerates once).
     func resolveUID(for deviceID: AudioDeviceID?) -> String? {
         Self.uid(for: deviceID, provider: currentDeviceProvider)
-    }
-
-    // AudioDeviceID overloads — resolve UID via candidate list
-    func take(for deviceID: AudioDeviceID?) -> PreparedGraph? {
-        let uid: String? = WarmEnginePool.uid(for: deviceID, provider: currentDeviceProvider)
-        return take(for: uid)
-    }
-
-    func isFresh(for deviceID: AudioDeviceID?) -> Bool {
-        let uid: String? = WarmEnginePool.uid(for: deviceID, provider: currentDeviceProvider)
-        return isFresh(for: uid)
     }
 
     func invalidate(reason: String) {
@@ -296,14 +288,7 @@ final class WarmEnginePool: @unchecked Sendable {
             }
             let target = self.currentDeviceProvider()
             if self.spare?.deviceUID == target { return }
-            do {
-                let engine = try self.engineFactory(target)
-                if engine.isRunning { engine.stop() }
-                self.spare = PreparedGraph(deviceUID: target, engine: engine)
-                if KalamDiagnosticFlags.verboseAudio { self.logger.debug("WarmEnginePool rebuilt spare uid=\(target ?? "nil", privacy: .public)") }
-            } catch {
-                self.logger.warning("WarmEnginePool rebuild failed errorSummary=\((error as NSError).domain)#\((error as NSError).code, privacy: .public)")
-            }
+            self.buildAndInstallSpare(for: target, context: "rebuild", successVerb: "rebuilt spare")
         }
         lock.lock()
         pendingRebuild = c
@@ -374,8 +359,6 @@ final class WarmEnginePool: @unchecked Sendable {
 
     var spareForTesting: PreparedGraph? { spare }
     var hasPendingRebuildForTesting: Bool { lock.lock(); defer { lock.unlock() }; return pendingRebuild != nil }
-    var isRecordingActiveForTesting: Bool { lock.lock(); defer { lock.unlock() }; return _isRecordingActive }
     var deferredRefillNeededForTesting: Bool { lock.lock(); defer { lock.unlock() }; return _deferredRefillNeeded }
     func setSpareForTesting(_ graph: PreparedGraph?) { spare = graph }
-    func cancelPendingForTesting() { lock.lock(); pendingRebuild?.cancel(); pendingRebuild = nil; lock.unlock() }
 }

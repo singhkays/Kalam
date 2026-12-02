@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 import KalamTextEngine
 
 /// off-main post-processing: the pure post-ASR text stages (cleanup -> ITN -> dictionary),
@@ -57,7 +56,7 @@ struct TranscriptPostProcessor: Sendable {
         }
         let gateRawFallback: Bool
         let finalText: String
-        let itnResult: (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spanTokens: Int, spansMasked: Int)
+        let itnResult: (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spansMasked: Int)
         let replacements: Int
         if case .reject = gateVerdict {
             gateRawFallback = true
@@ -65,7 +64,7 @@ struct TranscriptPostProcessor: Sendable {
             // Dictionary is deliberately not applied on fallback. Rejects fall
             // back silently, every time (the K-55 auto-degrade trip store was
             // removed 2026-10-02 — there is no degraded mode anymore).
-            itnResult = (text: rawInput, changed: false, durationMs: 0, available: NemoTextProcessing.isAvailable, enabled: false, spanTokens: 0, spansMasked: 0)
+            itnResult = (text: rawInput, changed: false, durationMs: 0, available: NemoTextProcessing.isAvailable, enabled: false, spansMasked: 0)
             replacements = 0
             finalText = rawInput
         } else {
@@ -99,19 +98,18 @@ struct TranscriptPostProcessor: Sendable {
     private static let itnMinSpanTokens = 4
     private static let itnMaxSpanTokens = 64
 
-    private static func applyITN(to text: String, masterEnabled: Bool) -> (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spanTokens: Int, spansMasked: Int) {
+    private static func applyITN(to text: String, masterEnabled: Bool) -> (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spansMasked: Int) {
         let enabled = masterEnabled
-        let spanTokens = Self.itnSpanTokens()
         let nemoAvailable = NemoTextProcessing.isAvailable
         guard enabled, nemoAvailable, !text.isEmpty else {
-            return (text, false, 0, nemoAvailable, enabled, spanTokens, 0)
+            return (text, false, 0, nemoAvailable, enabled, 0)
         }
 
         // currency cents stranding fix: Nemo's currency span stops consuming at sentence-final
         // punctuation and strands the word "cents" ("Five dollars and fifty
         // cents." -> "$5.50 cents."). Strip each line's single trailing
         // terminator up front and re-append it after normalization.
-        let span = UInt32(spanTokens)
+        let span = UInt32(Self.itnSpanTokens())
         let started = CFAbsoluteTimeGetCurrent()
         let protector = ITNSpanProtector()
         let lines = text.components(separatedBy: "\n")
@@ -139,7 +137,7 @@ struct TranscriptPostProcessor: Sendable {
 
         let normalized = normalizedLines.joined(separator: "\n")
         let durationMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
-        return (normalized, normalized != text, durationMs, nemoAvailable, enabled, Int(span), spansMasked)
+        return (normalized, normalized != text, durationMs, nemoAvailable, enabled, spansMasked)
     }
 
     private static func itnSpanTokens() -> Int {

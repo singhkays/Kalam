@@ -7,10 +7,6 @@ struct RuntimeCapabilities: Equatable {
     var accessibility: Bool
     var outgoingNetworkClient: Bool
 
-    var isNetworkConstrained: Bool {
-        appSandbox && !outgoingNetworkClient
-    }
-
     var sandboxedAudioCaveat: String? {
         guard appSandbox else { return nil }
         guard audioInput else { return "App Sandbox is enabled without the audio-input entitlement." }

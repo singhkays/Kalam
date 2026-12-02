@@ -72,6 +72,10 @@ enum IndicatorWaveformMath {
 
     /// RMS energy of a sample buffer. Non-finite so callers can quarantine it.
     static func rms(_ samples: [Float]) -> CGFloat {
+        rms(samples[...])
+    }
+
+    private static func rms(_ samples: ArraySlice<Float>) -> CGFloat {
         var sum: CGFloat = 0
         for s in samples {
             let v = CGFloat(s)
@@ -80,12 +84,10 @@ enum IndicatorWaveformMath {
         return sqrt(sum / CGFloat(max(1, samples.count)))
     }
 
-    /// Session level state carried between waveform ticks. `gain` is retained
-    /// for call-site compatibility and stays at 1.0. `ceilingDb` is the slow
-    /// adaptive ceiling (see `adaptedCeiling`); it starts at
+    /// Session level state carried between waveform ticks. `ceilingDb` is the
+    /// slow adaptive ceiling (see `adaptedCeiling`); it starts at
     /// `initialCeilingDb` so the first syllable already reads near-final.
     struct Envelope {
-        var gain: CGFloat = 1.0
         var smoothedAmp: CGFloat = 0.0
         var history: [CGFloat] = []
         var ceilingDb: CGFloat = initialCeilingDb
@@ -123,18 +125,16 @@ enum IndicatorWaveformMath {
         envelope = Envelope()
     }
 
-    /// Gain and per-bar smoothing carried between glyph ticks. One glyph surface
-    /// is live at a time, so one carrier suffices.
-    /// `gain` stays at 1.0 for call-site compatibility; `ceilingDb` tracks the
-    /// deck's adaptive ceiling on the same audio, so the pill never disagrees
-    /// with the bars about how loud "loud" is.
+    /// Per-bar smoothing carried between glyph ticks. One glyph surface is
+    /// live at a time, so one carrier suffices. `ceilingDb` tracks the deck's
+    /// adaptive ceiling on the same audio, so the pill never disagrees with
+    /// the bars about how loud "loud" is.
     struct GlyphEnvelope {
-        var gain: CGFloat = 1.0
         var smoothed: [CGFloat] = [0.0, 0.0, 0.0]
         var ceilingDb: CGFloat = initialCeilingDb
 
         mutating func ingest(_ samples: [Float]) {
-            glyphLevels(samples: samples, gain: &gain, smoothed: &smoothed, ceilingDb: &ceilingDb)
+            _ = glyphLevels(samples: samples, smoothed: &smoothed, ceilingDb: &ceilingDb)
         }
     }
 
@@ -149,18 +149,16 @@ enum IndicatorWaveformMath {
 
     /// Computes 3 normalized levels [0.0...1.0] from PCM audio samples with
     /// the shared adaptive scale per time slice and attack/release smoothing.
-    /// `gain` is unused (stays 1.0) and kept only for call-site compatibility;
     /// `smoothed` carries bar state and `ceilingDb` the adaptive ceiling
     /// between ticks, both mutated in place. The ceiling adapts once per
     /// frame on the loudest slice (peak-following), then all three bars map
     /// against it.
+    @discardableResult
     static func glyphLevels(
         samples: [Float],
-        gain: inout CGFloat,
         smoothed: inout [CGFloat],
         ceilingDb: inout CGFloat
     ) -> [CGFloat] {
-        gain = 1.0
         guard !samples.isEmpty else {
             for i in 0..<3 {
                 smoothed[i] *= 0.75
@@ -176,14 +174,7 @@ enum IndicatorWaveformMath {
         for i in 0..<3 {
             let start = min(count, i * chunkSize)
             let end = (i == 2) ? count : min(count, (i + 1) * chunkSize)
-            var sum: CGFloat = 0
-            var n = 0
-            for j in start..<end {
-                let v = CGFloat(samples[j])
-                sum += v * v
-                n += 1
-            }
-            let sliceRms = n > 0 ? sqrt(sum / CGFloat(n)) : 0
+            let sliceRms = start < end ? rms(samples[start..<end]) : 0
             sliceDb[i] = sliceRms.isFinite ? windowDb(rms: sliceRms) : absoluteFloorDb
         }
         ceilingDb = adaptedCeiling(ceilingDb, windowDb: sliceDb.max() ?? absoluteFloorDb)

@@ -51,7 +51,7 @@ final class PasteService {
         /// of posting globally. Some apps drop unfocused injected events —
         /// gated behind `internal.latency.pidPasteEnabled` (default OFF) with
         /// automatic fallback to the global post.
-        var postCmdVToPid: (pid_t) -> Bool = { PasteService.postCmdVToPid($0) }
+        var postCmdVToPid: (pid_t) -> Bool = { PasteService.postCmdV(toPid: $0) }
         var pasteboard: NSPasteboard = .general
         /// Grace delay before restoring the user's clipboard after a Cmd+V
         /// paste, giving the target app time to read the pasteboard. Only the
@@ -525,7 +525,9 @@ final class PasteService {
         throw PasteServiceError.deliveryUnconfirmed
     }
 
-    private static func postCmdV() -> Bool {
+    /// K-50 experiment: when `pid` is non-nil, post the Cmd+V chord directly to that PID
+    /// instead of `.cghidEventTap`. Returning `true` means events were posted, not consumed.
+    private static func postCmdV(toPid pid: pid_t? = nil) -> Bool {
         let source = CGEventSource(stateID: .combinedSessionState)
         let cmdKey: CGKeyCode = 55
         let vKey: CGKeyCode = 9
@@ -534,43 +536,18 @@ final class PasteService {
               let vUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false),
               let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: false)
         else {
-            Self.logger.warning("Failed to create Cmd+V CGEvents")
-            return false
-        }
-
-        vDown.flags = .maskCommand
-        vUp.flags = .maskCommand
-
-        cmdDown.post(tap: .cghidEventTap)
-        vDown.post(tap: .cghidEventTap)
-        vUp.post(tap: .cghidEventTap)
-        cmdUp.post(tap: .cghidEventTap)
-        return true
-    }
-
-    /// K-50 experiment: post the Cmd+V chord directly to a PID. Honesty note:
-    /// like `postCmdV`, a `true` return means EVENTS WERE POSTED, not that
-    /// the target consumed them — the compatibility matrix (manual gate) is
-    /// what earns the `internal.latency.pidPasteEnabled` flag being flipped
-    /// ON, and the kill-switch is the instant rollback.
-    private static func postCmdVToPid(_ pid: pid_t) -> Bool {
-        let source = CGEventSource(stateID: .combinedSessionState)
-        let cmdKey: CGKeyCode = 55
-        let vKey: CGKeyCode = 9
-        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: true),
-              let vDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
-              let vUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false),
-              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: cmdKey, keyDown: false)
-        else {
-            Self.logger.warning("Failed to create PID-posted Cmd+V CGEvents")
+            Self.logger.warning("Failed to create \(pid == nil ? "Cmd+V" : "PID-posted Cmd+V", privacy: .public) CGEvents")
             return false
         }
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
-        cmdDown.postToPid(pid)
-        vDown.postToPid(pid)
-        vUp.postToPid(pid)
-        cmdUp.postToPid(pid)
+        for event in [cmdDown, vDown, vUp, cmdUp] {
+            if let pid {
+                event.postToPid(pid)
+            } else {
+                event.post(tap: .cghidEventTap)
+            }
+        }
         return true
     }
 

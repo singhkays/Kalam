@@ -28,7 +28,6 @@ final class IndicatorPresentationState: ObservableObject {
 
     struct Session {
         var style: IndicatorStyle = .machined
-        var usesDarkAppearance: Bool = true
         var reduceMotion: Bool = false
     }
 

@@ -415,7 +415,6 @@ final class OnboardingFlowTests: XCTestCase {
     @MainActor
     func testSelectMicrophoneUsesInjectedActionAndRefreshes() {
         let descriptor = MicrophoneDeviceDescriptor(
-            id: "mic-1",
             uid: "mic-1",
             name: "Test Microphone",
             deviceID: 1,
@@ -530,7 +529,6 @@ final class OnboardingFlowTests: XCTestCase {
             snapshot: snapshot ?? baseSnapshot(),
             requestMicrophoneAccessAction: {},
             refreshAction: refreshAction,
-            openSettingsAction: {},
             requestAccessibilityAccessAction: {},
             openAccessibilitySettingsAction: {},
             accessibilityTrustCheck: accessibilityTrustCheck,

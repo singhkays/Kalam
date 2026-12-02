@@ -282,6 +282,10 @@ final class SettingsModel {
         // Cancel → silent (D.5d)
     }
 
+    func useParentModelFolder() async -> Bool {
+        await store.useParentModelFolder()
+    }
+
     func rescanEngine() { store.rescanEngine() }
 
     // MARK: - Engine wizard (Option D Setup)
@@ -334,8 +338,7 @@ final class SettingsModel {
         _ = revision
         let configured = store.isModelLibraryConfigured
         let exists = store.modelFolderExistsOnDisk
-        let repoGuard = ASRModelVersion.allCases.map(\.repositoryFolderName)
-            .contains(store.modelFolder.lastPathComponent)
+        let repoGuard = ModelSetupSupport.selectedModelRepoFolderVersion(for: store.modelFolder) != nil
         let folderComplete = configured && exists && !repoGuard
         let toolDone = store.hasConfirmedHFCLIInstall
         let size = store.selectedDownloadVersion.modelSize
@@ -422,15 +425,8 @@ final class SettingsModel {
 
     var cleanupMapTitle: String {
         guard cleanupEnabled else { return "Off" }
-        let g: String = {
-            switch grammarPass {
-            case .off: return "off"
-            case .light: return "light"
-            case .full: return "full"
-            }
-        }()
         if grammarPass == .off && cleanupRulesOnCount == 0 { return "Off" }
-        return "\(cleanupRulesOnCount) rules, \(g)"
+        return "\(cleanupRulesOnCount) rules, \(grammarPass.rawValue)"
     }
 
     // MARK: - Map derivation (keep here, not in MapView)
@@ -531,9 +527,6 @@ final class SettingsModel {
         case .dictionary:
             if rules.isEmpty && isLargeAttention {
                 return "Without rules, Kalam types exactly what it heard. Add replacements when you want spoken phrases rewritten."
-            }
-            if rules.isEmpty {
-                return "Spoken phrases rewritten as you prefer."
             }
             return "Spoken phrases rewritten as you prefer."
         case .engine:

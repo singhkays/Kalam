@@ -12,11 +12,6 @@ public struct TextCleanupStats: Equatable, Sendable {
     public var punctuationEdits: Int = 0
     public var grammarEdits: Int = 0
 
-    public var fillerMs: Double = 0
-    public var backtrackMs: Double = 0
-    public var listMs: Double = 0
-    public var punctuationMs: Double = 0
-    public var grammarMs: Double = 0
     public var durationMs: Double = 0
 
     public var grammarAttempted: Bool = false
@@ -33,10 +28,6 @@ public struct TextCleanupStats: Equatable, Sendable {
 public struct TextCleanupResult: Sendable {
     public var text: String
     public var stats: TextCleanupStats
-
-    public var didChange: Bool {
-        stats.totalEdits > 0
-    }
 
     public init(text: String, stats: TextCleanupStats) {
         self.text = text
@@ -59,35 +50,27 @@ public struct TextCleanupEngine: Sendable {
         var stats = TextCleanupStats()
 
         if configuration.removeFillers {
-            let stageStart = CFAbsoluteTimeGetCurrent()
             let (updated, count) = removeFillers(in: out)
             out = updated
             stats.fillerRemovals = count
-            stats.fillerMs = (CFAbsoluteTimeGetCurrent() - stageStart) * 1000
         }
 
         if configuration.backtrack {
-            let stageStart = CFAbsoluteTimeGetCurrent()
             let (updated, count) = applyBacktrack(in: out)
             out = updated
             stats.backtrackEdits = count
-            stats.backtrackMs = (CFAbsoluteTimeGetCurrent() - stageStart) * 1000
         }
 
         if configuration.listFormatting {
-            let stageStart = CFAbsoluteTimeGetCurrent()
             let (updated, count) = formatNumberedList(in: out)
             out = updated
             stats.listItemsFormatted = count
-            stats.listMs = (CFAbsoluteTimeGetCurrent() - stageStart) * 1000
         }
 
         if configuration.punctuation {
-            let stageStart = CFAbsoluteTimeGetCurrent()
             let (updated, count) = normalizePunctuation(in: out)
             out = updated
             stats.punctuationEdits = count
-            stats.punctuationMs = (CFAbsoluteTimeGetCurrent() - stageStart) * 1000
         }
 
         if configuration.grammarMode != .off {
@@ -96,17 +79,12 @@ public struct TextCleanupEngine: Sendable {
             if out.count > Self.maxGrammarInputCharacters {
                 stats.grammarSkippedForLength = true
             } else {
-                let stageStart = CFAbsoluteTimeGetCurrent()
-                let grammarResult = applyGrammar(
-                    in: out,
-                    mode: configuration.grammarMode,
-                    timeoutMs: configuration.boundedGrammarTimeoutMs
-                )
-                stats.grammarMs = (CFAbsoluteTimeGetCurrent() - stageStart) * 1000
+                let deadline = CFAbsoluteTimeGetCurrent() + (Double(configuration.boundedGrammarTimeoutMs) / 1000.0)
+                let grammarResult = runGrammar(text: out, mode: configuration.grammarMode, deadline: deadline)
                 stats.grammarTimedOut = grammarResult.timedOut
                 if !grammarResult.timedOut {
                     out = grammarResult.text
-                    stats.grammarEdits = grammarResult.editCount
+                    stats.grammarEdits = grammarResult.edits
                 }
             }
             #endif
@@ -136,8 +114,7 @@ public struct TextCleanupEngine: Sendable {
 
         var ranges: [Range<String.Index>] = []
         tokenizer.enumerateTokens(in: out.startIndex..<out.endIndex) { range, _ in
-            let token = out[range].lowercased()
-            if Self.isSingleWordFiller(token) {
+            if Self.singleWordFillerSet.contains(out[range].lowercased()) {
                 ranges.append(range)
             }
             return true
@@ -221,44 +198,16 @@ public struct TextCleanupEngine: Sendable {
     }
 
     private func formatNumberedList(in text: String) -> (String, Int) {
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        let matches = Self.numberMarkerPattern.matches(in: text, options: [], range: nsRange)
-
-        var validMarkers: [(range: Range<String.Index>, number: Int)] = []
-        var expectedNumber = 1
-        for match in matches {
-            guard let markerRange = Range(match.range, in: text) else { continue }
-            let markerStr = String(text[markerRange]).lowercased()
-            let number: Int
-            if let mapped = Self.numberWords[markerStr] {
-                number = mapped
-            } else if let parsed = Int(markerStr.filter { $0.isNumber }) {
-                number = parsed
-            } else {
-                continue
-            }
-
-            if number == expectedNumber {
-                if Self.isFalsePositiveMarker(match: match, in: text) {
-                    continue
-                }
-                validMarkers.append((markerRange, number))
-                expectedNumber += 1
-            }
-        }
-
+        let validMarkers = Self.sequentialNumberMarkers(in: text, range: text.startIndex..<text.endIndex)
         guard let first = validMarkers.first, validMarkers.count >= 2 else { return (text, 0) }
 
-        let prefixRaw = String(text[..<first.range.lowerBound])
-        let prefix = prefixRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-
+        let prefix = String(text[..<first.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         let maxPrefixCount = validMarkers.count >= 3 ? 200 : 40
         if prefix.count > maxPrefixCount {
             return (text, 0)
         }
 
         var items: [(number: Int, item: String)] = []
-
         for index in validMarkers.indices {
             let (markerRange, number) = validMarkers[index]
             let next = index + 1
@@ -275,15 +224,38 @@ public struct TextCleanupEngine: Sendable {
 
         var parts: [String] = []
         if !prefix.isEmpty {
-            if Self.shouldAppendListIntroColon(to: prefix) {
-                parts.append("\(prefix):")
-            } else {
-                parts.append(prefix)
-            }
+            parts.append(Self.shouldAppendListIntroColon(to: prefix) ? "\(prefix):" : prefix)
         }
         parts.append(contentsOf: items.map { "\($0.number). \($0.item)" })
 
         return (parts.joined(separator: "\n"), items.count)
+    }
+
+    private static func sequentialNumberMarkers(in text: String, range: Range<String.Index>) -> [(range: Range<String.Index>, number: Int)] {
+        let nsRange = NSRange(range, in: text)
+        let matches = numberMarkerPattern.matches(in: text, options: [], range: nsRange)
+        guard !matches.isEmpty else { return [] }
+
+        var validMarkers: [(range: Range<String.Index>, number: Int)] = []
+        var expectedNumber = 1
+        for match in matches {
+            guard let markerRange = Range(match.range, in: text) else { continue }
+            let markerStr = String(text[markerRange]).lowercased()
+            let number: Int
+            if let mapped = numberWords[markerStr] {
+                number = mapped
+            } else if let parsed = Int(markerStr.filter { $0.isNumber }) {
+                number = parsed
+            } else {
+                continue
+            }
+
+            if number == expectedNumber, !isFalsePositiveMarker(match: match, in: text) {
+                validMarkers.append((markerRange, number))
+                expectedNumber += 1
+            }
+        }
+        return validMarkers
     }
 
     private func normalizePunctuation(in text: String) -> (String, Int) {
@@ -345,15 +317,6 @@ public struct TextCleanupEngine: Sendable {
     // MARK: - Grammar pass (AppKit-only)
 
 #if canImport(AppKit)
-
-    private func applyGrammar(in text: String, mode: TextCleanupGrammarMode, timeoutMs: Int) -> (text: String, editCount: Int, timedOut: Bool) {
-        let deadline = CFAbsoluteTimeGetCurrent() + (Double(timeoutMs) / 1000.0)
-        let result = runGrammar(text: text, mode: mode, deadline: deadline)
-        if result.timedOut {
-            return (text, 0, true)
-        }
-        return (result.text, result.edits, false)
-    }
 
     private func runGrammar(text: String, mode: TextCleanupGrammarMode, deadline: CFAbsoluteTime) -> (text: String, edits: Int, timedOut: Bool) {
         let checker = NSSpellChecker.shared
@@ -500,36 +463,10 @@ public struct TextCleanupEngine: Sendable {
 
     private func listAwareBacktrackStart(before index: String.Index, clauseStart: String.Index, in text: String) -> String.Index? {
         guard clauseStart < index else { return nil }
-
-        let clauseRange = NSRange(clauseStart..<index, in: text)
-        let matches = Self.numberMarkerPattern.matches(in: text, options: [], range: clauseRange)
-        guard matches.count >= 2 else { return nil }
-
-        var validRanges: [(range: Range<String.Index>, number: Int)] = []
-        var expectedNumber = 1
-
-        for match in matches {
-            guard let markerRange = Range(match.range, in: text) else { continue }
-            let marker = String(text[markerRange]).lowercased()
-            let number: Int
-            if let mapped = Self.numberWords[marker] {
-                number = mapped
-            } else if let parsed = Int(marker.filter { $0.isNumber }) {
-                number = parsed
-            } else {
-                continue
-            }
-
-            guard number == expectedNumber else { continue }
-            guard !Self.isFalsePositiveMarker(match: match, in: text) else { continue }
-            validRanges.append((markerRange, number))
-            expectedNumber += 1
-        }
-
+        let validRanges = Self.sequentialNumberMarkers(in: text, range: clauseStart..<index)
         guard let lastRange = validRanges.last, lastRange.number > 1 else {
             return nil
         }
-
         return lastRange.range.lowerBound
     }
 
@@ -590,10 +527,6 @@ public struct TextCleanupEngine: Sendable {
         ]
         let candidate = words.joined(separator: " ")
         return phrases.contains(candidate)
-    }
-
-    private static func isSingleWordFiller(_ token: String) -> Bool {
-        singleWordFillerSet.contains(token)
     }
 
     /// Explicit allow-list of known filler words and their elongated variants.

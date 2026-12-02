@@ -24,7 +24,7 @@ enum PTTActivationMode: String, CaseIterable, Identifiable {
 
 // MARK: - Key Combination
 
-enum KeyCombination: String, CaseIterable, Identifiable {
+enum KeyCombination: String {
     // Right modifiers (most common PTT keys)
     case rightCommand = "rightCommand"
     case rightOption = "rightOption"
@@ -41,8 +41,6 @@ enum KeyCombination: String, CaseIterable, Identifiable {
     
     // Special
     case notSpecified = "notSpecified"
-    
-    var id: String { rawValue }
 
     var modifierOnlyFlags: NSEvent.ModifierFlags? {
         switch self {
@@ -163,7 +161,7 @@ enum KeyCombination: String, CaseIterable, Identifiable {
 
 // MARK: - Legacy Key Enum (kept for backward compatibility)
 
-enum PTTHotkeyKey: String, CaseIterable, Identifiable {
+enum PTTHotkeyKey: String, CaseIterable {
     case a, b, c, d, e, f, g, h, i, j, k, l, m
     case n, o, p, q, r, s, t, u, v, w, x, y, z
     case zero = "0"
@@ -179,8 +177,6 @@ enum PTTHotkeyKey: String, CaseIterable, Identifiable {
     case space
     case f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
 
-    var id: String { rawValue }
-
     var displayName: String {
         switch self {
         case .space:
@@ -191,57 +187,7 @@ enum PTTHotkeyKey: String, CaseIterable, Identifiable {
     }
 
     var hotKeyValue: Key {
-        switch self {
-        case .a: return .a
-        case .b: return .b
-        case .c: return .c
-        case .d: return .d
-        case .e: return .e
-        case .f: return .f
-        case .g: return .g
-        case .h: return .h
-        case .i: return .i
-        case .j: return .j
-        case .k: return .k
-        case .l: return .l
-        case .m: return .m
-        case .n: return .n
-        case .o: return .o
-        case .p: return .p
-        case .q: return .q
-        case .r: return .r
-        case .s: return .s
-        case .t: return .t
-        case .u: return .u
-        case .v: return .v
-        case .w: return .w
-        case .x: return .x
-        case .y: return .y
-        case .z: return .z
-        case .zero: return .zero
-        case .one: return .one
-        case .two: return .two
-        case .three: return .three
-        case .four: return .four
-        case .five: return .five
-        case .six: return .six
-        case .seven: return .seven
-        case .eight: return .eight
-        case .nine: return .nine
-        case .space: return .space
-        case .f1: return .f1
-        case .f2: return .f2
-        case .f3: return .f3
-        case .f4: return .f4
-        case .f5: return .f5
-        case .f6: return .f6
-        case .f7: return .f7
-        case .f8: return .f8
-        case .f9: return .f9
-        case .f10: return .f10
-        case .f11: return .f11
-        case .f12: return .f12
-        }
+        Key(carbonKeyCode: UInt32(keyCode))!
     }
 
     var isFunctionKey: Bool {
@@ -253,59 +199,12 @@ enum PTTHotkeyKey: String, CaseIterable, Identifiable {
         }
     }
 
+    private static let byKeyCode: [UInt16: PTTHotkeyKey] = Dictionary(
+        uniqueKeysWithValues: allCases.map { ($0.keyCode, $0) }
+    )
+
     static func fromKeyCode(_ keyCode: UInt16) -> PTTHotkeyKey? {
-        switch keyCode {
-        case 0: return .a
-        case 11: return .b
-        case 8: return .c
-        case 2: return .d
-        case 14: return .e
-        case 3: return .f
-        case 5: return .g
-        case 4: return .h
-        case 34: return .i
-        case 38: return .j
-        case 40: return .k
-        case 37: return .l
-        case 46: return .m
-        case 45: return .n
-        case 31: return .o
-        case 35: return .p
-        case 12: return .q
-        case 15: return .r
-        case 1: return .s
-        case 17: return .t
-        case 32: return .u
-        case 9: return .v
-        case 13: return .w
-        case 7: return .x
-        case 16: return .y
-        case 6: return .z
-        case 29: return .zero
-        case 18: return .one
-        case 19: return .two
-        case 20: return .three
-        case 21: return .four
-        case 23: return .five
-        case 22: return .six
-        case 26: return .seven
-        case 28: return .eight
-        case 25: return .nine
-        case 49: return .space
-        case 122: return .f1
-        case 120: return .f2
-        case 99: return .f3
-        case 118: return .f4
-        case 96: return .f5
-        case 97: return .f6
-        case 98: return .f7
-        case 100: return .f8
-        case 101: return .f9
-        case 109: return .f10
-        case 103: return .f11
-        case 111: return .f12
-        default: return nil
-        }
+        byKeyCode[keyCode]
     }
 
     /// Reverse of `fromKeyCode` — the ANSI virtual key code for this key (settings redesign custom capture).
@@ -435,12 +334,7 @@ struct PTTHotkeyConfiguration: Equatable {
         }
 
         if resolved.keyCombination != .notSpecified {
-            let mapping = resolved.keyCombination.keyMapping
-            resolved.key = mapping.key
-            resolved.command = mapping.command
-            resolved.shift = mapping.shift
-            resolved.option = mapping.option
-            resolved.control = mapping.control
+            resolved.syncLegacyFields(from: resolved.keyCombination)
         }
 
         // HotKey supports plain function keys. For non-function keys require at least one modifier.
@@ -453,16 +347,28 @@ struct PTTHotkeyConfiguration: Equatable {
         return resolved
     }
 
+    private mutating func syncLegacyFields(from combination: KeyCombination) {
+        let mapping = combination.keyMapping
+        key = mapping.key
+        command = mapping.command
+        shift = mapping.shift
+        option = mapping.option
+        control = mapping.control
+    }
+
     mutating func apply(keyCombination: KeyCombination) {
         self.keyCombination = keyCombination
         if keyCombination != .notSpecified {
-            let mapping = keyCombination.keyMapping
-            key = mapping.key
-            command = mapping.command
-            shift = mapping.shift
-            option = mapping.option
-            control = mapping.control
+            syncLegacyFields(from: keyCombination)
         }
+    }
+
+    var resolvedChord: KeyChord? {
+        if let custom = customChord { return custom }
+        guard keyCombination != .notSpecified,
+              let preset = HotkeyPreset.allCases.first(where: { $0.liveCombination == keyCombination })
+        else { return nil }
+        return preset.makeChord()
     }
 
     mutating func selectShortcut(_ chord: KeyChord?) {
@@ -476,14 +382,14 @@ struct PTTHotkeyConfiguration: Equatable {
     }
 
     var displayString: String {
-        if let custom = normalized().customChord {
+        let c = normalized()
+        if let custom = c.customChord {
             return custom.displayVerbose
         }
-        if keyCombination != .notSpecified {
-            return keyCombination.displayName
+        if c.keyCombination != .notSpecified {
+            return c.keyCombination.displayName
         }
-        
-        let c = normalized()
+
         var parts: [String] = []
         if c.control { parts.append("^") }
         if c.option { parts.append("⌥") }

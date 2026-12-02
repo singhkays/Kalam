@@ -1,19 +1,11 @@
 import SwiftUI
 import AppKit
 @preconcurrency import AVFoundation
-@preconcurrency import FluidAudio
 import Foundation
 import ApplicationServices
-import CoreAudio
-import AudioToolbox
 import ServiceManagement
 import OSLog
 import KalamTextEngine
-
-// MARK: - Fix: Missing Accessibility Attribute Constants
-// Some AX attributes aren't exposed in Swift headers, add them manually.
-// MARK: - App
-private let pasteKeyCode: CGKeyCode = 9 // 'V' key (ANSI V) for Command+V
 
 
 // MARK: - App
@@ -102,12 +94,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return c
         }
 
+        nonisolated static func isSnrAwareEnabled(defaults: UserDefaults) -> Bool {
+            guard defaults.object(forKey: snrAwareEnabledKey) != nil else {
+                return defaultSnrAwareEnabled
+            }
+            return defaults.bool(forKey: snrAwareEnabledKey)
+        }
+
         nonisolated static func postRollConfig(postRollMs: Int, defaults: UserDefaults) -> PostRollDecision.Config {
-            if defaults.object(forKey: snrAwareEnabledKey) != nil {
-                if !defaults.bool(forKey: snrAwareEnabledKey) {
-                    return PostRollDecision.Config(minMs: AppDelegate.postRollEarlyExitMinMs, maxMs: postRollMs)
-                }
-            } else if !defaultSnrAwareEnabled {
+            guard isSnrAwareEnabled(defaults: defaults) else {
                 return PostRollDecision.Config(minMs: AppDelegate.postRollEarlyExitMinMs, maxMs: postRollMs)
             }
             // Enabled (default ON after Task 3)
@@ -230,18 +225,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWC: NSWindowController?
     private var onboardingWC: NSWindowController?
     private var onboardingController: OnboardingFlowController?
-    private var modelsConfigObserver: NSObjectProtocol?
+    private var notificationObservers: [NSObjectProtocol] = []
     private var modelsConfigCoalesceTask: Task<Void, Never>?
-    private var generalSettingsObserver: NSObjectProtocol?
-    private var microphonePriorityObserver: NSObjectProtocol?
-    private var openSetupObserver: NSObjectProtocol?
-    private var appDidBecomeActiveObserver: NSObjectProtocol?
     private var localKeyDownMonitor: Any?
     private var globalKeyDownMonitor: Any?
     private var audioMonitor: AudioDeviceMonitor?
     private var inputRefreshPending = false
     private var interruptedDrainGeneration: Int?
-    private var selectedInputUID: String?
     private var duckingStartWorkItem: DispatchWorkItem?
     private let recordingChime = NSSound(named: NSSound.Name("Breeze"))
     private var recordingChimePlayer: AVAudioPlayer?
@@ -277,8 +267,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `defaults write singhkays.Kalam internal.latency.snr* …` then restart)
         UserDefaults.standard.register(defaults: [
             "duckEnabled": true,
-            "duckFactor": 0.1,
-            "fadeMs": 150,
             GeneralSettingsKeys.launchAtLogin: GeneralSettingsConfiguration.defaults.launchAtLogin,
             GeneralSettingsKeys.showInDock: GeneralSettingsConfiguration.defaults.showInDock,
             GeneralSettingsKeys.escapeCancelsRecording: GeneralSettingsConfiguration.defaults.escapeCancelsRecording,
@@ -325,14 +313,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlay.prewarm()
 
-        // TEMP-DIAG-HALO (revert before commit): headless pill screenshot.
-        // KALAM_DEBUG_PILL=1 shows the live recording pill with no audio/hotkey.
-        if ProcessInfo.processInfo.environment["KALAM_DEBUG_PILL"] != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.overlay.showRecording(isHoldMode: true)
-            }
-        }
-
         // Status bar icon/menu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -360,8 +340,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CustomDictionaryManager.shared.bootstrap()
         logITNStatusOnStartup()
         warmupPostProcessing()
-        
-        selectedInputUID = UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID)
 
         hotkeyRegistration.onPTTChanged = { [weak self] isDown in
             self?.handleHotkeyEvent(isDown: isDown)
@@ -375,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.refreshOnboardingState(reopenIfNeeded: false)
         }
 
-        modelsConfigObserver = NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .modelsConfigurationDidChange,
             object: nil,
             queue: .main
@@ -409,9 +387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.modelsConfigCoalesceTask = run
                 await run.value
             }
-        }
+        })
 
-        generalSettingsObserver = NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .generalSettingsConfigurationDidChange,
             object: nil,
             queue: .main
@@ -420,9 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.invalidateOnboardingSnapshot()
                 self?.applyGeneralSettings()
             }
-        }
+        })
 
-        microphonePriorityObserver = NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .microphonePriorityDidChange,
             object: nil,
             queue: .main
@@ -433,20 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 self?.invalidateOnboardingSnapshot()
             }
-        }
+        })
 
-        openSetupObserver = NotificationCenter.default.addObserver(
-            forName: .openSetupFlow,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                self.showOnboardingWindow(mode: self.currentOnboardingSnapshot().mode)
-            }
-        }
-
-        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
@@ -460,7 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.prepareRuntimeIfPossible()
                 self.refreshOnboardingState(reopenIfNeeded: true)
             }
-        }
+        })
 
         // microphone recovery after sleep or device change: react to audio-topology changes (dock reconnects, device
         // death) and system wake — the audio graph must be re-prepared
@@ -517,28 +484,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopRecordingDucking()
         transcriptionWork?.task.cancel()
         cancelMicStallWatchdog()
-        if let modelsConfigObserver {
-            NotificationCenter.default.removeObserver(modelsConfigObserver)
-            self.modelsConfigObserver = nil
-        }
+        notificationObservers.forEach(NotificationCenter.default.removeObserver)
+        notificationObservers.removeAll()
         modelsConfigCoalesceTask?.cancel()
         modelsConfigCoalesceTask = nil
-        if let generalSettingsObserver {
-            NotificationCenter.default.removeObserver(generalSettingsObserver)
-            self.generalSettingsObserver = nil
-        }
-        if let microphonePriorityObserver {
-            NotificationCenter.default.removeObserver(microphonePriorityObserver)
-            self.microphonePriorityObserver = nil
-        }
-        if let appDidBecomeActiveObserver {
-            NotificationCenter.default.removeObserver(appDidBecomeActiveObserver)
-            self.appDidBecomeActiveObserver = nil
-        }
-        if let openSetupObserver {
-            NotificationCenter.default.removeObserver(openSetupObserver)
-            self.openSetupObserver = nil
-        }
         audioMonitor?.stop()
         audioMonitor = nil
         if let localKeyDownMonitor {
@@ -556,7 +505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     @objc private func openSettings() {
-        openSettingsWindow(selectModelsTab: false)
+        openSettingsWindow()
     }
 
     @objc private func openLatestRelease() {
@@ -567,12 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showOnboardingWindow(mode: currentOnboardingSnapshot().mode)
     }
 
-    private func openSettingsWindow(selectModelsTab: Bool) {
+    private func openSettingsWindow() {
         if let wc = settingsWC {
             presentWindowController(wc, centerIfNeeded: wc.window?.isVisible != true)
-            if selectModelsTab {
-                postSelectModelsTab()
-            }
             return
         }
         // Settings redesign: the settings window is a fixed 980×660 borderless custom NSWindow
@@ -596,18 +542,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wc = NSWindowController(window: w)
         self.settingsWC = wc
         presentWindowController(wc, centerIfNeeded: true)
-        w.makeKeyAndOrderFront(nil)
-        if selectModelsTab {
-            postSelectModelsTab()
-        }
-    }
-
-    /// settings deep link (`.selectModelsSettingsTab` → Engine dive). Posted on the next
-    /// runloop turn so the freshly created SettingsRoot has registered its observer.
-    private func postSelectModelsTab() {
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .selectModelsSettingsTab, object: nil)
-        }
     }
 
     private func currentOnboardingSnapshot() -> OnboardingStatusSnapshot {
@@ -720,10 +654,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.refreshOnboardingState(reopenIfNeeded: false)
                 }
             },
-            openSettingsAction: { [weak self] in
-                guard let self else { return }
-                self.openSettingsWindow(selectModelsTab: false)
-            },
             relaunchAppAction: { [hotkeyRegistration] in
                 guard hotkeyRegistration.prepareForRelaunch() else { return }
                 AppRelauncher.relaunch {
@@ -750,9 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.onboardingWC?.window?.close()
         }
         let hostingController = NSHostingController(rootView: root)
-        if #available(macOS 13.0, *) {
-            hostingController.sizingOptions = []
-        }
+        hostingController.sizingOptions = []
         let window = NSWindow(contentViewController: hostingController)
         window.styleMask = [.titled, .closable]
         configureOnboardingWindow(window, mode: mode)
@@ -866,18 +794,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        if #available(macOS 13.0, *) {
-            do {
-                if settings.launchAtLogin {
-                    if SMAppService.mainApp.status != .enabled {
-                        try SMAppService.mainApp.register()
-                    }
-                } else if SMAppService.mainApp.status == .enabled {
-                    try SMAppService.mainApp.unregister()
+        do {
+            if settings.launchAtLogin {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
                 }
-            } catch {
-                logger.warning("Failed to update launch-at-login errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+            } else if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
             }
+        } catch {
+            logger.warning("Failed to update launch-at-login errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
         }
     }
 
@@ -1267,7 +1193,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             let pickedUID = try prepareAudioForRecording()
-            selectedInputUID = pickedUID
             startLatencyProbe?.mark(.audioPrepared)
             UserDefaults.standard.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         } catch {
@@ -1524,7 +1449,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Capture PTT times on MainActor before detaching
         let pttDown = self.pttDownTime
         let pttUp = self.pttUpTime
-        let generation = recordingSessions.currentGeneration()
+        let segmentEstimateMs = Int((pttUp - pttDown) * 1000)
+        let postRollMs = interruptedByDeviceChange ? 0 : Self.postRollForSegment(
+            pttDown: pttDown,
+            pttUp: pttUp,
+            defaults: .standard,
+            logger: self.logger
+        )
         // K-52: identity of the session being stopped — carried into the
         // transcription task so every pipeline callback names its session.
         let stopSessionID = recordingSessions.currentSessionID ?? UUID()
@@ -1549,7 +1480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // cancelled by the next session's start (stale-recording paste guard) and must NOT own the
         // engine-stop/drain step, or a rapid re-record would skip it and leave
         // the engine running under the next session.
-        let stopTask = Task(priority: .userInitiated) { [weak self, audioGeneration] in
+        let stopTask = Task(priority: .userInitiated) { [weak self, audioGeneration, postRollMs, segmentEstimateMs] in
             guard let self else { return CapturedPCM([]) }
             defer {
                 self.recordingStopTask = nil
@@ -1562,17 +1493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if interruptedByDeviceChange {
                 return CapturedPCM(self.audio.finishStop(expectedGeneration: audioGeneration))
             }
-            let postRollMs = Self.postRollForSegment(
-                pttDown: pttDown,
-                pttUp: pttUp,
-                defaults: .standard,
-                logger: self.logger
-            )
             // K-49: the tail-silence poll is the trailing-phoneme protection
             // (3 consecutive silent 20 ms windows + a small safety floor). The
             // old adaptive post-roll value is now the CEILING for the fixed
             // path; the SNR-aware policy (Task 3) extends it per room SNR.
-            let segmentEstimateMs = Int((pttUp - pttDown) * 1000)
             let config = LatencyTuningOptions.postRollConfig(postRollMs: postRollMs, defaults: .standard)
             return CapturedPCM(await self.audio.stopWithEarlyExit(
                 pinnedGeneration: audioGeneration,
@@ -1584,7 +1508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         // Run as an actor-inherited task instead of Task.detached so Swift 6 does not
         // send MainActor app state into an unisolated closure. Add post-roll to preserve trailing phonemes.
-        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, generation, stopTask, stopSessionID, destination, targetElement] in
+        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, segmentEstimateMs, postRollMs, stopTask, stopSessionID, destination, targetElement] in
             guard let self else { return }
             defer {
                 if self.transcriptionWork?.session == stopSessionID { self.transcriptionWork = nil }
@@ -1625,15 +1549,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let afterStop = CFAbsoluteTimeGetCurrent()
             let keyDownToUp = pttUp - pttDown
             let upToSamples = afterStop - keyUpToStopStart
-            // Segment estimate is derived from the PTT hold time; the paste
-            // delay decision below reuses it without re-measuring.
-            let segmentEstimateMs = Int((pttUp - pttDown) * 1000)
-            let postRollMs = Self.postRollForSegment(
-                pttDown: pttDown,
-                pttUp: pttUp,
-                defaults: defaults,
-                logger: self.logger
-            )
             var sessionTimingExtras = ""
             if stageTimingEnabled {
                 let st = self.audio.lastSessionTiming
@@ -1652,13 +1567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // human-readable logs; exact effectiveMax is in the PostRoll log.
                 let trustDb = LatencyTuningOptions.snrConstants(from: defaults).trustSnrDb
                 let mode: String
-                let awareEnabled: Bool = {
-                    if UserDefaults.standard.object(forKey: LatencyTuningOptions.snrAwareEnabledKey) != nil {
-                        return UserDefaults.standard.bool(forKey: LatencyTuningOptions.snrAwareEnabledKey)
-                    }
-                    return LatencyTuningOptions.defaultSnrAwareEnabled
-                }()
-                if !awareEnabled {
+                if !LatencyTuningOptions.isSnrAwareEnabled(defaults: defaults) {
                     mode = "fixed"
                 } else {
                     mode = snr < trustDb ? "snrAware-low" : "snrAware-trusted"
@@ -1817,7 +1726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
                 try Task.checkCancellation()
-                guard self.recordingSessions.isCurrent(generation) else { return }
+                guard self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("paste-wait")
 
                 do {
@@ -1896,7 +1805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let transcript = CommittedTranscript(session: session, text: text, destination: destination)
         if lifecycle == .transcribing(session: session) {
             committedTranscript = transcript
-            return dispatchLifecycle(.asrFinished(session: session, result: .text(text)), context: "asr-done")
+            return dispatchLifecycle(.asrFinished(session: session, result: .text), context: "asr-done")
         }
         if pendingPreserveSession == session {
             fulfillPendingPreservation(transcript)

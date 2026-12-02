@@ -34,7 +34,7 @@ struct DiveView: View {
     }
 
     private var diveBar: some View {
-        HStack(spacing: 12) {
+        SettingsTopBar(privacyLine: privacyLine, wordmarkLeadingPadding: 4) {
             Button {
                 path = []
             } label: {
@@ -54,21 +54,6 @@ struct DiveView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Back to overview")
-
-            Text("Kalam")
-                .font(SettingsType.styleBarWordmark)
-                .compassTracking(SettingsType.trackBarWordmark)
-                .foregroundStyle(Color.kInk)
-                .padding(.leading, 4)
-
-            Spacer()
-            PrivacyPill(line: privacyLine)
-        }
-        .padding(.horizontal, 18)
-        .frame(height: SettingsLayout.bar)
-        .overlay(alignment: .bottom) {
-            // Mockup `.bar` inset hairline: rgba(26,26,24,.10) light, white @8% dark (body.dark .bar).
-            Rectangle().fill(Color.kBarHair).frame(height: 1)
         }
     }
 

@@ -11,16 +11,6 @@ enum KalamExternalLinks {
     }
 }
 
-enum KalamAppVersion {
-    static var displayString: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        if let version, !version.isEmpty {
-            return version
-        }
-        return "Unknown"
-    }
-}
-
 /// The user-facing app name for the *running build*. Debug builds ship as
 /// "Kalam-test" (`singhkays.Kalam-test`, PRODUCT_NAME `$(TARGET_NAME)-test`);
 /// Release is plain "Kalam". Copy that names the app (permission instructions,
@@ -39,10 +29,5 @@ enum KalamAppName {
         #else
         return "Kalam"
         #endif
-    }
-
-    /// True when this is the -Test (development) flavor of the app.
-    static var isTestBuild: Bool {
-        current.lowercased().hasSuffix("-test")
     }
 }

@@ -144,16 +144,7 @@ struct OnboardingDeckCards: View {
     @ViewBuilder
     private var backButton: some View {
         if route != .welcome {
-            Button {
-                onBack()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .bold))
-                    Text("Back")
-                }
-            }
-            .buttonStyle(OnboardingActionButtonStyle(prominent: false))
+            OnboardingBackButton(action: onBack)
         }
     }
 
@@ -329,7 +320,6 @@ struct OnboardingDeckCards: View {
     }
 
     private var accessibilityCard: some View {
-        let status = controller.snapshot.accessibilityStatus
         let displayStatus = accessibilityDisplayStatus
         return OnboardingCardContent(
             headingFocused: headingFocused,
@@ -368,7 +358,7 @@ struct OnboardingDeckCards: View {
                         .font(SettingsFont.body(12.5, weight: 400))
                         .foregroundStyle(OnboardingDeckTokens.ink2)
                         .fixedSize(horizontal: false, vertical: true)
-                case .ready, .invalid:
+                case .ready:
                     EmptyView()
                 }
             }
@@ -429,7 +419,6 @@ struct OnboardingDeckCards: View {
                         installCommand: ModelSetupSupport.huggingFaceInstallCommand,
                         installCommandCopied: controller.installCommandCopied,
                         onChooseFolder: controller.chooseModelFolder,
-                        onChangeFolder: controller.chooseModelFolder,
                         onOpenInFinder: controller.openModelFolderInFinder,
                         onClearFolder: controller.clearModelFolder,
                         selectedRepo: controller.selectedModelRepoFolderVersion,
@@ -601,7 +590,7 @@ struct OnboardingDeckCards: View {
     private func tone(for status: OnboardingRequirementStatus) -> OnboardingStatusCallout.Tone {
         if status.isReady { return .success }
         switch status {
-        case .denied, .invalid, .pendingRelaunch:
+        case .denied, .pendingRelaunch:
             return .error
         case .pendingExternal:
             return .warning
@@ -633,7 +622,7 @@ struct OnboardingDeckCards: View {
                 tagTone: .warning,
                 entries: ModelSetupSupport.requiredModelFiles(for: controller.snapshot.selectedModelVersion)
                     .map { name in
-                        OnboardingManifestPanel.OnboardingManifestEntry(name: name, isPresent: !missing.contains(name))
+                        ASRModelFileEntry(name: name, isPresent: !missing.contains(name))
                     }
             )
             Text("The download was interrupted. Run the command again; it skips files already on disk and fetches only the missing ones.")
@@ -654,13 +643,6 @@ private struct HotkeyCardContent: View {
     let onAdvance: () -> Void
     let onBack: () -> Void
     let headingFocused: AccessibilityFocusState<Bool>.Binding
-
-    init(controller: OnboardingFlowController, onAdvance: @escaping () -> Void, onBack: @escaping () -> Void, headingFocused: AccessibilityFocusState<Bool>.Binding) {
-        self.controller = controller
-        self.onAdvance = onAdvance
-        self.onBack = onBack
-        self.headingFocused = headingFocused
-    }
 
     var body: some View {
         OnboardingCardContent(
@@ -705,16 +687,7 @@ private struct HotkeyCardContent: View {
             }
         } footer: {
             HStack {
-                Button {
-                    onBack()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Back")
-                    }
-                }
-                .buttonStyle(OnboardingActionButtonStyle(prominent: false))
+                OnboardingBackButton(action: onBack)
                 Spacer()
                 // hotkey onboarding card UX follow-up: the label names the CURRENT state until the
                 // user confirms it. "Use this shortcut" (unconfirmed) vs
@@ -762,12 +735,7 @@ private struct HotkeyCardContent: View {
     private var hotkeyBinding: Binding<KeyChord?> {
         Binding(
             get: {
-                let config = controller.hotkeyConfiguration.normalized()
-                if let custom = config.customChord { return custom }
-                guard config.keyCombination != .notSpecified,
-                      let preset = HotkeyPreset.allCases.first(where: { $0.liveCombination == config.keyCombination })
-                else { return nil }
-                return preset.makeChord()
+                controller.hotkeyConfiguration.normalized().resolvedChord
             },
             set: { chord in
                 guard let chord else { return }

@@ -37,7 +37,6 @@ enum IndicatorTokens {
     static let ringGlowWidth: CGFloat = 6
     static let ringGlowOpacity: Double = 0.38
     static let ringStaticOpacity: Double = 0.48
-    static let ringListeningPeriod: Double = 3.6
     static let ringTranscribingPeriod: Double = 2.4
 
     /// Ring gating law (D-2, owner correction 2026-09-09): the moving ring is

@@ -5,24 +5,12 @@ struct EnginePane: View {
 
     var body: some View {
             VStack(alignment: .leading, spacing: 0) {
-            Text("The engine")
-                .font(SettingsType.styleDiveKicker)
-                .compassTracking(SettingsType.trackDiveKicker)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kGreen)
-                .accessibilityAddTraits(.isHeader)
-
-            (
-                Text("The engine ").font(SettingsType.styleDiveDisplay).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk)
-                    + Text("lives on your disk.").font(SettingsType.styleDiveDisplayItalic).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk2)
+            SettingsDiveHeader(
+                kicker: "The engine",
+                titlePrefix: "The engine ",
+                titleItalic: "lives on your disk.",
+                lede: model.setupStep.lede
             )
-            .padding(.top, 9)
-
-            Text(lede)
-                .font(SettingsType.styleLede)
-                .foregroundStyle(Color.kInk2)
-                .padding(.top, 10)
-                .fixedSize(horizontal: false, vertical: true)
 
             EngineGetTheModelCard(model: model)
                 .padding(.top, 18)
@@ -31,20 +19,7 @@ struct EnginePane: View {
                 .padding(.top, 18)
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Why there is no auto download")
-                        .font(SettingsType.styleCardHeaderLabel)
-                        .compassTracking(SettingsType.trackCardHeaderLabel)
-                        .textCase(.uppercase)
-                        .foregroundStyle(Color.kInk3)
-                    Spacer()
-                }
-                .padding(SettingsLayout.diveCardHeaderPad)
-                // Header casts its own shadow into its bottom padding
-                // (v1.3.8): matches the Setup / Active model / Key headers.
-                .overlay(alignment: .bottom) {
-                    HeaderWash()
-                }
+                SettingsCardHeader(title: "Why there is no auto download", showsWash: true)
 
                 Text("Kalam is compiled without network entitlements, so you bring the model; the app never fetches one.")
                     .font(SettingsFont.body(12.5))
@@ -54,9 +29,7 @@ struct EnginePane: View {
                     .padding(.top, 8)
                     .padding(.bottom, 14)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 14)
         }
         // No rescan-on-appear: the body above already reads live state on
@@ -64,14 +37,5 @@ struct EnginePane: View {
         // reuses it. An appear-time rescan would wipe the memo and force a
         // second full cold evaluation on every entry. Fresh disk truth comes
         // from Check again, folder change, and config notifications instead.
-    }
-
-    /// Lede variants come from the Task 1 wizard routing: first-run Missing
-    /// carries the work estimate (`3 steps · ~5 min · Terminal once`, D1);
-    /// the other states carry their own D-figure lede. Setup header trailing
-    /// likewise comes from routing (`model.setupStep.headerTrailing`,
-    /// rendered inside the wizard card).
-    private var lede: String {
-        model.setupStep.lede
     }
 }

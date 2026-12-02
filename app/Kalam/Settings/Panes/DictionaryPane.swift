@@ -18,22 +18,13 @@ struct DictionaryPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("The dictionary")
-                .font(SettingsType.styleDiveKicker)
-                .compassTracking(SettingsType.trackDiveKicker)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kGreen)
-
-            (
-                Text("Teach Kalam the words ").font(SettingsType.styleDiveDisplay).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk)
-                    + Text("it keeps getting wrong.").font(SettingsType.styleDiveDisplayItalic).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk2)
+            SettingsDiveHeader(
+                kicker: "The dictionary",
+                titlePrefix: "Teach Kalam the words ",
+                titleItalic: "it keeps getting wrong.",
+                lede: "When you say a rule’s phrase, Kalam types the replacement instead.",
+                kickerIsHeader: false
             )
-            .padding(.top, 9)
-
-            Text("When you say a rule’s phrase, Kalam types the replacement instead.")
-                .font(SettingsType.styleLede)
-                .foregroundStyle(Color.kInk2)
-                .padding(.top, 10)
 
             if model.rules.isEmpty && phase == .browsing && query.isEmpty {
                 emptyState
@@ -184,9 +175,7 @@ struct DictionaryPane: View {
                 }
             }
         }
-        .background(Color.kPanel)
-        .clipShape(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous).stroke(Color.kHair))
+        .settingsCard(continuous: true)
         .padding(.top, 18)
     }
 
@@ -368,9 +357,9 @@ struct DictionaryPane: View {
     }
 
     private func save() {
-        let spoken = String(draftSpoken.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+        let spoken = draftSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
-        let typed = String(draftTyped.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+        let typed = draftTyped.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
         guard !spoken.isEmpty, !typed.isEmpty else { return }
 
@@ -383,22 +372,6 @@ struct DictionaryPane: View {
             break
         }
         phase = .browsing
-    }
-}
-
-struct SettingsSecondaryButtonStyle: ButtonStyle {
-    @State private var hovering = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(SettingsFont.body(12.5))
-            .foregroundStyle(Color.kInk)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 6)
-            .background(configuration.isPressed || hovering ? Color.kWell : Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.radiusButton).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.radiusButton)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .onHover { hovering = $0 }
     }
 }
 

@@ -31,6 +31,16 @@ enum AccessibilityFocusResolver {
         let expectedPID = frontmostApp?.processIdentifier
         var diagnostics: [String] = []
 
+        func resolved(_ element: AXUIElement, via strategy: String) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
+            .success(
+                AccessibilityFocusedElementResolution(
+                    element: Self.boundMessagingTimeout(element),
+                    appName: appName,
+                    strategy: strategy
+                )
+            )
+        }
+
         let systemWideElement = AXUIElementCreateSystemWide()
         // Bound the query like the per-app element below: without an explicit
         // timeout this inherits the AX default (seconds) and a wedged AX peer
@@ -47,13 +57,7 @@ enum AccessibilityFocusResolver {
                     "System-wide focused element belonged to pid \(resolvedPID), expected pid \(expectedPID)"
                 )
             } else {
-                return .success(
-                    AccessibilityFocusedElementResolution(
-                        element: Self.boundMessagingTimeout(focusedElement),
-                        appName: appName,
-                        strategy: "system-wide focused element"
-                    )
-                )
+                return resolved(focusedElement, via: "system-wide focused element")
             }
         }
 
@@ -73,13 +77,7 @@ enum AccessibilityFocusResolver {
             label: "Frontmost app focused element",
             diagnostics: &diagnostics
         ) {
-            return .success(
-                AccessibilityFocusedElementResolution(
-                    element: Self.boundMessagingTimeout(focusedElement),
-                    appName: appName,
-                    strategy: "frontmost app focused element"
-                )
-            )
+            return resolved(focusedElement, via: "frontmost app focused element")
         }
 
         if let windowElement = copyElementAttribute(
@@ -96,13 +94,7 @@ enum AccessibilityFocusResolver {
                 label: "Focused window focused element",
                 diagnostics: &diagnostics
             ) {
-                return .success(
-                    AccessibilityFocusedElementResolution(
-                        element: Self.boundMessagingTimeout(focusedElement),
-                        appName: appName,
-                        strategy: "focused window focused element"
-                    )
-                )
+                return resolved(focusedElement, via: "focused window focused element")
             }
 
             if let focusedDescendant = findFocusedDescendant(
@@ -110,13 +102,7 @@ enum AccessibilityFocusResolver {
                 depth: 0,
                 maxDepth: descendantSearchDepth
             ) {
-                return .success(
-                    AccessibilityFocusedElementResolution(
-                        element: Self.boundMessagingTimeout(focusedDescendant),
-                        appName: appName,
-                        strategy: "focused window descendant search"
-                    )
-                )
+                return resolved(focusedDescendant, via: "focused window descendant search")
             }
 
             diagnostics.append("Focused window descendant search found no focused child")

@@ -52,7 +52,7 @@ struct MapView: View {
     }
 
     private var mapBar: some View {
-        HStack(spacing: 12) {
+        SettingsTopBar(privacyLine: privacyLine) {
             Button(action: onClose) {
                 Text("✕")
                     .font(.system(size: SettingsIcon.s12, weight: SettingsIcon.weight))
@@ -66,20 +66,6 @@ struct MapView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close")
-
-            Text("Kalam")
-                .font(SettingsType.styleBarWordmark)
-                .compassTracking(SettingsType.trackBarWordmark)
-                .foregroundStyle(Color.kInk)
-
-            Spacer()
-            PrivacyPill(line: privacyLine)
-        }
-        .padding(.horizontal, 18)
-        .frame(height: SettingsLayout.bar)
-        .overlay(alignment: .bottom) {
-            // Mockup `.bar` inset hairline: rgba(26,26,24,.10) light, white @8% dark (body.dark .bar).
-            Rectangle().fill(Color.kBarHair).frame(height: 1)
         }
     }
 
@@ -112,8 +98,7 @@ struct MapView: View {
                     title: model.mapCardTitle(for: dest),
                     state: model.mapCardState(for: dest),
                     description: model.mapCardDescription(for: dest),
-                    isAttentionLarge: attentionStyle,
-                    isWideFill: span && !attentionStyle
+                    isAttentionLarge: attentionStyle
                 ) {
                     onOpen(dest)
                 }

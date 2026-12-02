@@ -4,35 +4,29 @@ public struct CompiledRule: @unchecked Sendable {
     public let entry: DictionaryEntry
     public let regex: NSRegularExpression
     public let isWordRule: Bool
-    public let baseGroupIndex: Int
-    public let suffixGroupIndex: Int?
 }
 
 public struct CompiledReplacementEngine: @unchecked Sendable {
-    public var phraseRules: [CompiledRule] = []
-    public var wordRules: [CompiledRule] = []
+    public var rules: [CompiledRule] = []
 
-    public static let empty = CompiledReplacementEngine(phraseRules: [], wordRules: [])
+    public static let empty = CompiledReplacementEngine(rules: [])
 
-    public init(phraseRules: [CompiledRule] = [], wordRules: [CompiledRule] = []) {
-        self.phraseRules = phraseRules
-        self.wordRules = wordRules
+    public init(rules: [CompiledRule] = []) {
+        self.rules = rules
     }
 
     public func apply(to text: String) -> (String, Int) {
         var total = 0
         var out = text
         var cachedInput: MatchInput?
-        for rules in [phraseRules, wordRules] {
-            for rule in rules {
-                let input = cachedInput ?? MatchInput(out)
-                if let (updated, count) = Self.apply(rule: rule, to: input) {
-                    out = updated
-                    total += count
-                    cachedInput = nil
-                } else {
-                    cachedInput = input
-                }
+        for rule in rules {
+            let input = cachedInput ?? MatchInput(out)
+            if let (updated, count) = Self.apply(rule: rule, to: input) {
+                out = updated
+                total += count
+                cachedInput = nil
+            } else {
+                cachedInput = input
             }
         }
         return (out, total)
@@ -102,11 +96,11 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
             let replacement: String
 
             if rule.isWordRule {
-                let base = match.range(at: rule.baseGroupIndex)
+                let base = match.range(at: 1)
                 let baseText = normalized.substring(with: base.location == NSNotFound ? match.range : base)
                 var suffixText = ""
-                if let index = rule.suffixGroupIndex {
-                    let suffix = match.range(at: index)
+                if !entry.isLiteral, match.numberOfRanges > 2 {
+                    let suffix = match.range(at: 2)
                     if suffix.location != NSNotFound {
                         guard let suffixRange = input.originalRange(suffix) else { continue }
                         suffixText = nsText.substring(with: suffixRange)
@@ -164,24 +158,12 @@ public enum ReplacementCompiler {
         let phrases = deduped.filter { $0.isPhrase }.sorted { $0.trigger.count > $1.trigger.count }
         let words = deduped.filter { !$0.isPhrase }.sorted { $0.trigger.count > $1.trigger.count }
 
-        var phraseRules: [CompiledRule] = []
-        var wordRules: [CompiledRule] = []
-
-        for e in phrases {
-            if let r = compilePhraseRule(e) {
-                phraseRules.append(r)
-            }
-        }
-        for e in words {
-            if let r = compileWordRule(e) {
-                wordRules.append(r)
-            }
-        }
+        let rules = phrases.compactMap(compilePhraseRule) + words.compactMap(compileWordRule)
 
         // Per-compile logging removed: compile() runs on every transcription
         // (via TranscriptPostProcessor), so one line per dictation. Rule counts
         // are derivable from the compiled engine when debugging.
-        return CompiledReplacementEngine(phraseRules: phraseRules, wordRules: wordRules)
+        return CompiledReplacementEngine(rules: rules)
     }
 
     private static func compilePhraseRule(_ e: DictionaryEntry) -> CompiledRule? {
@@ -189,29 +171,25 @@ public enum ReplacementCompiler {
             .split(whereSeparator: { $0.isWhitespace })
             .map { NSRegularExpression.escapedPattern(for: String($0)) }
         guard !tokens.isEmpty else { return nil }
-        var pattern = tokens.joined(separator: "\\s+")
-        pattern = "\\b" + pattern + "\\b"
+        let pattern = "\\b" + tokens.joined(separator: "\\s+") + "\\b"
 
         var opts: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
         if e.caseInsensitive {
             opts.insert(.caseInsensitive)
         }
         guard let re = try? NSRegularExpression(pattern: pattern, options: opts) else { return nil }
-        return CompiledRule(entry: e, regex: re, isWordRule: false, baseGroupIndex: 0, suffixGroupIndex: nil)
+        return CompiledRule(entry: e, regex: re, isWordRule: false)
     }
 
     private static func compileWordRule(_ e: DictionaryEntry) -> CompiledRule? {
         let trigger = NSRegularExpression.escapedPattern(for: e.trigger.precomposedStringWithCanonicalMapping)
-        let baseGroupIndex = 1
-
         let suffix = e.isLiteral ? "" : "('s|’s|s'|es|s)?"
         let pattern = "\\b(" + trigger + ")" + suffix + "\\b"
-        let suffixIndex = e.isLiteral ? nil : 2
 
         var opts: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
         if e.caseInsensitive { opts.insert(.caseInsensitive) }
 
         guard let re = try? NSRegularExpression(pattern: pattern, options: opts) else { return nil }
-        return CompiledRule(entry: e, regex: re, isWordRule: true, baseGroupIndex: baseGroupIndex, suffixGroupIndex: suffixIndex)
+        return CompiledRule(entry: e, regex: re, isWordRule: true)
     }
 }

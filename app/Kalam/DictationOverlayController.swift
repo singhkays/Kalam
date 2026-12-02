@@ -12,17 +12,16 @@ private let indicatorDiag = Logger(subsystem: "singhkays.Kalam", category: "Indi
 @MainActor
 final class DictationOverlayController {
     private enum Metrics {
-        static let overlayWidth: CGFloat = IndicatorStateModel.machinedFormWidth
-        static let compactHeight: CGFloat = 34
-        static let recordingHeight: CGFloat = 72
+        static let overlayWidth: CGFloat = IndicatorTokens.machinedWidth
+        static let compactHeight: CGFloat = IndicatorTokens.compactHeight
+        static let recordingHeight: CGFloat = IndicatorTokens.deckHeight
         /// K-48: whisper pill height.
-        static let pillHeight: CGFloat = 30
+        static let pillHeight: CGFloat = IndicatorTokens.pillHeight
         static let topInset: CGFloat = 20
         static let bottomInset: CGFloat = 16
     }
 
     enum OverlayAction {
-        case openAccessibilitySettings
         case openMicrophoneSettings
         /// record-time paste target capture: paste a held transcript into the current frontmost app (explicit user action).
         case pasteHeldTranscript
@@ -36,23 +35,6 @@ final class DictationOverlayController {
         case transcribing
         case info(message: String)
         case error(message: String, action: OverlayAction?)
-    }
-
-    /// Presentation value built per transition and published to the SwiftUI
-    /// surfaces. Formerly nested on the deleted OverlayCapsuleView; promoted
-    /// here at the Phase 4 cutover.
-    struct Presentation {
-        let message: String
-        let actionTitle: String?
-        let action: (() -> Void)?
-        /// K-52 discard: a secondary link-style button shown on the held
-        /// chip so a user can clear a preserved transcript instead of
-        /// pasting it. Nil for every surface except the held chip.
-        var secondaryActionTitle: String? = nil
-        var secondaryAction: (() -> Void)? = nil
-        var targetAppName: String = ""
-        var targetAppIcon: NSImage? = nil
-        var isRecording: Bool = false
     }
 
     private var window: NSWindow?
@@ -78,19 +60,15 @@ final class DictationOverlayController {
     /// K-48: indicator style captured ONCE per dictation session at the show/present entry point.
     /// Hook (sessionStyle): consumed by the compact-surface eligibility check in transition(to:).
     private var sessionStyle: IndicatorStyle = .machined
-    /// K-48 Task 5: system appearance and Reduce Motion follow the same once-per-session rule.
-    private var sessionUsesDarkAppearance = true
     private var sessionReduceMotion = false
     /// Phase 2/3: published presentation for the (sole) SwiftUI surfaces.
     private let presentationState = IndicatorPresentationState()
-    private var capsuleHostingView: NSHostingView<IndicatorCapsuleRootView>?
     /// Monotonic generation bumped on every show transition and hide request so
     /// a stale fade-out completion handler cannot hide or wipe a newer session.
     private var visibilityGeneration: UInt64 = 0
 
     var presentationStateForTesting: IndicatorPresentationState { presentationState }
     var isWindowVisibleForTesting: Bool { window?.isVisible ?? false }
-    var visibilityGenerationForTesting: UInt64 { visibilityGeneration }
 
     func setWaveformProvider(_ provider: @escaping () -> [Float]) {
         waveformProvider = provider
@@ -139,7 +117,6 @@ final class DictationOverlayController {
     func showRecording(isHoldMode: Bool) {
         // K-48 mid-flight rule: read settings exactly once per session; changes apply at the next session.
         sessionStyle = GeneralSettingsConfiguration.load().indicatorStyle
-        sessionUsesDarkAppearance = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         sessionReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         // Capture the frontmost app that will receive the pasted text.
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -166,24 +143,8 @@ final class DictationOverlayController {
     /// secondary Discard link. Called when a superseded session's committed text
     /// is preserved (or parked by a same-session paste failure). The window is
     /// sized to fit the full message + Paste + Discard row (never clips).
-    func showHeldTranscript(message: String, targetAppName: String = "", targetAppIcon: NSImage? = nil) {
-        transition(to: .error(message: message, action: .pasteHeldTranscript),
-                   autoHideAfter: nil,
-                   targetAppName: targetAppName,
-                   targetAppIcon: targetAppIcon)
-        // K-52: the held notice must show its full message + Paste + Discard row
-        // (never clipped). The AppKit path measured this with Auto Layout
-        // fittingSize; the SwiftUI surfaces measure via the tokens' point sizes.
-        let intended = Self.heldRowWidth(
-            message: message,
-            primaryTitle: "Paste",
-            secondaryTitle: "Discard")
-        guard let w = window, intended > w.frame.width else { return }
-        let screen = placementScreen ?? fallbackScreen()
-        let maxW = (screen?.visibleFrame.width ?? Metrics.overlayWidth) * 0.7
-        let width = min(max(intended, Metrics.overlayWidth), maxW)
-        w.setContentSize(NSSize(width: width, height: Metrics.compactHeight))
-        if let s = screen { positionWindow(on: s) }
+    func showHeldTranscript(message: String) {
+        transition(to: .error(message: message, action: .pasteHeldTranscript), autoHideAfter: nil)
     }
 
     /// Text measurement for the held-transcript grow, using the same point
@@ -256,18 +217,15 @@ final class DictationOverlayController {
         } else {
             currentWindowSize = showsWaveform ? recordingWindowSize : compactWindowSize
             // K-52 UX: the held-transcript notice must show its full line, app
-            // name included. Grow the deck to fit message + Paste button
+            // name included. Grow the deck to fit message + Paste (+ Discard)
             // (capped to the screen) instead of clipping the tail. Recording
             // surfaces keep the canonical machined width.
-            if !showsWaveform, presentation.actionTitle != nil {
-                let messageFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
-                let textWidth = (presentation.message as NSString)
-                    .size(withAttributes: [.font: messageFont]).width
-                let buttonFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
-                let buttonWidth = ((presentation.actionTitle ?? "") as NSString)
-                    .size(withAttributes: [.font: buttonFont]).width + 28
-                let needed = ceil(textWidth) + ceil(buttonWidth)
-                    + 12 + 10 + 8 + 12 // label padding + button gap + capsule hPadding (OverlayCapsuleView.Metrics.hPadding)
+            if !showsWaveform, presentation.primaryActionTitle != nil || presentation.secondaryActionTitle != nil {
+                let needed = Self.heldRowWidth(
+                    message: presentation.message,
+                    primaryTitle: presentation.primaryActionTitle,
+                    secondaryTitle: presentation.secondaryActionTitle
+                )
                 let maxWidth = ((validatedPlacementScreen() ?? fallbackScreen())?.visibleFrame.width ?? Metrics.overlayWidth) * 0.7
                 let width = min(max(needed, Metrics.overlayWidth), maxWidth)
                 if width > Metrics.overlayWidth {
@@ -276,7 +234,7 @@ final class DictationOverlayController {
             }
         }
         if validatedPlacementScreen() == nil {
-            placementScreen = resolvePlacementScreen(from: nil) ?? fallbackScreen()
+            placementScreen = resolvePlacementScreen() ?? fallbackScreen()
         }
         if let screen = validatedPlacementScreen() ?? fallbackScreen() {
             positionWindow(on: screen)
@@ -286,13 +244,19 @@ final class DictationOverlayController {
         // overlay action buttons unclickable: the overlay is click-through EXCEPT while an actionable state
         // (held-transcript "Paste", error "Open") is presented — with
         // ignoresMouseEvents stuck on, those buttons can never be clicked.
-        w.ignoresMouseEvents = (presentation.action == nil)
-        publish(to: presentationState, overlayState: state, presentation: presentation)
+        w.ignoresMouseEvents = (presentation.primaryAction == nil && presentation.secondaryAction == nil)
+        presentationState.publish(
+            presentation: presentation,
+            session: IndicatorPresentationState.Session(
+                style: sessionStyle,
+                reduceMotion: sessionReduceMotion
+            )
+        )
         // Telemetry (DEBUG, Xcode console): confirms the transition reached the
         // SwiftUI surfaces. The ring/glow law is the published state's: ringPeriod
         // is non-nil only for transcribing; listening/pausing/held/blocked
         // carry no ring and no glow in ANY style (owner ruling 2026-09-09).
-        let canonical = indicatorState(for: state)
+        let canonical = presentation.canonicalState
         let ringOn = IndicatorTokens.ringPeriod(style: sessionStyle, canonicalState: canonical) != nil
         let glowOn = IndicatorTokens.ringGlowVisible(style: sessionStyle, canonicalState: canonical)
         indicatorDiag.debug("SwiftUI indicator presented style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public) ring=\(ringOn, privacy: .public) glow=\(glowOn, privacy: .public)")
@@ -301,7 +265,7 @@ final class DictationOverlayController {
         // Log geometry at INFO for local troubleshooting of a stuck overlay.
         let f = w.frame
         indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
-        let presentDuration = isRecordingState(state) ? recordingFadeDuration : fadeDuration
+        let presentDuration = showsWaveform ? recordingFadeDuration : fadeDuration
         NSAnimationContext.runAnimationGroup { context in
             context.duration = presentDuration
             w.animator().alphaValue = 1.0
@@ -316,9 +280,7 @@ final class DictationOverlayController {
                 }
                 try? await Task.sleep(nanoseconds: UInt64(max(0.0, autoHideAfter) * 1_000_000_000))
                 guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    self.hide()
-                }
+                self.hide()
             }
         }
         if showsWaveform {
@@ -360,65 +322,56 @@ final class DictationOverlayController {
 
     private func presentation(for state: OverlayState,
                               targetAppName: String = "",
-                              targetAppIcon: NSImage? = nil) -> Presentation {
+                              targetAppIcon: NSImage? = nil) -> IndicatorPresentationState.Presentation {
+        let canonical = indicatorState(for: state)
         switch state {
         case .recordingHold:
-            return .init(message: "Release to stop", actionTitle: nil, action: nil,
-                         targetAppName: targetAppName, targetAppIcon: targetAppIcon, isRecording: true)
+            return .init(
+                message: "Release to stop",
+                targetAppName: targetAppName,
+                targetAppIcon: targetAppIcon,
+                isRecording: true,
+                canonicalState: canonical
+            )
         case .recordingToggle:
-            return .init(message: "Tap hotkey to stop", actionTitle: nil, action: nil,
-                         targetAppName: targetAppName, targetAppIcon: targetAppIcon, isRecording: true)
+            return .init(
+                message: "Tap hotkey to stop",
+                targetAppName: targetAppName,
+                targetAppIcon: targetAppIcon,
+                isRecording: true,
+                canonicalState: canonical
+            )
         case .transcribing:
-            return .init(message: "Transcribing…", actionTitle: nil, action: nil)
+            return .init(message: "Transcribing…", canonicalState: canonical)
         case .info(let message):
-            return .init(message: message, actionTitle: nil, action: nil)
+            return .init(message: message, canonicalState: canonical)
         case .error(let message, let action):
-            // K-52 held chip: the Discard link belongs to the held presentation
-            // itself (pasteHeldTranscript), so the published state always
-            // carries Paste + Discard — the old AppKit-only side channel
-            // (setHeldChipSecondaryAction after apply) never reached SwiftUI.
-            if action == .pasteHeldTranscript {
-                return .init(
-                    message: message,
-                    actionTitle: actionTitle(for: action),
-                    action: { [weak self] in
-                        self?.handle(action: action)
-                    },
-                    secondaryActionTitle: "Discard",
-                    secondaryAction: { [weak self] in
-                        self?.handle(action: .destroyHeldTranscript)
-                    })
-            }
+            let primaryAction: (() -> Void)? = action.map { act in { [weak self] in self?.handle(action: act) } }
+            let isHeld = action == .pasteHeldTranscript
             return .init(
                 message: message,
-                actionTitle: actionTitle(for: action),
-                action: { [weak self] in
-                    self?.handle(action: action)
-                }
+                primaryActionTitle: actionTitle(for: action),
+                secondaryActionTitle: isHeld ? "Discard" : nil,
+                primaryAction: primaryAction,
+                secondaryAction: isHeld ? { [weak self] in self?.handle(action: .destroyHeldTranscript) } : nil,
+                canonicalState: canonical
             )
         }
     }
 
     private func actionTitle(for action: OverlayAction?) -> String? {
         switch action {
-        case .openAccessibilitySettings:
-            return "Open"
         case .openMicrophoneSettings:
             return "Open"
         case .pasteHeldTranscript:
             return "Paste"
-        case .destroyHeldTranscript:
-            return "Discard"
-        case .none:
+        case .destroyHeldTranscript, .none:
             return nil
         }
     }
 
-    private func handle(action: OverlayAction?) {
-        guard let action else { return }
+    private func handle(action: OverlayAction) {
         switch action {
-        case .openAccessibilitySettings:
-            _ = SystemSettingsNavigator.open(.accessibility)
         case .openMicrophoneSettings:
             _ = SystemSettingsNavigator.open(.microphone)
         case .pasteHeldTranscript:
@@ -435,10 +388,8 @@ final class DictationOverlayController {
             guard let self else { return }
             while !Task.isCancelled {
                 let samples = self.waveformProvider?() ?? []
-                await MainActor.run {
-                    self.presentationState.waveform.ingest(samples: samples, active: true)
-                    self.presentationState.waveform.ingestGlyph(samples: samples)
-                }
+                self.presentationState.waveform.ingest(samples: samples, active: true)
+                self.presentationState.waveform.ingestGlyph(samples: samples)
                 try? await Task.sleep(nanoseconds: 33_000_000)
             }
         }
@@ -455,12 +406,8 @@ final class DictationOverlayController {
             guard let self else { return }
             while !Task.isCancelled {
                 let elapsed = Int(CFAbsoluteTimeGetCurrent() - self.recordingStartTime)
-                let mm = elapsed / 60
-                let ss = elapsed % 60
-                let formatted = String(format: "%02d:%02d", mm, ss)
-                await MainActor.run {
-                    self.presentationState.publishElapsed(formatted)
-                }
+                let formatted = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+                self.presentationState.publishElapsed(formatted)
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
@@ -471,32 +418,6 @@ final class DictationOverlayController {
         timerTask = nil
     }
 
-    /// Phase 2: exactly one publish per transition. The SwiftUI parity surfaces
-    /// read this; the AppKit path keeps its direct view calls while the flag is
-    /// off (plan §3.6, §10 Phase 2).
-    private func publish(to state: IndicatorPresentationState,
-                         overlayState: OverlayState,
-                         presentation: Presentation) {
-        state.publish(
-            presentation: IndicatorPresentationState.Presentation(
-                message: presentation.message,
-                primaryActionTitle: presentation.actionTitle,
-                secondaryActionTitle: presentation.secondaryActionTitle,
-                primaryAction: presentation.action,
-                secondaryAction: presentation.secondaryAction,
-                targetAppName: presentation.targetAppName,
-                targetAppIcon: presentation.targetAppIcon,
-                isRecording: presentation.isRecording,
-                canonicalState: indicatorState(for: overlayState)
-            ),
-            session: IndicatorPresentationState.Session(
-                style: sessionStyle,
-                usesDarkAppearance: sessionUsesDarkAppearance,
-                reduceMotion: sessionReduceMotion
-            )
-        )
-    }
-
     private func ensureWindow() {
         guard window == nil else { return }
         // Telemetry (DEBUG, Xcode console): confirms the SwiftUI content path
@@ -504,8 +425,6 @@ final class DictationOverlayController {
         indicatorDiag.debug("SwiftUI indicator surfaces ACTIVE (capsule hosting view)")
         let host = NSHostingView(rootView: IndicatorCapsuleRootView(state: presentationState))
         host.frame = NSRect(origin: .zero, size: currentWindowSize)
-        capsuleHostingView = host
-        let view = host
         let w = NSWindow(
             contentRect: NSRect(origin: .zero, size: currentWindowSize),
             styleMask: [.borderless],
@@ -524,7 +443,7 @@ final class DictationOverlayController {
         // alpha shape (the stadium) automatically; invalidateShadow() after setFrame keeps
         // the shape synced across the 290<->200<->150 width switches.
         w.hasShadow = true
-        w.contentView = view
+        w.contentView = host
         window = w
     }
 
@@ -584,15 +503,11 @@ final class DictationOverlayController {
         NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func resolvePlacementScreen(from hint: AXUIElement?) -> NSScreen? {
-        guard AXIsProcessTrusted(),
-              let element = hint ?? focusedAXElement(),
-              let frame = frameOfAXElement(element) else {
+    private func resolvePlacementScreen() -> NSScreen? {
+        guard let element = AccessibilityFocusResolver.focusedElement() else {
             return fallbackScreen()
         }
-        let appKitRect = flipAXRect(frame)
-        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
-        return NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? fallbackScreen()
+        return screenContainingAXElement(element) ?? fallbackScreen()
     }
 
     /// Called once the bounded record-time focus capture lands. Repositions
@@ -600,18 +515,17 @@ final class DictationOverlayController {
     /// capsule was placed on. No second system-wide AX walk.
     func refinePlacementIfMoved(focusHint: AXUIElement?) {
         guard let element = focusHint,
-              AXIsProcessTrusted(),
-              let frame = frameOfAXElement(element) else { return }
-        let appKitRect = flipAXRect(frame)
-        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }),
+              let screen = screenContainingAXElement(element),
               screen != placementScreen else { return }
         placementScreen = screen
         positionWindow(on: screen)
     }
 
-    private func focusedAXElement() -> AXUIElement? {
-        AccessibilityFocusResolver.focusedElement()
+    private func screenContainingAXElement(_ element: AXUIElement) -> NSScreen? {
+        guard AXIsProcessTrusted(), let frame = frameOfAXElement(element) else { return nil }
+        let appKitRect = flipAXRect(frame)
+        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+        return NSScreen.screens.first(where: { $0.frame.contains(center) })
     }
 
     private func frameOfAXElement(_ element: AXUIElement) -> CGRect? {

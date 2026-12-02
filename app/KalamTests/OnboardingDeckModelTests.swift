@@ -21,11 +21,6 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
         )
 
         XCTAssertEqual(
-            initialDeckRoute(mode: .firstRun, snapshot: snapshot, isFreshStart: true),
-            .welcome
-        )
-        // The flag is no longer load-bearing: firstRun lands on welcome regardless.
-        XCTAssertEqual(
             initialDeckRoute(mode: .firstRun, snapshot: snapshot),
             .welcome
         )

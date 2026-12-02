@@ -64,18 +64,21 @@ final class KalamEngineIntegrationTests: XCTestCase {
             throw XCTSkip("Skipping audio smoke test because ASR is not configured on this machine: \(error.localizedDescription)")
         }
 
-        let result = try await KalamTestRunner.shared.runAudioPipeline(samples: samples, asrService: asr)
-        XCTAssertFalse(result.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        XCTAssertFalse(result.final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let rawText = try await asr.transcribe(samples: samples)
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: ModelsConfiguration.load().textCleanup,
+            dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+        )
+        let post = processor.process(rawText)
+        XCTAssertFalse(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
         if let expectedSubstring = environment["KALAM_AUDIO_SMOKE_EXPECTED"], !expectedSubstring.isEmpty {
             XCTAssertTrue(
-                result.final.localizedCaseInsensitiveContains(expectedSubstring),
+                post.text.localizedCaseInsensitiveContains(expectedSubstring),
                 "Expected final transcript to contain '\(expectedSubstring)'."
             )
         }
-
-        result.printSummary()
     }
 
     private func loadMono16kSamples(from url: URL) throws -> [Float] {

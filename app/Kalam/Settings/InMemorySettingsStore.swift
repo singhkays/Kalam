@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 /// Preview / fixture store. Production binds the live app settings object instead.
@@ -148,6 +149,11 @@ final class InMemorySettingsStore: SettingsBacking {
     func chooseModelFolder() async -> URL? {
         // Live: NSOpenPanel + security-scoped bookmark.
         nil
+    }
+
+    func useParentModelFolder() async -> Bool {
+        applyModelFolderForTesting(modelFolder.deletingLastPathComponent(), presence: .missing)
+        return false
     }
 
     func rescanEngine() {
@@ -341,3 +347,4 @@ final class InMemorySettingsStore: SettingsBacking {
         return s
     }
 }
+#endif

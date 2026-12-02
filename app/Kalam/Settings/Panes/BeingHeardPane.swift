@@ -11,24 +11,12 @@ struct BeingHeardPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Being heard")
-                .font(SettingsType.styleDiveKicker)
-                .compassTracking(SettingsType.trackDiveKicker)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kGreen)
-                .accessibilityAddTraits(.isHeader)
-
-            (
-                Text("How Kalam ").font(SettingsType.styleDiveDisplay).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk)
-                    + Text("hears you.").font(SettingsType.styleDiveDisplayItalic).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk2)
+            SettingsDiveHeader(
+                kicker: "Being heard",
+                titlePrefix: "How Kalam ",
+                titleItalic: "hears you.",
+                lede: lede
             )
-            .padding(.top, 9)
-
-            Text(lede)
-                .font(SettingsType.styleLede)
-                .foregroundStyle(Color.kInk2)
-                .padding(.top, 10)
-                .fixedSize(horizontal: false, vertical: true)
 
             behaviorCard
             stylePreviewStrip
@@ -47,10 +35,7 @@ struct BeingHeardPane: View {
         case .denied:
             return "macOS has not allowed microphone access, so Kalam cannot hear you until you allow it."
         case .granted, .notDetermined:
-            if model.microphones.isEmpty {
-                return "Nothing on this list is connected; Kalam will use the highest-priority device that comes back."
-            }
-            if model.connectedMicrophone == nil {
+            if model.microphones.isEmpty || model.connectedMicrophone == nil {
                 return "Nothing on this list is connected; Kalam will use the highest-priority device that comes back."
             }
             return "Behaviors and microphone priority: Kalam records with the highest connected device on this list."
@@ -59,7 +44,7 @@ struct BeingHeardPane: View {
 
     private var behaviorCard: some View {
         VStack(spacing: 0) {
-            cardHeader("Behavior", trailing: "\(behaviorOnCount) on")
+            SettingsCardHeader(title: "Behavior", trailing: "\(behaviorOnCount) on")
             toggleRow("Launch at login", "Starts with the Mac and waits in the menu bar.", $model.launchAtLogin, first: true)
             toggleRow("Show in Dock", "Off keeps Kalam out of the app switcher.", $model.showInDock)
             toggleRow("Escape cancels recording", "Discards the take.", $model.escapeCancels)
@@ -68,40 +53,32 @@ struct BeingHeardPane: View {
             styleRow
             appearanceRow
         }
-        .background(Color.kPanel)
-        .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-        .cornerRadius(SettingsLayout.cardRadius)
+        .settingsCard()
         .padding(.top, 18)
     }
 
-    private var indicatorRow: some View {
+    private func menuChipRow<MenuContent: View>(
+        title: String,
+        detail: String,
+        chipLabel: String,
+        @ViewBuilder menuContent: () -> MenuContent
+    ) -> some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Recording indicator position")
+                Text(title)
                     .font(SettingsType.styleRowTitle)
                     .compassTracking(SettingsType.trackRowTitle)
-                Text("Where the listening pill appears.")
+                Text(detail)
                     .font(SettingsType.styleRowDetail)
                     .foregroundStyle(Color.kInk2)
             }
             Spacer()
             // D.1e: Menu anchored to chip — single-select, never toggles inside.
             Menu {
-                ForEach(IndicatorPlacement.allCases, id: \.self) { place in
-                    Button {
-                        model.indicator = place
-                    } label: {
-                        HStack {
-                            Text(place.label)
-                            if model.indicator == place {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
+                menuContent()
             } label: {
                 HStack(spacing: 8) {
-                    Text(model.indicator.label)
+                    Text(chipLabel)
                         .font(SettingsFont.mono(SettingsType.hotkeyChip))
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .medium))
@@ -120,55 +97,51 @@ struct BeingHeardPane: View {
         .overlay(alignment: .top) { Divider().background(Color.kHair2) }
     }
 
-    private var styleRow: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Recording indicator style")
-                    .font(SettingsType.styleRowTitle)
-                    .compassTracking(SettingsType.trackRowTitle)
-                Text("What listening looks like on screen.")
-                    .font(SettingsType.styleRowDetail)
-                    .foregroundStyle(Color.kInk2)
-            }
-            Spacer()
-            // D.1e: Menu anchored to chip — single-select, never toggles inside.
-            Menu {
-                ForEach(IndicatorStyle.allCases, id: \.self) { style in
-                    Button {
-                        model.indicatorStyle = style
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(style.label)
-                                Text(style.subtitle)
-                                    .font(SettingsType.styleRowDetail)
-                                    .foregroundStyle(Color.kInk2)
-                            }
-                            if model.indicatorStyle == style {
-                                Image(systemName: "checkmark")
-                            }
+    private var indicatorRow: some View {
+        menuChipRow(
+            title: "Recording indicator position",
+            detail: "Where the listening pill appears.",
+            chipLabel: model.indicator.label
+        ) {
+            ForEach(IndicatorPlacement.allCases, id: \.self) { place in
+                Button {
+                    model.indicator = place
+                } label: {
+                    HStack {
+                        Text(place.label)
+                        if model.indicator == place {
+                            Image(systemName: "checkmark")
                         }
                     }
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(model.indicatorStyle.label)
-                        .font(SettingsFont.mono(SettingsType.hotkeyChip))
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color.kInk3)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.kPanel)
-                .overlay(RoundedRectangle(cornerRadius: SettingsLayout.radiusButton).stroke(Color.kHair))
-                .cornerRadius(SettingsLayout.radiusButton)
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
         }
-        .padding(SettingsLayout.diveRowPad)
-        .overlay(alignment: .top) { Divider().background(Color.kHair2) }
+    }
+
+    private var styleRow: some View {
+        menuChipRow(
+            title: "Recording indicator style",
+            detail: "What listening looks like on screen.",
+            chipLabel: model.indicatorStyle.label
+        ) {
+            ForEach(IndicatorStyle.allCases, id: \.self) { style in
+                Button {
+                    model.indicatorStyle = style
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(style.label)
+                            Text(style.subtitle)
+                                .font(SettingsType.styleRowDetail)
+                                .foregroundStyle(Color.kInk2)
+                        }
+                        if model.indicatorStyle == style {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var appearanceRow: some View {
@@ -221,13 +194,7 @@ struct BeingHeardPane: View {
                                             .stroke(Color.white.opacity(0.14))
                                     )
                                     .frame(width: 64, height: 22)
-                                    .overlay(
-                                        HStack(spacing: 3) {
-                                            Capsule().fill(Color(hex: "52B788")).frame(width: 3, height: 6)
-                                            Capsule().fill(Color(hex: "52B788")).frame(width: 3, height: 13)
-                                            Capsule().fill(Color(hex: "52B788")).frame(width: 3, height: 9)
-                                        }
-                                    )
+                                    .overlay(levelBars(width: 3, spacing: 3, heights: [6, 13, 9]))
                             case .whisper:
                                 // Populated pill per study v2: icon + name + level glyph + timer.
                                 HStack(spacing: 4) {
@@ -238,11 +205,7 @@ struct BeingHeardPane: View {
                                         .fill(Color.white.opacity(0.85))
                                         .frame(width: 16, height: 4)
                                     Spacer(minLength: 3)
-                                    HStack(spacing: 1.5) {
-                                        Capsule().fill(Color(hex: "52B788")).frame(width: 1.5, height: 4)
-                                        Capsule().fill(Color(hex: "52B788")).frame(width: 1.5, height: 7)
-                                        Capsule().fill(Color(hex: "52B788")).frame(width: 1.5, height: 5)
-                                    }
+                                    levelBars(width: 1.5, spacing: 1.5, heights: [4, 7, 5])
                                     Text("0:07")
                                         .font(.system(size: 6.5, weight: .medium).monospacedDigit())
                                         .foregroundStyle(Color.white.opacity(0.62))
@@ -289,12 +252,20 @@ struct BeingHeardPane: View {
         .accessibilityLabel("Recording indicator style")
     }
 
+    private func levelBars(width: CGFloat, spacing: CGFloat, heights: [CGFloat]) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { _, h in
+                Capsule().fill(Color(hex: "52B788")).frame(width: width, height: h)
+            }
+        }
+    }
+
     private var microphoneCard: some View {
         VStack(spacing: 0) {
-            cardHeader(
-                "Microphone priority",
+            SettingsCardHeader(
+                title: "Microphone priority",
                 trailing: micHeaderTrailing ?? "Highest connected wins",
-                trailingDim: model.connectedMicrophone == nil
+                trailingColor: model.connectedMicrophone == nil ? Color.kInk3 : Color.kGreen
             )
 
             if model.microphonePermission == .denied {
@@ -395,9 +366,7 @@ struct BeingHeardPane: View {
                 }
             }
         }
-        .background(Color.kPanel)
-        .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-        .cornerRadius(SettingsLayout.cardRadius)
+        .settingsCard()
         .padding(.top, 18)
     }
 
@@ -421,43 +390,9 @@ struct BeingHeardPane: View {
         .rowTopEdge(first: first)
     }
 
-    private func cardHeader(_ title: String, trailing: String? = nil, trailingDim: Bool = false) -> some View {
-        HStack {
-            Text(title)
-                .font(SettingsType.styleCardHeaderLabel)
-                .compassTracking(SettingsType.trackCardHeaderLabel)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kInk3)
-            Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(SettingsType.styleCardHeaderState)
-                    .compassTracking(SettingsType.trackMonoState)
-                    .textCase(.uppercase)
-                    .foregroundStyle(trailingDim ? Color.kInk3 : Color.kGreen)
-            }
-        }
-        .padding(SettingsLayout.diveCardHeaderPad)
-    }
-
     private func openMicrophonePrivacySettings() {
         // Live helper with legacy + modern deep links (never requestAccess from this button).
         SystemSettingsNavigator.open(.microphone)
-    }
-}
-
-struct SettingsPrimaryButtonStyle: ButtonStyle {
-    var disabled: Bool = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(SettingsFont.body(12.5))
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 6)
-            .background(Color.kGreen)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.radiusButton).stroke(Color.kGreenD))
-            .cornerRadius(SettingsLayout.radiusButton)
-            .opacity(disabled ? SettingsLayout.disabledPrimaryOpacity : (configuration.isPressed ? 0.9 : 1))
     }
 }
 

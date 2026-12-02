@@ -9,8 +9,6 @@ struct OnboardingCardContent<Content: View, Footer: View>: View {
     let message: String?
     let content: Content
     let footer: Footer
-    let titleSize: CGFloat
-    let showsFooter: Bool
 
     init(
         headingFocused: AccessibilityFocusState<Bool>.Binding,
@@ -18,8 +16,6 @@ struct OnboardingCardContent<Content: View, Footer: View>: View {
         kickerColor: Color = OnboardingDeckTokens.accent,
         title: String,
         message: String? = nil,
-        titleSize: CGFloat = 34,
-        showsFooter: Bool = true,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer
     ) {
@@ -28,8 +24,6 @@ struct OnboardingCardContent<Content: View, Footer: View>: View {
         self.kickerColor = kickerColor
         self.title = title
         self.message = message
-        self.titleSize = titleSize
-        self.showsFooter = showsFooter
         self.content = content()
         self.footer = footer()
     }
@@ -47,7 +41,7 @@ struct OnboardingCardContent<Content: View, Footer: View>: View {
                     }
 
                     Text(title)
-                        .font(SettingsFont.display(titleSize))
+                        .font(SettingsFont.display(34))
                         .tracking(-0.36)
                         .foregroundStyle(OnboardingDeckTokens.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -75,15 +69,13 @@ struct OnboardingCardContent<Content: View, Footer: View>: View {
                 .padding(.top, 26)
             }
 
-            if showsFooter {
-                Divider()
-                    .overlay(OnboardingDeckTokens.hair2)
+            Divider()
+                .overlay(OnboardingDeckTokens.hair2)
 
-                footer
-                    .padding(.horizontal, 24)
-                    .frame(minHeight: 54)
-                    .background(OnboardingDeckTokens.footer)
-            }
+            footer
+                .padding(.horizontal, 24)
+                .frame(minHeight: 54)
+                .background(OnboardingDeckTokens.footer)
         }
         // Fill the window width (Option B): the card is the window ground, so
         // it must stretch edge-to-edge like the rail. Without this the card
@@ -272,7 +264,7 @@ struct OnboardingProgressRail: View {
 
     private func isBroken(_ status: OnboardingRequirementStatus) -> Bool {
         switch status {
-        case .denied, .invalid, .pendingRelaunch, .pendingExternal: return true
+        case .denied, .pendingRelaunch, .pendingExternal: return true
         default: return false
         }
     }
@@ -307,7 +299,6 @@ struct OnboardingProgressRail: View {
         switch status {
         case .ready: "complete"
         case .denied: "denied"
-        case .invalid: "invalid"
         case .pendingRelaunch: "needs relaunch"
         case .pendingExternal: "needs enabling"
         case .actionRequired: "action needed"
@@ -325,13 +316,7 @@ struct OnboardingManifestPanel: View {
     let title: String
     let statusTag: String?
     let tagTone: OnboardingStatusCallout.Tone
-    let entries: [OnboardingManifestEntry]
-
-    struct OnboardingManifestEntry: Identifiable, Equatable {
-        let name: String
-        let isPresent: Bool
-        var id: String { name }
-    }
+    let entries: [ASRModelFileEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -369,7 +354,7 @@ struct OnboardingManifestPanel: View {
 
     /// Simple wrapping chip row (no iOS16+ Layout dependency).
     private struct FlowChips: View {
-        let entries: [OnboardingManifestEntry]
+        let entries: [ASRModelFileEntry]
 
         var body: some View {
             // Fixed-width cards hold at most two ~150pt chips per row at the
@@ -391,7 +376,7 @@ struct OnboardingManifestPanel: View {
             }
         }
 
-        private func chip(_ entry: OnboardingManifestEntry) -> some View {
+        private func chip(_ entry: ASRModelFileEntry) -> some View {
             HStack(spacing: 5) {
                 Image(systemName: entry.isPresent ? "checkmark" : "xmark")
                     .font(.system(size: 8.5, weight: .bold))
@@ -612,22 +597,18 @@ struct OnboardingHeroButtonStyle: ButtonStyle {
     }
 }
 
-struct OnboardingKeyboardToken: View {
-    let text: String
+struct OnboardingBackButton: View {
+    let action: () -> Void
 
     var body: some View {
-        Text(text)
-            .font(SettingsFont.mono(12.5, weight: 400))
-            .foregroundStyle(OnboardingDeckTokens.ink)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(OnboardingDeckTokens.tile)
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(OnboardingDeckTokens.hair, lineWidth: 1)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .bold))
+                Text("Back")
             }
-            .accessibilityLabel("Shortcut \(text)")
+        }
+        .buttonStyle(OnboardingActionButtonStyle(prominent: false))
     }
 }
 

@@ -6,7 +6,6 @@ struct MapCard: View {
     var state: (text: String, tone: MapStateTone)
     var description: String
     var isAttentionLarge: Bool
-    var isWideFill: Bool
     var action: () -> Void
 
     @State private var hovering = false

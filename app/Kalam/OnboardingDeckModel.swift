@@ -11,11 +11,6 @@ enum OnboardingDeckRoute: Equatable {
     case ready
 }
 
-enum OnboardingDeckMode: Equatable {
-    case firstRun
-    case repair
-}
-
 struct OnboardingDeckProgress: Equatable {
     let completedRequirements: Int
     let totalRequirements: Int
@@ -24,14 +19,12 @@ struct OnboardingDeckProgress: Equatable {
 
 func initialDeckRoute(
     mode: OnboardingMode,
-    snapshot: OnboardingStatusSnapshot,
-    isFreshStart: Bool = false
+    snapshot: OnboardingStatusSnapshot
 ) -> OnboardingDeckRoute {
     // First run ALWAYS opens on welcome ("The promise, before the paperwork") —
     // that is the deck's first screen in the mockup, not something skippable
     // because some requirement happens to be satisfied already. Only repair
     // (setup was completed before; something broke) resumes at the broken gate.
-    // isFreshStart retained for API compatibility; no longer load-bearing.
     switch mode {
     case .firstRun:
         return .welcome

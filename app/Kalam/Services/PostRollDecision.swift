@@ -13,11 +13,9 @@ enum PostRollDecision {
 
     // MARK: - SNR-aware extension (Task 3 / K-54)
 
-    /// Jot-derived constants mapped onto Kalam's floorDb/percentile model.
-    /// The `speechEnergyRatioThreshold` (0.08 linear ≈ -10.9 dB) is retained
-    /// for provenance; the operative speech-like margin is `floorMarginDb`.
+    /// Jot-derived constants mapped onto Kalam's floorDb/percentile model
+    /// (the operative speech-like margin is `floorMarginDb`).
     struct ExtensionConstants: Sendable, Equatable {
-        var speechEnergyRatioThreshold: Float = 0.08
         var quietToStopMs: Int = 250
         var absoluteCapMs: Int = 1500
         var floorMarginDb: Float = 3
@@ -101,14 +99,13 @@ enum PostRollDecision {
         floorMarginDb: Float = 3,
         absoluteCapDb: Float = -35
     ) -> Bool {
-        guard !samples.isEmpty else { return false }
-        let energiesDb = SilenceTrimmer.windowedEnergiesDb(
-            samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        guard !energiesDb.isEmpty else { return false }
-        let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
-        let threshold = min(floorDb + floorMarginDb, absoluteCapDb)
-        // Speech-like if ANY window exceeds the sensitive threshold.
-        return energiesDb.contains { $0 > threshold }
+        !tailIsSilent(
+            samples: samples,
+            sampleRate: sampleRate,
+            windowMs: windowMs,
+            stopMarginDb: floorMarginDb,
+            absoluteCapDb: absoluteCapDb
+        )
     }
 
     /// Effective ceiling under the extension policy. Pure.

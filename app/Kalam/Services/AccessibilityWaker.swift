@@ -30,10 +30,4 @@ enum AccessibilityWaker {
         }
         return result == .success
     }
-
-    /// Test seam: injectable version for headless tests.
-    static func wakeIfNeeded(bundleID: String?, pid: pid_t?, using fetcher: (pid_t) -> AXError) -> Bool {
-        guard let pid else { return false }
-        return fetcher(pid) == .success
-    }
 }

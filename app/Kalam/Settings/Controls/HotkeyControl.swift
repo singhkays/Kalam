@@ -18,51 +18,66 @@ struct HotkeyControl: View {
 
     enum Surface { case compass, deck }
 
-    private var chipBackground: Color {
-        switch surface {
-        case .compass: Color.kPanel
-        // Eighth QA round (hotkey onboarding card UX): the resting plate joins the footer
-        // buttons' grammar — RAISED, not recessed. Seven rounds proved a
-        // plate sunk into the card reads as a disabled field no matter how
-        // loud the edge gets; a dropdown is a press target (fourth-round
-        // ruling), and raised-in-dark / white-on-cream + hard edge + shadow
-        // is exactly how Back/Continue two inches below announce themselves.
-        case .deck: OnboardingDeckTokens.tile
-        }
+    private struct SurfacePalette {
+        let chipBackground: Color
+        let chipEdge: Color
+        let restShadowOpacity: Double
+        let chipInk: Color
+        let chipMutedInk: Color
+        let chipMutedInk2: Color
+        let chipRadius: CGFloat
+        let captureStrokeActive: Color
+        let captureStrokeReject: Color
+        let captureShadow: Color
+        let badInk: Color
+
+        static let compass = SurfacePalette(
+            chipBackground: Color.kPanel,
+            chipEdge: Color.kHair,
+            restShadowOpacity: 0,
+            chipInk: Color.kInk,
+            chipMutedInk: Color.kInk3,
+            chipMutedInk2: Color.kInk2,
+            chipRadius: SettingsLayout.radiusButton,
+            captureStrokeActive: Color.kGreen.opacity(0.45),
+            captureStrokeReject: Color.kInk2,
+            captureShadow: Color.kGreen.opacity(0.10),
+            badInk: Color.kBad
+        )
+
+        static let deck = SurfacePalette(
+            chipBackground: OnboardingDeckTokens.tile,
+            chipEdge: OnboardingDeckTokens.controlEdge,
+            restShadowOpacity: 0.05,
+            chipInk: OnboardingDeckTokens.ink,
+            chipMutedInk: OnboardingDeckTokens.ink3,
+            chipMutedInk2: OnboardingDeckTokens.ink2,
+            chipRadius: 7,
+            captureStrokeActive: OnboardingDeckTokens.accent.opacity(0.5),
+            captureStrokeReject: OnboardingDeckTokens.ink2,
+            captureShadow: OnboardingDeckTokens.accent.opacity(0.12),
+            badInk: OnboardingDeckTokens.bad
+        )
     }
 
-    /// State split for depth: resting/hover = raised press target (above);
-    /// capture = the recessed well, because a recording target is a thing
-    /// you put input INTO (fourth-round law). Silhouette never changes.
+    private var palette: SurfacePalette { surface == .deck ? .deck : .compass }
+
+    /// State split for depth: resting/hover = raised press target;
+    /// capture = the recessed well on deck. Silhouette never changes.
     private var plateBackground: Color {
-        guard surface == .deck, capturing else { return chipBackground }
+        guard surface == .deck, capturing else { return palette.chipBackground }
         return OnboardingDeckTokens.well
     }
 
-    private var chipEdge: Color {
-        switch surface {
-        case .compass: Color.kHair
-        case .deck: OnboardingDeckTokens.controlEdge
-        }
-    }
-
-    /// Rest-state chrome responds to hover (seventh QA round): the edge
-    /// darkens toward ink and the rest shadow deepens a step — a real lift,
-    /// not another whisper (fifth-round law: separation from tokens with
-    /// per-appearance contrast, never layered same-tone whispers).
     private var restingStroke: Color {
-        hovering ? chipInk.opacity(0.35) : chipEdge
+        hovering ? palette.chipInk.opacity(0.35) : palette.chipEdge
     }
 
     private var restingShadow: Color {
-        switch surface {
-        case .compass: Color.black.opacity(hovering ? 0.09 : 0)
-        case .deck: Color.black.opacity(hovering ? 0.09 : 0.05)
-        }
+        Color.black.opacity(hovering ? 0.09 : palette.restShadowOpacity)
     }
 
-    /// Inset lit edge along the top of the boxed control (Double-Bezel law:
-    /// a control never sits flatly on its ground).
+    /// Inset lit edge along the top of the boxed control (Double-Bezel law).
     private var chipTopHighlight: some View {
         Rectangle()
             .fill(OnboardingDeckTokens.controlTopHighlight)
@@ -71,92 +86,34 @@ struct HotkeyControl: View {
             .allowsHitTesting(false)
     }
 
-    private var chipInk: Color {
-        switch surface {
-        case .compass: Color.kInk
-        case .deck: OnboardingDeckTokens.ink
-        }
-    }
-
-    private var chipMutedInk: Color {
-        switch surface {
-        case .compass: Color.kInk3
-        case .deck: OnboardingDeckTokens.ink3
-        }
-    }
-
-    /// Eighth round: the resting chevron steps up from ink3 to ink2 — the
-    /// affordance must be legible AT REST, not only once the pointer lands.
-    private var chipMutedInk2: Color {
-        switch surface {
-        case .compass: Color.kInk2
-        case .deck: OnboardingDeckTokens.ink2
-        }
-    }
-
-    private var chipRadius: CGFloat {
-        switch surface {
-        case .compass: SettingsLayout.radiusButton
-        case .deck: 7 // OnboardingActionButtonStyle / KeyboardToken radius
-        }
-    }
-
-    private var captureStroke: Color {
-        switch surface {
-        case .compass: rejectFlash ? Color.kInk2 : Color.kGreen.opacity(0.45)
-        case .deck: rejectFlash ? OnboardingDeckTokens.ink2 : OnboardingDeckTokens.accent.opacity(0.5)
-        }
-    }
-
-    private var captureShadow: Color {
-        switch surface {
-        case .compass: Color.kGreen.opacity(0.10)
-        case .deck: OnboardingDeckTokens.accent.opacity(0.12)
-        }
-    }
-
     @State private var capturing = false
     @State private var rejectFlash = false
     @State private var monitor: Any?
     @State private var capture = ShortcutCapture()
-    /// Seventh QA round (2026-08-22): the closed chip read as a value badge,
-    /// not a press target — hover raise gives the plate a living affordance.
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var selectedPreset: HotkeyPreset {
-        guard let hotkey else { return .none }
-        // Best-effort match on compact label; live app may store preset id separately.
-        return HotkeyPreset.allCases.first {
-            $0 != .record && $0 != .none && $0.menuLabel == hotkey.displayCompact
-        } ?? .none
-    }
-
     var body: some View {
         // hotkey onboarding card UX final composition: ONE trigger template serves rest + capture.
-        // The keycap-sized chip failed five paint rounds because a ~30pt
-        // control at a row's far edge never reads as a control; the fix is
-        // compositional — a proper plate with real fill separation, defined
-        // edge, lit top, shadow — not another color.
         Group {
             if capturing {
                 triggerBody(
                     content: {
                         Text("···")
                             .font(SettingsFont.mono(13))
-                            .foregroundStyle(chipInk)
+                            .foregroundStyle(palette.chipInk)
                     },
-                    stroke: captureStroke,
-                    shadow: captureShadow
+                    stroke: rejectFlash ? palette.captureStrokeReject : palette.captureStrokeActive,
+                    shadow: palette.captureShadow
                 )
                 if rejectFlash {
                     Text("That key cannot be used.")
                         .font(SettingsFont.mono(12))
-                        .foregroundStyle(surface == .deck ? OnboardingDeckTokens.bad : Color.kBad)
+                        .foregroundStyle(palette.badInk)
                 }
             } else {
                 Menu {
-                    ForEach(HotkeyPreset.menuItems.filter { $0 != .record && (showsNoneOption || $0 != .none) }) { preset in
+                    ForEach(HotkeyPreset.allCases.filter { $0 != .record && (showsNoneOption || $0 != .none) }) { preset in
                         Button {
                             apply(preset)
                         } label: {
@@ -165,9 +122,6 @@ struct HotkeyControl: View {
                                     .font(preset.usesMonoLabel
                                           ? SettingsFont.mono(12.5)
                                           : SettingsFont.body(13))
-                                // Seventh QA round: first-run users meet these
-                                // glyphs HERE, on the teaching screen — spell
-                                // the two-modifier combos out beside them.
                                 if let hint = preset.plainNameHint {
                                     Text(hint)
                                         .font(SettingsFont.body(11.5))
@@ -190,7 +144,7 @@ struct HotkeyControl: View {
                                 .font(hotkey == nil
                                       ? SettingsFont.body(12.5).weight(.medium)
                                       : SettingsFont.mono(13))
-                                .foregroundStyle(hotkey == nil ? chipMutedInk : chipInk)
+                                .foregroundStyle(hotkey == nil ? palette.chipMutedInk : palette.chipInk)
                         },
                         stroke: restingStroke,
                         shadow: restingShadow
@@ -207,9 +161,6 @@ struct HotkeyControl: View {
         .onDisappear { stopCapture(commit: nil) }
     }
 
-    /// Shared boxed-keycap plate: well core (separates from the card in both
-    /// appearances) + defined edge + inset lit top + shadow. Content and edge
-    /// vary by state (resting vs capturing); the silhouette never changes.
     private func triggerBody<Content: View>(
         @ViewBuilder content: () -> Content,
         stroke: Color,
@@ -218,22 +169,17 @@ struct HotkeyControl: View {
         HStack(spacing: 8) {
             content()
             Spacer(minLength: 8)
-            // Seventh QA round: the paired up/down chevrons read as sort
-            // order; a single down chevron pinned to the plate's trailing
-            // edge is the platform's "this opens a menu" shape.
-            // Eighth round: 10→11pt and ink3→ink2 at rest so the cue clears
-            // caption scale against the serif headline.
             Image(systemName: "chevron.down")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(hovering ? chipInk : chipMutedInk2)
+                .foregroundStyle(hovering ? palette.chipInk : palette.chipMutedInk2)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
         .frame(minWidth: 72, minHeight: 32)
         .background(plateBackground)
-        .overlay(RoundedRectangle(cornerRadius: chipRadius).stroke(stroke))
+        .overlay(RoundedRectangle(cornerRadius: palette.chipRadius).stroke(stroke))
         .background(chipTopHighlight, alignment: .top)
-        .cornerRadius(chipRadius)
+        .cornerRadius(palette.chipRadius)
         .shadow(color: shadow, radius: hovering ? 3 : 2, y: hovering ? 2 : 1)
     }
 
@@ -248,14 +194,6 @@ struct HotkeyControl: View {
     }
 
     private func apply(_ preset: HotkeyPreset) {
-        if preset == .record {
-            startCapture()
-            return
-        }
-        if preset == .none {
-            hotkey = nil
-            return
-        }
         hotkey = preset.makeChord()
     }
 

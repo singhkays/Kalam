@@ -15,7 +15,7 @@ final class IndicatorPresentationStateTests: XCTestCase {
         presentation.canonicalState = .transcribing
         state.publish(
             presentation: presentation,
-            session: IndicatorPresentationState.Session(style: .whisper, usesDarkAppearance: true, reduceMotion: false)
+            session: IndicatorPresentationState.Session(style: .whisper, reduceMotion: false)
         )
 
         XCTAssertEqual(state.revision, before + 1, "exactly one publish per transition")
@@ -53,6 +53,6 @@ final class IndicatorPresentationStateTests: XCTestCase {
         state.waveform.reset()
 
         XCTAssertTrue(state.waveform.envelope.history.isEmpty)
-        XCTAssertEqual(state.waveform.glyph.gain, 1.0)
+        XCTAssertEqual(state.waveform.glyph.smoothed, [0.0, 0.0, 0.0])
     }
 }
