@@ -1,22 +1,9 @@
 import Foundation
 
-public enum TextCleanupGrammarMode: String, CaseIterable, Codable, Identifiable, Sendable {
+public enum TextCleanupGrammarMode: String, Codable, Sendable {
     case off
     case light
     case full
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .off:
-            return "Off"
-        case .light:
-            return "Light"
-        case .full:
-            return "Full"
-        }
-    }
 }
 
 public struct TextCleanupConfiguration: Equatable, Codable, Sendable {

@@ -13,6 +13,11 @@ import XCTest
 /// (AppDelegate) and ASRService's loader chokepoint.
 final class FluidAudioOfflineModeTests: XCTestCase {
 
+    func testAppLaunchSuppressesFluidAudioDebugLogs() {
+        XCTAssertEqual(AppLogger.minimumLevel, .warning)
+        XCTAssertFalse(AppLogger.mirrorsToConsole)
+    }
+
     /// The test host runs `applicationDidFinishLaunching` before tests, which
     /// calls `ASRService.enforceOfflineMode()`. If this fails, the AppDelegate
     /// wiring regressed.

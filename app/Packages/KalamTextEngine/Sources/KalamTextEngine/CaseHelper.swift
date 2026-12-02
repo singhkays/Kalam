@@ -2,80 +2,57 @@ import Foundation
 
 public enum CaseHelper {
     public static func adjustCase(of replacement: String, toMatch source: String) -> String {
-        if source.isEmpty || replacement.isEmpty { return replacement }
-
-        if isMixedCase(replacement) {
-            if isAllUpper(source) && source.count > 1 {
-                return replacement.uppercased()
-            }
-            return replacement
+        adjust(replacement, toMatch: source) {
+            isTitleWord(source) ? titleWord(replacement) : replacement
         }
-
-        if isAllUpper(source) && source.count > 1 {
-            return replacement.uppercased()
-        }
-        if isAllLower(source) {
-            return replacement.lowercased()
-        }
-        if isTitleWord(source) {
-            return titleWord(replacement)
-        }
-        return replacement
     }
 
     public static func adjustCaseForPhrase(of replacement: String, toMatch source: String) -> String {
-        if source.isEmpty || replacement.isEmpty { return replacement }
-
-        if isMixedCase(replacement) {
-            if isAllUpper(source) && source.count > 1 {
-                return replacement.uppercased()
-            }
-            return replacement
-        }
-
-        if isAllUpper(source) && source.count > 1 {
-            return replacement.uppercased()
-        }
-        if isAllLower(source) {
-            return replacement.lowercased()
-        }
-        if isTitlePhrase(source) {
+        adjust(replacement, toMatch: source) {
+            guard isTitlePhrase(source) else { return replacement }
             return replacement
                 .split(whereSeparator: { $0.isWhitespace })
                 .map { titleWord(String($0)) }
                 .joined(separator: " ")
         }
-        return replacement
+    }
+
+    private static func adjust(
+        _ replacement: String,
+        toMatch source: String,
+        titleTransform: () -> String
+    ) -> String {
+        guard !source.isEmpty, !replacement.isEmpty else { return replacement }
+        if isAllUpper(source) && source.count > 1 {
+            return replacement.uppercased()
+        }
+        if isMixedCase(replacement) {
+            return replacement
+        }
+        if isAllLower(source) {
+            return replacement.lowercased()
+        }
+        return titleTransform()
+    }
+
+    private static func letters(in s: String) -> [Character] {
+        s.filter(\.isLetter)
     }
 
     private static func isAllUpper(_ s: String) -> Bool {
-        let letters = s.unicodeScalars.filter { CharacterSet.letters.contains($0) }
-        guard !letters.isEmpty else { return false }
-        return letters.allSatisfy { CharacterSet.uppercaseLetters.contains($0) }
+        let chars = letters(in: s)
+        return !chars.isEmpty && chars.allSatisfy(\.isUppercase)
     }
 
     private static func isAllLower(_ s: String) -> Bool {
-        let letters = s.unicodeScalars.filter { CharacterSet.letters.contains($0) }
-        guard !letters.isEmpty else { return false }
-        return letters.allSatisfy { CharacterSet.lowercaseLetters.contains($0) }
+        let chars = letters(in: s)
+        return !chars.isEmpty && chars.allSatisfy(\.isLowercase)
     }
 
     private static func isTitleWord(_ s: String) -> Bool {
-        guard !s.isEmpty else { return false }
-        var sawLetter = false
-        var firstHandled = false
-        for ch in s {
-            if ch.isLetter {
-                if !firstHandled {
-                    if !String(ch).uppercased().elementsEqual(String(ch)) { return false }
-                    firstHandled = true
-                } else {
-                    if !String(ch).lowercased().elementsEqual(String(ch)) { return false }
-                }
-                sawLetter = true
-            }
-        }
-        return sawLetter
+        let chars = letters(in: s)
+        guard let first = chars.first, first.isUppercase else { return false }
+        return chars.dropFirst().allSatisfy(\.isLowercase)
     }
 
     private static func titleWord(_ s: String) -> String {

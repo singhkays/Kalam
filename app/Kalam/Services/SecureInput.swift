@@ -44,55 +44,19 @@ enum SecureInput {
             return nil
         }
 
-        // IOConsoleUsers is typically an array under key "IOConsoleUsers"
-        // Each user dict may contain "kCGSSessionSecureInputPID" (int).
-        // We scan for any secure PID; exact key name varies by OS — probe
-        // both known variants.
-        if let users = dict["IOConsoleUsers"] as? [[String: Any]] {
-            for user in users {
-                // Jot's key is often "kCGSSecureInputPID" or "SecureInputPID"
-                if let pid = user["kCGSSecureInputPID"] as? pid_t, pid != 0 {
-                    return pid
-                }
-                if let pidNum = user["kCGSSecureInputPID"] as? Int, pidNum != 0 {
-                    return pid_t(pidNum)
-                }
-                if let pid = user["SecureInputPID"] as? pid_t, pid != 0 {
-                    return pid
-                }
-                if let pidNum = user["SecureInputPID"] as? Int, pidNum != 0 {
-                    return pid_t(pidNum)
-                }
-                // Some OS versions store it under "kCGSSessionSecureInputPID"
-                if let pid = user["kCGSSessionSecureInputPID"] as? pid_t, pid != 0 {
-                    return pid
-                }
-                if let pidNum = user["kCGSSessionSecureInputPID"] as? Int, pidNum != 0 {
-                    return pid_t(pidNum)
-                }
+        // IOConsoleUsers entries or flattened top-level keys may carry secure input PID
+        // under OS-specific key variants.
+        var dictionaries = (dict["IOConsoleUsers"] as? [[String: Any]]) ?? []
+        dictionaries.append(dict)
+        let pidKeys = ["kCGSSecureInputPID", "SecureInputPID", "kCGSSessionSecureInputPID"]
+        for entry in dictionaries {
+            for key in pidKeys {
+                if let pid = entry[key] as? pid_t, pid != 0 { return pid }
+                if let pidNum = entry[key] as? Int, pidNum != 0 { return pid_t(pidNum) }
             }
-        }
-
-        // Fallback: check top-level keys directly (some configs flatten it)
-        for key in ["kCGSSecureInputPID", "SecureInputPID", "kCGSSessionSecureInputPID"] {
-            if let pid = dict[key] as? pid_t, pid != 0 { return pid }
-            if let pidNum = dict[key] as? Int, pidNum != 0 { return pid_t(pidNum) }
         }
 
         if KalamDiagnosticFlags.verboseAudio { logger.debug("SecureInput probe: no secure PID found in IOConsoleUsers") }
         return nil
-    }
-
-    /// Whether secure input is active for the given PID (or globally if PID probe unavailable).
-    /// If the IORegistry probe returns a PID, we compare it to the target; otherwise we
-    /// fall back to the global `IsSecureEventInputEnabled()` flag.
-    static func isSecureInputActive(for pid: pid_t?) -> Bool {
-        if let securePID = secureInputOwnerPID() {
-            // If we know the owner, only that PID is considered secure.
-            if let pid, pid == securePID { return true }
-            // Global flag still matters: some secure fields don't register via IORegistry
-            return isSecureEventInputEnabled()
-        }
-        return isSecureEventInputEnabled()
     }
 }

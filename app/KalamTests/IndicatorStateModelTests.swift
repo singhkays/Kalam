@@ -3,57 +3,6 @@ import XCTest
 
 final class IndicatorStateModelTests: XCTestCase {
 
-    // MARK: - Presentations (one per canonical state)
-
-    func testListeningPresentation() {
-        let p = IndicatorStateModel.presentation(state: .listening, targetApp: "Notes")
-        XCTAssertEqual(p.message, "")
-        XCTAssertNil(p.primaryActionTitle)
-        XCTAssertNil(p.secondaryActionTitle)
-        XCTAssertTrue(p.showsWaveform, "listening shows the live waveform")
-        XCTAssertFalse(p.showsShimmer)
-    }
-
-    func testPausingPresentation() {
-        let p = IndicatorStateModel.presentation(state: .pausing, targetApp: "Notes")
-        XCTAssertEqual(p.message, "")
-        XCTAssertNil(p.primaryActionTitle)
-        XCTAssertNil(p.secondaryActionTitle)
-        XCTAssertTrue(p.showsWaveform, "pausing keeps the waveform visible")
-        XCTAssertFalse(p.showsShimmer)
-    }
-
-    func testTranscribingPresentation() {
-        let p = IndicatorStateModel.presentation(state: .transcribing, targetApp: "Notes")
-        XCTAssertEqual(p.message, "Transcribing")
-        XCTAssertNil(p.primaryActionTitle)
-        XCTAssertNil(p.secondaryActionTitle)
-        XCTAssertFalse(p.showsWaveform)
-        XCTAssertTrue(p.showsShimmer, "transcribing shimmers while it works")
-    }
-
-    func testHeldPresentation() {
-        let p = IndicatorStateModel.presentation(state: .held, targetApp: "Notes")
-        XCTAssertEqual(p.message, "Transcript ready, paste into Notes?")
-        XCTAssertEqual(p.primaryActionTitle, "Paste")
-        XCTAssertEqual(p.secondaryActionTitle, "Discard")
-        XCTAssertFalse(p.showsWaveform)
-        XCTAssertFalse(p.showsShimmer)
-
-        let other = IndicatorStateModel.presentation(state: .held, targetApp: "TextEdit")
-        XCTAssertEqual(other.message, "Transcript ready, paste into TextEdit?",
-                       "held message must interpolate the target app")
-    }
-
-    func testBlockedPresentation() {
-        let p = IndicatorStateModel.presentation(state: .blocked, targetApp: "Notes")
-        XCTAssertEqual(p.message, "Microphone not available")
-        XCTAssertNil(p.primaryActionTitle)
-        XCTAssertEqual(p.secondaryActionTitle, "Open Settings")
-        XCTAssertFalse(p.showsWaveform)
-        XCTAssertFalse(p.showsShimmer)
-    }
-
     // MARK: - Fallback law (5 states x 3 styles, pinned explicitly)
 
     func testFallbackLawMatrix() {

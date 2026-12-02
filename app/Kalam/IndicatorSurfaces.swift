@@ -198,11 +198,30 @@ struct IndicatorAppIcon: View {
 
 // MARK: - Surfaces
 
+/// Shared transcribing label + shimmer row used by both deck and pill surfaces.
+private struct IndicatorTranscribingRow: View {
+    let message: String
+    let font: Font
+    let reduceMotion: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(message)
+                .font(font)
+                .foregroundStyle(.white)
+            ShimmerDots(reduceMotion: reduceMotion)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, IndicatorTokens.hPadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 /// Machined deck: the full capsule. Recording states show icon row + waveform;
 /// transcribing shows the shimmer row; held/blocked show message + actions.
 struct IndicatorDeckSurface: View {
     let presentation: IndicatorPresentationState.Presentation
-    let session: IndicatorPresentationState.Session
+    let reduceMotion: Bool
     let elapsed: String
     @ObservedObject var waveform: IndicatorWaveformState
 
@@ -218,7 +237,7 @@ struct IndicatorDeckSurface: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 8)
-                        BreathingDot(reduceMotion: session.reduceMotion)
+                        BreathingDot(reduceMotion: reduceMotion)
                         Text(elapsed)
                             .font(IndicatorTokens.timerFont(compact: false))
                             .foregroundStyle(.white.opacity(0.55))
@@ -230,15 +249,11 @@ struct IndicatorDeckSurface: View {
                 .padding(.top, IndicatorTokens.topRowTopPadding)
                 .padding(.horizontal, IndicatorTokens.hPadding)
             } else if presentation.showsTranscribingLabel {
-                HStack(spacing: 6) {
-                    Text(presentation.message)
-                        .font(IndicatorTokens.messageFont)
-                        .foregroundStyle(.white)
-                    ShimmerDots(reduceMotion: session.reduceMotion)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, IndicatorTokens.hPadding)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                IndicatorTranscribingRow(
+                    message: presentation.message,
+                    font: IndicatorTokens.messageFont,
+                    reduceMotion: reduceMotion
+                )
             } else {
                 HStack(spacing: 8) {
                     Text(presentation.message)
@@ -270,22 +285,18 @@ struct IndicatorDeckSurface: View {
 /// glyph + timer; transcribing shows the label + shimmer.
 struct IndicatorPillSurface: View {
     let presentation: IndicatorPresentationState.Presentation
-    let session: IndicatorPresentationState.Session
+    let reduceMotion: Bool
     let elapsed: String
     @ObservedObject var waveform: IndicatorWaveformState
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.pillCornerRadius) {
             if presentation.showsTranscribingLabel {
-                HStack(spacing: 6) {
-                    Text(presentation.message)
-                        .font(IndicatorTokens.appNameFont(compact: true))
-                        .foregroundStyle(.white)
-                    ShimmerDots(reduceMotion: session.reduceMotion)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, IndicatorTokens.hPadding)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                IndicatorTranscribingRow(
+                    message: presentation.message,
+                    font: IndicatorTokens.appNameFont(compact: true),
+                    reduceMotion: reduceMotion
+                )
             } else {
                 HStack(spacing: 7) {
                     IndicatorAppIcon(image: presentation.targetAppIcon, side: 14)
@@ -332,14 +343,14 @@ struct IndicatorCapsuleRootView: View {
                 if isCompact {
                     IndicatorPillSurface(
                         presentation: state.presentation,
-                        session: state.session,
+                        reduceMotion: state.session.reduceMotion,
                         elapsed: state.elapsed,
                         waveform: state.waveform
                     )
                 } else {
                     IndicatorDeckSurface(
                         presentation: state.presentation,
-                        session: state.session,
+                        reduceMotion: state.session.reduceMotion,
                         elapsed: state.elapsed,
                         waveform: state.waveform
                     )

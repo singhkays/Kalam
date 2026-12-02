@@ -57,14 +57,6 @@ final class CustomDictionaryManager: ObservableObject {
         logger.info("Custom dictionary loaded entries=\(self.entries.count, privacy: .public)")
     }
 
-    func apply(to text: String) -> (String, Int) {
-        let (out, count) = compiled.apply(to: text)
-        if count > 0 {
-            logger.debug("Custom dictionary applied replacements=\(count), outputLength=\(out.count)")
-        }
-        return (out, count)
-    }
-
     func addEntry(_ entry: DictionaryEntry) {
         stage(entries + [entry])
     }
@@ -107,11 +99,6 @@ final class CustomDictionaryManager: ObservableObject {
         if replaceEntries(with: imported) {
             flushPendingSave()
         }
-    }
-
-    func exportJSON(to url: URL) throws {
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: url, options: .atomic)
     }
 
     private func load() -> [DictionaryEntry] {

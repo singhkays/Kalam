@@ -41,7 +41,7 @@ final class TranscriptionFeedbackTests: XCTestCase {
     func testEmptyPostProcessingAfterNewRecordingKeepsThePreserveEffect() async {
         let fixture = Fixture()
         let first = fixture.beginTranscribing()
-        fixture.dispatch(.asrFinished(session: first, result: .text("first dictation")))
+        fixture.dispatch(.asrFinished(session: first, result: .text))
         let (results, release) = AsyncStream.makeStream(of: AppDelegate.TranscriptionOutcome.self)
         let completion = Task { @MainActor in
             for await result in results {
@@ -79,7 +79,7 @@ final class TranscriptionFeedbackTests: XCTestCase {
     func testCurrentEmptyPostProcessingSettlesWithFeedback() {
         let fixture = Fixture()
         let session = fixture.beginTranscribing()
-        fixture.dispatch(.asrFinished(session: session, result: .text("speech")))
+        fixture.dispatch(.asrFinished(session: session, result: .text))
         fixture.finish(.postProcessEmpty, session: session)
         XCTAssertEqual(fixture.state, .done(session: session, outcome: .empty))
         XCTAssertEqual(fixture.feedback, .info("No speech detected"))

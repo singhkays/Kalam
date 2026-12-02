@@ -53,6 +53,7 @@ protocol SettingsBacking: AnyObject {
     var modelFolder: URL { get }
     var engine: EnginePresence { get }
     func chooseModelFolder() async -> URL?
+    func useParentModelFolder() async -> Bool
     func rescanEngine()
     var installCommand: String { get }
     var downloadCommand: String { get }
@@ -207,13 +208,6 @@ enum HotkeyPreset: String, CaseIterable, Identifiable, Sendable {
     case record
 
     var id: String { rawValue }
-
-    var isMenuSeparatorBefore: Bool { self == .record }
-
-    /// Items shown in the menu (includes record).
-    static var menuItems: [HotkeyPreset] {
-        allCases
-    }
 
     var usesMonoLabel: Bool {
         switch self {

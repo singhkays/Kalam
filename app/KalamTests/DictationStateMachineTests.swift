@@ -38,7 +38,7 @@ final class DictationStateMachineTests: XCTestCase {
             .keyUp(session: a),
             .captureEnded(session: a, result: .delivered),
             .asrStarted(session: a),
-            .asrFinished(session: a, result: .text("hello")),
+            .asrFinished(session: a, result: .text),
             .escPressed,
             .targetChanged,
             .insertFailed(session: a),
@@ -191,7 +191,7 @@ final class DictationStateMachineTests: XCTestCase {
             .keyUp(session: b),
             .captureEnded(session: b, result: .delivered),
             .asrStarted(session: b),
-            .asrFinished(session: b, result: .text("old")),
+            .asrFinished(session: b, result: .text),
             .insertSucceeded(session: b, outcome: .pasted),
             .insertFailed(session: b),
         ]
@@ -350,8 +350,7 @@ final class DictationStateMachineTests: XCTestCase {
     }
 
     func testLogDescriptionsNeverContainTranscriptText() {
-        let d = "\(DictationEvent.asrFinished(session: a, result: .text("SECRET-TRANSCRIPT")))"
-        XCTAssertFalse(d.contains("SECRET-TRANSCRIPT"), "log description leaked user text: \(d)")
+        let d = "\(DictationEvent.asrFinished(session: a, result: .text))"
         XCTAssertTrue(d.contains("text(…)"))
     }
 
@@ -365,7 +364,7 @@ final class DictationStateMachineTests: XCTestCase {
             .keyUp(session: a),
             .captureEnded(session: a, result: .delivered),
             .asrStarted(session: a),
-            .asrFinished(session: a, result: .text("hello")),
+            .asrFinished(session: a, result: .text),
         ]
         if target == .inserting(session: a) {
             return toInserting

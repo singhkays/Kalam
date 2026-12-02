@@ -6,8 +6,9 @@ struct EngineActiveCard: View {
     var body: some View {
         let rows = model.activeModelRows
         let present = rows.filter { $0.status != .missing }
+        let status = headerStatus(for: present)
         VStack(spacing: 0) {
-            header(for: present)
+            SettingsCardHeader(title: "Active model", trailing: status.label, trailingColor: status.color)
             if present.isEmpty {
                 emptyRow
             } else if let row = present.first, present.count == 1, row.status == .active {
@@ -23,43 +24,20 @@ struct EngineActiveCard: View {
                 }
             }
         }
-        .background(Color.kPanel)
-        .overlay(
-            RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous)
-                .stroke(Color.kHair, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous))
+        .settingsCard(continuous: true)
         .accessibilityElement(children: .contain)
-    }
-
-    private func header(for rows: [ActiveModelRow]) -> some View {
-        let status = headerStatus(for: rows)
-        return HStack {
-            Text("Active model")
-                .font(SettingsType.styleCardHeaderLabel)
-                .compassTracking(SettingsType.trackCardHeaderLabel)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kInk3)
-            Spacer()
-            Text(status.label)
-                .font(SettingsFont.mono(9.5))
-                .tracking(1.2)
-                .textCase(.uppercase)
-                .foregroundStyle(status.color)
-        }
-        .padding(SettingsLayout.diveCardHeaderPad)
     }
 
     private func headerStatus(for rows: [ActiveModelRow]) -> (label: String, color: Color) {
         if let active = rows.first(where: { $0.status == .active }) {
-            let label = rows.count == 1 ? "Verified" : "\(shortLabel(active.version)) active"
+            let label = rows.count == 1 ? "Verified" : "\(active.version.compactBadge) active"
             return (label, Color.kGreen)
         }
         if rows.contains(where: { $0.status == .installed }) {
             return ("Model available", Color.kInk3)
         }
         if let row = rows.first, rows.count == 1 {
-            return ("\(shortLabel(row.version)) · \(row.presentFiles) of \(row.totalFiles) files", Color.kWarn)
+            return ("\(row.version.compactBadge) · \(row.presentFiles) of \(row.totalFiles) files", Color.kWarn)
         }
         return rows.isEmpty ? ("Missing", Color.kBad) : ("Incomplete", Color.kWarn)
     }
@@ -84,7 +62,7 @@ struct EngineActiveCard: View {
     private func singleActiveRow(_ row: ActiveModelRow) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(displayName(row.version))
+                Text(row.version.shortTitle)
                     .font(SettingsType.styleModelName)
                     .compassTracking(SettingsType.trackModelName)
                     .foregroundStyle(Color.kInk)
@@ -116,7 +94,7 @@ struct EngineActiveCard: View {
         let isIncomplete = row.status == .incomplete
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(displayName(row.version))
+                Text(row.version.shortTitle)
                     .font(SettingsType.styleRowTitle)
                     .compassTracking(SettingsType.trackRowTitle)
                     .foregroundStyle(Color.kInk)
@@ -142,7 +120,7 @@ struct EngineActiveCard: View {
                     model.selectActiveModel(row.version)
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
-                .accessibilityLabel("Use \(displayName(row.version))")
+                .accessibilityLabel("Use \(row.version.shortTitle)")
             } else if row.status == .missing {
                 Text("Missing")
                     .font(SettingsFont.mono(10))
@@ -161,22 +139,6 @@ struct EngineActiveCard: View {
         .opacity(row.status == .missing ? 0.55 : 1)
     }
 
-    private func displayName(_ version: ASRModelVersion) -> String {
-        switch version {
-        case .v2: return "Parakeet TDT v2"
-        case .v3: return "Parakeet TDT v3"
-        case .tdtCtc110m: return "Parakeet TDT-CTC 110M"
-        }
-    }
-
-    private func shortLabel(_ version: ASRModelVersion) -> String {
-        switch version {
-        case .v2: return "v2"
-        case .v3: return "v3"
-        case .tdtCtc110m: return "110M"
-        }
-    }
-
     private func detail(_ row: ActiveModelRow) -> String {
         switch row.status {
         case .incomplete:
@@ -184,17 +146,12 @@ struct EngineActiveCard: View {
         case .missing:
             return "Model folder missing or empty"
         case .active, .installed:
-            let kind: String
-            switch row.version {
-            case .v2: kind = "English-only"
-            case .v3: kind = "Multilingual · 25 European languages"
-            case .tdtCtc110m: kind = "Lightweight"
-            }
-            return "\(kind) · \(row.presentFiles) of \(row.totalFiles) · \(row.version.modelSize)"
+            return "\(row.version.activeKindLabel) · \(row.presentFiles) of \(row.totalFiles) · \(row.version.modelSize)"
         }
     }
 }
 
+#if DEBUG
 // MARK: - Previews — 4 Active states
 
 #Preview("F1 — Empty (no installed)") {
@@ -264,3 +221,4 @@ struct EngineActiveCard: View {
         .background(Color.kPaper)
         .frame(width: 560)
 }
+#endif

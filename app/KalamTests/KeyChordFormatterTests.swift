@@ -197,4 +197,11 @@ final class KeyChordFormatterTests: XCTestCase {
         // fn is preset-only (unstable flagsChanged) — keyCode 63 must not capture.
         XCTAssertNil(KeyChordFormatter.chord(from: keyDown(63, flags: [.function])))
     }
+
+    func testPTTHotkeyKeyRoundTripsKeyCodeAndHotKeyValue() {
+        for key in PTTHotkeyKey.allCases {
+            XCTAssertEqual(PTTHotkeyKey.fromKeyCode(key.keyCode), key)
+            XCTAssertEqual(key.hotKeyValue.carbonKeyCode, UInt32(key.keyCode))
+        }
+    }
 }

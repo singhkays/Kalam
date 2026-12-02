@@ -26,7 +26,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
         presentation.canonicalState = .transcribing
         state.publish(
             presentation: presentation,
-            session: IndicatorPresentationState.Session(style: .whisper, usesDarkAppearance: true, reduceMotion: false)
+            session: IndicatorPresentationState.Session(style: .whisper, reduceMotion: false)
         )
         let revAfterPublish = state.revision
         XCTAssertTrue(state.isVisible)

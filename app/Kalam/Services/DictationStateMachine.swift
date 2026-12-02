@@ -167,7 +167,6 @@ public enum DictationStateMachine {
 
 /// Coarse phase of the live session; `nil` on the `DictationState` resting cases.
 public enum DictationPhase: Equatable {
-    case idle
     case warming
     case recording(locked: Bool)
     case finalizing
@@ -176,27 +175,32 @@ public enum DictationPhase: Equatable {
 }
 
 /// How a transcript reached a user-visible destination.
-public enum PasteOutcome: Equatable {
+public enum PasteOutcome: String, Equatable, CustomStringConvertible {
     /// Inserted into the target.
     case pasted
     /// Parked in the held chip awaiting an explicit Paste action.
     case held
     /// Nothing survived trim / quality guard / ASR.
     case empty
+
+    public var description: String { rawValue }
 }
 
 /// Why a session produced no transcript.
-public enum DiscardReason: Equatable {
+public enum DiscardReason: String, Equatable, CustomStringConvertible {
     case userEsc
     /// Key-up before capture was credited.
     case abandoned
-    case superseded
+
+    public var description: String { rawValue }
 }
 
 /// Why a session failed.
-public enum DictationFailure: Equatable {
+public enum DictationFailure: String, Equatable, CustomStringConvertible {
     case capture
     case asr
+
+    public var description: String { rawValue }
 }
 
 /// Full lifecycle state. The three terminal cases are RESTING states — the
@@ -252,16 +256,18 @@ public enum DictationState: Equatable {
 }
 
 /// Result of the stop/fetch leg.
-public enum CaptureResult: Equatable {
+public enum CaptureResult: String, Equatable, CustomStringConvertible {
     case delivered
     case noSpeech
     case failed
+
+    public var description: String { rawValue }
 }
 
-/// Result of the ASR leg. The `.text` payload is intentionally NOT carried in
-/// `DictationState` — the app stores committed text (logs stay privacy-safe).
+/// Result of the ASR leg. The app stores committed text outside
+/// `DictationState` (logs stay privacy-safe).
 public enum ASRResult: Equatable {
-    case text(String)
+    case text
     case empty
     case failed
 }
@@ -379,7 +385,7 @@ extension DictationEvent: CustomStringConvertible {
         case .asrFinished(let s, let r):
             let shape: String
             switch r {
-            case .text: shape = "text(…)"   // payload intentionally elided
+            case .text: shape = "text(…)"
             case .empty: shape = "empty"
             case .failed: shape = "failed"
             }
@@ -389,45 +395,6 @@ extension DictationEvent: CustomStringConvertible {
         case .targetChanged: return "targetChanged"
         case .insertFailed(let s): return "insertFailed(\(s.logTag))"
         case .insertSucceeded(let s, let o): return "insertSucceeded(\(s.logTag), \(o))"
-        }
-    }
-}
-
-extension PasteOutcome: CustomStringConvertible {
-    public var description: String {
-        switch self {
-        case .pasted: return "pasted"
-        case .held: return "held"
-        case .empty: return "empty"
-        }
-    }
-}
-
-extension DiscardReason: CustomStringConvertible {
-    public var description: String {
-        switch self {
-        case .userEsc: return "userEsc"
-        case .abandoned: return "abandoned"
-        case .superseded: return "superseded"
-        }
-    }
-}
-
-extension DictationFailure: CustomStringConvertible {
-    public var description: String {
-        switch self {
-        case .capture: return "capture"
-        case .asr: return "asr"
-        }
-    }
-}
-
-extension CaptureResult: CustomStringConvertible {
-    public var description: String {
-        switch self {
-        case .delivered: return "delivered"
-        case .noSpeech: return "noSpeech"
-        case .failed: return "failed"
         }
     }
 }

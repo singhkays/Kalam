@@ -5,30 +5,19 @@ struct CleanupPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Cleanup")
-                .font(SettingsType.styleDiveKicker)
-                .compassTracking(SettingsType.trackDiveKicker)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kGreen)
-                .accessibilityAddTraits(.isHeader)
-
             // K-55 auto-degrade banner removed 2026-10-02 (owner: unrequested
             // feature). Rejects fall back to raw silently; there is no
             // degraded mode and no banner.
-            (
-                Text("Messy in, ").font(SettingsType.styleDiveDisplay).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk)
-                    + Text("Clean out.").font(SettingsType.styleDiveDisplayItalic).compassTracking(SettingsType.trackDiveDisplay).foregroundStyle(Color.kInk2)
+            SettingsDiveHeader(
+                kicker: "Cleanup",
+                titlePrefix: "Messy in, ",
+                titleItalic: "Clean out.",
+                lede: lede
             )
-            .padding(.top, 9)
-
-            Text(lede)
-                .font(SettingsType.styleLede)
-                .foregroundStyle(Color.kInk2)
-                .padding(.top, 10)
 
             // Master
             VStack(spacing: 0) {
-                header("Master")
+                SettingsCardHeader(title: "Master")
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Deterministic cleanup")
@@ -43,17 +32,15 @@ struct CleanupPane: View {
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: true)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .padding(.top, 18)
 
             // Rules
             VStack(spacing: 0) {
-                header(
-                    "Rules",
+                SettingsCardHeader(
+                    title: "Rules",
                     trailing: model.cleanupEnabled ? "\(model.cleanupRulesOnCount) of 4" : "Skipped",
-                    trailingColor: model.cleanupEnabled ? nil : Color.kInk3 // neutral, not green (F-07)
+                    trailingColor: model.cleanupEnabled ? Color.kGreen : Color.kInk3
                 )
                 ruleRow("Remove filler words", $model.removeFillers, first: true)
                 if model.cleanupEnabled && model.removeFillers {
@@ -81,16 +68,14 @@ struct CleanupPane: View {
                 }
                 ruleRow("Normalize punctuation and spacing", $model.normalizePunctuation)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
             .allowsHitTesting(model.cleanupEnabled)
             .padding(.top, 18)
 
             // Grammar
             VStack(spacing: 0) {
-                header("Grammar pass")
+                SettingsCardHeader(title: "Grammar pass")
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("How much to rewrite")
@@ -109,9 +94,7 @@ struct CleanupPane: View {
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: true)
             }
-            .background(Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.cardRadius)
+            .settingsCard()
             .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
             .padding(.top, 18)
         }
@@ -121,25 +104,6 @@ struct CleanupPane: View {
         model.cleanupEnabled
             ? "Fixed rules run on every transcript before it is typed; turn them off to type exactly what was heard."
             : "Cleanup is off, so Kalam types exactly what it heard. Turn the master on to use the rules below."
-    }
-
-    private func header(_ title: String, trailing: String? = nil, trailingColor: Color? = nil) -> some View {
-        HStack {
-            Text(title)
-                .font(SettingsType.styleCardHeaderLabel)
-                .compassTracking(SettingsType.trackCardHeaderLabel)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kInk3)
-            Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(SettingsFont.mono(9.5))
-                    .tracking(1.2)
-                    .textCase(.uppercase)
-                    .foregroundStyle(trailingColor ?? Color.kGreen)
-            }
-        }
-        .padding(SettingsLayout.diveCardHeaderPad)
     }
 
     private func ruleRow(_ title: String, _ binding: Binding<Bool>, first: Bool = false) -> some View {

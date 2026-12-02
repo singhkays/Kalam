@@ -60,10 +60,6 @@ struct SettingsRoot: View {
             model.refreshMicrophones()
             model.rescanEngine()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .selectModelsSettingsTab)) { _ in
-            // Deep link: "open settings at the Engine dive" (P6 wiring).
-            path = [.engine]
-        }
     }
 
     private func installCmdWMonitor(install: Bool) {

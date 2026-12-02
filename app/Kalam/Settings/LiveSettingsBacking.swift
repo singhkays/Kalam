@@ -248,13 +248,7 @@ final class LiveSettingsBacking: SettingsBacking {
 
     var hotkey: KeyChord? {
         get {
-            let config = hotkeyRegistration.configuration
-            if let custom = config.customChord { return custom }
-            guard config.keyCombination != .notSpecified else { return nil }
-            guard let preset = HotkeyPreset.allCases.first(where: { $0.liveCombination == config.keyCombination }) else {
-                return nil
-            }
-            return preset.makeChord()
+            hotkeyRegistration.configuration.resolvedChord
         }
         set {
             var config = hotkeyRegistration.configuration
@@ -423,7 +417,7 @@ final class LiveSettingsBacking: SettingsBacking {
         let value: EnginePresence
         switch config.availability(for: config.asrVersion) {
         case .installed:
-            value = .verified(ModelInfo(name: Self.shortName(for: config.asrVersion), detail: config.asrVersion.description))
+            value = .verified(ModelInfo(name: config.asrVersion.mapShortName, detail: config.asrVersion.description))
         case .modelLibraryNotConfigured, .missingModelFolder:
             value = .missing
         case .invalidModelFolder, .partial:
@@ -450,6 +444,22 @@ final class LiveSettingsBacking: SettingsBacking {
             // Keep silent UI-wise (same posture as the old Models tab); state stays as-is.
         }
         return url
+    }
+
+    func useParentModelFolder() async -> Bool {
+        let parent = modelFolder.deletingLastPathComponent()
+        let config = ModelsConfiguration.load(from: defaults)
+        do {
+            let updated = try ModelSetupSupport.applyingModelLibraryFolder(parent, to: config)
+            updated.save(to: defaults)
+            clearDerivedCaches()
+            NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
+            ping()
+            return true
+        } catch {
+            _ = await chooseModelFolder()
+            return false
+        }
     }
 
     func rescanEngine() {
@@ -562,15 +572,6 @@ final class LiveSettingsBacking: SettingsBacking {
         if let important = values.volumeAvailableCapacityForImportantUsage { return important }
         if let available = values.volumeAvailableCapacity { return Int64(available) }
         return nil
-    }
-
-    /// Short map title ("Parakeet v3") — the live displayName is too long for the card.
-    private static func shortName(for version: ASRModelVersion) -> String {
-        switch version {
-        case .v2: return "Parakeet v2"
-        case .v3: return "Parakeet v3"
-        case .tdtCtc110m: return "Parakeet 110m"
-        }
     }
 
     // MARK: - Meta

@@ -191,13 +191,6 @@ struct PTTStateMachine {
         }
     }
 
-    private func toggleKeyDown(state: inout State) -> [Event] {
-        if state.isRecording || state.isPending {
-            return [.stop, .suppressNextKeyUp]
-        }
-        return [.start(.toggle)]
-    }
-
     private func doubleTapKeyDown(now: CFAbsoluteTime, state: inout State) -> [Event] {
         if state.isRecording || state.isPending {
             return [.stop, .suppressNextKeyUp]

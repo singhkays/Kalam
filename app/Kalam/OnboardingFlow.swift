@@ -29,7 +29,6 @@ struct OnboardingConfiguration: Equatable {
     private static let hasPickedHotkeyKey = "internal.hasPickedHotkey"
     private static let hasConfirmedHFCLIInstallKey = "internal.hasConfirmedHFCLIInstall"
     private static let hasConfirmedModelLocationKey = "internal.hasConfirmedModelLocation"
-    private static let debugFreshStartKey = "internal.debugFreshStart"
 
     static func load(from defaults: UserDefaults = .standard) -> OnboardingConfiguration {
         OnboardingConfiguration(
@@ -77,25 +76,6 @@ struct OnboardingConfiguration: Equatable {
         defaults.removeObject(forKey: hasConfirmedModelLocationKey)
     }
 
-    /// Marks the next onboarding window open as a fresh start. Set by the DEBUG
-    /// reset so the deck opens on the welcome card even though a non-destructive
-    /// reset keeps microphone/hotkey config intact (the model LOCATION is
-    /// cleared too — see `resetAllOnboardingState()`). Consumed once, on read.
-    static func requestDebugFreshStart(_ defaults: UserDefaults = .standard) {
-        defaults.set(true, forKey: debugFreshStartKey)
-    }
-
-    /// Reads the fresh-start flag WITHOUT clearing it (survives window
-    /// reopen until `clearDebugFreshStart()` runs on leaving welcome).
-    static func peekDebugFreshStart(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: debugFreshStartKey)
-    }
-
-    /// Clears the fresh-start flag once setup has actually begun.
-    static func clearDebugFreshStart(_ defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: debugFreshStartKey)
-    }
-
     private static func bool(forKey key: String, defaults: UserDefaults, fallback: Bool) -> Bool {
         guard defaults.object(forKey: key) != nil else { return fallback }
         return defaults.bool(forKey: key)
@@ -129,18 +109,10 @@ enum OnboardingRequirementStatus: Equatable {
     case pendingExternal(message: String)
     case pendingRelaunch(message: String)
     case denied(message: String)
-    case invalid(message: String)
     case ready(message: String)
 
     var isReady: Bool {
         if case .ready = self {
-            return true
-        }
-        return false
-    }
-
-    var isNotDetermined: Bool {
-        if case .notDetermined = self {
             return true
         }
         return false
@@ -153,7 +125,6 @@ enum OnboardingRequirementStatus: Equatable {
              .pendingExternal(let message),
              .pendingRelaunch(let message),
              .denied(let message),
-             .invalid(let message),
              .ready(let message):
             return message
         }
@@ -173,7 +144,6 @@ struct OnboardingStatusSnapshot: Equatable {
     let hotkeyStatus: OnboardingRequirementStatus
     let hasRegisteredHotkey: Bool
     let hotkeyRegistrationError: String?
-    let storageFolderStatus: OnboardingRequirementStatus
     let modelStatus: OnboardingRequirementStatus
     
     let selectedMicrophoneName: String?
@@ -293,25 +263,7 @@ struct OnboardingStatusSnapshot: Equatable {
             hotkeyStatus = .actionRequired(message: "Choose a key combination to trigger dictation.")
         }
 
-        let storageFolderStatus: OnboardingRequirementStatus
-        if let modelLibraryURL = modelLibraryURL {
-            storageFolderStatus = .ready(message: modelLibraryURL.path)
-        } else {
-            storageFolderStatus = .actionRequired(message: "Kalam runs securely on-device. Choose a folder to store your dictation models.")
-        }
-
-        let modelStatus: OnboardingRequirementStatus
-        switch selectedModelAvailability {
-        case .installed:
-            modelStatus = .ready(message: "Downloaded and ready")
-        case .modelLibraryNotConfigured:
-            modelStatus = .actionRequired(message: "Set up your local speech model for on-device dictation.")
-        case .missingModelFolder, .invalidModelFolder:
-            modelStatus = .notDetermined(message: "Finish setting up your local speech model.")
-        case .partial(_, let missing, let total):
-            modelStatus = .notDetermined(message: "\(total - missing.count) of \(total) model files arrived. Run the download command again; it skips files already on disk.")
-        }
-
+        let modelStatus = modelRequirementStatus(for: selectedModelAvailability)
         let mode: OnboardingMode = hasCompletedRequiredSetup ? .repair : .firstRun
 
         return OnboardingStatusSnapshot(
@@ -321,7 +273,6 @@ struct OnboardingStatusSnapshot: Equatable {
             hotkeyStatus: hotkeyStatus,
             hasRegisteredHotkey: hasRegisteredHotkey,
             hotkeyRegistrationError: hotkeyRegistrationError,
-            storageFolderStatus: storageFolderStatus,
             modelStatus: modelStatus,
             selectedMicrophoneName: selectedMicrophoneName,
             selectedHotkeyDisplay: hotkeyConfig.displayString,
@@ -336,27 +287,14 @@ struct OnboardingStatusSnapshot: Equatable {
     }
 
     func updatingModelStatus(version: ASRModelVersion, availability: ASRModelAvailability) -> OnboardingStatusSnapshot {
-        let newModelStatus: OnboardingRequirementStatus
-        switch availability {
-        case .installed:
-            newModelStatus = .ready(message: "Downloaded and ready")
-        case .modelLibraryNotConfigured:
-            newModelStatus = .actionRequired(message: "Set up your local speech model for on-device dictation.")
-        case .missingModelFolder, .invalidModelFolder:
-            newModelStatus = .notDetermined(message: "Finish setting up your local speech model.")
-        case .partial(_, let missing, let total):
-            newModelStatus = .notDetermined(message: "\(total - missing.count) of \(total) model files arrived. Run the download command again; it skips files already on disk.")
-        }
-        
-        return OnboardingStatusSnapshot(
+        OnboardingStatusSnapshot(
             mode: mode,
             microphoneStatus: microphoneStatus,
             accessibilityStatus: accessibilityStatus,
             hotkeyStatus: hotkeyStatus,
             hasRegisteredHotkey: hasRegisteredHotkey,
             hotkeyRegistrationError: hotkeyRegistrationError,
-            storageFolderStatus: storageFolderStatus,
-            modelStatus: newModelStatus,
+            modelStatus: Self.modelRequirementStatus(for: availability),
             selectedMicrophoneName: selectedMicrophoneName,
             selectedHotkeyDisplay: selectedHotkeyDisplay,
             selectedModelVersion: version,
@@ -369,6 +307,19 @@ struct OnboardingStatusSnapshot: Equatable {
             isAudioReady: isAudioReady,
             isASRReady: false // Reset ASR readiness as we switched models
         )
+    }
+
+    private static func modelRequirementStatus(for availability: ASRModelAvailability) -> OnboardingRequirementStatus {
+        switch availability {
+        case .installed:
+            return .ready(message: "Downloaded and ready")
+        case .modelLibraryNotConfigured:
+            return .actionRequired(message: "Set up your local speech model for on-device dictation.")
+        case .missingModelFolder, .invalidModelFolder:
+            return .notDetermined(message: "Finish setting up your local speech model.")
+        case .partial(_, let missing, let total):
+            return .notDetermined(message: "\(total - missing.count) of \(total) model files arrived. Run the download command again; it skips files already on disk.")
+        }
     }
 }
 
@@ -416,7 +367,6 @@ final class OnboardingFlowController: ObservableObject {
 
     private let requestMicrophoneAccessAction: () -> Void
     private let refreshAction: () -> Void
-    private let openSettingsAction: () -> Void
     private let requestAccessibilityAccessAction: () -> Void
     private let openAccessibilitySettingsAction: () -> Void
     private let accessibilityTrustCheck: () -> Bool
@@ -441,7 +391,6 @@ final class OnboardingFlowController: ObservableObject {
         snapshot: OnboardingStatusSnapshot,
         requestMicrophoneAccessAction: @escaping () -> Void,
         refreshAction: @escaping () -> Void,
-        openSettingsAction: @escaping () -> Void,
         requestAccessibilityAccessAction: @escaping () -> Void = {
             _ = AccessibilityHelper.ensureTrusted(prompt: true)
         },
@@ -497,7 +446,6 @@ final class OnboardingFlowController: ObservableObject {
         self.selectedDownloadVersion = snapshot.selectedModelVersion
         self.requestMicrophoneAccessAction = requestMicrophoneAccessAction
         self.refreshAction = refreshAction
-        self.openSettingsAction = openSettingsAction
         self.requestAccessibilityAccessAction = requestAccessibilityAccessAction
         self.openAccessibilitySettingsAction = openAccessibilitySettingsAction
         self.accessibilityTrustCheck = accessibilityTrustCheck
@@ -618,10 +566,6 @@ final class OnboardingFlowController: ObservableObject {
         }
     }
 
-    func openSettings() {
-        openSettingsAction()
-    }
-
     func startDictating() {
         startDictationAction()
     }
@@ -695,7 +639,6 @@ final class OnboardingFlowController: ObservableObject {
     func resetAllOnboardingState() {
         logger.info("Onboarding state reset (DEBUG-only)")
         OnboardingConfiguration.reset()
-        OnboardingConfiguration.requestDebugFreshStart()
 
         // 2026-08-22: a permission-reset rehearsal must also replay the MODEL
         // step. A carried-over bookmark would otherwise satisfy the gate and

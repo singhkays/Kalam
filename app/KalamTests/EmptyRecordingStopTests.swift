@@ -20,7 +20,7 @@ final class EmptyRecordingStopTests: XCTestCase {
 
         fixture.stop(next)
         fixture.dispatch(.captureEnded(session: next, result: .delivered))
-        fixture.dispatch(.asrFinished(session: next, result: .text("next dictation")))
+        fixture.dispatch(.asrFinished(session: next, result: .text))
         fixture.dispatch(.insertSucceeded(session: next, outcome: .pasted))
         XCTAssertEqual(fixture.state, .done(session: next, outcome: .pasted))
     }

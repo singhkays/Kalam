@@ -12,8 +12,7 @@ final class CaptureHealthGuardTests: XCTestCase {
             durationMs: capturedMs,
             callbacks: callbacks,
             dropped: dropped,
-            nonZeroCount: Int(Float(sampleCount) * nonZeroRatio),
-            maxAmplitude: nonZeroRatio > 0 ? 0.4 : 0)
+            nonZeroCount: Int(Float(sampleCount) * nonZeroRatio))
     }
 
     func testHealthyNormalCapture() {

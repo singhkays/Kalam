@@ -1,17 +1,9 @@
 import Foundation
 
-enum ModelSetupWizardStep: Int, Equatable {
-    case folder = 1
-    case cli = 2
-    case download = 3
-
-    var title: String {
-        switch self {
-        case .folder: "Model folder"
-        case .cli: "Install Hugging Face Download Tool"
-        case .download: "Download model"
-        }
-    }
+enum ModelSetupWizardStep: Equatable {
+    case folder
+    case cli
+    case download
 }
 
 struct ModelSetupWizardState: Equatable {
@@ -20,10 +12,6 @@ struct ModelSetupWizardState: Equatable {
     let isCLIComplete: Bool
     let isCLIManuallyConfirmed: Bool
     let isDownloadComplete: Bool
-
-    var completedStepCount: Int {
-        [isFolderComplete, isCLIComplete, isDownloadComplete].filter { $0 }.count
-    }
 }
 
 enum ModelSetupPresentationState: Equatable {
@@ -44,13 +32,9 @@ extension OnboardingFlowController {
         return loadOnboardingConfiguration().hasConfirmedHFCLIInstall
     }
 
-    var isModelCLIAvailable: Bool {
-        isModelCLIManuallyConfirmed
-    }
-
     var modelSetupWizardState: ModelSetupWizardState {
         let isFolderComplete = snapshot.modelLibraryURL != nil && selectedModelRepoFolderVersion == nil
-        let isCLIComplete = isFolderComplete && isModelCLIAvailable
+        let isCLIComplete = isFolderComplete && isModelCLIManuallyConfirmed
         let isDownloadComplete = snapshot.modelStatus.isReady
 
         let currentStep: ModelSetupWizardStep

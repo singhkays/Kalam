@@ -1,5 +1,4 @@
 import Foundation
-import AppKit
 import CoreAudio
 import AudioToolbox
 import OSLog
@@ -63,11 +62,6 @@ struct GeneralSettingsConfiguration: Equatable {
         defaults.set(muteWhileRecording, forKey: GeneralSettingsKeys.muteWhileRecording)
     }
 
-    func saveAndNotify(to defaults: UserDefaults = .standard) {
-        save(to: defaults)
-        NotificationCenter.default.post(name: .generalSettingsConfigurationDidChange, object: nil)
-    }
-
     private static func bool(forKey key: String, defaults: UserDefaults, fallback: Bool) -> Bool {
         guard defaults.object(forKey: key) != nil else { return fallback }
         return defaults.bool(forKey: key)
@@ -75,8 +69,6 @@ struct GeneralSettingsConfiguration: Equatable {
 }
 
 struct MicrophonePriorityConfiguration: Equatable {
-    static let defaults = MicrophonePriorityConfiguration(priorityUIDs: [], knownDeviceNames: [:])
-
     var priorityUIDs: [String]
     var knownDeviceNames: [String: String]
 
@@ -101,7 +93,7 @@ struct MicrophonePriorityConfiguration: Equatable {
 }
 
 struct MicrophoneDeviceDescriptor: Identifiable, Equatable {
-    let id: String // UID
+    var id: String { uid }
     let uid: String
     let name: String
     let deviceID: AudioDeviceID
@@ -142,7 +134,6 @@ enum MicrophoneDeviceService {
         .filter { !$0.isVirtualLike && !$0.isHiddenLike }
         .map {
             MicrophoneDeviceDescriptor(
-                id: $0.uid,
                 uid: $0.uid,
                 name: $0.name,
                 deviceID: $0.id,
@@ -206,7 +197,6 @@ enum MicrophoneDeviceService {
                 }
                 result.append(
                     MicrophoneDeviceDescriptor(
-                        id: uid,
                         uid: uid,
                         name: fallbackName,
                         deviceID: 0,
@@ -254,9 +244,6 @@ extension Notification.Name {
     /// Posted by KalamApp's AudioDeviceMonitor path so open settings UI re-enumerates
     /// the mic list instead of rendering a stale one-shot snapshot.
     static let audioDevicesDidChange = Notification.Name("audioDevicesDidChange")
-    static let openSetupFlow = Notification.Name("openSetupFlow")
-    /// settings deep link: open settings at the Engine dive (settings redesign; formerly the Models tab).
-    static let selectModelsSettingsTab = Notification.Name("selectModelsSettingsTab")
 }
 
 // MARK: - Audio Device Utilities
@@ -268,63 +255,40 @@ enum AudioDeviceDebug {
         let id: AudioDeviceID
         let name: String
         let uid: String
-        let nominalSampleRate: Double
         let inputChannels: UInt32
         let transportType: UInt32?
-        let isAggregateLike: Bool
         let isHiddenLike: Bool
         let isVirtualLike: Bool
     }
-    
-    static func logDefaultInputDeviceSummary() {
-        guard KalamDiagnosticFlags.verboseAudio else { return }
-        let info: DeviceInfo?
-        do {
-            info = try defaultInputDeviceInfo()
-        } catch {
-            logger.error("Failed to query default input device domain=\((error as NSError).domain, privacy: .public) code=\((error as NSError).code)")
-            info = nil
-        }
-        if let info = info {
-            let isLogitech = info.name.localizedCaseInsensitiveContains("logitech") ||
-            info.name.localizedCaseInsensitiveContains("c920")
-            logger.debug("Input device name=\(info.name, privacy: .public) channels=\(info.inputChannels) sampleRate=\(info.nominalSampleRate) logitech=\(isLogitech)")
-        } else {
-            logger.debug("Could not query input device details (non-fatal, proceeding with defaults)")
-        }
-    }
-    
-    static func defaultInputDeviceInfo() throws -> DeviceInfo {
-        var deviceID = AudioDeviceID(0)
+
+    static func defaultInputDeviceID() -> (deviceID: AudioDeviceID, status: OSStatus) {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceID)
-        guard status == noErr else { throw error(status) }
-        
-        let name: String = try getCFString(deviceID, selector: kAudioObjectPropertyName)
-        let uid: String = try getCFString(deviceID, selector: kAudioDevicePropertyDeviceUID)
-        let sr: Double = try getDouble(deviceID, selector: kAudioDevicePropertyNominalSampleRate, scope: kAudioDevicePropertyScopeInput)
-        let channels: UInt32 = try getInputChannelCount(deviceID)
-        let transportType = try? getUInt32(deviceID, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal)
-        let isAggregateLike = (transportType == kAudioDeviceTransportTypeAggregate)
-        let isHiddenLike = isLikelyHiddenDevice(uid: uid, name: name)
-        let isVirtualLike = isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: transportType)
-
-        return DeviceInfo(
-            id: deviceID,
-            name: name,
-            uid: uid,
-            nominalSampleRate: sr,
-            inputChannels: channels,
-            transportType: transportType,
-            isAggregateLike: isAggregateLike,
-            isHiddenLike: isHiddenLike,
-            isVirtualLike: isVirtualLike
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceID
         )
+        return (deviceID, status)
+    }
+
+    static func logDefaultInputDeviceSummary() {
+        guard KalamDiagnosticFlags.verboseAudio else { return }
+        do {
+            let (deviceID, status) = defaultInputDeviceID()
+            guard status == noErr else { throw error(status) }
+            let name = try getCFString(deviceID, selector: kAudioObjectPropertyName)
+            let sampleRate: Double = try getScalar(deviceID, selector: kAudioDevicePropertyNominalSampleRate, scope: kAudioDevicePropertyScopeInput, initial: 0)
+            let channels = try getInputChannelCount(deviceID)
+            let isLogitech = name.localizedCaseInsensitiveContains("logitech") ||
+                name.localizedCaseInsensitiveContains("c920")
+            logger.debug("Input device name=\(name, privacy: .public) channels=\(channels) sampleRate=\(sampleRate) logitech=\(isLogitech)")
+        } catch {
+            logger.error("Failed to query default input device domain=\((error as NSError).domain, privacy: .public) code=\((error as NSError).code)")
+        }
     }
 
     /// UID→AudioTransportTag for EVERY audio object currently attached,
@@ -338,7 +302,7 @@ enum AudioDeviceDebug {
         for id in ids {
             guard let uid = try? getCFString(id, selector: kAudioDevicePropertyDeviceUID),
                   tags[uid] == nil else { continue }
-            let transportType = try? getUInt32(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal)
+            let transportType = try? getScalar(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0))
             tags[uid] = AudioTransportTag.label(forTransportType: transportType)
         }
         return tags
@@ -408,7 +372,7 @@ enum AudioDeviceDebug {
                         if !seen { loggedDropIDs.insert(id) }
                         enumerationLogLock.unlock()
                         if !seen {
-                            let transport = try? getUInt32(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal)
+                            let transport = try? getScalar(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0))
                             logger.debug("Input enumeration: dropped id=\(id, privacy: .public) — 0 input channels (output-only or Bluetooth A2DP-idle) transport=\(transport ?? 0, privacy: .public)")
                         }
                     }
@@ -416,19 +380,15 @@ enum AudioDeviceDebug {
                 }
                 let name = try getCFString(id, selector: kAudioObjectPropertyName)
                 let uid = try getCFString(id, selector: kAudioDevicePropertyDeviceUID)
-                let sampleRate = (try? getDouble(id, selector: kAudioDevicePropertyNominalSampleRate, scope: kAudioDevicePropertyScopeInput)) ?? 0
-                let transportType = try? getUInt32(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal)
-                let isAggregateLike = (transportType == kAudioDeviceTransportTypeAggregate)
+                let transportType = try? getScalar(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0))
                 let isHiddenLike = isLikelyHiddenDevice(uid: uid, name: name)
                 let isVirtualLike = isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: transportType)
                 return DeviceInfo(
                     id: id,
                     name: name,
                     uid: uid,
-                    nominalSampleRate: sampleRate,
                     inputChannels: channels,
                     transportType: transportType,
-                    isAggregateLike: isAggregateLike,
                     isHiddenLike: isHiddenLike,
                     isVirtualLike: isVirtualLike
                 )
@@ -517,27 +477,14 @@ enum AudioDeviceDebug {
         return cf as String
     }
     
-    private static func getDouble(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) throws -> Double {
+    private static func getScalar<T>(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope, initial: T) throws -> T {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
-        var val = Double(0)
-        var size = UInt32(MemoryLayout<Double>.size)
-        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &val)
-        guard status == noErr else { throw error(status) }
-        return val
-    }
-
-    private static func getUInt32(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) throws -> UInt32 {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var val: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
+        var val = initial
+        var size = UInt32(MemoryLayout<T>.size)
         let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &val)
         guard status == noErr else { throw error(status) }
         return val

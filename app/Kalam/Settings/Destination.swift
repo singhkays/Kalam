@@ -10,8 +10,6 @@ enum Destination: String, CaseIterable, Hashable, Identifiable {
 
     var id: String { rawValue }
 
-    var isMaintenance: Bool { self == .updates }
-
     /// Journey destinations only (not Updates).
     static var journey: [Destination] {
         [.beingHeard, .trigger, .cleanup, .dictionary, .engine]

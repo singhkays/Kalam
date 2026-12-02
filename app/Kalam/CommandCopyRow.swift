@@ -1,18 +1,12 @@
 import SwiftUI
 
 struct CommandCopyRow: View {
-    enum CopyButtonPlacement {
-        case prominent
-        case insideDisclosure
-    }
-
     let buttonTitle: String
     let copiedTitle: String
     let commandText: String
     let disclosureTitle: String
     let helpText: String?
     let isCopied: Bool
-    let buttonPlacement: CopyButtonPlacement
     let copyAction: () -> Void
 
     @State private var isExpanded = false
@@ -34,9 +28,7 @@ struct CommandCopyRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if buttonPlacement == .prominent {
-                copyButton(prominent: true)
-            }
+            copyButton
 
             if let helpText {
                 Text(helpText)
@@ -68,32 +60,26 @@ struct CommandCopyRow: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 10) {
-                    if buttonPlacement == .insideDisclosure {
-                        copyButton(prominent: false)
-                    }
-
-                    Text(commandText)
-                        .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color(nsColor: .controlBackgroundColor))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                        )
-                        .textSelection(.enabled)
-                }
-                .padding(.top, 2)
+                Text(commandText)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                    .textSelection(.enabled)
+                    .padding(.top, 2)
             }
         }
     }
 
-    private func copyButton(prominent: Bool) -> some View {
+    private var copyButton: some View {
         Button(action: copyAction) {
             Label(currentButtonTitle, systemImage: currentButtonIcon)
                 .symbolVariant(isCopied ? .fill : .none)

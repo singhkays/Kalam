@@ -214,16 +214,7 @@ final class AudioDeviceMonitor {
     }
 
     private static func defaultInputDeviceID() -> AudioDeviceID {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID) == noErr else {
-            return kAudioObjectUnknown
-        }
-        return deviceID
+        let (deviceID, status) = AudioDeviceDebug.defaultInputDeviceID()
+        return status == noErr ? deviceID : kAudioObjectUnknown
     }
 }

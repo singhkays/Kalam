@@ -8,10 +8,8 @@ import SwiftUI
 // the old static literals, so light-mode rendering is unchanged. Dark values
 // come verbatim from the v1.7 mockup token table (kalam-compass-v1.7.html).
 //
-// Deliberate exceptions: `kGreenT` goes through `adaptiveWash` (alpha differs
-// per mode: 0.07 light / 0.14 dark), NOT `kGreen.opacity(0.07)`; the dead shell
-// tokens (`kShell*`, `kGreenBright`, `kHairOnShell`, `kEtched`, zero call sites
-// outside token files) stay exactly as-is.
+// Deliberate exception: `kGreenT` goes through `adaptiveWash` (alpha differs
+// per mode: 0.07 light / 0.14 dark), NOT `kGreen.opacity(0.07)`.
 
 extension Color {
     init(hex: String) {
@@ -50,8 +48,6 @@ extension Color {
     static let kPanel = adaptive(light: "FFFFFF", dark: "20201C")
     /// Inset well (search, dictionary editor, sample strips).
     static let kWell = adaptive(light: "F1F0EA", dark: "131311")
-    /// Fields/chips inside cards — same as panel.
-    static let kControl = Color.kPanel
 
     // MARK: Ink ramp (WCAG AA safe at all sizes)
     static let kInk = adaptive(light: "1A1A18", dark: "F5F4EE")
@@ -70,8 +66,6 @@ extension Color {
     static let kGreenD = adaptive(light: "0F3C24", dark: "1E6B3E")
     /// 7% green tint in light, 14% in dark (mockup body.dark wash row).
     static let kGreenT = adaptiveWash(light: "1A5C3A", dark: "2A9D5C", lightAlpha: 0.07, darkAlpha: 0.14)
-    /// Accent for dark shell surfaces (3.45:1 on kShell) — status dots, selected rows on shell.
-    static let kGreenBright = Color(hex: "2E7D4F")
 
     // MARK: Status (from onboarding; passes AA on soft backgrounds)
     static let kWarn = adaptive(light: "8A5610", dark: "E5A54B")
@@ -121,19 +115,8 @@ extension Color {
     static let kChipMissEdge = adaptiveWash(light: "983226", dark: "FB7185", lightAlpha: 0.12, darkAlpha: 0.25)
     /// Map hover edge: green @35% / luminous @45% (mockup `.mcard:hover` + `body.dark .grid .mcard:hover`).
     static let kHoverEdge = adaptiveWash(light: "1A5C3A", dark: "2A9D5C", lightAlpha: 0.35, darkAlpha: 0.45)
-    /// Attention edge: green @42% / luminous @50% (mockup `.mcard.attention` + dark row; replaces `attentionHairOpacity` at call sites below).
+    /// Attention edge: green @42% / luminous @50% (mockup `.mcard.attention` + dark row).
     static let kAttentionEdge = adaptiveWash(light: "1A5C3A", dark: "2A9D5C", lightAlpha: 0.42, darkAlpha: 0.50)
-
-    // MARK: Dark shell chrome (onboarding shell / rail)
-    static let kShell = Color(hex: "1A1A18")
-    static let kShell2 = Color(hex: "141412")
-    static let kShellInk = Color(hex: "F3EFE7")
-    static let kShellInk2 = Color(hex: "D8D5CC")
-    static let kShellInk3 = Color(hex: "8E8B82")
-    /// Hairline visible on shell.
-    static let kHairOnShell = Color.white.opacity(0.12)
-    /// Recessed "inset" hairline for dark chrome — a groove, not a raised line (part 5).
-    static let kEtched = Color.black.opacity(0.35)
 }
 
 // MARK: - Typography (aligned to onboarding · 2026-08-13)
@@ -314,7 +297,6 @@ enum SettingsType {
     static let modelName: CGFloat = 20
     static let updatesFigure: CGFloat = 48        // sized up for Instrument Serif (part 4)
 
-    static let windowBody: CGFloat = 13.5
     static let barWordmark: CGFloat = 13.5        // window wordmark, more presence (part 5)
     static let backButton: CGFloat = 12.5
     static let needCTA: CGFloat = 14
@@ -350,14 +332,10 @@ enum SettingsType {
     static let segment: CGFloat = 12
     static let hotkeyChip: CGFloat = 12.5
     static let hotkeyMenu: CGFloat = 13
-    static let dictSearch: CGFloat = 13
     static let dictField: CGFloat = 13.5
     static let dictSpoken: CGFloat = 13
     static let dictTyped: CGFloat = 13.5
     static let dictLabel: CGFloat = 9
-    static let coverChip: CGFloat = 11
-    static let whyLabel: CGFloat = 9
-    static let whyBody: CGFloat = 12.5
     static let sampleWellLabel: CGFloat = 8.5
     static let sampleWellBody: CGFloat = 11.5
     static let emptyTitle: CGFloat = 15
@@ -392,9 +370,6 @@ enum SettingsType {
     static let wLight: CGFloat = 300
     static let wRegular: CGFloat = 400
     static let wMedium: CGFloat = 400
-    static let wChapter: CGFloat = 400
-    static let wSemibold: CGFloat = 400
-    static let wBold: CGFloat = 700         // avoid in settings UI
     static let wMock500: CGFloat = 300
     static let wMock600: CGFloat = 400
 
@@ -434,7 +409,6 @@ enum SettingsType {
     static var styleDictTyped: Font { SettingsFont.body(dictTyped, weight: wRegular) }
     static var styleEmptyTitle: Font { SettingsFont.body(emptyTitle, weight: wMock600) }
     static var styleEmptyBody: Font { SettingsFont.body(emptyBody, weight: wRegular) }
-    static var styleWhyBody: Font { SettingsFont.body(whyBody, weight: wRegular) }
     static var styleHotkeyChipText: Font { SettingsFont.body(hotkeyChip, weight: wMedium) }
     static var styleHotkeyMenu: Font { SettingsFont.body(hotkeyMenu, weight: wRegular) }
     static var styleSegment: Font { SettingsFont.body(segment, weight: wRegular) }
@@ -470,8 +444,6 @@ enum SettingsType {
     static var styleStatusTag: Font { SettingsFont.mono(statusTag, weight: wRegular) }
     static var styleDictSpoken: Font { SettingsFont.mono(dictSpoken, weight: wRegular) }
     static var styleDictLabel: Font { SettingsFont.mono(dictLabel, weight: wRegular) }
-    static var styleCoverChip: Font { SettingsFont.mono(coverChip, weight: wRegular) }
-    static var styleWhyLabel: Font { SettingsFont.mono(whyLabel, weight: wRegular) }
     static var styleSampleWellLabel: Font { SettingsFont.mono(sampleWellLabel, weight: wRegular) }
     static var styleHotkeySymbol: Font { SettingsFont.mono(hotkeyChip, weight: wMedium) }
     static var stylePathMono: Font { SettingsFont.mono(11, weight: wRegular) }
@@ -559,8 +531,6 @@ enum SettingsLayout {
     static let cardRadius = radiusCard
     static let mapCardRadius = radiusCard
     static let contentsRowRadius = radiusControl
-    static let segmentRadius = radiusButton
-    static let keycapRadius = radiusButton
     static let searchRadius = radiusButton
     static let wellRadius = radiusButton
 
@@ -585,13 +555,9 @@ enum SettingsLayout {
     // MARK: Toggle geometry (onboarding-aligned, F-05): 34×20 · thumb 16 · inset 2
     static let toggleSize = CGSize(width: 34, height: 20)
     static let toggleKnob: CGFloat = 16
-    static let toggleTravel: CGFloat = 13
     static let toggleInset: CGFloat = 2
 
-    static let segmentPad = EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
-    static let keycapPad = EdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
     static let wellSplitOpacity: Double = 0.22
-    static let attentionHairOpacity: Double = 0.42
 
     // MARK: Card shadow on paper (v1 light mockups; dark twin per body.dark shadow rows)
     static let cardRestShadow = Color.kRestShadow

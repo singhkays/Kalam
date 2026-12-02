@@ -37,7 +37,6 @@ final class IndicatorWaveformMathTests: XCTestCase {
         for bar in envelope.history {
             XCTAssertEqual(bar, 0.0, accuracy: 0.0001)
         }
-        XCTAssertEqual(envelope.gain, 1.0, accuracy: 0.0001, "no per-tick boost")
         XCTAssertEqual(envelope.ceilingDb, IndicatorWaveformMath.initialCeilingDb, accuracy: 0.0001,
                        "sub-gate windows must never move the ceiling")
     }
@@ -54,7 +53,6 @@ final class IndicatorWaveformMathTests: XCTestCase {
             IndicatorWaveformMath.ingest(samples: loud, active: true, into: &envelope)
         }
 
-        XCTAssertEqual(envelope.gain, 1.0, accuracy: 0.0001, "no AGC: gain stays unity")
         XCTAssertEqual(envelope.ceilingDb, 6.0, accuracy: 1.0, "ceiling tracks peak plus headroom")
         let last = try XCTUnwrap(envelope.history.last)
         XCTAssertGreaterThan(last, 0.8)
@@ -245,7 +243,6 @@ final class IndicatorWaveformMathTests: XCTestCase {
 
         IndicatorWaveformMath.reset(&envelope)
 
-        XCTAssertEqual(envelope.gain, 1.0)
         XCTAssertEqual(envelope.smoothedAmp, 0.0)
         XCTAssertEqual(envelope.ceilingDb, IndicatorWaveformMath.initialCeilingDb)
         XCTAssertTrue(envelope.history.isEmpty)
@@ -254,11 +251,10 @@ final class IndicatorWaveformMathTests: XCTestCase {
     // MARK: - Level glyph (three-bar whisper glyph)
 
     func testEmptyBufferDecaysAllThreeLevels() {
-        var gain: CGFloat = 1.0
         var smoothed: [CGFloat] = [0.8, 0.4, 0.0]
         var ceiling: CGFloat = IndicatorWaveformMath.initialCeilingDb
 
-        let levels = IndicatorWaveformMath.glyphLevels(samples: [], gain: &gain, smoothed: &smoothed, ceilingDb: &ceiling)
+        let levels = IndicatorWaveformMath.glyphLevels(samples: [], smoothed: &smoothed, ceilingDb: &ceiling)
 
         XCTAssertEqual(levels[0], 0.6, accuracy: 0.0001) // 0.8 releases by 0.75
         XCTAssertEqual(levels[1], 0.3, accuracy: 0.0001)
@@ -287,27 +283,24 @@ final class IndicatorWaveformMathTests: XCTestCase {
     }
 
     func testFirstLoudTickAttacksToSixtyFivePercentWithUnityGain() {
-        var gain: CGFloat = 1.0
         var smoothed: [CGFloat] = [0, 0, 0]
         var ceiling: CGFloat = IndicatorWaveformMath.initialCeilingDb
         let loud: [Float] = [Float](repeating: 0.5, count: 512) // rms -6dBFS -> target 1.0
 
-        let levels = IndicatorWaveformMath.glyphLevels(samples: loud, gain: &gain, smoothed: &smoothed, ceilingDb: &ceiling)
+        let levels = IndicatorWaveformMath.glyphLevels(samples: loud, smoothed: &smoothed, ceilingDb: &ceiling)
 
-        XCTAssertEqual(gain, 1.0, accuracy: 0.0001, "glyph has no AGC")
         XCTAssertEqual(levels[0], 0.65, accuracy: 0.001, "fast attack from zero")
         XCTAssertEqual(levels[1], 0.65, accuracy: 0.001)
         XCTAssertEqual(levels[2], 0.65, accuracy: 0.001)
     }
 
     func testSustainedLoudSignalDrivesAllLevelsToUnityWithinUnitRange() {
-        var gain: CGFloat = 1.0
         var smoothed: [CGFloat] = [0, 0, 0]
         var ceiling: CGFloat = IndicatorWaveformMath.initialCeilingDb
         let loud: [Float] = [Float](repeating: 0.5, count: 512)
 
         for _ in 0..<30 {
-            let levels = IndicatorWaveformMath.glyphLevels(samples: loud, gain: &gain, smoothed: &smoothed, ceilingDb: &ceiling)
+            let levels = IndicatorWaveformMath.glyphLevels(samples: loud, smoothed: &smoothed, ceilingDb: &ceiling)
             for level in levels {
                 XCTAssertTrue((0.0...1.0).contains(level), "level out of range: \(level)")
             }
@@ -316,20 +309,18 @@ final class IndicatorWaveformMathTests: XCTestCase {
         for level in smoothed {
             XCTAssertGreaterThan(level, 0.8, "sustained loud must read high with headroom")
         }
-        XCTAssertEqual(gain, 1.0, accuracy: 0.0001, "glyph gain stays unity")
     }
 
     func testSilenceAfterLoudReleasesTowardZero() {
-        var gain: CGFloat = 1.0
         var smoothed: [CGFloat] = [0, 0, 0]
         var ceiling: CGFloat = IndicatorWaveformMath.initialCeilingDb
         let loud: [Float] = [Float](repeating: 0.5, count: 512)
 
         for _ in 0..<20 {
-            _ = IndicatorWaveformMath.glyphLevels(samples: loud, gain: &gain, smoothed: &smoothed, ceilingDb: &ceiling)
+            _ = IndicatorWaveformMath.glyphLevels(samples: loud, smoothed: &smoothed, ceilingDb: &ceiling)
         }
         for _ in 0..<30 {
-            _ = IndicatorWaveformMath.glyphLevels(samples: [], gain: &gain, smoothed: &smoothed, ceilingDb: &ceiling)
+            _ = IndicatorWaveformMath.glyphLevels(samples: [], smoothed: &smoothed, ceilingDb: &ceiling)
         }
 
         for level in smoothed {
@@ -343,7 +334,6 @@ final class IndicatorWaveformMathTests: XCTestCase {
 
         glyph.ingest(loud)
 
-        XCTAssertEqual(glyph.gain, 1.0, accuracy: 0.0001)
         XCTAssertEqual(glyph.smoothed[0], 0.65, accuracy: 0.001)
     }
 

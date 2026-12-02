@@ -1,19 +1,6 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Environment signal for GetTheModel dimming (F8 repo guard)
-
-struct IsRepoGuardKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var isRepoGuard: Bool {
-        get { self[IsRepoGuardKey.self] }
-        set { self[IsRepoGuardKey.self] = newValue }
-    }
-}
-
 // MARK: - EngineGetTheModelCard — Option D Setup wizard (Task 2)
 //
 // One Setup card, three stepped rows. All routing derives from
@@ -51,8 +38,7 @@ extension EnvironmentValues {
 //     from `modelFileManifest` + `Copy the command again` primary + S5/S6
 //     quiet rows.
 //   Repo guard: orange callout + `Use Parent Folder Instead` at the Setup
-//     bottom (moved here from EngineWhereItLivesCard — that file is deleted;
-//     `IsRepoGuardKey` moved with it, above).
+//     bottom (moved here from EngineWhereItLivesCard).
 // Styling roles: rowTopEdge / diveRowPad / cardRadius; 44px primaries.
 // Copy: NSPasteboard.general.clearContents + setString (existing helper).
 
@@ -65,7 +51,7 @@ struct EngineGetTheModelCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header("Setup", trailing: model.setupStep.headerTrailing, trailingColor: setupHeaderColor)
+            SettingsCardHeader(title: "Setup", trailing: model.setupStep.headerTrailing, trailingColor: setupHeaderColor)
 
             stepRow(number: 1, title: "Model folder", state: step1State, trailingChange: step1State == .complete) {
                 if step1State == .active {
@@ -115,12 +101,7 @@ struct EngineGetTheModelCard: View {
                 repoGuardCallout
             }
         }
-        .background(Color.kPanel, in: RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous)
-                .stroke(Color.kHair, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: SettingsLayout.cardRadius, style: .continuous))
+        .settingsCard(continuous: true)
         // Bug A: wizard-state swaps (missing/incomplete/verified) apply
         // instantly — rows above the Step-3 well stay pinned, no drift.
         .animation(.none, value: model.setupStep)
@@ -188,7 +169,7 @@ struct EngineGetTheModelCard: View {
                 Button("Change") {
                     Task { await model.chooseModelFolder() }
                 }
-                .buttonStyle(WizardSmallButtonStyle())
+                .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
                 .accessibilityLabel("Change model folder")
                 .padding(.top, 1)
             }
@@ -325,7 +306,7 @@ struct EngineGetTheModelCard: View {
                 .padding(.top, 10)
             HStack(spacing: 8) {
                 Button(copiedInstallCommand ? "Copied ✓" : "Copy") {
-                    copyInstallCommand()
+                    copyCommand(model.installCommand) { copiedInstallCommand = $0 }
                 }
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .accessibilityLabel("Copy install command")
@@ -361,7 +342,7 @@ struct EngineGetTheModelCard: View {
         if count >= 2 {
             return "\(count) models on disk — switch below."
         }
-        return "\(shortModelName(for: model.selectedDownloadVersion)) — on disk."
+        return "\(model.selectedDownloadVersion.shortTitle) — on disk."
     }
 
     @ViewBuilder
@@ -394,26 +375,7 @@ struct EngineGetTheModelCard: View {
                 .accessibilityHidden(model.selectedDownloadVersion != .v3)
             commandWell(model.downloadCommand)
                 .padding(.top, 10)
-            HStack(spacing: 8) {
-                Button(copiedDownloadCommand ? "Copied ✓" : "Copy download command") {
-                    copyDownloadCommand()
-                }
-                .buttonStyle(SettingsPrimaryButtonStyle())
-                .frame(minHeight: 44)
-                .accessibilityLabel("Copy download command")
-                Button("Reveal in Finder") {
-                    revealInFinder(model.modelFolder)
-                }
-                .buttonStyle(SettingsSecondaryButtonStyle())
-                .accessibilityLabel("Reveal model folder in Finder")
-                Button("Check again") {
-                    model.rescanEngine()
-                }
-                .buttonStyle(WizardSmallButtonStyle())
-                .accessibilityLabel("Check again")
-            }
-            .padding(.top, 8)
-            revealFallbackHint
+            step3ActionBar(primaryTitle: "Copy download command")
             Text("Run this after the tool is installed. Re-run if interrupted — it skips files already on disk.")
                 .font(SettingsFont.body(11))
                 .foregroundStyle(Color.kInk3)
@@ -437,7 +399,7 @@ struct EngineGetTheModelCard: View {
         } label: {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(pickerLabel(for: version))
+                    Text(version.pickerLabel)
                         .font(SettingsFont.body(12.5, weight: 600))
                         .foregroundStyle(Color.kInk)
                         .lineLimit(1)
@@ -495,53 +457,15 @@ struct EngineGetTheModelCard: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// Human answers (card titles). Card receipts and accessibility labels
-    /// keep the full `ASRModelVersion.displayName` identity via
-    /// `derivedModelLine(for:)` (short name + files + size) and explicit labels.
-    private func pickerLabel(for version: ASRModelVersion) -> String {
-        switch version {
-        case .v2:
-            return "English only — most accurate"
-        case .v3:
-            return "25 European languages"
-        case .tdtCtc110m:
-            return "English, smaller download"
-        }
-    }
-
-    private func shortModelName(for version: ASRModelVersion) -> String {
-        switch version {
-        case .v2:
-            return "Parakeet TDT v2"
-        case .v3:
-            return "Parakeet TDT v3"
-        case .tdtCtc110m:
-            return "Parakeet TDT-CTC 110M"
-        }
-    }
-
     /// Per-version card receipt
     /// (`Parakeet TDT v2 · 5 files · ~450 MB · Apple Neural Engine`).
-    /// File count comes from the live manifest when available, else the
-    /// per-version default (v2/v3: 5, 110M: 4).
     private func derivedModelLine(for version: ASRModelVersion) -> String {
-        "\(shortModelName(for: version)) · \(fileCount(for: version)) files · \(version.modelSize) · Apple Neural Engine"
-    }
-
-    /// Selected-version receipt (delegates to the per-version function).
-    private var derivedModelLine: String {
-        derivedModelLine(for: model.selectedDownloadVersion)
+        "\(version.shortTitle) · \(fileCount(for: version)) files · \(version.modelSize) · Apple Neural Engine"
     }
 
     private func fileCount(for version: ASRModelVersion) -> Int {
         let manifest = model.modelFileManifest(for: version)
-        if !manifest.isEmpty { return manifest.count }
-        switch version {
-        case .v2, .v3:
-            return 5
-        case .tdtCtc110m:
-            return 4
-        }
+        return manifest.isEmpty ? ModelSetupSupport.requiredModelFiles(for: version).count : manifest.count
     }
 
     // MARK: v3-only language disclosure (progressive disclosure, not decoration)
@@ -625,26 +549,7 @@ struct EngineGetTheModelCard: View {
             .padding(.top, 8)
             commandWell(model.downloadCommand)
                 .padding(.top, 10)
-            HStack(spacing: 8) {
-                Button(copiedDownloadCommand ? "Copied ✓" : "Copy the command again") {
-                    copyDownloadCommand()
-                }
-                .buttonStyle(SettingsPrimaryButtonStyle())
-                .frame(minHeight: 44)
-                .accessibilityLabel("Copy the command again")
-                Button("Reveal in Finder") {
-                    revealInFinder(model.modelFolder)
-                }
-                .buttonStyle(SettingsSecondaryButtonStyle())
-                .accessibilityLabel("Reveal model folder in Finder")
-                Button("Check again") {
-                    model.rescanEngine()
-                }
-                .buttonStyle(WizardSmallButtonStyle())
-                .accessibilityLabel("Check again")
-            }
-            .padding(.top, 8)
-            revealFallbackHint
+            step3ActionBar(primaryTitle: "Copy the command again")
             // S5 slot: tool missing on PATH — guidance points back to Step 2.
             VStack(alignment: .leading, spacing: 2) {
                 Text("zsh: command not found: hf")
@@ -668,7 +573,7 @@ struct EngineGetTheModelCard: View {
                     Button("Use 110M (\(ASRModelVersion.tdtCtc110m.modelSize))") {
                         model.selectedDownloadVersion = .tdtCtc110m
                     }
-                    .buttonStyle(WizardSmallButtonStyle())
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
                     .accessibilityLabel("Use 110M, smaller download")
                 }
             }
@@ -676,19 +581,36 @@ struct EngineGetTheModelCard: View {
         }
     }
 
-    // MARK: - Repo guard (moved from EngineWhereItLivesCard; Task 3 deletes that file)
+    @ViewBuilder
+    private func step3ActionBar(primaryTitle: String) -> some View {
+        HStack(spacing: 8) {
+            Button(copiedDownloadCommand ? "Copied ✓" : primaryTitle) {
+                copyCommand(model.downloadCommand) { copiedDownloadCommand = $0 }
+            }
+            .buttonStyle(SettingsPrimaryButtonStyle())
+            .frame(minHeight: 44)
+            .accessibilityLabel(primaryTitle)
+            Button("Reveal in Finder") {
+                revealInFinder(model.modelFolder)
+            }
+            .buttonStyle(SettingsSecondaryButtonStyle())
+            .accessibilityLabel("Reveal model folder in Finder")
+            Button("Check again") {
+                model.rescanEngine()
+            }
+            .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+            .accessibilityLabel("Check again")
+        }
+        .padding(.top, 8)
+        revealFallbackHint
+    }
+
+    // MARK: - Repo guard
 
     private var repoGuardTitle: String {
         let last = model.modelFolder.lastPathComponent
         if let version = ASRModelVersion.allCases.first(where: { $0.repositoryFolderName == last }) {
-            switch version {
-            case .v2:
-                return "This folder is already the Parakeet TDT v2 repo."
-            case .v3:
-                return "This folder is already the Parakeet TDT v3 repo."
-            case .tdtCtc110m:
-                return "This folder is already the Parakeet TDT-CTC 110M repo."
-            }
+            return "This folder is already the \(version.shortTitle) repo."
         }
         return "This folder is already a model repo."
     }
@@ -733,46 +655,11 @@ struct EngineGetTheModelCard: View {
 
     private func useParentFolder() {
         let parent = model.modelFolder.deletingLastPathComponent()
-        // Live path: persist via ModelsConfiguration + bookmark (same as chooseModelFolder inner)
-        // InMemory path: use test helper if available (cast via protocol extension check)
-        if let store = modelValueAsInMemoryStore() {
-            store.applyModelFolderForTesting(parent, presence: .missing)
-            return
-        }
-        // Live fallback — attempt to apply via ModelsConfiguration directly (does not need open panel)
-        // This mirrors ModelSetupSupport.applyingModelLibraryFolder but without UI.
-        let defaults = UserDefaults.standard
-        let config = ModelsConfiguration.load(from: defaults)
-        do {
-            let updated = try ModelSetupSupport.applyingModelLibraryFolder(parent, to: config)
-            updated.save(to: defaults)
-            NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
-            model.rescanEngine()
-        } catch {
-            // Fallback: open chooser pre-filled at parent
-            Task { await model.chooseModelFolder() }
-        }
-        // Also reveal parent in Finder for confidence
-        revealInFinder(parent)
-    }
-
-    /// Best-effort downcast to InMemory for preview/test; avoids importing test-only code in production.
-    private func modelValueAsInMemoryStore() -> InMemorySettingsStore? {
-        // Access via Mirror because `store` is private in SettingsModel
-        let mirror = Mirror(reflecting: model)
-        for child in mirror.children {
-            if let store = child.value as? InMemorySettingsStore {
-                return store
-            }
-            // Also check inside Any? wrappers
-            let innerMirror = Mirror(reflecting: child.value)
-            for inner in innerMirror.children {
-                if let store = inner.value as? InMemorySettingsStore {
-                    return store
-                }
+        Task {
+            if await model.useParentModelFolder() {
+                revealInFinder(parent)
             }
         }
-        return nil
     }
 
     // MARK: - Shared pieces
@@ -803,26 +690,12 @@ struct EngineGetTheModelCard: View {
         pb.setString(string, forType: .string)
     }
 
-    /// Transient `Copied ✓` swap mirroring the onboarding command rows
-    /// (`OnboardingFlow.copyInstallCommand/copyDownloadCommand` + the D-Step 2
-    /// mockup's dual `Copy/Copied ✓` states): the pasteboard write is
-    /// instant, the label confirms it for 2 s, then resets. A picker switch
-    /// clears it via the `selectedDownloadVersion` onChange above.
-    private func copyInstallCommand() {
-        copyToPasteboard(model.installCommand)
-        copiedInstallCommand = true
-        Task {
+    private func copyCommand(_ command: String, setCopied: @MainActor @escaping (Bool) -> Void) {
+        copyToPasteboard(command)
+        setCopied(true)
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            await MainActor.run { copiedInstallCommand = false }
-        }
-    }
-
-    private func copyDownloadCommand() {
-        copyToPasteboard(model.downloadCommand)
-        copiedDownloadCommand = true
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            await MainActor.run { copiedDownloadCommand = false }
+            setCopied(false)
         }
     }
 
@@ -858,25 +731,6 @@ struct EngineGetTheModelCard: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
-
-    private func header(_ title: String, trailing: String? = nil, trailingColor: Color? = nil) -> some View {
-        HStack {
-            Text(title)
-                .font(SettingsType.styleCardHeaderLabel)
-                .compassTracking(SettingsType.trackCardHeaderLabel)
-                .textCase(.uppercase)
-                .foregroundStyle(Color.kInk3)
-            Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(SettingsType.styleCardHeaderState)
-                    .compassTracking(SettingsType.trackMonoState)
-                    .textCase(.uppercase)
-                    .foregroundStyle(trailingColor ?? Color.kGreen)
-            }
-        }
-        .padding(SettingsLayout.diveCardHeaderPad)
-    }
 }
 
 // MARK: - WizardStepState
@@ -895,24 +749,6 @@ private enum WizardStepState {
         case .locked:
             return "locked"
         }
-    }
-}
-
-// MARK: - WizardSmallButtonStyle — quiet small secondary (`.bsec.sm`: 24px, 11.5px)
-
-private struct WizardSmallButtonStyle: ButtonStyle {
-    @State private var hovering = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(SettingsFont.body(11.5))
-            .foregroundStyle(Color.kInk)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(configuration.isPressed || hovering ? Color.kWell : Color.kPanel)
-            .overlay(RoundedRectangle(cornerRadius: SettingsLayout.radiusButton).stroke(Color.kHair))
-            .cornerRadius(SettingsLayout.radiusButton)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .onHover { hovering = $0 }
     }
 }
 
@@ -944,6 +780,7 @@ private struct SetupFileChip: View {
     }
 }
 
+#if DEBUG
 // MARK: - Previews — 7 D states (Task 1 fixtures)
 
 #Preview("D — Missing (Step 1 active)") {
@@ -1048,3 +885,4 @@ private enum DPreview {
         return SettingsModel(store: store)
     }
 }
+#endif

@@ -113,15 +113,10 @@ public struct ITNSpanProtector: Sendable {
         "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
         "seventeen": 17, "eighteen": 18, "nineteen": 19
     ]
-    private static let unitWords: [String: Int] = [
-        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-        "six": 6, "seven": 7, "eight": 8, "nine": 9
-    ]
     private static let timePrepositions: Set<String> = ["at", "until", "by", "around"]
 
-    /// "ten thirty" -> "10:30", "at twelve fifteen" -> "at 12:15",
-    /// "at ten twenty five" -> "at 10:25" (preposition preserved). Nil for
-    /// anything else — caller restores verbatim (fail-open, never corrupts).
+    /// "ten thirty" -> "10:30", "at twelve fifteen" -> "at 12:15" (preposition preserved).
+    /// Nil for anything else — caller restores verbatim (fail-open, never corrupts).
     static func renderClockTime(_ spoken: String) -> String? {
         var words = spoken.split(whereSeparator: { $0.isWhitespace || ",.".contains($0) })
         var prefix = ""
@@ -129,58 +124,38 @@ public struct ITNSpanProtector: Sendable {
             prefix = String(words.removeFirst()) + " "
         }
         let tokens = words.map { $0.lowercased() }
-        guard (2...3).contains(tokens.count),
-              let hour = hourWords[tokens[0]]
+        guard tokens.count == 2,
+              let hour = hourWords[tokens[0]],
+              let minutes = teensWords[tokens[1]] ?? tensWords[tokens[1]],
+              minutes < 60
         else { return nil }
-
-        let minutes: Int
-        if let teens = teensWords[tokens[1]] {
-            guard tokens.count == 2 else { return nil }
-            minutes = teens
-        } else if let tens = tensWords[tokens[1]] {
-            if tokens.count == 3, let unit = unitWords[tokens[2]] {
-                minutes = tens + unit
-            } else if tokens.count == 2 {
-                minutes = tens
-            } else {
-                return nil
-            }
-        } else {
-            return nil
-        }
-        guard minutes < 60 else { return nil }
         return prefix + String(format: "%02d:%02d", hour, minutes)
     }
 
     // MARK: - Regex fragments (concatenated, never interpolated)
 
+    private static let simpleNumberWords = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+    private static let teensWordsPattern = "thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
+    private static let tensWordsPattern = "twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+
+    private static let simpleNumberWord = "(?:" + simpleNumberWords + ")"
+    private static let ordinalWord = "(?:first|second|third|fourth|fifth)"
+    private static let tensWord = "(?:" + tensWordsPattern + ")"
+    private static let teensWord = "(?:" + teensWordsPattern + ")"
+    /// Bare-conjunction left/right words: full cardinals WITHOUT the
+    /// multipliers (hundred/thousand/million/billion) so "one hundred and
+    /// five" (Nemo-correct "105") never matches. Currency never matches
+    /// either: "dollars"/"cents" sits between the number and "and".
+    private static let andNumberWord =
+        "(?:" + simpleNumberWords + "|" + teensWordsPattern + "|" + tensWordsPattern + ")"
     private static let numberWord =
-        "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|" +
-        "thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|" +
-        "twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|" +
-        "hundred|thousand|million|billion)"
-    private static let simpleNumberWord =
-        "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
-    private static let ordinalWord =
-        "(?:first|second|third|fourth|fifth)"
-    private static let tensWord =
-        "(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
-    private static let teensWord =
-        "(?:thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)"
+        "(?:" + simpleNumberWords + "|" + teensWordsPattern + "|" + tensWordsPattern + "|hundred|thousand|million|billion)"
 
     /// Dictation separators: spaces, commas, periods (Parakeet punctuates
     /// sequences: "five, five, five, ...").
     private static let sep = "[,\\s.]+"
     /// Run tokens: simple words or short standalone digits (mixed sequences).
     private static let runToken = "(?:" + simpleNumberWord + "|\\d{1,2})"
-    /// Bare-conjunction left/right words: full cardinals WITHOUT the
-    /// multipliers (hundred/thousand/million/billion) so "one hundred and
-    /// five" (Nemo-correct "105") never matches. Currency never matches
-    /// either: "dollars"/"cents" sits between the number and "and".
-    private static let andNumberWord =
-        "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|" +
-        "thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|" +
-        "twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
     /// Conjunction/ranges may mix words with digit runs (Parakeet emits both
     /// shapes: "five to 10", "one and 4").
     private static let andToken = "(?:" + andNumberWord + "|\\d+)"

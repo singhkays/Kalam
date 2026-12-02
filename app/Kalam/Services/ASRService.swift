@@ -1,4 +1,3 @@
-import AppKit
 import CoreML
 import Foundation
 @preconcurrency import FluidAudio
@@ -107,10 +106,6 @@ actor ASRService {
         asrManager != nil
     }
 
-    var recordingBlockMessage: String {
-        recordingBlockMessageValue
-    }
-
     var status: ASRServiceStatus {
         ASRServiceStatus(
             isReady: isReady,
@@ -131,12 +126,6 @@ actor ASRService {
     
     func initialize() async throws {
         try await initialize(using: ModelSetupSupport.loadPersistedNormalizedSelectedModel())
-    }
-    
-    func initialize(with version: ASRModelVersion) async throws {
-        var config = ModelsConfiguration.load()
-        config.asrVersion = version
-        try await initialize(using: config)
     }
 
     func initialize(using config: ModelsConfiguration) async throws {
@@ -270,5 +259,3 @@ actor ASRService {
         return result.text
     }
 }
-
-// MARK: - Paste into focused app

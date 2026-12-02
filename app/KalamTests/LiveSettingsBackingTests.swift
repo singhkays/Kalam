@@ -614,7 +614,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         let library = try configureModelLibrary(active: .v3)
         let required = ModelSetupSupport.requiredModelFiles(for: .v3)
         let first = try XCTUnwrap(required.first)
-        try writeModelFiles([first], for: .v3, in: library)
+        try ModelLayoutFixture.write([first], to: ASRModelVersion.v3.directory(in: library))
 
         let model = SettingsModel(store: makeBacking())
         let partial = try XCTUnwrap(model.activeModelRows.first { $0.status == .incomplete })
@@ -632,8 +632,8 @@ final class LiveSettingsBackingTests: XCTestCase {
         let v2Files = ModelSetupSupport.requiredModelFiles(for: .v2)
         let compactFiles = ModelSetupSupport.requiredModelFiles(for: .tdtCtc110m)
         let compactPresent = try XCTUnwrap(compactFiles.last)
-        try writeModelFiles(v2Files, for: .v2, in: library)
-        try writeModelFiles([compactPresent], for: .tdtCtc110m, in: library)
+        try ModelLayoutFixture.write(v2Files, to: ASRModelVersion.v2.directory(in: library))
+        try ModelLayoutFixture.write([compactPresent], to: ASRModelVersion.tdtCtc110m.directory(in: library))
 
         let model = SettingsModel(store: makeBacking())
         let rows = model.activeModelRows
@@ -660,14 +660,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         try config.setModelLibraryURL(library)
         config.save(to: suite)
         return library
-    }
-
-    private func writeModelFiles(_ names: [String], for version: ASRModelVersion, in library: URL) throws {
-        let directory = version.directory(in: library)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for name in names {
-            try Data().write(to: directory.appendingPathComponent(name))
-        }
     }
 
     func testEngineFolderFreeBytesForExistingFolder() throws {

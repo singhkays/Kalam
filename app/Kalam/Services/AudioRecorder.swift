@@ -67,19 +67,6 @@ enum AudioPrepareDecision {
     ) -> Bool {
         !(isPrepared && lastDeviceID == preferredDeviceID && !invalidated)
     }
-
-    /// Task-1: pool-aware variant — when the pool already holds a fresh graph
-    /// for `preferredDeviceID`, `prepare()` can adopt it instead of rebuilding.
-    static func shouldReconfigure(
-        isPrepared: Bool,
-        lastDeviceID: AudioDeviceID?,
-        preferredDeviceID: AudioDeviceID?,
-        invalidated: Bool,
-        poolIsFreshForPreferred: Bool
-    ) -> Bool {
-        if poolIsFreshForPreferred { return false }
-        return shouldReconfigure(isPrepared: isPrepared, lastDeviceID: lastDeviceID, preferredDeviceID: preferredDeviceID, invalidated: invalidated)
-    }
 }
 
 /// Snapshot of a finished capture session. Counts and peak level only —
@@ -91,11 +78,10 @@ struct CaptureStats: Sendable, Equatable {
     var callbacks: Int
     var dropped: Int
     var nonZeroCount: Int
-    var maxAmplitude: Float
 
     static let empty = CaptureStats(
         sampleCount: 0, durationMs: 0, callbacks: 0,
-        dropped: 0, nonZeroCount: 0, maxAmplitude: 0)
+        dropped: 0, nonZeroCount: 0)
 }
 
 /// Mid-hold stall watchdog state (Bluetooth-dropout hardening). Polls the
@@ -324,37 +310,33 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
     
-    func prepare(preferredInputDeviceID: AudioDeviceID?) throws {
-        try prepare(preferredInputDeviceID: preferredInputDeviceID, warmPool: nil)
-    }
-
-    func prepare(preferredInputDeviceID: AudioDeviceID?, warmPool: WarmEnginePool?) throws {
-        try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: nil, warmPool: warmPool)
+    private func tearDownCurrentEngineAndConverter() {
+        if engine.isRunning {
+            engine.stop()
+        }
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        exchange.withExclusiveAccess { state in
+            state.converter = nil
+            state.converterInputSampleRate = 0
+            state.converterInputChannelCount = 0
+        }
     }
 
     /// - Parameter preferredUID: pre-resolved device UID from the caller (K-61).
     ///   When provided, the pool is consulted with zero extra CoreAudio
     ///   enumerations; when nil, falls back to resolving from the device ID
     ///   (one enumeration, old behavior).
-    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil, warmPool: WarmEnginePool?) throws {
+    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil, warmPool: WarmEnginePool? = nil) throws {
         // Task-1: consult pool first — a fresh spare can be adopted
         // without rebuilding the graph inline (device-change win). Single
         // atomic take (K-61); misses log one line naming both UIDs (K-60).
         if let pool = warmPool {
             let uid = preferredUID ?? pool.resolveUID(for: preferredInputDeviceID)
             if let graph = pool.takeIfFresh(for: uid) {
-                if engine.isRunning {
-                    engine.stop()
-                }
-                if tapInstalled {
-                    engine.inputNode.removeTap(onBus: 0)
-                    tapInstalled = false
-                }
-                exchange.withExclusiveAccess { state in
-                    state.converter = nil
-                    state.converterInputSampleRate = 0
-                    state.converterInputChannelCount = 0
-                }
+                tearDownCurrentEngineAndConverter()
                 engine = graph.engine
                 isPrepared = true
                 preparedInputDeviceID = preferredInputDeviceID
@@ -384,19 +366,7 @@ final class AudioRecorder: @unchecked Sendable {
             throw AudioRecorderError.micPermissionDenied
         }
 
-        if engine.isRunning {
-            engine.stop()
-        }
-
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        exchange.withExclusiveAccess { state in
-            state.converter = nil
-            state.converterInputSampleRate = 0
-            state.converterInputChannelCount = 0
-        }
+        tearDownCurrentEngineAndConverter()
         
         // Log current default input device details (to confirm e.g. Logitech C920)
         AudioDeviceDebug.logDefaultInputDeviceSummary()
@@ -442,14 +412,7 @@ final class AudioRecorder: @unchecked Sendable {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bound-device query failed osStatus=\(qStatus.map { Int($0) } ?? -1, privacy: .public)") }
             }
         } else {
-            var def = AudioDeviceID(0)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            let qStatus = AudioObjectGetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &def)
+            let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
             boundDeviceID = (qStatus == noErr) ? def : nil
             if boundDeviceID == nil {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: default-input query failed osStatus=\(Int(qStatus), privacy: .public)") }
@@ -516,8 +479,6 @@ final class AudioRecorder: @unchecked Sendable {
         return applied
     }
 
-    var isPreparedForTesting: Bool { isPrepared }
-    var preparedDeviceIDForTesting: AudioDeviceID? { preparedInputDeviceID }
     var isPreparedStateInvalidatedForTesting: Bool { preparedStateInvalidated }
     
     private func startCollecting() throws {
@@ -646,14 +607,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// before touching the graph. The query itself can block on a wedged HAL,
     /// which is why it runs off-main inside the bounded window, never on main.
     static func defaultInputDeviceLooksAlive() -> Bool {
-        var deviceID = kAudioObjectUnknown
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID)
+        let (deviceID, status) = AudioDeviceDebug.defaultInputDeviceID()
         return status == noErr && deviceID != kAudioObjectUnknown
     }
 
@@ -803,24 +757,14 @@ final class AudioRecorder: @unchecked Sendable {
         let (callbacks, dropped) = exchange.stats()
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Stopped collecting samples=\(out.count, privacy: .public) durationMs=\(durationMs, privacy: .public) callbacks=\(callbacks, privacy: .public) dropped=\(dropped, privacy: .public)") }
 
-        // Debug: Check non-zero and max amplitude
+        // Debug: Check non-zero sample count
         let nonZeroCount = out.lazy.filter { abs($0) > 0.0001 }.count
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio sample summary nonZeroSamples=\(nonZeroCount, privacy: .public) totalSamples=\(out.count, privacy: .public)") }
-        let maxAmplitude = out.lazy.map({ abs($0) }).max() ?? 0
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio sample maxAmplitude=\(maxAmplitude, privacy: .public)") }
         setLastCaptureStats(CaptureStats(
             sampleCount: out.count, durationMs: durationMs,
             callbacks: callbacks, dropped: dropped,
-            nonZeroCount: nonZeroCount, maxAmplitude: maxAmplitude))
+            nonZeroCount: nonZeroCount))
         return out
-    }
-
-    /// Trailing capture samples for post-roll polling (consumer side; may
-    /// block). Reads the waveform ring, which mirrors everything published
-    /// this session — capacity 4096 samples (256 ms at 16 kHz) covers the
-    /// three 20 ms analysis windows the tail verdict needs.
-    func recentCaptureSamples(count: Int) -> [Float] {
-        exchange.waveform(sampleCount: count)
     }
 
     /// Live tap-callback count for the mid-hold stall watchdog. Consumer
@@ -834,7 +778,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// `PostRollDecision.estimatedSNR`. Never logs content.
     func estimateRoomSNR() -> Float {
         let cap = exchange.recentWaveformCapacity
-        var snapshot = recentCaptureSamples(count: cap)
+        var snapshot = exchange.waveform(sampleCount: cap)
         defer { snapshot.secureZero() }
         // Ring read-back: cap (4096) is 256 ms at 16 kHz — enough windows for
         // stable p05/p95. Falls back to whatever is available early.
@@ -854,66 +798,22 @@ final class AudioRecorder: @unchecked Sendable {
     /// and quiet gate extend per estimated room SNR and segment duration.
     /// `segmentEstimateMs` is required for the relative cap; when nil the
     /// policy falls back to the fixed path (backward compat for tests).
-    func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config) async -> [Float] {
-        return await stopWithEarlyExit(pinnedGeneration: pinnedGeneration, config: config, segmentEstimateMs: nil)
-    }
-
-    func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int?) async -> [Float] {
+    func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil) async -> [Float] {
         // SNR-aware path needs both a policy and a segment estimate to compute
         // the per-segment relative cap. Fall back to the fixed loop otherwise.
-        let usesSNRPolicy: Bool = {
-            if case .snrAware = config.extensionPolicy, segmentEstimateMs != nil { return true }
-            return false
+        let snrContext: (config: PostRollDecision.ExtensionConstants, segmentMs: Int, snrDb: Float)? = {
+            guard case .snrAware(let c) = config.extensionPolicy, let segmentMs = segmentEstimateMs else { return nil }
+            let snrDb = estimateRoomSNR()
+            setLastPostRollSNR(snrDb)
+            let mode = snrDb < c.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll SNR-aware start snrDb=\(snrDb, privacy: .public) mode=\(mode, privacy: .public) segmentEstimateMs=\(segmentMs, privacy: .public) minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) effectiveMaxMs=\(PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: segmentMs, snrDb: snrDb), privacy: .public)") }
+            return (c, segmentMs, snrDb)
         }()
-        if !usesSNRPolicy {
+        if snrContext == nil {
             setLastPostRollSNR(0)
-            // Telemetry: the fixed path was previously silent — log the same
-            // start/done shape as the SNR-aware path so user-provided logs can
-            // distinguish "finished at floor" from "ran to ceiling".
-            // Counts/timings only, never audio content.
             if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll fixed start minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) pollMs=\(config.pollIntervalMs, privacy: .public) requiredSilentPolls=\(config.requiredSilentPolls, privacy: .public)") }
-            let start = CFAbsoluteTimeGetCurrent()
-            var consecutiveSilent = 0
-            var pollCount = 0
-            while true {
-                try? await Task.sleep(nanoseconds: config.minIntervalNanos)
-                if Task.isCancelled { break }
-                pollCount += 1
-                let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-                var tail = recentCaptureSamples(count: 960)
-                defer { tail.secureZero() }
-                if PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000) {
-                    consecutiveSilent += 1
-                } else {
-                    consecutiveSilent = 0
-                }
-                if PostRollDecision.shouldFinish(
-                    config: config,
-                    elapsedMs: elapsedMs,
-                    consecutiveSilentPolls: consecutiveSilent
-                ) {
-                    let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-                    if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll fixed done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)") }
-                    break
-                }
-            }
-            return await finishStop(expectedGeneration: pinnedGeneration)
         }
 
-        // SNR-aware: capture SNR once at key-up from the ring read-back
-        // (stable for the stop duration; avoids re-estimating on every poll).
-        let snrDb = estimateRoomSNR()
-        setLastPostRollSNR(snrDb)
-        let segmentMs = segmentEstimateMs ?? 0
-        let mode: String = {
-            switch config.extensionPolicy {
-            case .snrAware(let c):
-                return snrDb < c.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
-            case .fixed:
-                return "fixed"
-            }
-        }()
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll SNR-aware start snrDb=\(snrDb, privacy: .public) mode=\(mode, privacy: .public) segmentEstimateMs=\(segmentMs, privacy: .public) minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) effectiveMaxMs=\(PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: segmentMs, snrDb: snrDb), privacy: .public)") }
         let start = CFAbsoluteTimeGetCurrent()
         var consecutiveSilent = 0
         var pollCount = 0
@@ -922,41 +822,37 @@ final class AudioRecorder: @unchecked Sendable {
             if Task.isCancelled { break }
             pollCount += 1
             let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-            var tail = recentCaptureSamples(count: 960)
+            var tail = exchange.waveform(sampleCount: 960)
             defer { tail.secureZero() }
             let isSilent = PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000)
-            let isSpeechLike: Bool = {
-                switch config.extensionPolicy {
-                case .snrAware(let c):
-                    return PostRollDecision.tailIsSpeechLike(samples: tail, sampleRate: 16_000, floorMarginDb: c.floorMarginDb)
-                case .fixed:
-                    return !isSilent
-                }
-            }()
-            if isSilent {
-                consecutiveSilent += 1
+            consecutiveSilent = isSilent ? consecutiveSilent + 1 : 0
+            let done: Bool
+            if let snr = snrContext {
+                let isSpeechLike = PostRollDecision.tailIsSpeechLike(samples: tail, sampleRate: 16_000, floorMarginDb: snr.config.floorMarginDb)
+                done = PostRollDecision.shouldFinishExtended(
+                    config: config, segmentEstimateMs: snr.segmentMs, snrDb: snr.snrDb,
+                    elapsedMs: elapsedMs, consecutiveSilentPolls: consecutiveSilent,
+                    tailIsSpeechLike: isSpeechLike
+                )
             } else {
-                consecutiveSilent = 0
+                done = PostRollDecision.shouldFinish(
+                    config: config, elapsedMs: elapsedMs, consecutiveSilentPolls: consecutiveSilent
+                )
             }
-            if PostRollDecision.shouldFinishExtended(
-                config: config,
-                segmentEstimateMs: segmentMs,
-                snrDb: snrDb,
-                elapsedMs: elapsedMs,
-                consecutiveSilentPolls: consecutiveSilent,
-                tailIsSpeechLike: isSpeechLike
-            ) {
+            if done {
+                let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+                if KalamDiagnosticFlags.verboseAudio {
+                    if let snr = snrContext {
+                        let mode = snr.snrDb < snr.config.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
+                        logger.debug("PostRoll SNR-aware done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) snrDb=\(snr.snrDb, privacy: .public) mode=\(mode, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
+                    } else {
+                        logger.debug("PostRoll fixed done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
+                    }
+                }
                 break
             }
         }
-        let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll SNR-aware done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) snrDb=\(snrDb, privacy: .public) mode=\(mode, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)") }
         return await finishStop(expectedGeneration: pinnedGeneration)
-    }
-
-    func cancelCapture() async {
-        var discarded = await finishStop(expectedGeneration: captureGeneration)
-        discarded.secureZero()
     }
 
     /// Test-only: activate capture state without touching the audio engine

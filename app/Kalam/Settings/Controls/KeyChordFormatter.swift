@@ -8,15 +8,16 @@ import HotKey
 enum KeyChordFormatter {
     static let chordModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift, .function]
 
+    private static let modifierMeta: [UInt16: (flag: NSEvent.ModifierFlags, side: KeySide, symbol: String, name: String)] = [
+        54: (.command, .right, "⌘", "Command"), 55: (.command, .left, "⌘", "Command"),
+        61: (.option,  .right, "⌥", "Option"),  58: (.option,  .left, "⌥", "Option"),
+        62: (.control, .right, "⌃", "Control"), 59: (.control, .left, "⌃", "Control"),
+        60: (.shift,   .right, "⇧", "Shift"),
+    ]
+
     /// The bare-modifier allowlist matches HotkeyListener's registration.
     static func bareModifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
-        switch keyCode {
-        case 54, 55: return .command
-        case 58, 61: return .option
-        case 59, 62: return .control
-        case 60: return .shift
-        default: return nil
-        }
+        modifierMeta[keyCode]?.flag
     }
 
     static func accepts(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
@@ -35,13 +36,14 @@ enum KeyChordFormatter {
         guard code != 53 else { return nil } // Escape — caller cancels capture
         let mods = event.modifierFlags.intersection(chordModifiers)
 
-        if bareModifierFlag(for: code) != nil {
+        if let meta = modifierMeta[code] {
+            let sideWord = meta.side == .right ? "Right" : "Left"
             return KeyChord(
                 keyCode: code,
                 modifiersRaw: mods.rawValue,
-                side: side(for: code),
-                displayVerbose: verboseName(for: code),
-                displayCompact: compactName(for: code)
+                side: meta.side,
+                displayVerbose: "\(sideWord) \(meta.name)",
+                displayCompact: "\(sideWord) \(meta.symbol)"
             )
         }
 
@@ -55,8 +57,8 @@ enum KeyChordFormatter {
         } else {
             keyName = event.charactersIgnoringModifiers?.uppercased() ?? pttKey.displayName
         }
-        let symbolPrefix = symbolParts(mods).joined(separator: " + ")
-        let wordPrefix = wordParts(mods).joined(separator: " + ")
+        let symbolPrefix = modifierParts(mods, symbols: true).joined(separator: " + ")
+        let wordPrefix = modifierParts(mods, symbols: false).joined(separator: " + ")
         let compact = symbolPrefix.isEmpty ? keyName : "\(symbolPrefix) \(keyName)"
         let verbose = wordPrefix.isEmpty ? keyName : "\(wordPrefix) + \(keyName)"
         return KeyChord(
@@ -68,59 +70,15 @@ enum KeyChordFormatter {
         )
     }
 
-    private static func side(for code: UInt16) -> KeySide {
-        switch code {
-        case 54, 61, 62, 60: return .right
-        case 55, 58, 59, 56: return .left
-        default: return .either
-        }
-    }
-
-    private static func compactName(for code: UInt16) -> String {
-        switch code {
-        case 54: return "Right ⌘"
-        case 55: return "Left ⌘"
-        case 61: return "Right ⌥"
-        case 58: return "Left ⌥"
-        case 62: return "Right ⌃"
-        case 59: return "Left ⌃"
-        case 60: return "Right ⇧"
-        case 56: return "Left ⇧"
-        default: return "Key \(code)"
-        }
-    }
-
-    private static func verboseName(for code: UInt16) -> String {
-        switch code {
-        case 54: return "Right Command"
-        case 55: return "Left Command"
-        case 61: return "Right Option"
-        case 58: return "Left Option"
-        case 62: return "Right Control"
-        case 59: return "Left Control"
-        case 60: return "Right Shift"
-        case 56: return "Left Shift"
-        default: return "Key \(code)"
-        }
-    }
-
-    /// Modifier symbols in the mockup's catalogue order (⌃ ⌥ ⇧ ⌘).
-    private static func symbolParts(_ mods: NSEvent.ModifierFlags) -> [String] {
-        var parts: [String] = []
-        if mods.contains(.control) { parts.append("⌃") }
-        if mods.contains(.option) { parts.append("⌥") }
-        if mods.contains(.shift) { parts.append("⇧") }
-        if mods.contains(.command) { parts.append("⌘") }
-        return parts
-    }
-
-    private static func wordParts(_ mods: NSEvent.ModifierFlags) -> [String] {
-        var parts: [String] = []
-        if mods.contains(.control) { parts.append("Control") }
-        if mods.contains(.option) { parts.append("Option") }
-        if mods.contains(.shift) { parts.append("Shift") }
-        if mods.contains(.command) { parts.append("Command") }
-        return parts
+    /// Modifier parts in the mockup's catalogue order (⌃ ⌥ ⇧ ⌘).
+    private static func modifierParts(_ mods: NSEvent.ModifierFlags, symbols: Bool) -> [String] {
+        let order: [(NSEvent.ModifierFlags, String, String)] = [
+            (.control, "⌃", "Control"),
+            (.option, "⌥", "Option"),
+            (.shift, "⇧", "Shift"),
+            (.command, "⌘", "Command"),
+        ]
+        return order.compactMap { mods.contains($0.0) ? (symbols ? $0.1 : $0.2) : nil }
     }
 }
 

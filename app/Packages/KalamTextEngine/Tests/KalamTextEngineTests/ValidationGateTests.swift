@@ -124,7 +124,7 @@ private enum GoldenCorpus {
 @Test func shortCleanupCanLeaveFewerThanThreeWords() {
     #expect(ValidationGate.verdict(raw: "um call sam", cleaned: "call sam") == .accept)
     #expect(ValidationGate.metrics(raw: "um call sam", cleaned: "call sam").trigramOverlap == nil)
-    #expect(!ValidationGate.verdict(raw: "um call sam", cleaned: "ship today").isAccept)
+    #expect(ValidationGate.verdict(raw: "um call sam", cleaned: "ship today") != .accept)
 }
 
 @Test func tokenizerKeepsUnicodeLettersMarksAndNumbers() {
@@ -137,12 +137,12 @@ private enum GoldenCorpus {
     let cleaned = "совсем иное"
     let metrics = ValidationGate.metrics(raw: raw, cleaned: cleaned)
     #expect(metrics.tokenContainment == 0)
-    #expect(!ValidationGate.verdict(raw: raw, cleaned: cleaned, metrics: metrics).isAccept)
+    #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned, metrics: metrics) != .accept)
 }
 
 @Test func legitimateAccentedCleanupAccepts() {
     #expect(ValidationGate.verdict(raw: "um je bois du café", cleaned: "je bois du café") == .accept)
-    #expect(!ValidationGate.verdict(raw: "café", cleaned: "cafè").isAccept)
+    #expect(ValidationGate.verdict(raw: "café", cleaned: "cafè") != .accept)
 }
 
 @Test func canonicallyEquivalentAccentsPreserveContainmentAndTrigrams() {
