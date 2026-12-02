@@ -850,6 +850,7 @@ final class AudioRecorder: @unchecked Sendable {
             let constants: PostRollDecision.ExtensionConstants
             let segmentMs: Int
             let snrDb: Float
+            let isBluetooth: Bool
             var creditedQuietMs: Int
             var effectiveMinMs: Int
             var minPostKeyUpChecks: Int
@@ -880,6 +881,7 @@ final class AudioRecorder: @unchecked Sendable {
                 constants: c,
                 segmentMs: segmentMs,
                 snrDb: ringAnalysis.snrDb,
+                isBluetooth: isBluetooth,
                 creditedQuietMs: credit.creditedQuietMs,
                 effectiveMinMs: credit.effectiveMinMs,
                 minPostKeyUpChecks: credit.minPostKeyUpChecks
@@ -942,7 +944,9 @@ final class AudioRecorder: @unchecked Sendable {
                     postKeyUpQuietChecks: postKeyUpQuietChecks,
                     tailIsSpeechLike: tailStatus.isSpeechLike,
                     effectiveMinMs: snr.effectiveMinMs,
-                    minPostKeyUpChecks: snr.minPostKeyUpChecks
+                    minPostKeyUpChecks: snr.minPostKeyUpChecks,
+                    tailMaxWindowDb: tailStatus.maxWindowDb,
+                    isBluetooth: snr.isBluetooth
                 )
             } else {
                 let isSilent = PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000)

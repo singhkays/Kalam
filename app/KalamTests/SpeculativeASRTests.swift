@@ -1,4 +1,5 @@
 import XCTest
+import KalamTextEngine
 @testable import Kalam_test
 
 final class SpeculativeASRTests: XCTestCase {
@@ -54,7 +55,7 @@ final class SpeculativeASRTests: XCTestCase {
             isBluetooth: false
         ))
 
-        // Low SNR or insufficient trailing quiet
+        // Low SNR or insufficient trailing quiet (< 80 ms)
         XCTAssertFalse(SpeculativeASRPolicy.shouldTrigger(
             capturedSamples: 16_000,
             lastSpeculatedSampleCount: nil,
@@ -62,10 +63,17 @@ final class SpeculativeASRTests: XCTestCase {
             trustSnrDb: 12,
             isBluetooth: false
         ))
-        XCTAssertFalse(SpeculativeASRPolicy.shouldTrigger(
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTrigger(
             capturedSamples: 16_000,
             lastSpeculatedSampleCount: nil,
             ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 80),
+            trustSnrDb: 12,
+            isBluetooth: false
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTrigger(
+            capturedSamples: 16_000,
+            lastSpeculatedSampleCount: nil,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 60),
             trustSnrDb: 12,
             isBluetooth: false
         ))
@@ -202,5 +210,94 @@ final class SpeculativeASRTests: XCTestCase {
             trustSnrDb: 12,
             isBluetooth: false
         ))
+    }
+
+    func testPostKeyUpDelaySatisfiedSupportsImmediateQuietAndElapsedFloor() {
+        // Already >= 40 ms quiet at key-up -> launch immediately at t = 0
+        XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 0, trailingQuietMs: 40))
+        // 20 ms trailing quiet waits until postKeyUpTriggerDelayMs (15 ms)
+        XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 10, trailingQuietMs: 20))
+        XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 15, trailingQuietMs: 20))
+        // Active trailing speech (0 ms quiet) never satisfies delay
+        XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 50, trailingQuietMs: 0))
+    }
+
+    func testChunkedPolicyLowersSealPauseForLongUncommittedSpeech() {
+        let trustedQuiet = PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 160)
+        // At 6.5 s (104k samples), 160 ms pause does NOT seal (requires 400 ms)
+        XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
+            committedOffset: 0,
+            capturedSamples: 104_000,
+            sustainedQuietMs: 160,
+            ringAnalysis: trustedQuiet,
+            trustSnrDb: 12,
+            isBluetooth: false,
+            sealedChunkCount: 0
+        ))
+        // At 12.5 s (200k samples >= longUncommittedSamples), 160 ms pause DOES seal
+        XCTAssertEqual(
+            ChunkedASRPolicy.shouldSealChunk(
+                committedOffset: 0,
+                capturedSamples: 200_000,
+                sustainedQuietMs: 160,
+                ringAnalysis: trustedQuiet,
+                trustSnrDb: 12,
+                isBluetooth: false,
+                sealedChunkCount: 0
+            ),
+            198_400
+        )
+    }
+
+    func testTranscriptPostProcessorOutputMergedAggregatesTextAndStats() {
+        XCTAssertNil(TranscriptPostProcessor.Output.merged([]))
+
+        var stats1 = TextCleanupStats()
+        stats1.fillerRemovals = 1
+        stats1.punctuationEdits = 2
+        stats1.durationMs = 1.5
+        stats1.grammarAttempted = true
+        let out1 = TranscriptPostProcessor.Output(
+            text: "First chunk.",
+            replacements: 1,
+            stats: stats1,
+            itnEnabled: true,
+            itnAvailable: true,
+            itnChanged: true,
+            itnSpansMasked: 1,
+            itnMs: 2,
+            gateVerdict: .accept,
+            gateMetrics: GateMetrics(lengthRatio: 0.95, tokenContainment: 1.0, trigramOverlap: 1.0),
+            gateRawFallback: false
+        )
+
+        var stats2 = TextCleanupStats()
+        stats2.grammarEdits = 1
+        stats2.durationMs = 2.0
+        stats2.grammarAttempted = true
+        let out2 = TranscriptPostProcessor.Output(
+            text: "  Second chunk. ",
+            replacements: 2,
+            stats: stats2,
+            itnEnabled: true,
+            itnAvailable: true,
+            itnChanged: false,
+            itnSpansMasked: 0,
+            itnMs: 1,
+            gateVerdict: .accept,
+            gateMetrics: GateMetrics(lengthRatio: 1.0, tokenContainment: 1.0, trigramOverlap: 1.0),
+            gateRawFallback: false
+        )
+
+        let merged = TranscriptPostProcessor.Output.merged([out1, out2])
+        XCTAssertEqual(merged?.text, "First chunk. Second chunk.")
+        XCTAssertEqual(merged?.replacements, 3)
+        XCTAssertEqual(merged?.stats.fillerRemovals, 1)
+        XCTAssertEqual(merged?.stats.punctuationEdits, 2)
+        XCTAssertEqual(merged?.stats.grammarEdits, 1)
+        XCTAssertEqual(merged?.stats.totalEdits, 4)
+        XCTAssertEqual(merged?.itnMs, 3)
+        XCTAssertEqual(merged?.itnChanged, true)
+        XCTAssertEqual(merged?.gateVerdict, .accept)
     }
 }

@@ -17,6 +17,9 @@ enum PostRollDecision {
     /// (the operative speech-like margin is `floorMarginDb`).
     struct ExtensionConstants: Sendable, Equatable {
         var quietToStopMs: Int = 100
+        var highSnrDb: Float = 18
+        var highSnrQuietToStopMs: Int = 65
+        var highSnrTailPeakCapDb: Float = -45
         var creditedMinMs: Int = 15
         var absoluteCapMs: Int = 1500
         var floorMarginDb: Float = 3
@@ -183,7 +186,10 @@ enum PostRollDecision {
     /// Single-pass analysis of the recent waveform ring at PTT key-up.
     /// Computes room SNR (p95 - p05, exact parity with `estimatedSNR`) AND the
     /// contiguous trailing non-speech-like quiet duration (in ms) already
-    /// present before key-up.
+    /// present before key-up. When `samples` has at least one full window and
+    /// `samples.count` is not an exact multiple of the window size, trims leading
+    /// remainder samples so windows align to the trailing edge (preventing a
+    /// partial trailing slice from reporting a full `windowMs` of quiet).
     static func analyzeRingAtKeyUp(
         samples: [Float],
         sampleRate: Int,
@@ -192,8 +198,18 @@ enum PostRollDecision {
         absoluteCapDb: Float = -35
     ) -> KeyUpRingAnalysis {
         guard !samples.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
-        let energiesDb = SilenceTrimmer.windowedEnergiesDb(
-            samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        let winSamples = max(1, (sampleRate * windowMs) / 1000)
+        let remainder = samples.count >= winSamples ? (samples.count % winSamples) : 0
+        let energiesDb: [Float]
+        if remainder > 0 {
+            var aligned = Array(samples.dropFirst(remainder))
+            defer { aligned.secureZero() }
+            energiesDb = SilenceTrimmer.windowedEnergiesDb(
+                samples: aligned, sampleRate: sampleRate, windowMs: windowMs)
+        } else {
+            energiesDb = SilenceTrimmer.windowedEnergiesDb(
+                samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        }
         guard !energiesDb.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
         let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
         let peakDb = SilenceTrimmer.percentile(energiesDb, p: 0.95)
@@ -254,6 +270,23 @@ enum PostRollDecision {
         return max(start, now - tailSeconds)
     }
 
+    /// Effective quiet duration before early exit in trusted rooms: high-SNR
+    /// non-Bluetooth captures at deep room floor (`<= highSnrTailPeakCapDb`) can
+    /// settle in `highSnrQuietToStopMs` (65 ms) instead of 100 ms.
+    static func effectiveQuietToStopMs(
+        constants: ExtensionConstants,
+        snrDb: Float,
+        tailMaxWindowDb: Float,
+        isBluetooth: Bool
+    ) -> Int {
+        guard !isBluetooth,
+              snrDb >= constants.highSnrDb,
+              tailMaxWindowDb <= constants.highSnrTailPeakCapDb else {
+            return constants.quietToStopMs
+        }
+        return min(constants.quietToStopMs, constants.highSnrQuietToStopMs)
+    }
+
     /// Wall-clock continuous quiet duration finish predicate (immune to variable
     /// buffer-arrival intervals vs fixed 15 ms timer ticks).
     static func shouldFinishWithSilenceDuration(
@@ -265,7 +298,9 @@ enum PostRollDecision {
         postKeyUpQuietChecks: Int,
         tailIsSpeechLike: Bool,
         effectiveMinMs: Int,
-        minPostKeyUpChecks: Int
+        minPostKeyUpChecks: Int,
+        tailMaxWindowDb: Float = 0,
+        isBluetooth: Bool = false
     ) -> Bool {
         let effectiveMax = effectiveMaxMs(config: config, segmentEstimateMs: segmentEstimateMs, snrDb: snrDb)
         if elapsedMs >= effectiveMax { return true }
@@ -273,7 +308,13 @@ enum PostRollDecision {
         if tailIsSpeechLike { return false }
         guard postKeyUpQuietChecks >= minPostKeyUpChecks else { return false }
         if case .snrAware(let c) = config.extensionPolicy, snrDb >= c.trustSnrDb {
-            return continuousQuietMs >= c.quietToStopMs
+            let quietTargetMs = effectiveQuietToStopMs(
+                constants: c,
+                snrDb: snrDb,
+                tailMaxWindowDb: tailMaxWindowDb,
+                isBluetooth: isBluetooth
+            )
+            return continuousQuietMs >= quietTargetMs
         }
         return true
     }
@@ -281,13 +322,19 @@ enum PostRollDecision {
     struct TailStatus: Equatable, Sendable {
         let isSilent: Bool
         let isSpeechLike: Bool
+        let maxWindowDb: Float
+
+        init(isSilent: Bool, isSpeechLike: Bool, maxWindowDb: Float = -120) {
+            self.isSilent = isSilent
+            self.isSpeechLike = isSpeechLike
+            self.maxWindowDb = maxWindowDb
+        }
     }
 
     /// Single-pass tail check for SNR-aware polling: computes windowed RMS
     /// energies and the 5th-percentile floor once, returning both the stop
-    /// silence predicate (`stopMarginDb`) and the stricter speech-like
-    /// predicate (`floorMarginDb`). Exact parity with calling `tailIsSilent`
-    /// and `tailIsSpeechLike` separately.
+    /// silence predicate (`stopMarginDb`), the stricter speech-like
+    /// predicate (`floorMarginDb`), and the peak tail window dBFS.
     static func analyzeTail(
         samples: [Float],
         sampleRate: Int,
@@ -296,16 +343,17 @@ enum PostRollDecision {
         floorMarginDb: Float = 3,
         absoluteCapDb: Float = -35
     ) -> TailStatus {
-        guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
+        guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false, maxWindowDb: -120) }
         let energiesDb = SilenceTrimmer.windowedEnergiesDb(
             samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        guard !energiesDb.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
+        guard !energiesDb.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false, maxWindowDb: -120) }
         let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
+        let maxWindowDb = energiesDb.max() ?? -120
         let silentThreshold = min(floorDb + stopMarginDb, absoluteCapDb)
         let speechThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
         let isSilent = energiesDb.allSatisfy { $0 <= silentThreshold }
         let isSpeechLike = !energiesDb.allSatisfy { $0 <= speechThreshold }
-        return TailStatus(isSilent: isSilent, isSpeechLike: isSpeechLike)
+        return TailStatus(isSilent: isSilent, isSpeechLike: isSpeechLike, maxWindowDb: maxWindowDb)
     }
 
     /// Tail-silence verdict for a trailing sample slice (16 kHz mono).

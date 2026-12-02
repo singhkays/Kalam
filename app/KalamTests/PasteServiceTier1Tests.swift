@@ -450,13 +450,14 @@ final class PasteServiceTier1Tests: XCTestCase {
             XCTAssertTrue(recordedSleeps.isEmpty)
         }
 
-        // 2. AX declines → sleeps keyEventSettleDelayMs once before posting key events
+        // 2. AX declines with modifier still held → sleeps full keyEventSettleDelayMs across slices
         do {
             let element = AXUIElementCreateSystemWide()
             var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
             var recordedSleeps: [Int] = []
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
             strategies.postUnicodeText = { _ in true }
+            strategies.activeModifierFlags = { .maskCommand }
             strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
 
             try await PasteService(strategies: strategies).paste(
@@ -465,7 +466,73 @@ final class PasteServiceTier1Tests: XCTestCase {
                 pidPostingEnabled: false,
                 keyEventSettleDelayMs: 60
             )
-            XCTAssertEqual(recordedSleeps, [60])
+            XCTAssertEqual(recordedSleeps.reduce(0, +), 60)
+        }
+
+        // 3. Clean HID modifiers + >= 12 ms elapsed since key-up → zero settle wait
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var recordedSleeps: [Int] = []
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postUnicodeText = { _ in true }
+            strategies.activeModifierFlags = { [] }
+            strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
+
+            let delayMs = PasteService.frontmostSettleDelayMs(
+                target: .frontmost,
+                configuredDelayMs: 60,
+                elapsedSinceKeyUpMs: 15,
+                activeModifierFlags: []
+            )
+            XCTAssertEqual(delayMs, 0)
+
+            try await PasteService(strategies: strategies).paste(
+                "hello",
+                preferPid: 42,
+                pidPostingEnabled: false,
+                keyEventSettleDelayMs: delayMs,
+                keyEventSettleElapsedMs: 15
+            )
+            XCTAssertTrue(recordedSleeps.isEmpty)
+        }
+
+        // 4. Held modifier clears mid-wait → exits early once clean and >= 12 ms elapsed
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var recordedSleeps: [Int] = []
+            var polls = 0
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postUnicodeText = { _ in true }
+            strategies.activeModifierFlags = {
+                polls += 1
+                // Held during first check, cleared after first 10 ms sleep slice
+                return polls == 1 ? .maskCommand : []
+            }
+            strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
+
+            try await PasteService(strategies: strategies).paste(
+                "hello",
+                preferPid: 42,
+                pidPostingEnabled: false,
+                keyEventSettleDelayMs: 60,
+                keyEventSettleElapsedMs: 5
+            )
+            // First slice (10 ms) reaches 15 ms total elapsed and sees clean flags on check 2 → exits early at 10 ms
+            XCTAssertEqual(recordedSleeps, [10])
+        }
+
+        // 5. Early non-AX clipboard prefetch respects targetElement guard
+        do {
+            let pasteboard = isolatedPasteboard()
+            pasteboard.clearContents()
+            pasteboard.setString("saved-clip", forType: .string)
+            let element = AXUIElementCreateSystemWide()
+            let strategies = axStrategies(element: element, pasteboard: pasteboard)
+            let service = PasteService(strategies: strategies)
+            XCTAssertNotNil(service.prefetchClipboardSnapshotForNonAX(targetElement: nil, destinationPID: 42))
+            XCTAssertNil(service.prefetchClipboardSnapshotForNonAX(targetElement: element, destinationPID: 42))
         }
     }
 }

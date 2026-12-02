@@ -175,7 +175,50 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
 
         XCTAssertFalse(samples.isEmpty)
         XCTAssertGreaterThanOrEqual(recorder.lastPostRollSNR, 12)
-        // Active speech at key-up must receive zero credit and wait the full post-speech quiet window.
-        XCTAssertGreaterThanOrEqual(elapsedMs, 95)
+        // Active speech at key-up must receive zero credit (effectiveMinMs stays 60 ms
+        // and high-SNR quiet window waits the full 65 ms post-speech quiet duration).
+        XCTAssertGreaterThanOrEqual(elapsedMs, 60)
+    }
+
+    @MainActor
+    func testSnrAwareHighSnrRoomExitsFasterThanModerateSnrRoom() async throws {
+        func runCapture(noiseAmplitude: Float, speechAmplitude: Float) async -> Double {
+            let recorder = AudioRecorder()
+            recorder.beginCollectingForTesting()
+            let generation = recorder.captureGeneration
+
+            recorder.process(buffer: buffer(seconds: 0.06, amplitude: noiseAmplitude))
+            recorder.process(buffer: buffer(seconds: 0.18, amplitude: speechAmplitude))
+
+            let feeder = Task { [weak recorder] in
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                for _ in 0..<200 {
+                    recorder?.process(buffer: buffer(seconds: 0.03, amplitude: noiseAmplitude))
+                    try? await Task.sleep(nanoseconds: 8_000_000)
+                }
+            }
+            defer { feeder.cancel() }
+
+            let config = PostRollDecision.Config(
+                minMs: 60,
+                maxMs: 150,
+                extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+            )
+            let start = CFAbsoluteTimeGetCurrent()
+            _ = await recorder.stopWithEarlyExit(
+                pinnedGeneration: generation,
+                config: config,
+                segmentEstimateMs: 2000
+            )
+            return (CFAbsoluteTimeGetCurrent() - start) * 1000
+        }
+
+        // High SNR (>= 18 dB) + deep-quiet tail (0.0 -> -120 dBFS <= -45 dBFS) uses 65 ms quiet target.
+        let highSnrMs = await runCapture(noiseAmplitude: 0.0, speechAmplitude: 0.4)
+        // Moderate SNR (~16.5 dB: 0.08 vs 0.012, tail -41.4 dBFS) keeps 100 ms quiet target.
+        let moderateSnrMs = await runCapture(noiseAmplitude: 0.012, speechAmplitude: 0.08)
+
+        XCTAssertGreaterThanOrEqual(moderateSnrMs, 95)
+        XCTAssertLessThan(highSnrMs + 15, moderateSnrMs)
     }
 }

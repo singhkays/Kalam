@@ -341,4 +341,71 @@ final class PostRollDecisionTests: XCTestCase {
             accuracy: 1e-6
         )
     }
+
+    func testEffectiveQuietToStopMsUsesHighSnrTierOnlyInDeepQuietNonBluetoothRooms() {
+        let c = PostRollDecision.ExtensionConstants()
+        // High SNR (>= 18 dB) + deep-quiet tail (<= -45 dBFS) + non-BT → 65 ms
+        XCTAssertEqual(
+            PostRollDecision.effectiveQuietToStopMs(constants: c, snrDb: 22, tailMaxWindowDb: -48, isBluetooth: false),
+            65
+        )
+        // Moderate SNR (14 dB) stays at 100 ms
+        XCTAssertEqual(
+            PostRollDecision.effectiveQuietToStopMs(constants: c, snrDb: 14, tailMaxWindowDb: -48, isBluetooth: false),
+            100
+        )
+        // Elevated tail (-40 dBFS) stays at 100 ms
+        XCTAssertEqual(
+            PostRollDecision.effectiveQuietToStopMs(constants: c, snrDb: 22, tailMaxWindowDb: -40, isBluetooth: false),
+            100
+        )
+        // Bluetooth always stays at 100 ms
+        XCTAssertEqual(
+            PostRollDecision.effectiveQuietToStopMs(constants: c, snrDb: 22, tailMaxWindowDb: -48, isBluetooth: true),
+            100
+        )
+    }
+
+    func testShouldFinishWithSilenceDurationHonorsTwoTierHighSnrGate() {
+        let snrConfig = makeSnrAwareConfig(minMs: 60, maxMs: 150)
+        // High SNR + deep-quiet tail finishes at 65 ms
+        XCTAssertTrue(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
+            elapsedMs: 65, continuousQuietMs: 65, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2,
+            tailMaxWindowDb: -50, isBluetooth: false
+        ))
+        // Moderate SNR (14 dB) waits until 100 ms
+        XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 14,
+            elapsedMs: 65, continuousQuietMs: 65, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2,
+            tailMaxWindowDb: -50, isBluetooth: false
+        ))
+        XCTAssertTrue(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 14,
+            elapsedMs: 100, continuousQuietMs: 100, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2,
+            tailMaxWindowDb: -50, isBluetooth: false
+        ))
+    }
+
+    func testAnalyzeRingAtKeyUpRequiresFullTrailingWindowOn4096Ring() {
+        // 4096 = 12 * 320 + 256: 255 quiet samples (< 1 full 20 ms window) must report 0 ms
+        var subWindowRing = [Float](repeating: 0, count: 1_600)
+        subWindowRing.append(contentsOf: sine(amplitude: 0.4, seconds: Double(2_241) / 16_000.0))
+        subWindowRing.append(contentsOf: [Float](repeating: 0, count: 255))
+        XCTAssertEqual(subWindowRing.count, 4_096)
+        let subAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: subWindowRing, sampleRate: 16_000)
+        XCTAssertEqual(subAnalysis.trailingQuietMs, 0)
+
+        // Exact 320 trailing quiet samples (1 full 20 ms window) must report 20 ms
+        var fullWindowRing = [Float](repeating: 0, count: 1_600)
+        fullWindowRing.append(contentsOf: sine(amplitude: 0.4, seconds: Double(2_176) / 16_000.0))
+        fullWindowRing.append(contentsOf: [Float](repeating: 0, count: 320))
+        XCTAssertEqual(fullWindowRing.count, 4_096)
+        let fullAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: fullWindowRing, sampleRate: 16_000)
+        XCTAssertGreaterThanOrEqual(fullAnalysis.snrDb, 12)
+        XCTAssertEqual(fullAnalysis.trailingQuietMs, 20)
+    }
 }
