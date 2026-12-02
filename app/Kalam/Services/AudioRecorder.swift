@@ -771,10 +771,11 @@ final class AudioRecorder: @unchecked Sendable {
         // capture lock (lossless capture, 2026-10-02). Without this they would
         // be dropped at session end — the tail of a fast dictation is exactly
         // when the waveform poll is most likely to collide.
-        let deferred = exchange.drainDeferredChunks(expectedGeneration: expectedGeneration)
+        var deferred = exchange.drainDeferredChunks(expectedGeneration: expectedGeneration)
         if !deferred.isEmpty {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Recovered deferred buffers samples=\(deferred.count, privacy: .public) durationMs=\(Int(Double(deferred.count) / 16_000.0 * 1000), privacy: .public)") }
             out.append(contentsOf: deferred)
+            deferred.secureZero()
         }
 
         // Drain any residual frames from the converter (resampler tail) and reset it

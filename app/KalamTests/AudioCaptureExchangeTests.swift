@@ -214,6 +214,119 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertFalse(recovered.allSatisfy { $0 == 0 }, "recovered audio must not be silent")
     }
 
+    func testDeferredTapMatchesLiveCapture() {
+        assertDeferredCaptureMatchesLive { exchange, buffer in
+            exchange.publish(buffer)
+        }
+    }
+
+    func testDeferredSinkMatchesLiveCapture() {
+        assertDeferredCaptureMatchesLive { exchange, buffer in
+            exchange.publish(audioBufferList: buffer.audioBufferList, frameCount: buffer.frameLength, format: buffer.format)
+        }
+    }
+
+    func testDeferredCaptureRespectsResetAndDiscardGenerations() {
+        let exchange = AudioCaptureExchange()
+        let buffer = makeSyntheticBuffer(sampleRate: 16_000, frames: 512)
+        let expected = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
+        exchange.resetForNewSession()
+        let old = exchange.currentGeneration()
+        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+
+        exchange.resetForNewSession()
+        let current = exchange.currentGeneration()
+        XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: current).isEmpty)
+        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+        exchange.discardCapture(expectedGeneration: old)
+        XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: old).isEmpty)
+        XCTAssertEqual(exchange.drainDeferredChunks(expectedGeneration: current), expected)
+
+        publishWhileCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(buffer)) }
+        exchange.discardCapture(expectedGeneration: current)
+        XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: current).isEmpty)
+        XCTAssertTrue(exchange.stopCapture(expectedGeneration: current).isEmpty)
+    }
+
+    private func assertDeferredCaptureMatchesLive(
+        publish: (AudioCaptureExchange, AVAudioPCMBuffer) -> Bool
+    ) {
+        let configurations: [(AVAudioCommonFormat, Double, AVAudioChannelCount, Bool)] = [
+            (.pcmFormatFloat32, 48_000, 2, false),
+            (.pcmFormatFloat32, 48_000, 2, true),
+            (.pcmFormatInt16, 48_000, 2, true),
+            (.pcmFormatInt32, 48_000, 2, false),
+            (.pcmFormatFloat32, 16_000, 1, false),
+            (.pcmFormatFloat32, 44_100, 1, false),
+        ]
+        let formats = configurations.map { sampleType, rate, channels, interleaved in
+            AVAudioFormat(
+                commonFormat: sampleType, sampleRate: rate, channels: channels, interleaved: interleaved
+            )!
+        }
+        let stableStreams = formats.map { Array(repeating: $0, count: 4) }
+        for stream in stableStreams + [formats] {
+            let buffers = stream.enumerated().map { makeCaptureParityBuffer(format: $0.element, index: $0.offset) }
+            let live = AudioCaptureExchange()
+            live.resetForNewSession()
+            for buffer in buffers {
+                XCTAssertTrue(publish(live, buffer))
+            }
+            let expected = live.stopCapture() + live.drainConverterRemainder()
+            XCTAssertTrue(expected.contains { abs($0) > 0.05 })
+
+            for drainAtStop in [false, true] {
+                let exchange = AudioCaptureExchange()
+                exchange.resetForNewSession()
+                let generation = exchange.currentGeneration()
+                let deferredRange = drainAtStop ? 1..<buffers.count : 1..<(buffers.count - 1)
+                XCTAssertTrue(publish(exchange, buffers[0]))
+
+                publishWhileCaptureLockHeld(exchange) {
+                    for index in deferredRange {
+                        XCTAssertTrue(publish(exchange, buffers[index]))
+                    }
+                }
+                let stats = exchange.stats()
+                XCTAssertEqual(stats.callbacks, 1, "All contended publishes must be deferred")
+                XCTAssertEqual(stats.dropped, 0)
+                if !drainAtStop {
+                    XCTAssertTrue(publish(exchange, buffers.last!))
+                }
+
+                let captured = exchange.stopCapture(expectedGeneration: generation)
+                let deferred = exchange.drainDeferredChunks(expectedGeneration: generation)
+                let tail = exchange.drainConverterRemainder(expectedGeneration: generation)
+                let actual = captured + deferred + tail
+                let context = "\(stream), drainAtStop=\(drainAtStop)"
+                XCTAssertEqual(actual.count, expected.count, context)
+                XCTAssertTrue(zip(actual, expected).allSatisfy { abs($0 - $1) <= 0.000_01 }, context)
+            }
+        }
+    }
+
+    private func publishWhileCaptureLockHeld(_ exchange: AudioCaptureExchange, publish: () -> Void) {
+        let held = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        Thread {
+            exchange.withExclusiveAccess { _ in
+                held.signal()
+                if release.wait(timeout: .now() + 5) != .success {
+                    XCTFail("Publish blocked while the capture lock was held")
+                }
+            }
+            finished.signal()
+        }.start()
+        guard held.wait(timeout: .now() + 5) == .success else {
+            release.signal()
+            return XCTFail("Consumer did not acquire the capture lock")
+        }
+        publish()
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success, "Consumer did not release the capture lock")
+    }
+
     func testPublishAfterStopIsSkippedNotDropped() {
         let exchange = AudioCaptureExchange()
         exchange.resetForNewSession()
@@ -629,6 +742,27 @@ final class AudioCaptureExchangeTests: XCTestCase {
 }
 
 // MARK: - Helpers
+
+private func makeCaptureParityBuffer(format: AVAudioFormat, index: Int) -> AVAudioPCMBuffer {
+    let frames: AVAudioFrameCount = 4096
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+    buffer.frameLength = frames
+    for channel in 0..<Int(format.channelCount) {
+        for frame in 0..<Int(frames) {
+            let phase = Float(frame + index * Int(frames))
+            let sample = channel == 0 ? 0.3 * sin(phase * 0.031) : 0.6 * cos(phase * 0.017)
+            let offset = frame * buffer.stride
+            if let data = buffer.floatChannelData {
+                data[channel][offset] = sample
+            } else if let data = buffer.int16ChannelData {
+                data[channel][offset] = Int16(sample * Float(Int16.max))
+            } else if let data = buffer.int32ChannelData {
+                data[channel][offset] = Int32(sample * Float(Int32.max))
+            }
+        }
+    }
+    return buffer
+}
 
 /// Deterministic non-silent PCM buffer at the given format (sine wave).
 private func makeSyntheticBuffer(sampleRate: Double = 48_000, channels: Int = 1, frames: AVAudioFrameCount) -> AVAudioPCMBuffer {
