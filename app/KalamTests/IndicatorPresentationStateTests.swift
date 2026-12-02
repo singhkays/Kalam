@@ -55,4 +55,21 @@ final class IndicatorPresentationStateTests: XCTestCase {
         XCTAssertTrue(state.waveform.envelope.history.isEmpty)
         XCTAssertEqual(state.waveform.glyph.smoothed, [0.0, 0.0, 0.0])
     }
+
+    func testWaveformAndGlyphIngestStayIndependentForStyleGating() {
+        let state = IndicatorPresentationState()
+        let loud: [Float] = [Float](repeating: 0.5, count: 512)
+
+        // Machined style only ingests envelope — glyph stays at rest.
+        state.waveform.ingest(samples: loud, active: true)
+        XCTAssertEqual(state.waveform.envelope.history.count, 1)
+        XCTAssertEqual(state.waveform.glyph.smoothed, [0.0, 0.0, 0.0])
+
+        state.waveform.reset()
+
+        // Whisper style only ingests glyph — envelope stays empty.
+        state.waveform.ingestGlyph(samples: loud)
+        XCTAssertTrue(state.waveform.envelope.history.isEmpty)
+        XCTAssertGreaterThan(state.waveform.glyph.smoothed.max() ?? 0, 0)
+    }
 }

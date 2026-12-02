@@ -29,4 +29,17 @@ final class OnboardingSnapshotCacheTests: XCTestCase {
         XCTAssertFalse(OnboardingSnapshotCacheDecision.shouldReuse(
             cachedAt: cachedAt, now: cachedAt, maxAge: .zero))
     }
+
+    func testEffectiveMaxAgeUsesLongerWindowOnlyWhenReady() {
+        let ready: Duration = .seconds(30)
+        let incomplete: Duration = .seconds(2)
+        XCTAssertEqual(
+            OnboardingSnapshotCacheDecision.effectiveMaxAge(isReady: true, readyMaxAge: ready, incompleteMaxAge: incomplete),
+            ready
+        )
+        XCTAssertEqual(
+            OnboardingSnapshotCacheDecision.effectiveMaxAge(isReady: false, readyMaxAge: ready, incompleteMaxAge: incomplete),
+            incomplete
+        )
+    }
 }

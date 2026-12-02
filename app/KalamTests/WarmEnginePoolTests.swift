@@ -442,4 +442,29 @@ final class WarmEnginePoolTests: XCTestCase {
         c.advance(by: 0.30)
         XCTAssertEqual(counter.count, builds + 1)
     }
+
+    @MainActor
+    func testRecorderPrepareReusesPreparedGraphWithoutConsumingSpareUntilReconfigureNeeded() throws {
+        let c = FakeClock()
+        let (pool, _, _) = makePool(currentUID: "A", clock: c)
+        pool.prewarm(for: "A")
+        let recorder = AudioRecorder()
+
+        // 1. Initial prepare (isPrepared == false) adopts the fresh spare.
+        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
+        XCTAssertNil(pool.spareForTesting, "initial prepare adopts the spare")
+
+        // Refill the spare while idle.
+        c.advance(by: 0.30)
+        XCTAssertTrue(pool.isFresh(for: "A"))
+
+        // 2. Steady-state same-device prepare skips reconfigure and leaves spare intact.
+        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
+        XCTAssertTrue(pool.isFresh(for: "A"), "steady-state prepare must not churn the warm spare")
+
+        // 3. Invalidation triggers reconfigure and consumes the warm spare.
+        recorder.invalidatePreparedState()
+        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
+        XCTAssertNil(pool.spareForTesting, "reconfigure must adopt the warm spare")
+    }
 }

@@ -388,8 +388,11 @@ final class DictationOverlayController {
             guard let self else { return }
             while !Task.isCancelled {
                 let samples = self.waveformProvider?() ?? []
-                self.presentationState.waveform.ingest(samples: samples, active: true)
-                self.presentationState.waveform.ingestGlyph(samples: samples)
+                if self.presentationState.session.style == .whisper {
+                    self.presentationState.waveform.ingestGlyph(samples: samples)
+                } else {
+                    self.presentationState.waveform.ingest(samples: samples, active: true)
+                }
                 try? await Task.sleep(nanoseconds: 33_000_000)
             }
         }
