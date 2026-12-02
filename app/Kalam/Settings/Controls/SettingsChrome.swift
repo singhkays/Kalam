@@ -146,7 +146,7 @@ extension ASRModelVersion {
     var shortTitle: String {
         switch self {
         case .v2: return "Parakeet TDT v2"
-        case .v3: return "Parakeet TDT v3"
+        case .ultra: return "Parakeet Ultra"
         case .tdtCtc110m: return "Parakeet TDT-CTC 110M"
         }
     }
@@ -154,7 +154,7 @@ extension ASRModelVersion {
     var mapShortName: String {
         switch self {
         case .v2: return "Parakeet v2"
-        case .v3: return "Parakeet v3"
+        case .ultra: return "Parakeet Ultra"
         case .tdtCtc110m: return "Parakeet 110m"
         }
     }
@@ -162,15 +162,15 @@ extension ASRModelVersion {
     var compactBadge: String {
         switch self {
         case .v2: return "v2"
-        case .v3: return "v3"
+        case .ultra: return "Ultra"
         case .tdtCtc110m: return "110M"
         }
     }
 
     var pickerLabel: String {
         switch self {
-        case .v2: return "English only — most accurate"
-        case .v3: return "25 European languages"
+        case .v2: return "English only (default)"
+        case .ultra: return "25 European languages"
         case .tdtCtc110m: return "English, smaller download"
         }
     }
@@ -178,7 +178,7 @@ extension ASRModelVersion {
     var activeKindLabel: String {
         switch self {
         case .v2: return "English-only"
-        case .v3: return "Multilingual · 25 European languages"
+        case .ultra: return "Multilingual · 25 European languages"
         case .tdtCtc110m: return "Lightweight"
         }
     }

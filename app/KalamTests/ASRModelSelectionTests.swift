@@ -13,19 +13,86 @@ final class ASRModelSelectionTests: XCTestCase {
         try await verifySupersededLoad(fails: true)
     }
 
+    func testMissingUltraReturnsSetupErrorWithoutLoading() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .ultra
+        try config.setModelLibraryURL(library)
+        let service = ASRService { _, _, _ in
+            XCTFail("An absent Ultra model must never reach the loader")
+            throw Kalam_test.ASRError.notInitialized
+        }
+
+        do {
+            try await service.initialize(using: config)
+            XCTFail("Expected a missing Ultra model error")
+        } catch Kalam_test.ASRError.modelFolderMissing(let version, let path) {
+            XCTAssertEqual(version, .ultra)
+            XCTAssertEqual(path, version.directory(in: library).path)
+        }
+
+        let status = await service.status
+        XCTAssertFalse(status.isReady)
+        XCTAssertTrue(status.isSetupIssue)
+        XCTAssertTrue(ModelHub.offlineMode)
+    }
+
+    func testIncompleteUltraReturnsSetupErrorAndPreservesDownloadedFiles() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        let folder = ASRModelVersion.ultra.directory(in: library)
+        let vocab = ModelNames.ASR.vocabularyFile
+        try ModelLayoutFixture.write([vocab], to: folder)
+        let vocabURL = folder.appendingPathComponent(vocab)
+        let original = try Data(contentsOf: vocabURL)
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .ultra
+        try config.setModelLibraryURL(library)
+        let service = ASRService { _, _, _ in
+            XCTFail("An incomplete Ultra model must never reach the loader")
+            throw Kalam_test.ASRError.notInitialized
+        }
+
+        do {
+            try await service.initialize(using: config)
+            XCTFail("Expected an invalid Ultra model error")
+        } catch Kalam_test.ASRError.invalidModelFiles(let version, let path) {
+            XCTAssertEqual(version, .ultra)
+            XCTAssertTrue(path.hasPrefix(folder.path))
+            XCTAssertTrue(path.contains("missing: Encoder.mlmodelc"))
+        }
+
+        let status = await service.status
+        XCTAssertFalse(status.isReady)
+        XCTAssertTrue(status.isSetupIssue)
+        XCTAssertTrue(ModelHub.offlineMode)
+        XCTAssertEqual(try Data(contentsOf: vocabURL), original)
+    }
+
+    private func makeEmptyLibrary() throws -> URL {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamUltra-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        return library
+    }
+
     private func verifySupersededLoad(fails: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KalamLoad-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let old = try makeConfiguration(.v2, in: directory.appendingPathComponent("Old"))
-        let new = try makeConfiguration(.v3, in: directory.appendingPathComponent("New"))
+        let new = try makeConfiguration(.ultra, in: directory.appendingPathComponent("New"))
         let loader = ControlledModelLoader()
         let service = ASRService(loadModel: loader.load)
         let first = Task { try await service.initialize(using: old) }
         try await loader.waitForStart(.v2)
         let second = Task { try await service.initialize(using: new) }
-        try await loader.waitForStart(.v3)
-        await loader.finish(.v3, fails: false)
+        try await loader.waitForStart(.ultra)
+        await loader.finish(.ultra, fails: false)
         try await second.value
         await loader.finish(.v2, fails: fails)
         do {
@@ -38,7 +105,7 @@ final class ASRModelSelectionTests: XCTestCase {
         let model = await service.currentModelVersion
         XCTAssertTrue(status.isReady)
         XCTAssertFalse(status.isSetupIssue)
-        XCTAssertEqual(model, .v3)
+        XCTAssertEqual(model, .ultra)
     }
 
     private func makeConfiguration(_ version: ASRModelVersion, in library: URL) throws -> ModelsConfiguration {

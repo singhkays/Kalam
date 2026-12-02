@@ -17,7 +17,7 @@ struct ModelSetupWizardState: Equatable {
 enum ModelSetupPresentationState: Equatable {
     case needsFolder
     case needsModel(folderURL: URL, version: ASRModelVersion, statusMessage: String)
-    case repoFolderSelected(folderURL: URL, selectedRepo: ASRModelVersion, version: ASRModelVersion, statusMessage: String)
+    case repoFolderSelected(folderURL: URL, selectedRepo: String, version: ASRModelVersion, statusMessage: String)
     /// Some required files arrived but not all (v3 adoption Task 6). Renders the
     /// S7-style recovery card naming the missing files.
     case partialDownload(expectedPath: String, missing: [String], total: Int, version: ASRModelVersion, statusMessage: String)
@@ -33,7 +33,7 @@ extension OnboardingFlowController {
     }
 
     var modelSetupWizardState: ModelSetupWizardState {
-        let isFolderComplete = snapshot.modelLibraryURL != nil && selectedModelRepoFolderVersion == nil
+        let isFolderComplete = snapshot.modelLibraryURL != nil && selectedModelRepoDisplayName == nil
         let isCLIComplete = isFolderComplete && isModelCLIManuallyConfirmed
         let isDownloadComplete = snapshot.modelStatus.isReady
 
@@ -68,7 +68,7 @@ extension OnboardingFlowController {
             )
         }
 
-        if let selectedRepo = selectedModelRepoFolderVersion {
+        if let selectedRepo = selectedModelRepoDisplayName {
             return .repoFolderSelected(
                 folderURL: folderURL,
                 selectedRepo: selectedRepo,

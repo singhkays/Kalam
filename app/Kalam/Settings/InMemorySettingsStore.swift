@@ -103,7 +103,7 @@ final class InMemorySettingsStore: SettingsBacking {
 
     private(set) var modelFolder: URL
     private(set) var engine: EnginePresence = .verified(
-        ModelInfo(name: "Parakeet v3", detail: "25 European languages · on this Mac")
+        ModelInfo(name: "Parakeet Ultra", detail: "25 European languages · on this Mac")
     )
 
     var releaseURL: URL = URL(string: "https://example.com/kalam/releases")!
@@ -227,7 +227,7 @@ final class InMemorySettingsStore: SettingsBacking {
     static func fixtureEngineMultiple() -> InMemorySettingsStore {
         let s = fixtureSettled()
         s.engine = .verified(ModelInfo(name: "Parakeet v2", detail: "English-only \u{00B7} 5 of 5"))
-        s.testSetInstalledVersions([.v2, .v3])
+        s.testSetInstalledVersions([.v2, .ultra])
         for version in s.installedModelVersions {
             s.testSetManifest(presentCount: ModelSetupSupport.requiredModelFiles(for: version).count, totalFor: version)
         }
@@ -323,7 +323,7 @@ final class InMemorySettingsStore: SettingsBacking {
     /// D-Verified multi: two models on disk, wizard collapses.
     static func fixtureSetupVerifiedMulti() -> InMemorySettingsStore {
         let s = fixtureSetupVerifiedSingle()
-        s.testSetInstalledVersions([.v2, .v3])
+        s.testSetInstalledVersions([.v2, .ultra])
         return s
     }
 

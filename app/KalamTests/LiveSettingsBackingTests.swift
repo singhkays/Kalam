@@ -611,16 +611,16 @@ final class LiveSettingsBackingTests: XCTestCase {
     }
 
     func testActiveModelRowsReportOnePresentFileWithNoInstalledModels() throws {
-        let library = try configureModelLibrary(active: .v3)
-        let required = ModelSetupSupport.requiredModelFiles(for: .v3)
+        let library = try configureModelLibrary(active: .ultra)
+        let required = ModelSetupSupport.requiredModelFiles(for: .ultra)
         let first = try XCTUnwrap(required.first)
-        try ModelLayoutFixture.write([first], to: ASRModelVersion.v3.directory(in: library))
+        try ModelLayoutFixture.write([first], to: ASRModelVersion.ultra.directory(in: library))
 
         let model = SettingsModel(store: makeBacking())
         let partial = try XCTUnwrap(model.activeModelRows.first { $0.status == .incomplete })
 
         XCTAssertTrue(model.activeInstalledVersions.isEmpty)
-        XCTAssertEqual(partial.version, .v3)
+        XCTAssertEqual(partial.version, .ultra)
         XCTAssertEqual(partial.presentFiles, 1)
         XCTAssertEqual(partial.totalFiles, required.count)
         XCTAssertEqual(partial.missingFiles, Array(required.dropFirst()))
@@ -649,7 +649,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertEqual(partial.totalFiles, compactFiles.count)
         XCTAssertNotEqual(partial.totalFiles, active.totalFiles)
         XCTAssertEqual(partial.missingFiles, Array(compactFiles.dropLast()))
-        XCTAssertEqual(rows.first(where: { $0.version == .v3 })?.status, .missing)
+        XCTAssertEqual(rows.first(where: { $0.version == .ultra })?.status, .missing)
     }
 
     private func configureModelLibrary(active version: ASRModelVersion) throws -> URL {

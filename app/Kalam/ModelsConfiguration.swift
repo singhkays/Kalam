@@ -6,7 +6,7 @@ import KalamTextEngine
 
 public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
     case v2 = "v2"
-    case v3 = "v3"
+    case ultra
     case tdtCtc110m = "110m"
     
     public var id: String { rawValue }
@@ -15,8 +15,8 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .v2:
             return "Parakeet TDT v2 (English-only)"
-        case .v3:
-            return "Parakeet TDT v3 (Multilingual - 25 European languages)"
+        case .ultra:
+            return "Parakeet Ultra (Multilingual)"
         case .tdtCtc110m:
             return "Parakeet TDT-CTC 110M (Lightweight)"
         }
@@ -25,9 +25,9 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
     public var description: String {
         switch self {
         case .v2:
-            return "English only • Highest accuracy • 2.1% WER"
-        case .v3:
-            return "25 European languages • 2.5% WER"
+            return "English only • Default model"
+        case .ultra:
+            return "25 European languages"
         case .tdtCtc110m:
             return "Fastest • Lower memory usage • 3.6% WER"
         }
@@ -37,8 +37,8 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .v2:
             return .v2
-        case .v3:
-            return .v3
+        case .ultra:
+            return .ultra
         case .tdtCtc110m:
             return .tdtCtc110m
         }
@@ -46,21 +46,21 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
     
     public var modelSize: String {
         switch self {
-        case .v2, .v3: return "~450 MB"
+        case .v2: return "~450 MB"
+        case .ultra: return "~630 MB"
         case .tdtCtc110m: return "~220 MB"
         }
     }
 
-    var repositoryFolderName: String {
+    var repository: Repo {
         switch self {
-        case .v2:
-            return "parakeet-tdt-0.6b-v2"
-        case .v3:
-            return "parakeet-tdt-0.6b-v3"
-        case .tdtCtc110m:
-            return "parakeet-tdt-ctc-110m"
+        case .v2: return .parakeetV2
+        case .ultra: return .parakeetUltra
+        case .tdtCtc110m: return .parakeetTdtCtc110m
         }
     }
+
+    var repositoryFolderName: String { repository.folderName }
 
     func directory(in library: URL) -> URL {
         library.appendingPathComponent(repositoryFolderName, isDirectory: true)
@@ -75,7 +75,7 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
                 "Decoder.mlmodelc",
                 "JointDecision.mlmodelc",
             ]
-        case .v3:
+        case .ultra:
             return [
                 "Preprocessor.mlmodelc",
                 "Encoder.mlmodelc",
@@ -161,7 +161,13 @@ struct ModelsConfiguration: Equatable, Sendable {
         makeBookmark: BookmarkCreator = Self.makeSecurityScopedBookmark
     ) -> ModelsConfiguration {
         let versionRaw = defaults.string(forKey: userDefaultsASRVersionKey)
-        let version = versionRaw.flatMap(ASRModelVersion.init(rawValue:)) ?? Self.defaults.asrVersion
+        let version: ASRModelVersion
+        if versionRaw == "v3" {
+            version = .ultra
+            defaults.set(version.rawValue, forKey: userDefaultsASRVersionKey)
+        } else {
+            version = versionRaw.flatMap(ASRModelVersion.init(rawValue:)) ?? Self.defaults.asrVersion
+        }
         let storedBookmarkData = defaults.data(forKey: userDefaultsModelLibraryBookmarkKey)
         let modelLibraryBookmarkData: Data?
         if let resolvedBookmark = resolvedModelLibraryBookmark(

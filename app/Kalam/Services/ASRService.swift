@@ -1,4 +1,3 @@
-import CoreML
 import Foundation
 @preconcurrency import FluidAudio
 import OSLog
@@ -62,21 +61,6 @@ actor ASRService {
     /// Idempotent; must run before any FluidAudio loader is touched.
     static func enforceOfflineMode() {
         ModelHub.offlineMode = true
-    }
-
-    /// Opt-in GPU encoder placement (FluidAudio 0.15.1 #659): upstream measured
-    /// ~+8% end-to-end RTFx, WER-neutral on Apple Silicon for the Parakeet v3
-    /// conformer encoder (17.8ms vs 23.5ms per 15s window). ANE remains the
-    /// default for power efficiency on iOS; a plugged-in macOS dictation app is
-    /// the throughput workload the docstring targets. Scoped to v3 because
-    /// upstream measured v3 only (Q1 in the adoption dev-design doc) — v2/110m
-    /// keep the default until measured. `nil` = FluidAudio default.
-    private static func encoderComputeUnits(for version: ASRModelVersion) -> MLComputeUnits? {
-        #if arch(arm64)
-        return version == .v3 ? .cpuAndGPU : nil
-        #else
-        return nil
-        #endif
     }
 
     private struct PendingLoad {
@@ -211,8 +195,7 @@ actor ASRService {
         let models = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
             try await AsrModels.load(
                 from: modelDirectory,
-                version: version.fluidAudioVersion,
-                encoderComputeUnits: Self.encoderComputeUnits(for: version)
+                version: version.fluidAudioVersion
             )
         }
 
@@ -245,10 +228,12 @@ actor ASRService {
         }
     }
 
-    func transcribe(samples: consuming [Float]) async throws -> String {
+    func transcribe(
+        samples: consuming [Float], using configuration: ModelsConfiguration? = nil
+    ) async throws -> String {
         var pcm = consume samples
         defer { pcm.secureZero() }
-        let config = ModelsConfiguration.load()
+        let config = configuration ?? ModelsConfiguration.load()
         try await initialize(using: config)
         guard currentSelection == config.asrSelection, let asrManager else {
             throw ASRError.notInitialized

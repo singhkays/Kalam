@@ -143,9 +143,9 @@ final class OnboardingFlowTests: XCTestCase {
             microphoneAuthorization: .authorized,
             accessibilityTrusted: true,
             hasAttemptedAccessibilitySetup: false,
-            selectedModelVersion: .v3,
+            selectedModelVersion: .ultra,
             modelLibraryURL: URL(fileURLWithPath: "/tmp/models", isDirectory: true),
-            selectedModelAvailability: .invalidModelFolder(expectedPath: "/tmp/models/parakeet-tdt-0.6b-v3"),
+            selectedModelAvailability: .invalidModelFolder(expectedPath: "/tmp/models/parakeet-ultra"),
             installedModelVersions: [],
             hasCompletedRequiredSetup: true,
             isAudioReady: true,
@@ -268,7 +268,7 @@ final class OnboardingFlowTests: XCTestCase {
         controller.copyDownloadCommand()
         XCTAssertTrue(controller.downloadCommandCopied)
 
-        controller.selectedDownloadVersion = .v3
+        controller.selectedDownloadVersion = .ultra
 
         XCTAssertFalse(controller.downloadCommandCopied)
     }

@@ -110,7 +110,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.mapCardTitle(for: .trigger), "Right Command")
         XCTAssertEqual(model.mapCardTitle(for: .cleanup), "3 rules, light")
         XCTAssertEqual(model.mapCardTitle(for: .dictionary), "3 rules")
-        XCTAssertEqual(model.mapCardTitle(for: .engine), "Parakeet v3")
+        XCTAssertEqual(model.mapCardTitle(for: .engine), "Parakeet Ultra")
         XCTAssertEqual(model.mapCardTitle(for: .updates), "Updates")
     }
 
@@ -189,7 +189,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.contentsState(for: .trigger), "Right Cmd")
         XCTAssertEqual(model.contentsState(for: .cleanup), "3/4")
         XCTAssertEqual(model.contentsState(for: .dictionary), "3 rules")
-        XCTAssertEqual(model.contentsState(for: .engine), "v3")
+        XCTAssertEqual(model.contentsState(for: .engine), "Ultra")
 
         XCTAssertEqual(makeModel(InMemorySettingsStore.fixtureKeyUnset()).contentsState(for: .trigger), "Unset")
         XCTAssertEqual(makeModel(InMemorySettingsStore.fixtureDefaultEmptyDictionary()).contentsState(for: .dictionary), "Empty")
@@ -314,9 +314,9 @@ final class SettingsModelTests: XCTestCase {
 
     func testActiveInstalledVersionsFiltersToInstalled() {
         let store = InMemorySettingsStore()
-        store.testSetInstalledVersions([.v2, .v3])
+        store.testSetInstalledVersions([.v2, .ultra])
         let model = makeModel(store)
-        XCTAssertEqual(model.activeInstalledVersions, [.v2, .v3])
+        XCTAssertEqual(model.activeInstalledVersions, [.v2, .ultra])
         XCTAssertEqual(model.activeSelection, .v2)
     }
 
@@ -324,29 +324,29 @@ final class SettingsModelTests: XCTestCase {
         let s = InMemorySettingsStore.fixtureEngineMultiple()
         let m = makeModel(s)
         XCTAssertEqual(m.activeInstalledVersions.count, 2)
-        XCTAssertEqual(m.activeInstalledVersions, [.v2, .v3])
+        XCTAssertEqual(m.activeInstalledVersions, [.v2, .ultra])
         XCTAssertEqual(m.activeSelection, .v2)
         XCTAssertTrue(m.isModelVersionInstalled(.v2))
-        XCTAssertTrue(m.isModelVersionInstalled(.v3))
+        XCTAssertTrue(m.isModelVersionInstalled(.ultra))
         XCTAssertFalse(m.isModelVersionInstalled(.tdtCtc110m))
     }
 
     func testFixtureDistinguishesActiveInstalledAndIncompleteVersions() {
         let model = makeModel(InMemorySettingsStore.fixtureEngineMultipleIncomplete())
 
-        XCTAssertEqual(model.activeModelRows.map(\.version), [.v2, .v3, .tdtCtc110m])
+        XCTAssertEqual(model.activeModelRows.map(\.version), [.v2, .ultra, .tdtCtc110m])
         XCTAssertEqual(model.activeModelRows.map(\.status), [.active, .installed, .incomplete])
     }
 
     func testIsModelVersionInstalledReflectsInstalled() {
         let store = InMemorySettingsStore()
-        store.testSetInstalledVersions([.v3])
+        store.testSetInstalledVersions([.ultra])
         let m = makeModel(store)
         XCTAssertFalse(m.isModelVersionInstalled(.v2))
-        XCTAssertTrue(m.isModelVersionInstalled(.v3))
+        XCTAssertTrue(m.isModelVersionInstalled(.ultra))
         XCTAssertFalse(m.isModelVersionInstalled(.tdtCtc110m))
         store.testSetInstalledVersions([])
-        XCTAssertFalse(m.isModelVersionInstalled(.v3))
+        XCTAssertFalse(m.isModelVersionInstalled(.ultra))
     }
 
     func testApplyModelFolderForTestingStillWorks() {
@@ -508,12 +508,12 @@ final class SettingsModelTests: XCTestCase {
         let verified = InMemorySettingsStore.fixtureSetupVerifiedSingle()
         let verifiedModel = makeModel(verified)
         XCTAssertEqual(verifiedModel.setupStep.activeStep, .done)
-        verified.selectedDownloadVersion = .v3
+        verified.selectedDownloadVersion = .ultra
         verified.testSetEnginePresence(.missing)
         XCTAssertEqual(verifiedModel.setupStep.activeStep, .download)
         XCTAssertFalse(verifiedModel.setupStep.isToolLocked)
         XCTAssertFalse(verifiedModel.setupStep.isDownloadLocked)
-        XCTAssertEqual(verifiedModel.setupStep.headerTrailing, "3 of 3 · ~450 MB")
+        XCTAssertEqual(verifiedModel.setupStep.headerTrailing, "3 of 3 · ~630 MB")
     }
 
     func testSetupManifestPassthrough() {
