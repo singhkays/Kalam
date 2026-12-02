@@ -366,7 +366,7 @@ final class AudioRecorder: @unchecked Sendable {
                 preparedInputDeviceID = preferredInputDeviceID
                 preparedStateInvalidated = false
                 timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: preferredInputDeviceID))
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph for deviceID=\(preferredInputDeviceID.map { String($0) } ?? "nil", privacy: .public)") }
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph") }
                 return
             }
         }
@@ -570,7 +570,7 @@ final class AudioRecorder: @unchecked Sendable {
             } catch {
                 // One recovery attempt: invalidate the stale graph binding
                 // (sleep/wake, dock reconnect) and retry from a fresh prepare.
-                logger.warning("Audio engine start failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public); attempting re-prepare")
+                logger.warning("Audio engine start failed code=\((error as NSError).code, privacy: .public); attempting re-prepare")
                 detachCaptureTapOrSink()
                 invalidatePreparedState()
                 do {

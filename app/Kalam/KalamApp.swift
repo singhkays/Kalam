@@ -977,7 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 warmPool.prewarmNext()
             } catch {
                 isAudioReady = false
-                logger.warning("Audio prepare failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+                logger.warning("Audio prepare failed code=\((error as NSError).code, privacy: .public)")
             }
         }
 
@@ -1037,7 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isAudioReady = true
         } catch {
             isAudioReady = false
-            logger.warning("Audio refresh after device change failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+            logger.warning("Audio refresh after device change failed code=\((error as NSError).code, privacy: .public)")
         }
         invalidateOnboardingSnapshot()
     }
@@ -1177,7 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 warmPool.ensureSpare(for: candidate.uid)
                 return candidate.uid
             } catch {
-                logger.warning("Audio input bind failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+                logger.warning("Audio input bind failed code=\((error as NSError).code, privacy: .public)")
                 continue
             }
         }
@@ -1245,7 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             startLatencyProbe?.mark(.audioPrepared)
             UserDefaults.standard.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         } catch {
-            logger.warning("Audio input setup failed before recording errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+            logger.warning("Audio input setup failed before recording code=\((error as NSError).code, privacy: .public)")
             overlay.showError("Microphone setup failed", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             return false
         }

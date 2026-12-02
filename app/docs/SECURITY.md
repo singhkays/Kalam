@@ -29,6 +29,7 @@ Runtime behavior still depends on macOS permission grants and target-app support
 
 ### Logging
 - The app logs timing and performance metrics for debugging
+- Audio diagnostics record nonidentifying metadata such as transport, channel and sample counts, timings, fixed reasons, and numeric error codes. They exclude audio content, microphone names, device UIDs and prefixes, and Core Audio device IDs.
 - Paste diagnostics record delivery stages, counts, and timings. Transcript text, document contents, and destination identities are excluded.
 
 ### Copy diagnostics

@@ -154,11 +154,11 @@ final class WarmEnginePool: @unchecked Sendable {
         if recording && !alreadyFresh { _deferredRefillNeeded = true }
         lock.unlock()
         if recording {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm deferred: recording active uid=\(target ?? "nil", privacy: .public)") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm deferred: recording active") }
             return
         }
         if let s = spare, s.deviceUID == target {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm skipped: already fresh for uid=\(target ?? "nil", privacy: .public)") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm skipped: matching spare already fresh") }
             return
         }
         buildAndInstallSpare(for: target, context: "prewarm", successVerb: "spare READY")
@@ -172,9 +172,9 @@ final class WarmEnginePool: @unchecked Sendable {
                 engine.stop()
             }
             spare = PreparedGraph(deviceUID: target, engine: engine)
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public) uid=\(target ?? "nil", privacy: .public)") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public)") }
         } catch {
-            logger.warning("WarmEnginePool \(context, privacy: .public) failed errorSummary=\((error as NSError).domain)#\((error as NSError).code, privacy: .public)")
+            logger.warning("WarmEnginePool \(context, privacy: .public) failed code=\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -190,11 +190,11 @@ final class WarmEnginePool: @unchecked Sendable {
     func take(for deviceUID: String?) -> PreparedGraph? {
         guard let s = spare else { return nil }
         guard s.deviceUID == deviceUID else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool take stale: spare uid=\(s.deviceUID ?? "nil", privacy: .public) requested=\(deviceUID ?? "nil", privacy: .public) — nil") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool take skipped: spare does not match requested input") }
             return nil
         }
         spare = nil
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool take consumed uid=\(deviceUID ?? "nil", privacy: .public) — scheduling refill") }
+        if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool consumed spare, scheduling refill") }
         scheduleRebuild()
         return s
     }
@@ -202,17 +202,17 @@ final class WarmEnginePool: @unchecked Sendable {
     /// Single-resolution take for callers that already know the UID (K-61):
     /// one atomic check-and-take with NO device enumeration (the caller
     /// resolved once upstream). A miss — stale spare or empty pool — logs one
-    /// verbose line naming both sides (K-60: `isFresh == false` misses were
+    /// verbose line indicating whether a spare was present (K-60: misses were
     /// previously silent) and the caller builds inline.
     @discardableResult
     func takeIfFresh(for uid: String?) -> PreparedGraph? {
         let current = spare
         guard let graph = current, graph.deviceUID == uid else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool miss: requested uid=\(uid ?? "nil", privacy: .public) spare uid=\(current?.deviceUID ?? "nil", privacy: .public) — inline build") }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool miss: building inline hadSpare=\(current != nil, privacy: .public)") }
             return nil
         }
         spare = nil
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool take consumed uid=\(uid ?? "nil", privacy: .public) — scheduling refill") }
+        if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool consumed spare, scheduling refill") }
         scheduleRebuild()
         return graph
     }
