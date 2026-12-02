@@ -13,11 +13,14 @@ enum SpeculativeASRPolicy {
     static let minCapturedSamples = 8_000
     /// Maximum captured 16 kHz audio for single-window speculative pre-decode (15.0 s).
     static let maxSpeculativeSamples = 240_000
-    /// Trailing quiet duration required while PTT is still held (120 ms).
-    static let triggerTrailingQuietMs = 120
-    /// Post-key-up speculative trigger delay (1D-2) after PTT release when no
+    /// Trailing quiet duration required while PTT is still held (80 ms).
+    static let triggerTrailingQuietMs = 80
+    /// Post-key-up speculative trigger delay (1E-1) after PTT release when no
     /// pre-release speculative decode is running.
-    static let postKeyUpTriggerDelayMs = 35
+    static let postKeyUpTriggerDelayMs = 15
+    /// Immediate t=0 speculative trigger threshold when trailing quiet already
+    /// spans >= 40 ms at PTT key-up.
+    static let postKeyUpImmediateQuietMs = 40
     /// Minimum trailing quiet windows once key-up occurred to avoid burning ANE
     /// while active trailing phonemes are still arriving.
     static let postKeyUpMinTrailingQuietMs = 20
@@ -39,6 +42,11 @@ enum SpeculativeASRPolicy {
             return false
         }
         return true
+    }
+
+    static func postKeyUpDelaySatisfied(elapsedMs: Int, trailingQuietMs: Int) -> Bool {
+        if trailingQuietMs >= postKeyUpImmediateQuietMs { return true }
+        return elapsedMs >= postKeyUpTriggerDelayMs && trailingQuietMs >= postKeyUpMinTrailingQuietMs
     }
 
     static func shouldTriggerPostKeyUp(
@@ -167,13 +175,20 @@ struct SpeculativeSessionState {
 }
 
 /// Pure policy and pause tracking for 1C-2B sentence-pause chunk pipelining
-/// on long dictations (`>= 6 s` uncommitted speech followed by a `>= 400 ms` pause).
+/// on long dictations (`>= 6 s` uncommitted speech followed by a `>= 400 ms` pause,
+/// tightening to `>= 160 ms` once uncommitted audio reaches `>= 12 s`).
 enum ChunkedASRPolicy {
     static let minChunkSamples = 96_000
     static let maxChunkSamples = SpeculativeASRPolicy.maxSpeculativeSamples
     static let sealPauseMs = 400
+    static let longUncommittedSamples = 192_000
+    static let longSealPauseMs = 160
     static let splitLeadBackSamples = 1_600
     static let maxSealedChunks = 12
+
+    static func requiredSealPauseMs(uncommittedSamples: Int) -> Int {
+        uncommittedSamples >= longUncommittedSamples ? longSealPauseMs : sealPauseMs
+    }
 
     struct PauseTracker: Equatable, Sendable {
         private(set) var quietTailStartSample: Int?
@@ -213,12 +228,13 @@ enum ChunkedASRPolicy {
         sealedChunkCount: Int
     ) -> Int? {
         let uncommitted = capturedSamples - committedOffset
+        let requiredPauseMs = requiredSealPauseMs(uncommittedSamples: uncommitted)
         guard !isBluetooth,
               sealedChunkCount < maxSealedChunks,
               (minChunkSamples...maxChunkSamples).contains(uncommitted),
               ringAnalysis.snrDb >= trustSnrDb,
               ringAnalysis.trailingQuietMs >= SpeculativeASRPolicy.triggerTrailingQuietMs,
-              sustainedQuietMs >= sealPauseMs else {
+              sustainedQuietMs >= requiredPauseMs else {
             return nil
         }
         let splitSample = capturedSamples - splitLeadBackSamples

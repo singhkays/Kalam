@@ -39,6 +39,9 @@ enum PasteServiceError: LocalizedError {
 final class PasteService {
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "PasteService")
     static let verifyBackoffDelaysMs: [Int] = [0, 8, 20, 40, 52]
+    static let hotkeyModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+    static let minCleanModifierSettleMs = 12
+    static let modifierSettlePollSliceMs = 10
 
     /// Injectable behavior for paste strategies. Production defaults are the real
     /// CGEvent/AX implementations; tests inject fakes so no real keystrokes or
@@ -84,6 +87,9 @@ final class PasteService {
         }
         var sleepMilliseconds: (Int) async throws -> Void = {
             try await Task.sleep(for: .milliseconds($0))
+        }
+        var activeModifierFlags: () -> CGEventFlags = {
+            CGEventSource.flagsState(.hidSystemState)
         }
     }
 
@@ -199,12 +205,11 @@ final class PasteService {
         let snapshot: PasteboardSnapshot
     }
 
-    func prefetchClipboardSnapshotIfLikelyCmdV(
-        textUTF16Count: Int,
+    func prefetchClipboardSnapshotForNonAX(
         targetElement: AXUIElement?,
         destinationPID: pid_t?
     ) -> PrefetchedClipboardSnapshot? {
-        guard !clipboardInUse, textUTF16Count > 200 else { return nil }
+        guard !clipboardInUse else { return nil }
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: destinationPID.flatMap(strategies.bundleIDForPID))
         if targetElement != nil && !forcePaste {
@@ -217,6 +222,15 @@ final class PasteService {
         return PrefetchedClipboardSnapshot(changeCount: before, snapshot: snapshot)
     }
 
+    func prefetchClipboardSnapshotIfLikelyCmdV(
+        textUTF16Count: Int,
+        targetElement: AXUIElement?,
+        destinationPID: pid_t?
+    ) -> PrefetchedClipboardSnapshot? {
+        guard textUTF16Count > 200 else { return nil }
+        return prefetchClipboardSnapshotForNonAX(targetElement: targetElement, destinationPID: destinationPID)
+    }
+
     func paste(
         _ text: String,
         preferPid: pid_t?,
@@ -225,7 +239,8 @@ final class PasteService {
         expectedElement: AXUIElement? = nil,
         skipDescendantSearch: Bool = false,
         prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
-        keyEventSettleDelayMs: Int = 0
+        keyEventSettleDelayMs: Int = 0,
+        keyEventSettleElapsedMs: Int = 0
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         let expectedPID = preferPid ?? strategies.frontmostPID()
@@ -258,10 +273,10 @@ final class PasteService {
             return
         }
 
-        if keyEventSettleDelayMs > 0 {
-            try await strategies.sleepMilliseconds(keyEventSettleDelayMs)
-            try Task.checkCancellation()
-        }
+        try await waitForKeyEventSettle(
+            maxDelayMs: keyEventSettleDelayMs,
+            elapsedSinceKeyUpMs: keyEventSettleElapsedMs
+        )
 
         try validateFrontmost()
         let unicodePosted: Bool
@@ -441,13 +456,40 @@ final class PasteService {
 
     /// Remaining frontmost settle delay (ms) after subtracting time already
     /// elapsed since key-up (post-roll, audio prep, ASR, post-processing).
+    /// When `activeModifierFlags` is provided and no hotkey modifier is held,
+    /// caps the required settle window to `minCleanModifierSettleMs` (12 ms).
     static func frontmostSettleDelayMs(
         target: PasteTarget,
         configuredDelayMs: Int,
-        elapsedSinceKeyUpMs: Int
+        elapsedSinceKeyUpMs: Int,
+        activeModifierFlags: CGEventFlags? = nil
     ) -> Int {
         guard requiresFrontmostSettle(target) else { return 0 }
-        return max(0, max(0, configuredDelayMs) - max(0, elapsedSinceKeyUpMs))
+        let clampedConfigured = max(0, configuredDelayMs)
+        let targetDelayMs: Int
+        if let activeModifierFlags, activeModifierFlags.intersection(hotkeyModifierMask).isEmpty {
+            targetDelayMs = min(clampedConfigured, minCleanModifierSettleMs)
+        } else {
+            targetDelayMs = clampedConfigured
+        }
+        return max(0, targetDelayMs - max(0, elapsedSinceKeyUpMs))
+    }
+
+    private func waitForKeyEventSettle(maxDelayMs: Int, elapsedSinceKeyUpMs: Int) async throws {
+        guard maxDelayMs > 0 else { return }
+        var remaining = maxDelayMs
+        var slept = 0
+        while remaining > 0 {
+            if strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask).isEmpty,
+               elapsedSinceKeyUpMs + slept >= Self.minCleanModifierSettleMs {
+                return
+            }
+            let step = min(remaining, Self.modifierSettlePollSliceMs)
+            try await strategies.sleepMilliseconds(step)
+            try Task.checkCancellation()
+            slept += step
+            remaining -= step
+        }
     }
 
     // Hold ownership until restoration finishes, even though Cmd+V returns at posting.
