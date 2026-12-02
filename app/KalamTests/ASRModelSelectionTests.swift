@@ -43,10 +43,7 @@ final class ASRModelSelectionTests: XCTestCase {
 
     private func makeConfiguration(_ version: ASRModelVersion, in library: URL) throws -> ModelsConfiguration {
         let directory = library.appendingPathComponent(version.repositoryFolderName)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for name in ModelSetupSupport.requiredModelFiles(for: version) {
-            try Data().write(to: directory.appendingPathComponent(name))
-        }
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: directory)
         var config = ModelsConfiguration.defaults
         config.asrVersion = version
         try config.setModelLibraryURL(library)

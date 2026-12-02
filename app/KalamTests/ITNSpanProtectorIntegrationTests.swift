@@ -2,9 +2,13 @@ import XCTest
 import KalamTextEngine
 @testable import Kalam_test
 
-// ITN span protection: end-to-end protector + real NemoTextProcessing library. Skips when
-// the framework is not linked in the test environment.
+// End-to-end span protection with the real NemoTextProcessing library.
 final class ITNSpanProtectorIntegrationTests: XCTestCase {
+    func testFluidAudioBundledNeMoIsLinked() {
+        XCTAssertTrue(NemoTextProcessing.isAvailable)
+        XCTAssertEqual(NemoTextProcessing.version, "0.3.4")
+    }
+
     private func runPipeline(_ text: String) -> String {
         let protector = ITNSpanProtector()
         let masked = protector.protect(text)

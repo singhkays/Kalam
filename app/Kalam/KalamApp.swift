@@ -5,6 +5,7 @@ import Foundation
 import ApplicationServices
 import ServiceManagement
 import OSLog
+import FluidAudio
 import KalamTextEngine
 
 
@@ -256,6 +257,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // FluidAudio can include transcript text in debug logs.
+        AppLogger.minimumLevel = .warning
+        AppLogger.mirrorsToConsole = false
+
         // No-network invariant: set before any FluidAudio loader can run
         // (see ASRService.enforceOfflineMode and the adoption dev-design doc).
         ASRService.enforceOfflineMode()

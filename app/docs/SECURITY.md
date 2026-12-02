@@ -57,18 +57,10 @@ The bundle contains no log excerpts, audio, transcripts, paths, device identifie
 
 ### NemoTextProcessing Framework
 
-The NemoTextProcessing.xcframework is built from our open-source Rust implementation. To verify it matches the source:
+FluidAudio supplies `NemoTextProcessing.xcframework` from the `text-processing-rs` 0.3.4 release. SwiftPM verifies the downloaded archive against the SHA-256 checksum in FluidAudio's package manifest. To check a downloaded copy, compare its checksum with that manifest.
 
 ```bash
-# 1. Clone the source repository
-git clone https://github.com/FluidInference/text-processing-rs.git
-cd text-processing-rs
-
-# 2. Build the framework
-cargo build --release
-
-# 3. Compare checksums
-shasum -a 256 target/release/libnemo_text_processing.dylib
+shasum -a 256 NemoTextProcessing.xcframework.zip
 ```
 
 ### ASR Models

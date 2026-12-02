@@ -20,7 +20,7 @@
     {
         "name": "Mixed ITN and Sentence Normalization",
         "input": "i have twenty one apples and five hundred oranges period also we need three bananas",
-        "expected": "I have 21 apples 500 oranges . also we need 3 bananas",
+        "expected": "I have 21 apples and 500 oranges . also we need 3 bananas",
         "description": "Tests ITN for numbers and punctuation, plus sentence capitalization."
     },
     {
@@ -32,7 +32,7 @@
     {
         "name": "Morphological Suffix Match",
         "input": "I have one apple and two Apples and even three apple's",
-        "expected": "I have 1 apple 2 Apples and even 3 apple's",
+        "expected": "I have 1 apple and 2 Apples and even 3 apple's",
         "description": "Tests that word rules handle 's and plural suffixes (if configured in dictionary)."
     },
     {
