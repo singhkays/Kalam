@@ -10,10 +10,17 @@ enum SilenceTrimmer {
     /// Shared endpointer core result (K-51): segmentation + fallback decision.
     /// `fellBack == true` means the caller must use the FULL input
     /// (conservative fallback); otherwise `ranges` lists the kept
-    /// sample-index ranges in order.
+    /// sample-index ranges and `windowRanges` lists the corresponding window
+    /// index ranges in order.
     fileprivate struct Plan {
         let ranges: [Range<Int>]
+        let windowRanges: [ClosedRange<Int>]
         let fellBack: Bool
+    }
+
+    struct TrimmedNormalizedResult: Sendable {
+        var samples: [Float]
+        let energiesDb: [Float]
     }
 
     // Main entry. Defaults tuned for dense speech with very little silence.
@@ -30,7 +37,8 @@ enum SilenceTrimmer {
     ) -> [Float] {
         guard !samples.isEmpty else { return samples }
 
-        let maxAmplitude = samples.lazy.map { abs($0) }.max() ?? 0
+        var maxAmplitude: Float = 0
+        vDSP_maxmgv(samples, 1, &maxAmplitude, vDSP_Length(samples.count))
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Trimming audio maxAmplitude=\(maxAmplitude, privacy: .public)") }
 
         if maxAmplitude < 0.00001 {
@@ -38,8 +46,10 @@ enum SilenceTrimmer {
             return []
         }
 
+        let energiesDb = windowedEnergiesDb(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
         guard let plan = planSegments(
-            samples: samples, sampleRate: sampleRate, maxAmplitude: maxAmplitude,
+            sampleCount: samples.count, sampleRate: sampleRate, maxAmplitude: maxAmplitude,
+            energiesDb: energiesDb,
             windowMs: windowMs, padMs: padMs, startMarginDb: startMarginDb,
             stopMarginDb: stopMarginDb, hangoverMs: hangoverMs,
             fallbackMinSeconds: fallbackMinSeconds, fallbackMinKeepRatio: fallbackMinKeepRatio
@@ -59,14 +69,14 @@ enum SilenceTrimmer {
     /// (conservative fallback), otherwise `ranges` lists the kept sample-index
     /// ranges in order.
     private static func planSegments(
-        samples: [Float], sampleRate: Int, maxAmplitude: Float,
+        sampleCount: Int, sampleRate: Int, maxAmplitude: Float,
+        energiesDb: [Float],
         windowMs: Int, padMs: Int, startMarginDb: Float, stopMarginDb: Float,
         hangoverMs: Int, fallbackMinSeconds: Double, fallbackMinKeepRatio: Double
     ) -> Plan? {
-        let energiesDb = windowedEnergiesDb(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
         let winSamples = max(1, (sampleRate * windowMs) / 1000)
 
-        guard !energiesDb.isEmpty else { return Plan(ranges: [], fellBack: true) }
+        guard !energiesDb.isEmpty else { return Plan(ranges: [], windowRanges: [], fellBack: true) }
 
         // Estimate noise floor using 5th percentile (more conservative for dense speech with less noise variability)
         let noiseFloorDb = percentile(energiesDb, p: 0.05)
@@ -116,7 +126,7 @@ enum SilenceTrimmer {
             // Conservative fallback: send full audio if it looks speech-y
             if maxAmplitude > 0.001 {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Returning full audio for ASR fallback") }
-                return Plan(ranges: [], fellBack: true)
+                return Plan(ranges: [], windowRanges: [], fellBack: true)
             }
             return nil
         }
@@ -135,21 +145,23 @@ enum SilenceTrimmer {
         }
 
         var keptRanges: [Range<Int>] = []
+        var keptWindowRanges: [ClosedRange<Int>] = []
         var trimmedCount = 0
 
         for seg in paddedSegments {
             let startIndex = seg.start * winSamples
-            let endIndex = min(samples.count, (seg.end + 1) * winSamples)
+            let endIndex = min(sampleCount, (seg.end + 1) * winSamples)
             if endIndex > startIndex {
                 keptRanges.append(startIndex..<endIndex)
+                keptWindowRanges.append(seg.start...seg.end)
                 trimmedCount += (endIndex - startIndex)
             }
         }
 
         // Fallback policy if the trim looks too aggressive
-        let originalDur = Double(samples.count) / Double(sampleRate)
+        let originalDur = Double(sampleCount) / Double(sampleRate)
         let trimmedDur = Double(trimmedCount) / Double(sampleRate)
-        let keepRatio = Double(trimmedCount) / Double(samples.count)
+        let keepRatio = Double(trimmedCount) / Double(sampleCount)
 
         // Duration-aware fallback:
         // - Short clips remain conservative to avoid clipped utterances.
@@ -182,17 +194,87 @@ enum SilenceTrimmer {
 
         if trimmedCount <= 0 || shouldFallback {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Falling back to full audio clip") }
-            return Plan(ranges: [], fellBack: true)
+            return Plan(ranges: [], windowRanges: [], fellBack: true)
         }
 
-        return Plan(ranges: keptRanges, fellBack: false)
+        return Plan(ranges: keptRanges, windowRanges: keptWindowRanges, fellBack: false)
+    }
+
+    /// K-51 / 1C-4a: endpointing + peak normalization + post-normalization
+    /// per-window dB energies in ONE pass so `SpeechQualityGuard` reuses the
+    /// RMS energies instead of scanning the trimmed buffer a second time.
+    static func trimAndNormalizeWithEnergies(
+        samples: [Float],
+        sampleRate: Int,
+        targetDbFS: Float = -3.0,
+        windowMs: Int = 20,
+        padMs: Int = 300,
+        startMarginDb: Float = 10,
+        stopMarginDb: Float = 6,
+        hangoverMs: Int = 300,
+        fallbackMinSeconds: Double = 4.0,
+        fallbackMinKeepRatio: Double = 0.8
+    ) -> TrimmedNormalizedResult {
+        guard !samples.isEmpty else { return TrimmedNormalizedResult(samples: samples, energiesDb: []) }
+
+        var maxAmplitude: Float = 0
+        vDSP_maxmgv(samples, 1, &maxAmplitude, vDSP_Length(samples.count))
+        if KalamDiagnosticFlags.verboseAudio { logger.debug("Trimming audio maxAmplitude=\(maxAmplitude, privacy: .public)") }
+
+        if maxAmplitude < 0.00001 {
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio is silent below amplitude threshold") }
+            return TrimmedNormalizedResult(samples: [], energiesDb: [])
+        }
+
+        let rawRms = windowedRms(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        let rawEnergiesDb = rawRms.map(rmsToClampedDb)
+        guard let plan = planSegments(
+            sampleCount: samples.count, sampleRate: sampleRate, maxAmplitude: maxAmplitude,
+            energiesDb: rawEnergiesDb,
+            windowMs: windowMs, padMs: padMs, startMarginDb: startMarginDb,
+            stopMarginDb: stopMarginDb, hangoverMs: hangoverMs,
+            fallbackMinSeconds: fallbackMinSeconds, fallbackMinKeepRatio: fallbackMinKeepRatio
+        ) else {
+            return TrimmedNormalizedResult(samples: [], energiesDb: [])
+        }
+
+        var out: [Float]
+        if plan.fellBack {
+            out = samples
+        } else {
+            out = []
+            out.reserveCapacity(plan.ranges.reduce(0) { $0 + $1.count })
+            for r in plan.ranges { out.append(contentsOf: samples[r]) }
+        }
+        let scale = normalizeInPlace(&out, targetDbFS: targetDbFS)
+        guard !out.isEmpty else {
+            return TrimmedNormalizedResult(samples: [], energiesDb: [])
+        }
+
+        let trimmedEnergiesDb: [Float]
+        if pow(10.0, targetDbFS / 20.0) > 1.0 {
+            trimmedEnergiesDb = windowedEnergiesDb(samples: out, sampleRate: sampleRate, windowMs: windowMs)
+        } else if plan.fellBack {
+            trimmedEnergiesDb = scale == 1.0 ? rawEnergiesDb : rawRms.map { rmsToClampedDb($0 * scale) }
+        } else {
+            var derived: [Float] = []
+            derived.reserveCapacity(plan.windowRanges.reduce(0) { $0 + $1.count })
+            for winRange in plan.windowRanges {
+                if scale == 1.0 {
+                    derived.append(contentsOf: rawEnergiesDb[winRange])
+                } else {
+                    for rms in rawRms[winRange] {
+                        derived.append(rmsToClampedDb(rms * scale))
+                    }
+                }
+            }
+            trimmedEnergiesDb = derived
+        }
+        return TrimmedNormalizedResult(samples: out, energiesDb: trimmedEnergiesDb)
     }
 
     /// K-51: endpointing + peak normalization in ONE output pass. Semantically
-    /// identical to `normalizePeak(trim(samples:))` (parity-pinned) — the kept
-    /// samples are assembled once, peak-scanned with `vDSP.maxmgv`, scaled
-    /// with `vDSP_vsmul`, and clamped with `vDSP.clip`. The legacy 5%-skip and
-    /// 1e-6 floor rules are preserved exactly.
+    /// identical to `normalizePeak(trim(samples:))` (parity-pinned).
     static func trimAndNormalize(
         samples: [Float],
         sampleRate: Int,
@@ -205,9 +287,10 @@ enum SilenceTrimmer {
         fallbackMinSeconds: Double = 4.0,
         fallbackMinKeepRatio: Double = 0.8
     ) -> [Float] {
-        var out = trim(
+        trimAndNormalizeWithEnergies(
             samples: samples,
             sampleRate: sampleRate,
+            targetDbFS: targetDbFS,
             windowMs: windowMs,
             padMs: padMs,
             startMarginDb: startMarginDb,
@@ -215,22 +298,21 @@ enum SilenceTrimmer {
             hangoverMs: hangoverMs,
             fallbackMinSeconds: fallbackMinSeconds,
             fallbackMinKeepRatio: fallbackMinKeepRatio
-        )
-        normalizeInPlace(&out, targetDbFS: targetDbFS)
-        return out
+        ).samples
     }
 
     /// In-place twin of `normalizePeak`'s math via vDSP (single traversal).
-    private static func normalizeInPlace(_ samples: inout [Float], targetDbFS: Float) {
-        guard !samples.isEmpty else { return }
+    /// Returns the applied linear scale factor (`1.0` when normalization was skipped).
+    private static func normalizeInPlace(_ samples: inout [Float], targetDbFS: Float) -> Float {
+        guard !samples.isEmpty else { return 1.0 }
         var maxAbs: Float = 0
         samples.withUnsafeMutableBufferPointer { buf in
             vDSP_maxmgv(buf.baseAddress!, 1, &maxAbs, vDSP_Length(buf.count))
         }
-        guard maxAbs >= 1e-6 else { return }
+        guard maxAbs >= 1e-6 else { return 1.0 }
         let targetAmp = pow(10.0, targetDbFS / 20.0)
         let scale = targetAmp / maxAbs
-        guard abs(scale - 1.0) >= 0.05 else { return }   // legacy within-5% skip
+        guard abs(scale - 1.0) >= 0.05 else { return 1.0 }   // legacy within-5% skip
         samples.withUnsafeMutableBufferPointer { buf in
             var s = scale
             vDSP_vsmul(buf.baseAddress!, 1, &s, buf.baseAddress!, 1, vDSP_Length(buf.count))
@@ -238,6 +320,7 @@ enum SilenceTrimmer {
             var hi: Float = 1.0
             vDSP_vclip(buf.baseAddress!, 1, &lo, &hi, buf.baseAddress!, 1, vDSP_Length(buf.count))
         }
+        return scale
     }
 
     // Peak normalize to target dBFS (default -3 dBFS), clamped to [-1, 1].
@@ -256,35 +339,38 @@ enum SilenceTrimmer {
 
     // MARK: - Energy analysis (shared with SpeechQualityGuard, noise-clip ASR rejection)
 
+    private static func rmsToClampedDb(_ rms: Float) -> Float {
+        let eps: Float = 1e-6  // Epsilon for RMS to avoid log(0); yields ~ -120 dB floor before clamp
+        let db = 20.0 * log10(max(rms, eps))
+        // Clamp to [-60, 0] dB: -60 floor avoids overestimating silence in low-level speech; 0 caps peaks
+        return max(-60.0, min(0.0, db))
+    }
+
+    private static func windowedRms(samples: [Float], sampleRate: Int, windowMs: Int = 20) -> [Float] {
+        let winSamples = max(1, (sampleRate * windowMs) / 1000)
+        var rmsValues: [Float] = []
+        rmsValues.reserveCapacity(samples.count / winSamples + 1)
+
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var i = 0
+            while i < buffer.count {
+                let end = min(i + winSamples, buffer.count)
+                let countInt = end - i
+                var sum: Float = 0
+                vDSP_svesq(base.advanced(by: i), 1, &sum, vDSP_Length(countInt))
+                let meanSquare = sum / Float(countInt)
+                rmsValues.append(sqrt(meanSquare))
+                i = end
+            }
+        }
+        return rmsValues
+    }
+
     /// Per-window RMS energy in clamped dB ([-60, 0]). Extracted verbatim
     /// from `trim` so the speech-quality guard and the endpointer agree.
     static func windowedEnergiesDb(samples: [Float], sampleRate: Int, windowMs: Int = 20) -> [Float] {
-        let winSamples = max(1, (sampleRate * windowMs) / 1000)
-        var energiesDb: [Float] = []
-        energiesDb.reserveCapacity(samples.count / winSamples + 1)
-
-        // Compute per-window RMS energy, then convert to dB (20*log10 for amplitude scale)
-        let eps: Float = 1e-6  // Epsilon for RMS to avoid log(0); yields ~ -120 dB floor before clamp
-        var i = 0
-        while i < samples.count {
-            let end = min(i + winSamples, samples.count)
-            var sum: Float = 0
-            var j = i
-            while j < end {
-                let s = samples[j]
-                sum += s * s
-                j += 1
-            }
-            let count = Float(end - i)
-            let meanSquare = sum / count
-            let rms = sqrt(meanSquare)
-            let db = 20.0 * log10(max(rms, eps))
-            // Clamp to [-60, 0] dB: -60 floor avoids overestimating silence in low-level speech; 0 caps peaks
-            let clampedDb = max(-60.0, min(0.0, db))
-            energiesDb.append(clampedDb)
-            i = end
-        }
-        return energiesDb
+        windowedRms(samples: samples, sampleRate: sampleRate, windowMs: windowMs).map(rmsToClampedDb)
     }
 
     static func percentile(_ xs: [Float], p: Float) -> Float {

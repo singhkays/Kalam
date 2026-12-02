@@ -511,6 +511,121 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertEqual(info?.sampleRate, 48_000)  // lazy path intact
         XCTAssertEqual(info?.channelCount, 1)
     }
+
+    func testWaitForNextBufferWakesImmediatelyOnPublish() async {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let initialCallbacks = exchange.stats().callbacks
+
+        let publisher = Task {
+            try? await Task.sleep(for: .milliseconds(15))
+            _ = exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 512))
+        }
+        defer { publisher.cancel() }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        await exchange.waitForNextBufferOrTimeout(
+            afterCallbackCount: initialCallbacks,
+            timeoutNanoseconds: 2_000_000_000
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        XCTAssertGreaterThan(exchange.stats().callbacks, initialCallbacks)
+        XCTAssertLessThan(elapsedMs, 250, "buffer arrival must wake waiter promptly without waiting full 2s timeout")
+    }
+
+    @MainActor
+    func testDeferredEngineStopReturnsSamplesAndRespectsStaleGeneration() {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let genA = recorder.captureGeneration
+        XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
+
+        let samplesA = recorder.finishStop(expectedGeneration: genA, deferEngineStop: true)
+        XCTAssertEqual(samplesA.count, 1024)
+        XCTAssertGreaterThan(recorder.lastCaptureStats.nonZeroCount, 0)
+
+        // Rapid re-record bumps generation; stale stop must return empty and leave new session untouched.
+        recorder.beginCollectingForTesting()
+        let genB = recorder.captureGeneration
+        XCTAssertNotEqual(genA, genB)
+        XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 16_000, frames: 512)))
+        XCTAssertTrue(recorder.finishStop(expectedGeneration: genA, deferEngineStop: true).isEmpty)
+
+        let samplesB = recorder.finishStop(expectedGeneration: genB, deferEngineStop: true)
+        XCTAssertEqual(samplesB.count, 512)
+    }
+
+    @MainActor
+    func testPublishAudioBufferList16kDirectAnd48kResampled() {
+        // 16 kHz mono Float32 direct fast path (no converter priming lag)
+        do {
+            let exchange = AudioCaptureExchange()
+            exchange.resetForNewSession()
+            let gen = exchange.currentGeneration()
+            let buf16 = makeSyntheticBuffer(sampleRate: 16_000, channels: 1, frames: 512)
+            XCTAssertTrue(exchange.publish(
+                audioBufferList: buf16.audioBufferList,
+                frameCount: buf16.frameLength,
+                format: buf16.format
+            ))
+            XCTAssertEqual(exchange.capturedSampleCount(expectedGeneration: gen), 512)
+            XCTAssertEqual(exchange.capturedSampleCount(expectedGeneration: gen + 1), 0)
+            let snap = exchange.snapshotSamples(expectedGeneration: gen)
+            XCTAssertEqual(snap?.count, 512)
+            XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen + 1))
+
+            let drained = exchange.stopCapture(expectedGeneration: gen)
+            XCTAssertEqual(drained.count, 512)
+            XCTAssertEqual(snap, drained)
+        }
+
+        // 48 kHz mono Float32 resampled via reusable scratch buffers + AudioRecorder.process(audioBufferList:)
+        do {
+            let recorder = AudioRecorder()
+            recorder.beginCollectingForTesting()
+            let gen = recorder.captureGeneration
+            let small48 = makeSyntheticBuffer(sampleRate: 48_000, channels: 1, frames: 480)
+            XCTAssertTrue(recorder.process(
+                audioBufferList: small48.audioBufferList,
+                frameCount: small48.frameLength,
+                format: small48.format
+            ))
+            let buf48 = makeSyntheticBuffer(sampleRate: 48_000, channels: 1, frames: 4_800)
+            XCTAssertTrue(recorder.process(
+                audioBufferList: buf48.audioBufferList,
+                frameCount: buf48.frameLength,
+                format: buf48.format
+            ))
+            let midSnap = recorder.snapshotCapturedSamples(expectedGeneration: gen)
+            XCTAssertNotNil(midSnap)
+            XCTAssertGreaterThan(recorder.capturedSampleCount(expectedGeneration: gen), 1_000)
+
+            let samples = recorder.finishStop(expectedGeneration: gen)
+            XCTAssertEqual(samples.count, 1_760, accuracy: 64)
+            XCTAssertGreaterThan(recorder.lastCaptureStats.nonZeroCount, 0)
+        }
+    }
+
+    func testSnapshotSamplesRangeSlicesAndRejectsInvalidOrStale() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let gen = exchange.currentGeneration()
+        let buf = makeSyntheticBuffer(sampleRate: 16_000, channels: 1, frames: 1_000)
+        XCTAssertTrue(exchange.publish(buf))
+
+        let full = exchange.snapshotSamples(expectedGeneration: gen)
+        let slice = exchange.snapshotSamples(expectedGeneration: gen, range: 200..<600)
+        XCTAssertEqual(slice?.count, 400)
+        XCTAssertEqual(slice, Array(full![200..<600]))
+
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: -1..<10))
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 10..<10))
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 900..<1_001))
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen + 1, range: 0..<100))
+
+        _ = exchange.stopCapture(expectedGeneration: gen)
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 0..<100))
+    }
 }
 
 // MARK: - Helpers

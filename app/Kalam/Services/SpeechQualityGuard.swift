@@ -31,8 +31,22 @@ enum SpeechQualityGuard {
         minActiveSpeechMs: Int = 120,
         speechMarginDb: Float = 6
     ) -> Diagnostics {
-        let requiredWindows = max(1, (minActiveSpeechMs + windowMs - 1) / windowMs)
         let energiesDb = samples.isEmpty ? [] : SilenceTrimmer.windowedEnergiesDb(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        return diagnose(
+            energiesDb: energiesDb,
+            windowMs: windowMs,
+            minActiveSpeechMs: minActiveSpeechMs,
+            speechMarginDb: speechMarginDb
+        )
+    }
+
+    static func diagnose(
+        energiesDb: [Float],
+        windowMs: Int = 20,
+        minActiveSpeechMs: Int = 120,
+        speechMarginDb: Float = 6
+    ) -> Diagnostics {
+        let requiredWindows = max(1, (minActiveSpeechMs + windowMs - 1) / windowMs)
         guard !energiesDb.isEmpty else {
             return Diagnostics(
                 verdict: false, noiseFloorDb: -120, speechThresholdDb: -120 + speechMarginDb,

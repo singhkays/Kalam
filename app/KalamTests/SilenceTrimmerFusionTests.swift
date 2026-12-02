@@ -62,4 +62,28 @@ final class SilenceTrimmerFusionTests: XCTestCase {
             SpeechQualityGuard.isSpeechLike(samples: legacy, sampleRate: 16_000),
             SpeechQualityGuard.isSpeechLike(samples: fused, sampleRate: 16_000))
     }
+
+    func testTrimAndNormalizeWithEnergiesMatchesStandaloneSpeechQualityGuard() {
+        var partialWindowSpeech = speechFixture()
+        partialWindowSpeech.append(contentsOf: (0..<123).map { _ in Float.random(in: -0.001...0.001) })
+
+        var shortFallback: [Float] = (0..<8_000).map { _ in Float.random(in: -0.003...0.003) }
+        shortFallback.append(contentsOf: (0..<12_111).map { 0.35 * sin(2 * Float.pi * 200 * Float($0) / 16_000.0) })
+
+        let quietRoom = (0..<24_000).map { _ in Float.random(in: -0.0004...0.0004) }
+        let skipScaleSpeech: [Float] = (0..<16_000).map { 0.69 * sin(2 * Float.pi * 200 * Float($0) / 16_000.0) }
+
+        for input in [speechFixture(), partialWindowSpeech, shortFallback, quietRoom, skipScaleSpeech] {
+            let result = SilenceTrimmer.trimAndNormalizeWithEnergies(samples: input, sampleRate: 16_000)
+            let expected = SpeechQualityGuard.diagnose(samples: result.samples, sampleRate: 16_000)
+            let shared = SpeechQualityGuard.diagnose(energiesDb: result.energiesDb)
+
+            XCTAssertEqual(shared.verdict, expected.verdict)
+            XCTAssertEqual(shared.maxRunWindows, expected.maxRunWindows)
+            XCTAssertEqual(shared.totalWindows, expected.totalWindows)
+            XCTAssertEqual(shared.noiseFloorDb, expected.noiseFloorDb, accuracy: 1e-4)
+            XCTAssertEqual(shared.speechThresholdDb, expected.speechThresholdDb, accuracy: 1e-4)
+            XCTAssertEqual(shared.peakDb, expected.peakDb, accuracy: 1e-4)
+        }
+    }
 }

@@ -13,6 +13,8 @@ struct AccessibilityFocusResolutionError: Error {
 
 enum AccessibilityFocusResolver {
     private static let descendantSearchDepth = 12
+    private static let maxDescendantNodes = 64
+    private static let descendantSearchBudgetSeconds: CFAbsoluteTime = 0.05
     private static let messagingTimeoutSeconds: Float = 0.75
 
     static func focusedElement() -> AXUIElement? {
@@ -25,7 +27,8 @@ enum AccessibilityFocusResolver {
     }
 
     static func resolveFocusedElement(
-        frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication
+        frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+        allowDescendantSearch: Bool = true
     ) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
         let appName = frontmostApp?.localizedName ?? "UnknownApp"
         let expectedPID = frontmostApp?.processIdentifier
@@ -97,15 +100,22 @@ enum AccessibilityFocusResolver {
                 return resolved(focusedElement, via: "focused window focused element")
             }
 
-            if let focusedDescendant = findFocusedDescendant(
-                in: windowElement,
-                depth: 0,
-                maxDepth: descendantSearchDepth
-            ) {
-                return resolved(focusedDescendant, via: "focused window descendant search")
+            if allowDescendantSearch {
+                var remainingNodes = maxDescendantNodes
+                let deadline = CFAbsoluteTimeGetCurrent() + descendantSearchBudgetSeconds
+                if let focusedDescendant = findFocusedDescendant(
+                    in: windowElement,
+                    depth: 0,
+                    maxDepth: descendantSearchDepth,
+                    remainingNodes: &remainingNodes,
+                    deadline: deadline
+                ) {
+                    return resolved(focusedDescendant, via: "focused window descendant search")
+                }
+                diagnostics.append("Focused window descendant search found no focused child")
+            } else {
+                diagnostics.append("Focused window descendant search skipped")
             }
-
-            diagnostics.append("Focused window descendant search found no focused child")
         }
 
         let detail = diagnostics.isEmpty
@@ -156,8 +166,12 @@ enum AccessibilityFocusResolver {
     private static func findFocusedDescendant(
         in element: AXUIElement,
         depth: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        remainingNodes: inout Int,
+        deadline: CFAbsoluteTime
     ) -> AXUIElement? {
+        guard remainingNodes > 0, CFAbsoluteTimeGetCurrent() < deadline else { return nil }
+        remainingNodes -= 1
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXFocusedAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef as? Bool,
@@ -171,11 +185,14 @@ enum AccessibilityFocusResolver {
         if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
            let children = childrenRef as? [AXUIElement] {
             for child in children {
+                if remainingNodes <= 0 || CFAbsoluteTimeGetCurrent() >= deadline { break }
                 _ = AXUIElementSetMessagingTimeout(child, messagingTimeoutSeconds)
                 if let focusedElement = findFocusedDescendant(
                     in: child,
                     depth: depth + 1,
-                    maxDepth: maxDepth
+                    maxDepth: maxDepth,
+                    remainingNodes: &remainingNodes,
+                    deadline: deadline
                 ) {
                     return focusedElement
                 }

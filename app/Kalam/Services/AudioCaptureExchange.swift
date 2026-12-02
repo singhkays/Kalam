@@ -40,6 +40,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
         var converter: AVAudioConverter?
         var converterInputSampleRate: Double = 0
         var converterInputChannelCount: AVAudioChannelCount = 0
+        var scratchInputBuffer: AVAudioPCMBuffer?
+        var scratchOutputBuffer: AVAudioPCMBuffer?
     }
 
     /// One deferred capture buffer awaiting conversion. Samples are copied out
@@ -80,6 +82,70 @@ final class AudioCaptureExchange: @unchecked Sendable {
         interleaved: false
     )!
 
+    private final class OneShotArrivalWaiter: @unchecked Sendable {
+        private struct Box: Sendable {
+            var continuation: CheckedContinuation<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+            var resolved = false
+        }
+        private let state = OSAllocatedUnfairLock(initialState: Box())
+
+        func arm(_ continuation: CheckedContinuation<Void, Never>) {
+            let alreadyResolved = state.withLock { box -> Bool in
+                if box.resolved { return true }
+                box.continuation = continuation
+                return false
+            }
+            if alreadyResolved {
+                continuation.resume()
+            }
+        }
+
+        func attachTimeout(_ task: Task<Void, Never>) {
+            let shouldCancel = state.withLock { box -> Bool in
+                if box.resolved { return true }
+                box.timeoutTask = task
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        func resolve() {
+            let extracted = state.withLock { box -> (CheckedContinuation<Void, Never>?, Task<Void, Never>?) in
+                guard !box.resolved else { return (nil, nil) }
+                box.resolved = true
+                let c = box.continuation
+                let t = box.timeoutTask
+                box.continuation = nil
+                box.timeoutTask = nil
+                return (c, t)
+            }
+            extracted.1?.cancel()
+            extracted.0?.resume()
+        }
+    }
+
+    private let arrivalQueue = DispatchQueue(label: "singhkays.Kalam.audio.arrival", qos: .userInitiated)
+    private let arrivalSignal: DispatchSourceUserDataAdd
+    private let arrivalWaiter = OSAllocatedUnfairLock<OneShotArrivalWaiter?>(initialState: nil)
+
+    init() {
+        let signal = DispatchSource.makeUserDataAddSource(queue: arrivalQueue)
+        self.arrivalSignal = signal
+        signal.setEventHandler { [weak self] in
+            guard let self else { return }
+            let waiter = self.arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
+                let w = slot
+                slot = nil
+                return w
+            }
+            waiter?.resolve()
+        }
+        signal.resume()
+    }
+
     // MARK: - Render thread (never blocks)
 
     /// Render-thread entry point. Never blocks: try-locks and, when a consumer
@@ -90,8 +156,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
     ///   `collecting == false` are skipped but return `true` (not a drop).
     @discardableResult
     func publish(_ buffer: AVAudioPCMBuffer) -> Bool {
-        if lock.withLockIfAvailable({ state -> Bool in
-            guard state.collecting else { return true }
+        if let publishedLive = lock.withLockIfAvailable({ state -> Bool in
+            guard state.collecting else { return false }
             state.callbackCount += 1
             // Drain deferred chunks BEFORE the live buffer to preserve order.
             let pending = deferred.withLock { queue -> [DeferredChunk] in
@@ -105,7 +171,10 @@ final class AudioCaptureExchange: @unchecked Sendable {
             }
             processLocked(buffer, into: &state)
             return true
-        }) ?? false {
+        }) {
+            if publishedLive {
+                arrivalSignal.add(data: 1)
+            }
             return true
         }
 
@@ -118,12 +187,106 @@ final class AudioCaptureExchange: @unchecked Sendable {
         return true
     }
 
+    private struct UncheckedAudioBufferList: @unchecked Sendable {
+        let pointer: UnsafePointer<AudioBufferList>
+    }
+
+    /// Render-thread entry point for `AVAudioSinkNode` (raw `AudioBufferList`
+    /// from the HAL). Never blocks; zero heap allocation on the steady-state
+    /// fast path.
+    @discardableResult
+    func publish(
+        audioBufferList: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        format: AVAudioFormat
+    ) -> Bool {
+        guard frameCount > 0, format.sampleRate > 0, format.channelCount > 0 else { return true }
+        let wrappedList = UncheckedAudioBufferList(pointer: audioBufferList)
+        if let publishedLive = lock.withLockIfAvailable({ state -> Bool in
+            guard state.collecting else { return false }
+            state.callbackCount += 1
+            let pending = deferred.withLock { queue -> [DeferredChunk] in
+                guard !queue.isEmpty else { return [] }
+                let snapshot = queue
+                queue.removeAll(keepingCapacity: true)
+                return snapshot
+            }
+            for chunk in pending {
+                processDeferred(chunk, into: &state)
+            }
+            if Self.isDirectTargetFormat(format) {
+                if let existing = state.converter, existing.inputFormat != format {
+                    drain(existing, into: &state.sampleBuffer)
+                    state.converter = nil
+                    state.converterInputSampleRate = 0
+                    state.converterInputChannelCount = 0
+                }
+                let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: wrappedList.pointer))
+                if let first = srcList.first, let ptr = first.mData?.assumingMemoryBound(to: Float.self) {
+                    let available = Int(first.mDataByteSize) / MemoryLayout<Float>.stride
+                    let count = min(Int(frameCount), available)
+                    if count > 0 {
+                        append(UnsafeBufferPointer(start: ptr, count: count), into: &state)
+                    }
+                    return true
+                }
+            }
+            guard let scratchInput = reusableInputBuffer(for: format, frameCapacity: frameCount, state: &state) else {
+                let mono = extractMonoFloatSamples(from: wrappedList.pointer, frameCount: frameCount, format: format)
+                appendResampledMonoFallback(mono, sampleRate: format.sampleRate, into: &state)
+                return true
+            }
+            scratchInput.frameLength = frameCount
+            let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: wrappedList.pointer))
+            let dstList = UnsafeMutableAudioBufferListPointer(scratchInput.mutableAudioBufferList)
+            let copyCount = min(srcList.count, dstList.count)
+            for i in 0..<copyCount {
+                if let srcData = srcList[i].mData, let dstData = dstList[i].mData {
+                    let byteCount = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+                    if byteCount > 0 {
+                        memcpy(dstData, srcData, byteCount)
+                    }
+                    dstList[i].mDataByteSize = UInt32(byteCount)
+                }
+            }
+            processLocked(scratchInput, into: &state)
+            zeroPCMBuffer(scratchInput)
+            scratchInput.frameLength = 0
+            return true
+        }) {
+            if publishedLive {
+                arrivalSignal.add(data: 1)
+            }
+            return true
+        }
+
+        guard deferAudioBufferList(audioBufferList, frameCount: frameCount, format: format) else {
+            dropCounter.withLockIfAvailable { $0 += 1 }
+            return false
+        }
+        return true
+    }
+
     /// Copies the incoming buffer into the deferral ring. Uses its own lock, so
     /// it cannot queue behind the consumer that caused the contention.
     private func deferBuffer(_ buffer: AVAudioPCMBuffer) -> Bool {
         let format = buffer.format
         guard format.sampleRate > 0, format.channelCount > 0 else { return false }
         let mono = extractMonoFloatSamples(from: buffer)
+        return appendDeferredMono(mono, format: format)
+    }
+
+    private func deferAudioBufferList(
+        _ audioBufferList: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        format: AVAudioFormat
+    ) -> Bool {
+        guard format.sampleRate > 0, format.channelCount > 0 else { return false }
+        let mono = extractMonoFloatSamples(from: audioBufferList, frameCount: frameCount, format: format)
+        return appendDeferredMono(mono, format: format)
+    }
+
+    private func appendDeferredMono(_ mono: [Float], format: AVAudioFormat) -> Bool {
         guard !mono.isEmpty else { return false }
         let chunk = DeferredChunk(
             samples: mono,
@@ -217,8 +380,45 @@ final class AudioCaptureExchange: @unchecked Sendable {
             state.callbackCount = 0
             state.sampleBuffer.secureZero()
             state.sampleBuffer.removeAll(keepingCapacity: true)
+            if state.sampleBuffer.capacity < 16_000 * 15 {
+                state.sampleBuffer.reserveCapacity(16_000 * 15)
+            }
+            zeroPCMBuffer(state.scratchInputBuffer)
+            zeroPCMBuffer(state.scratchOutputBuffer)
             clearWaveform(&state)
             state.converter?.reset()
+        }
+    }
+
+    /// Current captured 16 kHz sample count for `expectedGeneration`, or 0 when
+    /// inactive/stale. Used by speculative pre-key-up ASR.
+    func capturedSampleCount(expectedGeneration: Int) -> Int {
+        lock.withLock { state in
+            guard state.collecting, state.sessionGeneration == expectedGeneration else { return 0 }
+            return state.sampleBuffer.count
+        }
+    }
+
+    /// Copies the current 16 kHz capture buffer for speculative ASR without
+    /// interrupting live capture. Caller owns and must `secureZero()` the copy.
+    func snapshotSamples(expectedGeneration: Int) -> [Float]? {
+        lock.withLock { state in
+            guard state.collecting,
+                  state.sessionGeneration == expectedGeneration,
+                  !state.sampleBuffer.isEmpty else { return nil }
+            return Array(state.sampleBuffer)
+        }
+    }
+
+    /// Copies a slice of the current 16 kHz capture buffer without interrupting
+    /// live capture. Caller owns and must `secureZero()` the copy.
+    func snapshotSamples(expectedGeneration: Int, range: Range<Int>) -> [Float]? {
+        guard range.lowerBound >= 0, !range.isEmpty else { return nil }
+        return lock.withLock { state in
+            guard state.collecting,
+                  state.sessionGeneration == expectedGeneration,
+                  range.upperBound <= state.sampleBuffer.count else { return nil }
+            return Array(state.sampleBuffer[range])
         }
     }
 
@@ -277,6 +477,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             state.collecting = false
             var out: [Float] = []
             swap(&out, &state.sampleBuffer)
+            zeroPCMBuffer(state.scratchInputBuffer)
+            zeroPCMBuffer(state.scratchOutputBuffer)
             clearWaveform(&state)
             return out
         }
@@ -314,6 +516,43 @@ final class AudioCaptureExchange: @unchecked Sendable {
         let callbacks = lock.withLock { $0.callbackCount }
         let dropped = dropCounter.withLock { $0 }
         return (callbacks, dropped)
+    }
+
+    /// Suspends until a new audio buffer increments `callbackCount` past
+    /// `afterCallbackCount`, `timeoutNanoseconds` elapses, or the task is
+    /// canceled. Safe against lost wakeups and double-resumes.
+    func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async {
+        guard !Task.isCancelled else { return }
+        if stats().callbacks > afterCallbackCount { return }
+        let waiter = OneShotArrivalWaiter()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let previous = arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
+                    let old = slot
+                    slot = waiter
+                    return old
+                }
+                previous?.resolve()
+                waiter.arm(continuation)
+                // Re-check after registering to eliminate lost-wakeup race.
+                if Task.isCancelled || stats().callbacks > afterCallbackCount {
+                    arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+                    waiter.resolve()
+                    return
+                }
+                let timeoutTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    guard !Task.isCancelled else { return }
+                    self?.arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+                    waiter.resolve()
+                }
+                waiter.attachTimeout(timeoutTask)
+            }
+        } onCancel: {
+            arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+            waiter.resolve()
+        }
+        arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
     }
 
     /// Drain residual converter frames at stream end (~10–30 ms of audio).
@@ -354,6 +593,10 @@ final class AudioCaptureExchange: @unchecked Sendable {
             state.collecting = false
             state.sampleBuffer.secureZero()
             state.sampleBuffer.removeAll(keepingCapacity: true)
+            zeroPCMBuffer(state.scratchInputBuffer)
+            zeroPCMBuffer(state.scratchOutputBuffer)
+            state.scratchInputBuffer = nil
+            state.scratchOutputBuffer = nil
             clearWaveform(&state)
             state.converter?.reset()
         }
@@ -383,9 +626,74 @@ final class AudioCaptureExchange: @unchecked Sendable {
         state.waveformCount = min(state.waveformCount + recent.count, recentWaveformCapacity)
     }
 
+    private static func isDirectTargetFormat(_ format: AVAudioFormat) -> Bool {
+        format.sampleRate == 16_000
+            && format.channelCount == 1
+            && !format.isInterleaved
+            && format.commonFormat == .pcmFormatFloat32
+    }
+
+    private func zeroPCMBuffer(_ buffer: AVAudioPCMBuffer?) {
+        guard let buffer else { return }
+        if buffer.format.commonFormat == .pcmFormatFloat32, let channels = buffer.floatChannelData {
+            let channelCount = buffer.format.isInterleaved ? 1 : Int(buffer.format.channelCount)
+            let sampleCount = Int(buffer.frameCapacity) * (buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1)
+            for c in 0..<channelCount {
+                memset(channels[c], 0, sampleCount * MemoryLayout<Float>.stride)
+            }
+            return
+        }
+        let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        for i in 0..<list.count {
+            if let data = list[i].mData, list[i].mDataByteSize > 0 {
+                memset(data, 0, Int(list[i].mDataByteSize))
+            }
+        }
+    }
+
+    private func reusableInputBuffer(
+        for format: AVAudioFormat,
+        frameCapacity: AVAudioFrameCount,
+        state: inout State
+    ) -> AVAudioPCMBuffer? {
+        if let existing = state.scratchInputBuffer,
+           existing.format == format,
+           existing.frameCapacity >= frameCapacity {
+            return existing
+        }
+        zeroPCMBuffer(state.scratchInputBuffer)
+        let allocated = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frameCapacity, 1024))
+        state.scratchInputBuffer = allocated
+        return allocated
+    }
+
+    private func reusableOutputBuffer(
+        frameCapacity: AVAudioFrameCount,
+        state: inout State
+    ) -> AVAudioPCMBuffer? {
+        if let existing = state.scratchOutputBuffer, existing.frameCapacity >= frameCapacity {
+            return existing
+        }
+        zeroPCMBuffer(state.scratchOutputBuffer)
+        let allocated = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(frameCapacity, 1024))
+        state.scratchOutputBuffer = allocated
+        return allocated
+    }
+
     private func processLocked(_ buffer: AVAudioPCMBuffer, into state: inout State) {
         let inputFormat = buffer.format
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0, buffer.frameLength > 0 else { return }
+
+        if Self.isDirectTargetFormat(inputFormat), let channel = buffer.floatChannelData?[0] {
+            if let existing = state.converter, existing.inputFormat != inputFormat {
+                drain(existing, into: &state.sampleBuffer)
+                state.converter = nil
+                state.converterInputSampleRate = 0
+                state.converterInputChannelCount = 0
+            }
+            append(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)), into: &state)
+            return
+        }
 
         if state.converter?.inputFormat != inputFormat {
             drain(state.converter, into: &state.sampleBuffer)
@@ -397,7 +705,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         let ratio = targetFormat.sampleRate / inputFormat.sampleRate
         let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 256
         guard let converter = state.converter,
-              let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+              let out = reusableOutputBuffer(frameCapacity: capacity, state: &state) else {
             appendPCMBufferFallback(buffer, into: &state)
             return
         }
@@ -433,16 +741,58 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     private func appendPCMBufferFallback(_ buffer: AVAudioPCMBuffer, into state: inout State) {
-        var mono = extractMonoFloatSamples(from: buffer)
+        let mono = extractMonoFloatSamples(from: buffer)
+        appendResampledMonoFallback(mono, sampleRate: buffer.format.sampleRate, into: &state)
+    }
+
+    private func appendResampledMonoFallback(_ mono: [Float], sampleRate: Double, into state: inout State) {
+        var mutableMono = mono
         var resampled: [Float] = []
-        if buffer.format.sampleRate == targetFormat.sampleRate {
-            swap(&mono, &resampled)
+        if sampleRate == targetFormat.sampleRate {
+            swap(&mutableMono, &resampled)
         } else {
-            resampled = resampleLinear(mono, from: buffer.format.sampleRate, to: targetFormat.sampleRate)
+            resampled = resampleLinear(mutableMono, from: sampleRate, to: targetFormat.sampleRate)
         }
-        mono.secureZero()
+        mutableMono.secureZero()
         resampled.withUnsafeBufferPointer { append($0, into: &state) }
         resampled.secureZero()
+    }
+
+    private func extractMonoFloatSamples(
+        from audioBufferList: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        format: AVAudioFormat
+    ) -> [Float] {
+        let frames = Int(frameCount)
+        guard frames > 0 else { return [] }
+        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        guard let first = list.first, let data = first.mData else { return [] }
+        let stride = format.isInterleaved ? max(1, Int(format.channelCount)) : 1
+        switch format.commonFormat {
+        case .pcmFormatFloat32:
+            let ptr = data.assumingMemoryBound(to: Float.self)
+            let available = Int(first.mDataByteSize) / MemoryLayout<Float>.stride / stride
+            let count = min(frames, available)
+            guard count > 0 else { return [] }
+            if stride == 1 {
+                return Array(UnsafeBufferPointer(start: ptr, count: count))
+            }
+            return (0..<count).map { ptr[$0 * stride] }
+        case .pcmFormatInt16:
+            let ptr = data.assumingMemoryBound(to: Int16.self)
+            let available = Int(first.mDataByteSize) / MemoryLayout<Int16>.stride / stride
+            let count = min(frames, available)
+            guard count > 0 else { return [] }
+            return (0..<count).map { Float(ptr[$0 * stride]) / Float(Int16.max) }
+        case .pcmFormatInt32:
+            let ptr = data.assumingMemoryBound(to: Int32.self)
+            let available = Int(first.mDataByteSize) / MemoryLayout<Int32>.stride / stride
+            let count = min(frames, available)
+            guard count > 0 else { return [] }
+            return (0..<count).map { Float(ptr[$0 * stride]) / Float(Int32.max) }
+        default:
+            return []
+        }
     }
 
     private func extractMonoFloatSamples(from buffer: AVAudioPCMBuffer) -> [Float] {
@@ -487,9 +837,20 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     deinit {
+        arrivalSignal.cancel()
+        let waiter = arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
+            let w = slot
+            slot = nil
+            return w
+        }
+        waiter?.resolve()
         lock.withLock { state in
             state.sampleBuffer.secureZero()
             state.recentWaveformSamples.secureZero()
+            zeroPCMBuffer(state.scratchInputBuffer)
+            zeroPCMBuffer(state.scratchOutputBuffer)
+            state.scratchInputBuffer = nil
+            state.scratchOutputBuffer = nil
         }
     }
 }

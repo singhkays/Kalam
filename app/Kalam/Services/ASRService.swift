@@ -239,7 +239,9 @@ actor ASRService {
             throw ASRError.notInitialized
         }
         // Parakeet TDT expects 16kHz mono Float32
+        try Task.checkCancellation()
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+        try Task.checkCancellation()
         let result = try await asrManager.transcribe(pcm, decoderState: &decoderState)
         return result.text
     }

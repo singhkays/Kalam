@@ -201,13 +201,32 @@ the ceiling and quiet gate extend per estimated room SNR and segment duration
 (`PostRollDecision.ExtensionPolicy.snrAware`): room SNR from the recent waveform ring's
 p95–p05 windowed energies; SNR < `trustSnrDb` (12 dB default) extends toward the 1.5 s
 absolute backstop and never clips; trusted rooms (≥12 dB) extend while the tail is
-speech-like (`floor+3 dB` sensitive threshold) and stop after ≥250 ms quiet, capped at
-0.30× segment estimate. The 60 ms floor + 3-poll rule stay in ALL modes. The active mode,
+speech-like (`floor+3 dB` sensitive threshold) and stop after ≥100 ms quiet, capped at
+0.30× segment estimate. The 60 ms floor + 3-poll rule stay in ALL modes, except on
+trusted non-Bluetooth rooms where verified pre-key-up ring silence credits down to a
+30 ms hardware-flush floor (≥2 post-key-up buffer checks) and late speech resets the credit;
+post-roll wakes on audio buffer arrivals (`DispatchSourceUserDataAdd`) rather than fixed
+sleep polling. The active mode,
 room SNR, and configured `postRollMs` are appended to the `Recording timing` info log
 (`postRollMode=`, `roomSNR=`) together with `PostRoll SNR-aware start/done` lines;
 kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 `internal.latency.snrTrustDb` / `snrAbsoluteCapMs` / `snrQuietToStopMs` / `snrRelativeCap` /
 `snrFloorMarginDb` (restart required).
+
+**Zero-alloc HAL sink capture, speculative & chunk-pipelined ASR, and single-pass DSP (Track 1C).** `AudioRecorder`
+attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
+audio callbacks arrive at the hardware HAL slice cadence rather than coalesced ~90 ms tap
+bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`. When
+`internal.latency.speculativeAsrEnabled` (default `true`) is enabled on trusted
+non-Bluetooth sessions: (1) a background watcher snapshots the buffer after ≥120 ms of
+pre-release silence (`0.5–15 s` uncommitted audio) and begins `AudioPreparation` +
+`ASRService` before key-up, reusing the result if no speech follows the snapshot; and
+(2) on longer holds (`≥6 s` uncommitted speech followed by a `≥400 ms` sustained pause),
+`ChunkedASRPolicy` seals completed chunks mid-hold so ASR overlaps with speaking, then
+prepares/transcribes only the remaining tail at key-up (falling back cleanly to whole-clip
+ASR if any chunk fails). `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
+RMS energy once via `vDSP_svesq` and passes the normalized energy array directly to
+`SpeechQualityGuard.diagnose(energiesDb:)` inside `AudioPreparation`.
 
 **Escape cancellation.** With the Escape preference enabled, either keyboard monitor
 can cancel a recording, finalization, or transcription. A late result from a canceled
@@ -216,14 +235,21 @@ committed, Escape stops automatic delivery and presents the held transcript for 
 recorded destination. Escape always abandons a pending microphone start.
 
 **Destination-safe delivery.** At key-up, the session retains the app captured when
-recording began and its AX element when available. The frontmost route settles for
-50 or 80 ms by default. If the app changes, Kalam can write directly to the captured
+recording began and its AX element when available. When the transcript looks bound for the
+pasteboard fallback (`>200` UTF-16 units with no AX element or force-paste quirk),
+`PasteService.prefetchClipboardSnapshotIfLikelyCmdV` snapshots the pasteboard on
+`@MainActor` while `postProcessTranscript` runs concurrently off-main (reused only if
+`changeCount` is still unchanged at write time). The frontmost route settles for
+only the remaining portion of the 50 or 80 ms settle budget elapsed since key-up, and skips
+redundant depth-12 AX descendant crawls when key-down already found the app partial-AX. If the app changes, Kalam can write directly to the captured
 element or reactivate the original process and wait for it to become frontmost.
 Kalam rechecks the destination before posting events, including after the clipboard wait.
 The optional PID-posted Cmd+V path can fall back to a global post after a refusal.
+Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
 **AX verification and recovery.** Kalam sets `kAXSelectedTextAttribute` and compares the
-document readback to the expected edit when the selection range is available. A
+document readback to the expected edit when the selection range is available (probing
+immediately, then with escalating backoff up to a 120 ms total budget). A
 definitive refusal can fall through to the next insertion method. A successful write
 with uncertain readback, including cancellation during verification, stops automatic
 delivery. The held transcript prompts the user to check the original editor before
@@ -252,9 +278,11 @@ protected Fn users). Stale `fnAdvisor.*` defaults keys are inert. Restore via
 git history if ever reconsidered.
 
 **Fused trim stage.** `AudioPreparation` takes ownership of the captured PCM and runs
-trimming, normalization, and the speech-quality check off the main actor.
-`SilenceTrimmer.trimAndNormalize` performs endpointing + peak
-normalization in one output pass via vDSP (`vDSP_maxmgv` peak scan, scale + clamp),
+trimming, normalization, and the speech-quality check off the main actor. On the early-exit
+stop path, `AudioRecorder.finishStop` drains samples and decouples `AVAudioEngine.stop()`
+to the next main-actor turn so preparation and ASR start immediately.
+`SilenceTrimmer.trimAndNormalize` performs endpointing (`vDSP_maxmgv` peak scan,
+`vDSP_svesq` window RMS energy) + peak normalization in one output pass via vDSP,
 semantically identical to the legacy two-pass `normalizePeak(trim(...))` and parity-pinned.
 `SpeechQualityGuard` runs on the normalized clip; its window-vs-percentile comparisons are
 offset-invariant, so normalization cannot change its verdict.
@@ -470,9 +498,10 @@ UserDefaults keys include:
 - `internal.latency.snrAwareEnabled` (`Bool`, default `true`) — kill-switch for K-54
 - `internal.latency.snrTrustDb` (`Float`, default `12`)
 - `internal.latency.snrAbsoluteCapMs` (`Int`, default `1500`)
-- `internal.latency.snrQuietToStopMs` (`Int`, default `250`)
+- `internal.latency.snrQuietToStopMs` (`Int`, default `100`)
 - `internal.latency.snrRelativeCap` (`Float`, default `0.30`)
 - `internal.latency.snrFloorMarginDb` (`Float`, default `3`)
+- `internal.latency.speculativeAsrEnabled` (`Bool`, default `true`) — speculative pre-key-up ASR on trailing pause
 - `internal.paste.setVerifyTimeoutOverrideMs` (`Int`, default `0` unset) — K-56 per-reference SET+verify override (1.2–1.5 s when set)
 - `retention.enabled` — REMOVED with K-57 (2026-10-02); no writer remains, a stale key is inert
 - `validationGate.isDegraded` / `validationGate.trips` / `validationGate.successStreak` — REMOVED with the K-55 auto-degrade cut (2026-10-02); the silent reject→raw fallback keeps no persisted state
