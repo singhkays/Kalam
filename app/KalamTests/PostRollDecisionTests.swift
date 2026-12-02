@@ -119,24 +119,24 @@ final class PostRollDecisionTests: XCTestCase {
         let config = makeSnrAwareConfig(minMs: 60, maxMs: 150)
         // Low SNR => 3 polls (default)
         XCTAssertEqual(PostRollDecision.requiredQuietPolls(config: config, snrDb: 5), 3)
-        // Trusted => 250/15 ≈ 17 polls
-        XCTAssertEqual(PostRollDecision.requiredQuietPolls(config: config, snrDb: 20), 17)
+        // Trusted => ceil(100 / 15) = 7 polls
+        XCTAssertEqual(PostRollDecision.requiredQuietPolls(config: config, snrDb: 20), 7)
     }
 
     func testTrustedTailSpeechLikePreventsEarlyFinish() {
         let config = makeSnrAwareConfig(minMs: 60, maxMs: 150)
-        // Trusted SNR 20, segment 2000 => effective 600, quiet polls 17
+        // Trusted SNR 20, segment 2000 => effective 600, quiet polls 7
         // Tail still speech-like => must NOT finish even though silent polls >=3 and elapsed > min
         XCTAssertFalse(PostRollDecision.shouldFinishExtended(
             config: config, segmentEstimateMs: 2000, snrDb: 20,
             elapsedMs: 200, consecutiveSilentPolls: 10, tailIsSpeechLike: true))
-        // Once tail quiets, need 17 polls, not 3
+        // Once tail quiets, need 7 polls, not 3
         XCTAssertFalse(PostRollDecision.shouldFinishExtended(
             config: config, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 200, consecutiveSilentPolls: 10, tailIsSpeechLike: false))
+            elapsedMs: 90, consecutiveSilentPolls: 5, tailIsSpeechLike: false))
         XCTAssertTrue(PostRollDecision.shouldFinishExtended(
             config: config, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 260, consecutiveSilentPolls: 17, tailIsSpeechLike: false))
+            elapsedMs: 110, consecutiveSilentPolls: 7, tailIsSpeechLike: false))
     }
 
     func testLowSNR_RunsToBackstopWithoutClipping() {
@@ -165,10 +165,10 @@ final class PostRollDecisionTests: XCTestCase {
         // Trusted same
         XCTAssertFalse(PostRollDecision.shouldFinishExtended(
             config: config, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 59, consecutiveSilentPolls: 17, tailIsSpeechLike: false))
+            elapsedMs: 59, consecutiveSilentPolls: 7, tailIsSpeechLike: false))
         XCTAssertTrue(PostRollDecision.shouldFinishExtended(
             config: config, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 60, consecutiveSilentPolls: 17, tailIsSpeechLike: false))
+            elapsedMs: 60, consecutiveSilentPolls: 7, tailIsSpeechLike: false))
     }
 
     func testFixedPolicyIgnoresSNR() {
@@ -188,6 +188,37 @@ final class PostRollDecisionTests: XCTestCase {
         XCTAssertFalse(PostRollDecision.tailIsSpeechLike(samples: silence, sampleRate: 16_000))
     }
 
+    func testAnalyzeTailMatchesSeparatePredicates() {
+        var trailingBurst = [Float](repeating: 0, count: 640)
+        trailingBurst.append(contentsOf: sine(amplitude: 0.3, seconds: 0.02))
+
+        var subtleTail = [Float](repeating: 0.001, count: 640)
+        subtleTail.append(contentsOf: [Float](repeating: 0.0018, count: 320)) // ~+5.1 dB over floor
+
+        let samplesList: [[Float]] = [
+            [],
+            [Float](repeating: 0, count: 960),
+            sine(amplitude: 0.4, seconds: 0.12),
+            trailingBurst,
+            subtleTail
+        ]
+        for samples in samplesList {
+            for margin: Float in [3, 6, 9] {
+                let status = PostRollDecision.analyzeTail(
+                    samples: samples, sampleRate: 16_000, floorMarginDb: margin
+                )
+                XCTAssertEqual(
+                    status.isSilent,
+                    PostRollDecision.tailIsSilent(samples: samples, sampleRate: 16_000)
+                )
+                XCTAssertEqual(
+                    status.isSpeechLike,
+                    PostRollDecision.tailIsSpeechLike(samples: samples, sampleRate: 16_000, floorMarginDb: margin)
+                )
+            }
+        }
+    }
+
     func testGoldensUnchanged_FixedConfigMatchesLegacy() {
         // The new ExtensionPolicy defaults to .fixed, so existing goldens (which use
         // fixed) are unaffected. This pins that the snrAware path is opt-in via
@@ -204,5 +235,94 @@ final class PostRollDecisionTests: XCTestCase {
                 )
             }
         }
+    }
+
+    func testAnalyzeRingAtKeyUpMeasuresSNRAndTrailingQuietMs() {
+        let empty = PostRollDecision.analyzeRingAtKeyUp(samples: [], sampleRate: 16_000)
+        XCTAssertEqual(empty, PostRollDecision.KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0))
+
+        let pureSpeech = sine(amplitude: 0.4, seconds: 0.25)
+        let speechEnd = PostRollDecision.analyzeRingAtKeyUp(samples: pureSpeech, sampleRate: 16_000)
+        XCTAssertEqual(speechEnd.trailingQuietMs, 0)
+
+        var speechThenQuiet = sine(amplitude: 0.4, seconds: 0.15)
+        speechThenQuiet.append(contentsOf: [Float](repeating: 0, count: 1600)) // 100 ms silence
+        let quietEnd = PostRollDecision.analyzeRingAtKeyUp(samples: speechThenQuiet, sampleRate: 16_000)
+        XCTAssertGreaterThanOrEqual(quietEnd.snrDb, 12)
+        XCTAssertGreaterThanOrEqual(quietEnd.trailingQuietMs, 80)
+    }
+
+    func testPreKeyUpCreditAppliesOnlyToTrustedNonBluetoothWithQuietTail() {
+        let snrConfig = makeSnrAwareConfig(minMs: 60, maxMs: 150)
+
+        // Trusted builtin room with 100 ms trailing quiet => credited down to 30 ms floor
+        let trusted = PostRollDecision.preKeyUpCredit(
+            config: snrConfig, snrDb: 20, trailingQuietMs: 100, isBluetooth: false
+        )
+        XCTAssertEqual(trusted.effectiveMinMs, 30)
+        XCTAssertEqual(trusted.creditedQuietMs, 100)
+        XCTAssertEqual(trusted.minPostKeyUpChecks, 2)
+
+        // Bluetooth never credits pre-key-up silence
+        let bt = PostRollDecision.preKeyUpCredit(
+            config: snrConfig, snrDb: 20, trailingQuietMs: 100, isBluetooth: true
+        )
+        XCTAssertEqual(bt.effectiveMinMs, 60)
+        XCTAssertEqual(bt.creditedQuietMs, 0)
+        XCTAssertEqual(bt.minPostKeyUpChecks, 3)
+
+        // Low-SNR room never credits
+        let lowSnr = PostRollDecision.preKeyUpCredit(
+            config: snrConfig, snrDb: 5, trailingQuietMs: 100, isBluetooth: false
+        )
+        XCTAssertEqual(lowSnr.effectiveMinMs, 60)
+        XCTAssertEqual(lowSnr.creditedQuietMs, 0)
+
+        // Active speech right up to key-up (0 ms quiet) never credits
+        let noQuiet = PostRollDecision.preKeyUpCredit(
+            config: snrConfig, snrDb: 20, trailingQuietMs: 0, isBluetooth: false
+        )
+        XCTAssertEqual(noQuiet.effectiveMinMs, 60)
+        XCTAssertEqual(noQuiet.creditedQuietMs, 0)
+
+        // Fixed policy never credits
+        let fixed = PostRollDecision.Config(minMs: 60, maxMs: 150)
+        let fixedCredit = PostRollDecision.preKeyUpCredit(
+            config: fixed, snrDb: 20, trailingQuietMs: 100, isBluetooth: false
+        )
+        XCTAssertEqual(fixedCredit.effectiveMinMs, 60)
+        XCTAssertEqual(fixedCredit.creditedQuietMs, 0)
+    }
+
+    func testShouldFinishWithSilenceDurationHonorsCreditAndSpeechReset() {
+        let snrConfig = makeSnrAwareConfig(minMs: 60, maxMs: 150)
+
+        // Credited path finishes at 30 ms floor once >= 2 post-key-up checks and >= 100 ms continuous quiet hold
+        XCTAssertTrue(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
+            elapsedMs: 30, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+        ))
+
+        // Blocked if fewer than 2 post-key-up quiet checks
+        XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
+            elapsedMs: 30, continuousQuietMs: 110, postKeyUpQuietChecks: 1,
+            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+        ))
+
+        // Blocked if below effectiveMinMs
+        XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
+            elapsedMs: 25, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+        ))
+
+        // Blocked if tail still speech-like
+        XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
+            config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
+            elapsedMs: 40, continuousQuietMs: 120, postKeyUpQuietChecks: 3,
+            tailIsSpeechLike: true, effectiveMinMs: 30, minPostKeyUpChecks: 2
+        ))
     }
 }

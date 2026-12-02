@@ -90,9 +90,9 @@ final class AudioPreparationTests: XCTestCase {
         file: StaticString = #filePath, line: UInt = #line
     ) {
         XCTAssertEqual(actual.verdict, expected.verdict, file: file, line: line)
-        XCTAssertEqual(actual.noiseFloorDb, expected.noiseFloorDb, file: file, line: line)
-        XCTAssertEqual(actual.speechThresholdDb, expected.speechThresholdDb, file: file, line: line)
-        XCTAssertEqual(actual.peakDb, expected.peakDb, file: file, line: line)
+        XCTAssertEqual(actual.noiseFloorDb, expected.noiseFloorDb, accuracy: 1e-4, file: file, line: line)
+        XCTAssertEqual(actual.speechThresholdDb, expected.speechThresholdDb, accuracy: 1e-4, file: file, line: line)
+        XCTAssertEqual(actual.peakDb, expected.peakDb, accuracy: 1e-4, file: file, line: line)
         XCTAssertEqual(actual.requiredWindows, expected.requiredWindows, file: file, line: line)
         XCTAssertEqual(actual.maxRunWindows, expected.maxRunWindows, file: file, line: line)
         XCTAssertEqual(actual.totalWindows, expected.totalWindows, file: file, line: line)

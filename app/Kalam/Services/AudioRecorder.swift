@@ -223,6 +223,7 @@ final class AudioRecorder: @unchecked Sendable {
     private var engine = AVAudioEngine()
     private var isPrepared = false
     private var tapInstalled = false
+    private var sinkNode: AVAudioSinkNode?
     private var boundCaptureDeviceID: AudioDeviceID?
 
     @MainActor
@@ -310,14 +311,23 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
     
-    private func tearDownCurrentEngineAndConverter() {
-        if engine.isRunning {
-            engine.stop()
+    private func detachCaptureTapOrSink() {
+        if let sink = sinkNode {
+            engine.disconnectNodeInput(sink)
+            engine.detach(sink)
+            sinkNode = nil
         }
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
+    }
+
+    private func tearDownCurrentEngineAndConverter() {
+        if engine.isRunning {
+            engine.stop()
+        }
+        detachCaptureTapOrSink()
         exchange.withExclusiveAccess { state in
             state.converter = nil
             state.converterInputSampleRate = 0
@@ -481,6 +491,54 @@ final class AudioRecorder: @unchecked Sendable {
 
     var isPreparedStateInvalidatedForTesting: Bool { preparedStateInvalidated }
     
+    @discardableResult
+    private func attachSinkNodeIfPossible() -> Bool {
+        if sinkNode != nil { return true }
+        let sinkFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard sinkFormat.sampleRate > 0, sinkFormat.channelCount > 0 else { return false }
+
+        if KalamDiagnosticFlags.verboseAudio {
+            logger.debug("Attaching AVAudioSinkNode sampleRate=\(sinkFormat.sampleRate, privacy: .public) channels=\(sinkFormat.channelCount, privacy: .public)")
+        }
+        let sink = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList in
+            self?.process(audioBufferList: audioBufferList, frameCount: frameCount, format: sinkFormat)
+            return noErr
+        }
+        engine.attach(sink)
+        engine.connect(engine.inputNode, to: sink, format: sinkFormat)
+        sinkNode = sink
+
+        let prebuilt = exchange.prebuildConverter(
+            inputSampleRate: sinkFormat.sampleRate,
+            inputChannelCount: sinkFormat.channelCount
+        )
+        if KalamDiagnosticFlags.verboseAudio {
+            logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(sinkFormat.sampleRate, privacy: .public)")
+        }
+        return true
+    }
+
+    private func installFallbackTapIfNeeded() {
+        guard sinkNode == nil, !tapInstalled else { return }
+        let tapFormat = engine.inputNode.inputFormat(forBus: 0)
+        guard tapFormat.sampleRate > 0, tapFormat.channelCount > 0 else { return }
+        if KalamDiagnosticFlags.verboseAudio {
+            logger.debug("Installing fallback tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)")
+        }
+        engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
+            self?.process(buffer: buffer)
+        }
+        tapInstalled = true
+
+        let prebuilt = exchange.prebuildConverter(
+            inputSampleRate: tapFormat.sampleRate,
+            inputChannelCount: tapFormat.channelCount
+        )
+        if KalamDiagnosticFlags.verboseAudio {
+            logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(tapFormat.sampleRate, privacy: .public)")
+        }
+    }
+
     private func startCollecting() throws {
         // microphone recovery after sleep or device change: reset capture state BEFORE touching the engine — the old
         // order (reset at the end) left stale state when engine.start()
@@ -488,29 +546,11 @@ final class AudioRecorder: @unchecked Sendable {
         exchange.resetForNewSession()
         timingMarks.beginSession()
 
-        if !tapInstalled {
-            // Install BEFORE engine.start(): audio flowing between start and a
-            // later install has no observer and is lost. With the tap attached
-            // up front, delivery begins on the first render cycle. The input
-            // bus hardware format is valid once the engine is prepared, so no
-            // running engine is needed to install.
-            let tapFormat = engine.inputNode.inputFormat(forBus: 0)
-            if tapFormat.sampleRate > 0, tapFormat.channelCount > 0 {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Installing tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)") }
-                engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
-                    self?.process(buffer: buffer)
-                }
-                tapInstalled = true
-
-                // K-49 lever (b): pre-build the resample converter so the render
-                // thread's first buffer skips construction.
-                let prebuilt = exchange.prebuildConverter(
-                    inputSampleRate: tapFormat.sampleRate,
-                    inputChannelCount: tapFormat.channelCount
-                )
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(tapFormat.sampleRate, privacy: .public)") }
-            } else if KalamDiagnosticFlags.verboseAudio {
-                logger.debug("Deferring tap install: input format not yet valid")
+        // Prefer AVAudioSinkNode over installTap to receive true HAL render slices
+        // (~10 ms) instead of ~90 ms coalesced tap bursts.
+        if sinkNode == nil && !tapInstalled {
+            if !attachSinkNodeIfPossible(), KalamDiagnosticFlags.verboseAudio {
+                logger.debug("Deferring sink attach: output format not yet valid")
             }
         }
 
@@ -526,9 +566,11 @@ final class AudioRecorder: @unchecked Sendable {
                 // One recovery attempt: invalidate the stale graph binding
                 // (sleep/wake, dock reconnect) and retry from a fresh prepare.
                 logger.warning("Audio engine start failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public); attempting re-prepare")
+                detachCaptureTapOrSink()
                 invalidatePreparedState()
                 do {
                     try prepare(preferredInputDeviceID: preparedInputDeviceID)
+                    _ = attachSinkNodeIfPossible()
                     try engine.start()
                     if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started after re-prepare") }
                 } catch {
@@ -540,26 +582,10 @@ final class AudioRecorder: @unchecked Sendable {
         // already-running engine alike; latest-wins semantics in the marks box.
         timingMarks.markEngineStart()
 
-        if !tapInstalled {
-            // Fallback for the pre-start install above (input format was not
-            // yet valid there): attach now that the engine is running. Audio
-            // between start and this install is unobserved — the reason the
-            // pre-start path exists.
-            // For input node taps, AVAudioEngine expects the input bus hardware format.
-            let tapFormat = engine.inputNode.inputFormat(forBus: 0)
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Installing tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)") }
-            engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
-                self?.process(buffer: buffer)
+        if sinkNode == nil && !tapInstalled {
+            if !attachSinkNodeIfPossible() {
+                installFallbackTapIfNeeded()
             }
-            tapInstalled = true
-
-            // K-49 lever (b): pre-build the resample converter so the render
-            // thread's first buffer skips construction.
-            let prebuilt = exchange.prebuildConverter(
-                inputSampleRate: tapFormat.sampleRate,
-                inputChannelCount: tapFormat.channelCount
-            )
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(tapFormat.sampleRate, privacy: .public)") }
         }
 
         // Read the device bound to this graph on the same worker that starts it.
@@ -614,10 +640,7 @@ final class AudioRecorder: @unchecked Sendable {
     private func discardUncommittedStart() {
         exchange.discardCapture(expectedGeneration: captureGeneration)
         if engine.isRunning { engine.stop() }
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
+        detachCaptureTapOrSink()
         invalidatePreparedState()
     }
 
@@ -707,13 +730,36 @@ final class AudioRecorder: @unchecked Sendable {
         return await finishStop(expectedGeneration: generation)
     }
 
+    @MainActor
+    private func stopEngineIfStillIdle(expectedGeneration: Int) {
+        guard !isStartInFlight, captureGeneration == expectedGeneration else { return }
+        if engine.isRunning {
+            let stopStart = CFAbsoluteTimeGetCurrent()
+            engine.stop()
+            let stopElapsed = (CFAbsoluteTimeGetCurrent() - stopStart) * 1000
+            if KalamDiagnosticFlags.verboseAudio {
+                logger.debug("Audio engine stopped stopMs=\(Int(stopElapsed), privacy: .public)")
+            }
+        }
+    }
+
+    private static func countNonZeroSamples(_ samples: [Float]) -> Int {
+        samples.withUnsafeBufferPointer { buffer in
+            var count = 0
+            for sample in buffer where abs(sample) > 0.0001 {
+                count += 1
+            }
+            return count
+        }
+    }
+
     /// Synchronous stop critical section. Call on the main thread (production
     /// callers are MainActor-inherited tasks). Contains NO suspension points,
     /// so a newer session cannot start between the staleness check and the
-    /// engine stop — a stop that was superseded by a rapid re-record returns
+    /// capture drain — a stop that was superseded by a rapid re-record returns
     /// empty WITHOUT touching the newer session's buffers or engine.
     @MainActor
-    func finishStop(expectedGeneration: Int) -> [Float] {
+    func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false) -> [Float] {
         guard !isStartInFlight, captureGeneration == expectedGeneration else {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Stop superseded by a newer capture session; skipping teardown") }
             return []
@@ -731,20 +777,8 @@ final class AudioRecorder: @unchecked Sendable {
             out.append(contentsOf: deferred)
         }
 
-        // Stop the engine on the main thread to turn off the microphone indicator.
-        // Bounded-start guard: while an off-main engine start holds the engine
-        // (possibly wedged in the HAL), main must not touch it — the attempt's
-        // own self-clean path owns teardown. Production stop paths cannot reach
-        // this window (a pending start never committed a session), so this is
-        // belt-and-braces for wake/cancel race edges.
-        if engine.isRunning {
-            let stopStart = CFAbsoluteTimeGetCurrent()
-            engine.stop()
-            let stopElapsed = (CFAbsoluteTimeGetCurrent() - stopStart) * 1000
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine stopped stopMs=\(Int(stopElapsed), privacy: .public)") }
-        }
-
         // Drain any residual frames from the converter (resampler tail) and reset it
+        // now that `stopCapture` has set `collecting = false`.
         var drainedTail = exchange.drainConverterRemainder(expectedGeneration: expectedGeneration)
         if !drainedTail.isEmpty {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Drained converter tail samples=\(drainedTail.count, privacy: .public) durationMs=\(Int(Double(drainedTail.count) / 16_000.0 * 1000), privacy: .public)") }
@@ -757,13 +791,25 @@ final class AudioRecorder: @unchecked Sendable {
         let (callbacks, dropped) = exchange.stats()
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Stopped collecting samples=\(out.count, privacy: .public) durationMs=\(durationMs, privacy: .public) callbacks=\(callbacks, privacy: .public) dropped=\(dropped, privacy: .public)") }
 
-        // Debug: Check non-zero sample count
-        let nonZeroCount = out.lazy.filter { abs($0) > 0.0001 }.count
+        let nonZeroCount = Self.countNonZeroSamples(out)
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio sample summary nonZeroSamples=\(nonZeroCount, privacy: .public) totalSamples=\(out.count, privacy: .public)") }
         setLastCaptureStats(CaptureStats(
             sampleCount: out.count, durationMs: durationMs,
             callbacks: callbacks, dropped: dropped,
             nonZeroCount: nonZeroCount))
+
+        // Stop the engine on the main thread to turn off the microphone indicator.
+        // When `deferEngineStop` is true (early-exit path), schedule teardown on
+        // the next MainActor turn so AudioPreparation + ASR start immediately.
+        if deferEngineStop {
+            if engine.isRunning {
+                Task { @MainActor [weak self] in
+                    self?.stopEngineIfStillIdle(expectedGeneration: expectedGeneration)
+                }
+            }
+        } else {
+            stopEngineIfStillIdle(expectedGeneration: expectedGeneration)
+        }
         return out
     }
 
@@ -799,15 +845,44 @@ final class AudioRecorder: @unchecked Sendable {
     /// `segmentEstimateMs` is required for the relative cap; when nil the
     /// policy falls back to the fixed path (backward compat for tests).
     func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil) async -> [Float] {
+        struct SNRPollingContext {
+            let constants: PostRollDecision.ExtensionConstants
+            let segmentMs: Int
+            let snrDb: Float
+            var creditedQuietMs: Int
+            var effectiveMinMs: Int
+            var minPostKeyUpChecks: Int
+        }
+
         // SNR-aware path needs both a policy and a segment estimate to compute
         // the per-segment relative cap. Fall back to the fixed loop otherwise.
-        let snrContext: (config: PostRollDecision.ExtensionConstants, segmentMs: Int, snrDb: Float)? = {
+        var snrContext: SNRPollingContext? = {
             guard case .snrAware(let c) = config.extensionPolicy, let segmentMs = segmentEstimateMs else { return nil }
-            let snrDb = estimateRoomSNR()
-            setLastPostRollSNR(snrDb)
-            let mode = snrDb < c.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll SNR-aware start snrDb=\(snrDb, privacy: .public) mode=\(mode, privacy: .public) segmentEstimateMs=\(segmentMs, privacy: .public) minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) effectiveMaxMs=\(PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: segmentMs, snrDb: snrDb), privacy: .public)") }
-            return (c, segmentMs, snrDb)
+            var snapshot = exchange.waveform(sampleCount: exchange.recentWaveformCapacity)
+            defer { snapshot.secureZero() }
+            let ringAnalysis: PostRollDecision.KeyUpRingAnalysis = snapshot.isEmpty
+                ? PostRollDecision.KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0)
+                : PostRollDecision.analyzeRingAtKeyUp(
+                    samples: snapshot, sampleRate: 16_000, floorMarginDb: c.floorMarginDb
+                )
+            setLastPostRollSNR(ringAnalysis.snrDb)
+            let isBluetooth = timingMarks.snapshot().transportTag == "bluetooth"
+            let credit = PostRollDecision.preKeyUpCredit(
+                config: config,
+                snrDb: ringAnalysis.snrDb,
+                trailingQuietMs: ringAnalysis.trailingQuietMs,
+                isBluetooth: isBluetooth
+            )
+            let mode = ringAnalysis.snrDb < c.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll SNR-aware start snrDb=\(ringAnalysis.snrDb, privacy: .public) mode=\(mode, privacy: .public) segmentEstimateMs=\(segmentMs, privacy: .public) minMs=\(credit.effectiveMinMs, privacy: .public) creditedQuietMs=\(credit.creditedQuietMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) effectiveMaxMs=\(PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: segmentMs, snrDb: ringAnalysis.snrDb), privacy: .public)") }
+            return SNRPollingContext(
+                constants: c,
+                segmentMs: segmentMs,
+                snrDb: ringAnalysis.snrDb,
+                creditedQuietMs: credit.creditedQuietMs,
+                effectiveMinMs: credit.effectiveMinMs,
+                minPostKeyUpChecks: credit.minPostKeyUpChecks
+            )
         }()
         if snrContext == nil {
             setLastPostRollSNR(0)
@@ -815,26 +890,58 @@ final class AudioRecorder: @unchecked Sendable {
         }
 
         let start = CFAbsoluteTimeGetCurrent()
+        var lastObservedCallbacks = exchange.stats().callbacks
+        var quietSince: CFAbsoluteTime? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
+        var postKeyUpQuietChecks = 0
         var consecutiveSilent = 0
         var pollCount = 0
         while true {
-            try? await Task.sleep(nanoseconds: config.minIntervalNanos)
+            await exchange.waitForNextBufferOrTimeout(
+                afterCallbackCount: lastObservedCallbacks,
+                timeoutNanoseconds: config.minIntervalNanos
+            )
             if Task.isCancelled { break }
             pollCount += 1
-            let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsedMs = Int((now - start) * 1000)
+            lastObservedCallbacks = exchange.stats().callbacks
             var tail = exchange.waveform(sampleCount: 960)
             defer { tail.secureZero() }
-            let isSilent = PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000)
-            consecutiveSilent = isSilent ? consecutiveSilent + 1 : 0
             let done: Bool
-            if let snr = snrContext {
-                let isSpeechLike = PostRollDecision.tailIsSpeechLike(samples: tail, sampleRate: 16_000, floorMarginDb: snr.config.floorMarginDb)
-                done = PostRollDecision.shouldFinishExtended(
-                    config: config, segmentEstimateMs: snr.segmentMs, snrDb: snr.snrDb,
-                    elapsedMs: elapsedMs, consecutiveSilentPolls: consecutiveSilent,
-                    tailIsSpeechLike: isSpeechLike
+            if var snr = snrContext {
+                let tailStatus = PostRollDecision.analyzeTail(
+                    samples: tail, sampleRate: 16_000, floorMarginDb: snr.constants.floorMarginDb
+                )
+                if tailStatus.isSilent && !tailStatus.isSpeechLike {
+                    postKeyUpQuietChecks += 1
+                    if quietSince == nil { quietSince = now }
+                    consecutiveSilent += 1
+                } else {
+                    postKeyUpQuietChecks = 0
+                    quietSince = nil
+                    consecutiveSilent = 0
+                    // Trailing speech arrived after key-up — revoke any pre-key-up
+                    // credit so the full uncredited quiet window protects the tail.
+                    snr.creditedQuietMs = 0
+                    snr.effectiveMinMs = config.minMs
+                    snr.minPostKeyUpChecks = config.requiredSilentPolls
+                    snrContext = snr
+                }
+                let continuousQuietMs = quietSince.map { snr.creditedQuietMs + Int((now - $0) * 1000) } ?? 0
+                done = PostRollDecision.shouldFinishWithSilenceDuration(
+                    config: config,
+                    segmentEstimateMs: snr.segmentMs,
+                    snrDb: snr.snrDb,
+                    elapsedMs: elapsedMs,
+                    continuousQuietMs: continuousQuietMs,
+                    postKeyUpQuietChecks: postKeyUpQuietChecks,
+                    tailIsSpeechLike: tailStatus.isSpeechLike,
+                    effectiveMinMs: snr.effectiveMinMs,
+                    minPostKeyUpChecks: snr.minPostKeyUpChecks
                 )
             } else {
+                let isSilent = PostRollDecision.tailIsSilent(samples: tail, sampleRate: 16_000)
+                consecutiveSilent = isSilent ? consecutiveSilent + 1 : 0
                 done = PostRollDecision.shouldFinish(
                     config: config, elapsedMs: elapsedMs, consecutiveSilentPolls: consecutiveSilent
                 )
@@ -843,7 +950,7 @@ final class AudioRecorder: @unchecked Sendable {
                 let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
                 if KalamDiagnosticFlags.verboseAudio {
                     if let snr = snrContext {
-                        let mode = snr.snrDb < snr.config.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
+                        let mode = snr.snrDb < snr.constants.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
                         logger.debug("PostRoll SNR-aware done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) snrDb=\(snr.snrDb, privacy: .public) mode=\(mode, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
                     } else {
                         logger.debug("PostRoll fixed done totalMs=\(totalMs, privacy: .public) polls=\(pollCount, privacy: .public) consecutiveSilent=\(consecutiveSilent, privacy: .public) cancelled=\(Task.isCancelled, privacy: .public)")
@@ -852,7 +959,7 @@ final class AudioRecorder: @unchecked Sendable {
                 break
             }
         }
-        return await finishStop(expectedGeneration: pinnedGeneration)
+        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
     }
 
     /// Test-only: activate capture state without touching the audio engine
@@ -873,17 +980,48 @@ final class AudioRecorder: @unchecked Sendable {
         return exchange.publish(buffer)
     }
 
+    @discardableResult
+    func process(
+        audioBufferList: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        format: AVAudioFormat
+    ) -> Bool {
+        timingMarks.markFirstBufferIfNeeded()
+        return exchange.publish(audioBufferList: audioBufferList, frameCount: frameCount, format: format)
+    }
+
+    func capturedSampleCount(expectedGeneration: Int) -> Int {
+        exchange.capturedSampleCount(expectedGeneration: expectedGeneration)
+    }
+
+    func snapshotCapturedSamples(expectedGeneration: Int) -> [Float]? {
+        exchange.snapshotSamples(expectedGeneration: expectedGeneration)
+    }
+
+    func snapshotCapturedSamples(expectedGeneration: Int, range: Range<Int>) -> [Float]? {
+        exchange.snapshotSamples(expectedGeneration: expectedGeneration, range: range)
+    }
+
+    func recentRingSnapshot() -> [Float] {
+        exchange.waveform(sampleCount: exchange.recentWaveformCapacity)
+    }
+
+    func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async {
+        await exchange.waitForNextBufferOrTimeout(
+            afterCallbackCount: afterCallbackCount,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+    }
+
     func recentWaveform(sampleCount: Int = 512) -> [Float] {
         exchange.waveform(sampleCount: sampleCount)
     }
 
     deinit {
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-        }
         if engine.isRunning {
             engine.stop()
         }
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("AudioRecorder deinitialized; engine stopped and tap removed") }
+        detachCaptureTapOrSink()
+        if KalamDiagnosticFlags.verboseAudio { logger.debug("AudioRecorder deinitialized; engine stopped and sink/tap removed") }
     }
 }

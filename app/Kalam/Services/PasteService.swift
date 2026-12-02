@@ -38,6 +38,7 @@ enum PasteServiceError: LocalizedError {
 @MainActor
 final class PasteService {
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "PasteService")
+    static let verifyBackoffDelaysMs: [Int] = [0, 8, 20, 40, 52]
 
     /// Injectable behavior for paste strategies. Production defaults are the real
     /// CGEvent/AX implementations; tests inject fakes so no real keystrokes or
@@ -77,6 +78,12 @@ final class PasteService {
         var setMessagingTimeout: (AXUIElement, Float) -> Void = { AXUIElementSetMessagingTimeout($0, $1); _ = $0 }
         var resolveFocusedElement: (NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> = { app in
             AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: app)
+        }
+        var resolveFocusedElementWithoutDescendantSearch: (NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> = { app in
+            AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: app, allowDescendantSearch: false)
+        }
+        var sleepMilliseconds: (Int) async throws -> Void = {
+            try await Task.sleep(for: .milliseconds($0))
         }
     }
 
@@ -187,12 +194,37 @@ final class PasteService {
         try await paste(text, preferPid: nil, pidPostingEnabled: false)
     }
 
+    struct PrefetchedClipboardSnapshot {
+        let changeCount: Int
+        let snapshot: PasteboardSnapshot
+    }
+
+    func prefetchClipboardSnapshotIfLikelyCmdV(
+        textUTF16Count: Int,
+        targetElement: AXUIElement?,
+        destinationPID: pid_t?
+    ) -> PrefetchedClipboardSnapshot? {
+        guard !clipboardInUse, textUTF16Count > 200 else { return nil }
+        let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
+            AppQuirks.shouldForcePaste(bundleID: destinationPID.flatMap(strategies.bundleIDForPID))
+        if targetElement != nil && !forcePaste {
+            return nil
+        }
+        let pasteboard = strategies.pasteboard
+        let before = pasteboard.changeCount
+        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        guard pasteboard.changeCount == before else { return nil }
+        return PrefetchedClipboardSnapshot(changeCount: before, snapshot: snapshot)
+    }
+
     func paste(
         _ text: String,
         preferPid: pid_t?,
         pidPostingEnabled: Bool,
         targetIsAlive: () -> Bool = { true },
-        expectedElement: AXUIElement? = nil
+        expectedElement: AXUIElement? = nil,
+        skipDescendantSearch: Bool = false,
+        prefetchedClipboard: PrefetchedClipboardSnapshot? = nil
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         let expectedPID = preferPid ?? strategies.frontmostPID()
@@ -205,7 +237,7 @@ final class PasteService {
 
         func resolveAndValidateFocus() throws -> AXUIElement? {
             try validateFrontmost()
-            let element = focusedElement()
+            let element = focusedElement(skipDescendantSearch: skipDescendantSearch)
             if let element { try validateElement(element, expectedPID: expectedPID) }
             if let expectedElement, element.map({ CFEqual(expectedElement, $0) }) != true {
                 throw PasteServiceError.frontmostChanged
@@ -215,6 +247,8 @@ final class PasteService {
         }
 
         let element = try resolveAndValidateFocus()
+        var currentElement = element
+        var focusResolvedAfterWrite = false
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: preferPid.flatMap(strategies.bundleIDForPID))
         if let element, !forcePaste,
@@ -223,19 +257,23 @@ final class PasteService {
             return
         }
 
-        _ = try resolveAndValidateFocus()
+        try validateFrontmost()
         let unicodePosted: Bool
         if let postUnicodeText = strategies.postUnicodeText {
             unicodePosted = postUnicodeText(text)
         } else {
-            unicodePosted = try Self.postUnicodeTextIfPossible(text, validate: validateFrontmost)
+            unicodePosted = try await Self.postUnicodeTextIfPossible(
+                text,
+                validate: validateFrontmost,
+                sleepMilliseconds: strategies.sleepMilliseconds
+            )
         }
         if unicodePosted {
             logLeg("unicode", count: text.count)
             return
         }
 
-        try await acquireClipboard()
+        let clipboardWaited = try await acquireClipboard()
         var restoration: (snapshot: PasteboardSnapshot, inserted: InsertedPasteboardState)?
         var outcome = PasteOutcome.failed
         defer {
@@ -247,35 +285,55 @@ final class PasteService {
             }
         }
 
-        try validateFrontmost()
+        if clipboardWaited {
+            currentElement = try resolveAndValidateFocus()
+        } else {
+            try validateFrontmost()
+        }
         let pasteboard = strategies.pasteboard
         let snapshotChangeCount = pasteboard.changeCount
-        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
-        _ = try resolveAndValidateFocus()
+        let snapshot: PasteboardSnapshot
+        if let prefetchedClipboard, prefetchedClipboard.changeCount == snapshotChangeCount {
+            snapshot = prefetchedClipboard.snapshot
+        } else {
+            snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        }
         guard pasteboard.changeCount == snapshotChangeCount else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before the write.")
         }
         try Task.checkCancellation()
         let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: text)
         restoration = (snapshot, inserted)
-        await strategies.afterClipboardWrite?()
-        let committed = await waitForPasteboardCommit(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
-        let currentElement = try resolveAndValidateFocus()
-        guard committed, pasteboardMatches(inserted) else {
+        let afterWriteRan: Bool
+        if let afterClipboardWrite = strategies.afterClipboardWrite {
+            await afterClipboardWrite()
+            afterWriteRan = true
+        } else {
+            afterWriteRan = false
+        }
+        let commitStatus = await waitForPasteboardCommitStatus(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
+        if afterWriteRan || commitStatus.didSuspend {
+            currentElement = try resolveAndValidateFocus()
+            focusResolvedAfterWrite = true
+        } else {
+            try validateFrontmost()
+        }
+        guard commitStatus.committed, pasteboardMatches(inserted) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
         }
-        try validateFrontmost()
         try Task.checkCancellation()
-        if pidPostingEnabled, let preferPid, strategies.postCmdVToPid(preferPid) {
-            outcome = .cmdV
-            logLeg("cmd-v-pid", count: text.count)
-            return
+        if pidPostingEnabled, let preferPid {
+            if strategies.postCmdVToPid(preferPid) {
+                outcome = .cmdV
+                logLeg("cmd-v-pid", count: text.count)
+                return
+            }
+            try validateFrontmost()
+            guard pasteboardMatches(inserted) else {
+                throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
+            }
+            try Task.checkCancellation()
         }
-        try validateFrontmost()
-        guard pasteboardMatches(inserted) else {
-            throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
-        }
-        try Task.checkCancellation()
         if strategies.postCmdV() {
             outcome = .cmdV
             logLeg("cmd-v", count: text.count)
@@ -283,6 +341,9 @@ final class PasteService {
         }
 
         // Try AX here if focus became resolvable or the app prefers key events.
+        if !focusResolvedAfterWrite {
+            currentElement = try resolveAndValidateFocus()
+        }
         if let currentElement, forcePaste || element.map({ CFEqual($0, currentElement) }) != true {
             if try await insertAndVerify(into: currentElement, text: text, validate: validateFrontmost) {
                 outcome = .accessibility
@@ -309,8 +370,11 @@ final class PasteService {
         logLeg("ax-captured", count: text.count)
     }
 
-    private func focusedElement() -> AXUIElement? {
-        try? strategies.resolveFocusedElement(NSWorkspace.shared.frontmostApplication).get().element
+    private func focusedElement(skipDescendantSearch: Bool = false) -> AXUIElement? {
+        let resolver = skipDescendantSearch
+            ? strategies.resolveFocusedElementWithoutDescendantSearch
+            : strategies.resolveFocusedElement
+        return try? resolver(NSWorkspace.shared.frontmostApplication).get().element
     }
 
     private func validateElement(_ element: AXUIElement, expectedPID: pid_t?) throws {
@@ -369,12 +433,24 @@ final class PasteService {
         return false
     }
 
+    /// Remaining frontmost settle delay (ms) after subtracting time already
+    /// elapsed since key-up (post-roll, audio prep, ASR, post-processing).
+    static func frontmostSettleDelayMs(
+        target: PasteTarget,
+        configuredDelayMs: Int,
+        elapsedSinceKeyUpMs: Int
+    ) -> Int {
+        guard requiresFrontmostSettle(target) else { return 0 }
+        return max(0, max(0, configuredDelayMs) - max(0, elapsedSinceKeyUpMs))
+    }
+
     // Hold ownership until restoration finishes, even though Cmd+V returns at posting.
-    private func acquireClipboard() async throws {
+    // Returns true when the caller suspended waiting for an earlier clipboard restore.
+    private func acquireClipboard() async throws -> Bool {
         try Task.checkCancellation()
         guard clipboardInUse else {
             clipboardInUse = true
-            return
+            return false
         }
 
         let id = UUID()
@@ -390,6 +466,7 @@ final class PasteService {
                 }
             }
         }
+        return true
     }
 
     private func releaseClipboard() {
@@ -469,8 +546,22 @@ final class PasteService {
         timeoutSeconds: TimeInterval = 0.15,
         pollIntervalSeconds: TimeInterval = 0.005
     ) async -> Bool {
+        await waitForPasteboardCommitStatus(
+            pasteboard: pasteboard,
+            targetChangeCount: targetChangeCount,
+            timeoutSeconds: timeoutSeconds,
+            pollIntervalSeconds: pollIntervalSeconds
+        ).committed
+    }
+
+    private func waitForPasteboardCommitStatus(
+        pasteboard: NSPasteboard,
+        targetChangeCount: Int,
+        timeoutSeconds: TimeInterval = 0.15,
+        pollIntervalSeconds: TimeInterval = 0.005
+    ) async -> (committed: Bool, didSuspend: Bool) {
         if targetChangeCount <= pasteboard.changeCount {
-            return true
+            return (true, false)
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
@@ -478,12 +569,12 @@ final class PasteService {
             // the UI and overlay animations never stall. Cancellation aborts
             // promptly; the caller decides what that means.
             try? await Task.sleep(nanoseconds: UInt64(pollIntervalSeconds * 1_000_000_000))
-            if Task.isCancelled { return false }
+            if Task.isCancelled { return (false, true) }
             if pasteboard.changeCount >= targetChangeCount {
-                return true
+                return (true, true)
             }
         }
-        return false
+        return (false, true)
     }
 
     /// A successful SET with uncertain readback or a messaging failure
@@ -511,10 +602,15 @@ final class PasteService {
         default:
             throw PasteServiceError.deliveryUnconfirmed
         }
-        for _ in 0..<3 {
-            do {
-                try await Task.sleep(for: .milliseconds(40))
-            } catch {
+        for delayMs in Self.verifyBackoffDelaysMs {
+            if delayMs > 0 {
+                do {
+                    try await strategies.sleepMilliseconds(delayMs)
+                } catch {
+                    throw PasteServiceError.deliveryUnconfirmed
+                }
+            }
+            if Task.isCancelled {
                 throw PasteServiceError.deliveryUnconfirmed
             }
             if let after = strategies.getElementValue(element), after != before {
@@ -568,7 +664,11 @@ final class PasteService {
         return chunks
     }
 
-    private static func postUnicodeTextIfPossible(_ text: String, validate: () throws -> Void) throws -> Bool {
+    private static func postUnicodeTextIfPossible(
+        _ text: String,
+        validate: () throws -> Void,
+        sleepMilliseconds: (Int) async throws -> Void
+    ) async throws -> Bool {
         let utf16 = text.utf16
         let chunks = unicodeEventChunks(utf16)
         guard !chunks.isEmpty else {
@@ -582,10 +682,7 @@ final class PasteService {
         // never runs and a dropped burst logs a false `inserted`): one giant
         // keyDown/keyUp pair carrying 100+ units is unlike real typing and is
         // intermittently swallowed by the browser pipeline. Post ≤64-unit
-        // bursts mimicking keystrokes, with a 4ms gap so the runloop drains.
-        // Total main-block stays under ~15ms; the paste path already sleeps
-        // 50-80ms around this call.
-        let gapMicros: useconds_t = 4_000
+        // bursts mimicking keystrokes, with a cooperative 4ms gap so the runloop drains.
         for (index, chunk) in chunks.enumerated() {
             guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
                   let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
@@ -605,7 +702,11 @@ final class PasteService {
             keyDown.post(tap: .cghidEventTap)
             keyUp.post(tap: .cghidEventTap)
             if index + 1 < chunks.count {
-                usleep(gapMicros)
+                do {
+                    try await sleepMilliseconds(4)
+                } catch {
+                    throw PasteServiceError.deliveryUnconfirmed
+                }
             }
         }
         if KalamDiagnosticFlags.verboseAudio {

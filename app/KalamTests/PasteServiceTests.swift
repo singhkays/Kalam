@@ -676,6 +676,158 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertFalse(PasteService.requiresFrontmostSettle(.capturedApp(42)))
     }
 
+    func testFrontmostSettleDelayAccountsForElapsedTimeSinceKeyUp() {
+        XCTAssertEqual(
+            PasteService.frontmostSettleDelayMs(target: .frontmost, configuredDelayMs: 80, elapsedSinceKeyUpMs: 30),
+            50
+        )
+        XCTAssertEqual(
+            PasteService.frontmostSettleDelayMs(target: .frontmost, configuredDelayMs: 80, elapsedSinceKeyUpMs: 80),
+            0
+        )
+        XCTAssertEqual(
+            PasteService.frontmostSettleDelayMs(target: .frontmost, configuredDelayMs: 50, elapsedSinceKeyUpMs: 140),
+            0
+        )
+        let element = AXUIElementCreateSystemWide()
+        XCTAssertEqual(
+            PasteService.frontmostSettleDelayMs(target: .capturedElement(element), configuredDelayMs: 80, elapsedSinceKeyUpMs: 0),
+            0
+        )
+        XCTAssertEqual(
+            PasteService.frontmostSettleDelayMs(target: .capturedApp(42), configuredDelayMs: 80, elapsedSinceKeyUpMs: 0),
+            0
+        )
+    }
+
+    func testUncontendedCmdVFallbackResolvesFocusOnce() async throws {
+        // Case 1: focus resolution fails (partial-AX app)
+        do {
+            var resolveCount = 0
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.resolveFocusedElement = { _ in
+                resolveCount += 1
+                return .failure(AccessibilityFocusResolutionError(reason: "no element"))
+            }
+            strategies.postCmdV = { true }
+            let service = PasteService(strategies: strategies)
+            try await service.paste("hello", preferPid: 99, pidPostingEnabled: false)
+            XCTAssertEqual(resolveCount, 1, "uncontended fallback must resolve focus only once")
+        }
+
+        // Case 2: Tier-1 definitively refuses (attributeUnsupported)
+        do {
+            var resolveCount = 0
+            let element = AXUIElementCreateSystemWide()
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.resolveFocusedElement = { _ in
+                resolveCount += 1
+                return .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
+            }
+            strategies.axGetPid = { _ in 99 }
+            strategies.getElementRole = { _ in "AXTextField" }
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postCmdV = { true }
+            let service = PasteService(strategies: strategies)
+            try await service.paste("hello", preferPid: 99, pidPostingEnabled: false)
+            XCTAssertEqual(resolveCount, 1, "uncontended Tier-1 refusal fallback must resolve focus only once")
+        }
+    }
+
+    func testQueuedClipboardFallbackRevalidatesSecureFieldAfterRestore() async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        let element = AXUIElementCreateSystemWide()
+        var isSecure = false
+        var resolveCount = 0
+        let secondReachedFallback = expectation(description: "Second paste reached clipboard fallback")
+        var restore: (@MainActor () -> Void)?
+        var posts = 0
+
+        strategies.resolveFocusedElement = { _ in
+            resolveCount += 1
+            return .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
+        }
+        strategies.axGetPid = { _ in 99 }
+        strategies.getElementRole = { _ in "AXTextField" }
+        strategies.getElementSubrole = { _ in isSecure ? kAXSecureTextFieldSubrole : nil }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.postUnicodeText = { text in
+            if text == "second" { secondReachedFallback.fulfill() }
+            return false
+        }
+        strategies.postCmdV = { posts += 1; return true }
+        strategies.scheduleClipboardRestore = { _, action in restore = action }
+
+        let service = PasteService(strategies: strategies)
+        try await service.paste("first", preferPid: 99, pidPostingEnabled: false)
+        XCTAssertEqual(resolveCount, 1)
+
+        let second = Task { try await service.paste("second", preferPid: 99, pidPostingEnabled: false) }
+        await fulfillment(of: [secondReachedFallback], timeout: 1)
+
+        // While queued behind first's grace period, focus moves to a secure field.
+        isSecure = true
+        try XCTUnwrap(restore)()
+        restore = nil
+
+        do {
+            try await second.value
+            XCTFail("Queued paste must revalidate focus and refuse secure field before touching pasteboard")
+        } catch PasteServiceError.secureField {
+            // expected
+        }
+        XCTAssertEqual(resolveCount, 3, "second paste must resolve initially and re-resolve after clipboard wait")
+        XCTAssertEqual(posts, 1, "second paste must not post Cmd+V into secure field")
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+    }
+
+    func testSkipDescendantSearchUsesNoCrawlResolverOnPartialAXFrontmost() async throws {
+        do {
+            var fullResolveCalls = 0
+            var noCrawlResolveCalls = 0
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.restoreDelay = 0
+            strategies.resolveFocusedElement = { _ in
+                fullResolveCalls += 1
+                return .failure(AccessibilityFocusResolutionError(reason: "full walk"))
+            }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                noCrawlResolveCalls += 1
+                return .failure(AccessibilityFocusResolutionError(reason: "no crawl"))
+            }
+            strategies.postCmdV = { true }
+
+            let service = PasteService(strategies: strategies)
+            try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: true)
+            XCTAssertEqual(fullResolveCalls, 0)
+            XCTAssertEqual(noCrawlResolveCalls, 1)
+        }
+
+        do {
+            var fullResolveCalls = 0
+            var noCrawlResolveCalls = 0
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.restoreDelay = 0
+            strategies.resolveFocusedElement = { _ in
+                fullResolveCalls += 1
+                return .failure(AccessibilityFocusResolutionError(reason: "full walk"))
+            }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                noCrawlResolveCalls += 1
+                return .failure(AccessibilityFocusResolutionError(reason: "no crawl"))
+            }
+            strategies.postCmdV = { true }
+
+            let service = PasteService(strategies: strategies)
+            try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: false)
+            XCTAssertEqual(fullResolveCalls, 1)
+            XCTAssertEqual(noCrawlResolveCalls, 0)
+        }
+    }
+
     func testPidPostingDisabledGoesStraightToGlobalCmdV() async throws {
         var strategies = makeFailingUnicodeStrategies()
         var pidCalls = 0
@@ -722,6 +874,46 @@ final class PasteServiceTests: XCTestCase {
         try await service.paste("hello", preferPid: nil, pidPostingEnabled: true)
         XCTAssertEqual(pidCalls, 0)
         XCTAssertEqual(globalCalls, 1)
+    }
+
+    func testPrefetchedClipboardSnapshotReusedWhenUnchangedAndDiscardedWhenStale() async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("before-prefetch", forType: .string)
+        let posted = expectation(description: "cmdV posted")
+        strategies.postCmdV = { posted.fulfill(); return true }
+        strategies.restoreDelay = 0
+        let service = PasteService(strategies: strategies)
+
+        let longText = String(repeating: "a", count: 220)
+        let prefetched = try XCTUnwrap(service.prefetchClipboardSnapshotIfLikelyCmdV(
+            textUTF16Count: longText.utf16.count,
+            targetElement: nil,
+            destinationPID: nil
+        ))
+        XCTAssertNil(service.prefetchClipboardSnapshotIfLikelyCmdV(
+            textUTF16Count: 10,
+            targetElement: nil,
+            destinationPID: nil
+        ))
+
+        // Valid prefetch: changeCount unchanged → reused & restored to "before-prefetch".
+        try await service.paste(longText, preferPid: nil, pidPostingEnabled: false, prefetchedClipboard: prefetched)
+        await fulfillment(of: [posted], timeout: 1.0)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(pasteboard.string(forType: .string), "before-prefetch")
+
+        // Stale prefetch: clipboard mutated afterward → stale snapshot discarded, fresh content preserved.
+        pasteboard.clearContents()
+        pasteboard.setString("updated-clipboard", forType: .string)
+        let posted2 = expectation(description: "cmdV2 posted")
+        strategies.postCmdV = { posted2.fulfill(); return true }
+        let service2 = PasteService(strategies: strategies)
+        try await service2.paste(longText, preferPid: nil, pidPostingEnabled: false, prefetchedClipboard: prefetched)
+        await fulfillment(of: [posted2], timeout: 1.0)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(pasteboard.string(forType: .string), "updated-clipboard")
     }
 }
 

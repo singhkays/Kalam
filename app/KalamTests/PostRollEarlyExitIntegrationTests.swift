@@ -96,4 +96,86 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         let currentResult = await recorder.finishStop(expectedGeneration: currentGeneration)
         XCTAssertFalse(currentResult.isEmpty)
     }
+
+    @MainActor
+    func testSnrAwareTrustedQuietTailFinishesNearTightenedQuietBudget() async throws {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+
+        // Fill the 256 ms ring (4096 samples) with speech + trailing silence so
+        // p95 - p05 gives trusted SNR (>= 12 dB) while the 960-sample tail is quiet.
+        recorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
+        recorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
+        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(), 12)
+
+        let feeder = Task { [weak recorder] in
+            for _ in 0..<200 {
+                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
+        }
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        let start = CFAbsoluteTimeGetCurrent()
+        let samples = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 2000
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+
+        XCTAssertFalse(samples.isEmpty)
+        XCTAssertGreaterThanOrEqual(recorder.lastPostRollSNR, 12)
+        XCTAssertGreaterThanOrEqual(elapsedMs, 25)
+        // Pre-key-up silence credit + buffer-driven wakeups finish well under 95 ms
+        // (vs 105+ ms uncredited and 255+ ms pre-Track-1).
+        XCTAssertLessThan(elapsedMs, 95)
+    }
+
+    @MainActor
+    func testSnrAwareActiveSpeechAtKeyUpDoesNotCreditEarlyExit() async throws {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+
+        // Earlier silence sets p05 floor (trusted room SNR >= 12 dB), while
+        // loud speech right at the end ensures 0 ms pre-key-up quiet credit.
+        recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0.0))
+        recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
+        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(), 12)
+
+        let feeder = Task { [weak recorder] in
+            // Let stopWithEarlyExit sample the active-speech key-up ring before post-key-up silence arrives.
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            for _ in 0..<200 {
+                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
+        }
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        let start = CFAbsoluteTimeGetCurrent()
+        let samples = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 2000
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+
+        XCTAssertFalse(samples.isEmpty)
+        XCTAssertGreaterThanOrEqual(recorder.lastPostRollSNR, 12)
+        // Active speech at key-up must receive zero credit and wait the full post-speech quiet window.
+        XCTAssertGreaterThanOrEqual(elapsedMs, 95)
+    }
 }

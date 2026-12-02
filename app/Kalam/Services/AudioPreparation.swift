@@ -17,26 +17,26 @@ actor AudioPreparation {
         guard !Task.isCancelled else { return nil }
 
         let originalSampleCount = input.count
-        var trimmed = SilenceTrimmer.trimAndNormalize(samples: input, sampleRate: 16_000, padMs: padMs)
-        defer { trimmed.secureZero() }
+        var trimmedResult = SilenceTrimmer.trimAndNormalizeWithEnergies(samples: input, sampleRate: 16_000, padMs: padMs)
+        defer { trimmedResult.samples.secureZero() }
         input.secureZero()
         input.removeAll(keepingCapacity: false)
         let trimCompletedAt = CFAbsoluteTimeGetCurrent()
         guard !Task.isCancelled else { return nil }
 
-        let trimmedSampleCount = trimmed.count
-        let quality = trimmed.isEmpty ? nil : SpeechQualityGuard.diagnose(samples: trimmed, sampleRate: 16_000)
+        let trimmedSampleCount = trimmedResult.samples.count
+        let quality = trimmedResult.samples.isEmpty ? nil : SpeechQualityGuard.diagnose(energiesDb: trimmedResult.energiesDb)
         guard !Task.isCancelled else { return nil }
 
         var accepted: [Float] = []
         if quality?.verdict == true {
             // FluidAudio requires at least 300 ms. Copy short clips into
             // padded storage so the original allocation can be wiped.
-            if trimmed.count < 4800 {
+            if trimmedResult.samples.count < 4800 {
                 accepted = [Float](repeating: 0, count: 4800)
-                accepted.replaceSubrange(..<trimmed.count, with: trimmed)
+                accepted.replaceSubrange(..<trimmedResult.samples.count, with: trimmedResult.samples)
             } else {
-                swap(&accepted, &trimmed)
+                swap(&accepted, &trimmedResult.samples)
             }
         }
         return Result(

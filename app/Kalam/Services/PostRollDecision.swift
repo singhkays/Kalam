@@ -16,7 +16,8 @@ enum PostRollDecision {
     /// Jot-derived constants mapped onto Kalam's floorDb/percentile model
     /// (the operative speech-like margin is `floorMarginDb`).
     struct ExtensionConstants: Sendable, Equatable {
-        var quietToStopMs: Int = 250
+        var quietToStopMs: Int = 100
+        var creditedMinMs: Int = 30
         var absoluteCapMs: Int = 1500
         var floorMarginDb: Float = 3
         var trustSnrDb: Float = 12
@@ -166,6 +167,132 @@ enum PostRollDecision {
         if tailIsSpeechLike { return false }
         let required = requiredQuietPolls(config: config, snrDb: snrDb)
         return consecutiveSilentPolls >= required
+    }
+
+    struct KeyUpRingAnalysis: Equatable, Sendable {
+        let snrDb: Float
+        let trailingQuietMs: Int
+    }
+
+    struct PreKeyUpCredit: Equatable, Sendable {
+        let effectiveMinMs: Int
+        let creditedQuietMs: Int
+        let minPostKeyUpChecks: Int
+    }
+
+    /// Single-pass analysis of the recent waveform ring at PTT key-up.
+    /// Computes room SNR (p95 - p05, exact parity with `estimatedSNR`) AND the
+    /// contiguous trailing non-speech-like quiet duration (in ms) already
+    /// present before key-up.
+    static func analyzeRingAtKeyUp(
+        samples: [Float],
+        sampleRate: Int,
+        windowMs: Int = 20,
+        floorMarginDb: Float = 3,
+        absoluteCapDb: Float = -35
+    ) -> KeyUpRingAnalysis {
+        guard !samples.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
+        let energiesDb = SilenceTrimmer.windowedEnergiesDb(
+            samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        guard !energiesDb.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
+        let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
+        let peakDb = SilenceTrimmer.percentile(energiesDb, p: 0.95)
+        let snrDb = min(60, max(0, peakDb - floorDb))
+        let quietThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
+        var quietWindows = 0
+        for db in energiesDb.reversed() {
+            if db <= quietThreshold {
+                quietWindows += 1
+            } else {
+                break
+            }
+        }
+        return KeyUpRingAnalysis(snrDb: snrDb, trailingQuietMs: quietWindows * windowMs)
+    }
+
+    /// Credits pre-key-up trailing silence ONLY in trusted quiet rooms
+    /// (`snrDb >= trustSnrDb`) on non-Bluetooth transports. Always retains a
+    /// hardware/resampler flush floor (`creditedMinMs = 30 ms`) and at least
+    /// 2 post-key-up quiet observations so a trailing phoneme arriving at t=0
+    /// resets the credit and falls back to the full uncredited window.
+    static func preKeyUpCredit(
+        config: Config,
+        snrDb: Float,
+        trailingQuietMs: Int,
+        isBluetooth: Bool
+    ) -> PreKeyUpCredit {
+        guard case .snrAware(let c) = config.extensionPolicy,
+              !isBluetooth,
+              snrDb >= c.trustSnrDb,
+              trailingQuietMs > 0 else {
+            return PreKeyUpCredit(
+                effectiveMinMs: config.minMs,
+                creditedQuietMs: 0,
+                minPostKeyUpChecks: config.requiredSilentPolls
+            )
+        }
+        let floorMs = min(config.minMs, max(0, c.creditedMinMs))
+        let effectiveMinMs = max(floorMs, config.minMs - trailingQuietMs)
+        let minChecks = min(config.requiredSilentPolls, 2)
+        return PreKeyUpCredit(
+            effectiveMinMs: effectiveMinMs,
+            creditedQuietMs: trailingQuietMs,
+            minPostKeyUpChecks: minChecks
+        )
+    }
+
+    /// Wall-clock continuous quiet duration finish predicate (immune to variable
+    /// buffer-arrival intervals vs fixed 15 ms timer ticks).
+    static func shouldFinishWithSilenceDuration(
+        config: Config,
+        segmentEstimateMs: Int,
+        snrDb: Float,
+        elapsedMs: Int,
+        continuousQuietMs: Int,
+        postKeyUpQuietChecks: Int,
+        tailIsSpeechLike: Bool,
+        effectiveMinMs: Int,
+        minPostKeyUpChecks: Int
+    ) -> Bool {
+        let effectiveMax = effectiveMaxMs(config: config, segmentEstimateMs: segmentEstimateMs, snrDb: snrDb)
+        if elapsedMs >= effectiveMax { return true }
+        guard elapsedMs >= effectiveMinMs else { return false }
+        if tailIsSpeechLike { return false }
+        guard postKeyUpQuietChecks >= minPostKeyUpChecks else { return false }
+        if case .snrAware(let c) = config.extensionPolicy, snrDb >= c.trustSnrDb {
+            return continuousQuietMs >= c.quietToStopMs
+        }
+        return true
+    }
+
+    struct TailStatus: Equatable, Sendable {
+        let isSilent: Bool
+        let isSpeechLike: Bool
+    }
+
+    /// Single-pass tail check for SNR-aware polling: computes windowed RMS
+    /// energies and the 5th-percentile floor once, returning both the stop
+    /// silence predicate (`stopMarginDb`) and the stricter speech-like
+    /// predicate (`floorMarginDb`). Exact parity with calling `tailIsSilent`
+    /// and `tailIsSpeechLike` separately.
+    static func analyzeTail(
+        samples: [Float],
+        sampleRate: Int,
+        windowMs: Int = 20,
+        stopMarginDb: Float = 6,
+        floorMarginDb: Float = 3,
+        absoluteCapDb: Float = -35
+    ) -> TailStatus {
+        guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
+        let energiesDb = SilenceTrimmer.windowedEnergiesDb(
+            samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        guard !energiesDb.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
+        let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
+        let silentThreshold = min(floorDb + stopMarginDb, absoluteCapDb)
+        let speechThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
+        let isSilent = energiesDb.allSatisfy { $0 <= silentThreshold }
+        let isSpeechLike = !energiesDb.allSatisfy { $0 <= speechThreshold }
+        return TailStatus(isSilent: isSilent, isSpeechLike: isSpeechLike)
     }
 
     /// Tail-silence verdict for a trailing sample slice (16 kHz mono).

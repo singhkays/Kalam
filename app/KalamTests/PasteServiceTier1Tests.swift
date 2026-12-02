@@ -346,4 +346,83 @@ final class PasteServiceTier1Tests: XCTestCase {
         try await service.paste(into: fakeElement, text: "captured hello")
         XCTAssertEqual(setCalls, 1)
     }
+
+    func testImmediateAXReadbackConfirmsWithZeroSleeps() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = ""
+        var recordedSleeps: [Int] = []
+        strategies.getElementValue = { _ in document }
+        strategies.axSetSelectedText = { _, text in
+            document = text
+            return .success
+        }
+        strategies.sleepMilliseconds = { ms in
+            recordedSleeps.append(ms)
+        }
+
+        try await PasteService(strategies: strategies).paste("instant", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(document, "instant")
+        XCTAssertEqual(recordedSleeps, [], "synchronous AX update must confirm on immediate probe without sleeping")
+    }
+
+    func testDelayedAXReadbackUsesEscalatingBackoffUpToFull120msBudget() async throws {
+        // Succeed on probe 2 (after 8 ms sleep)
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var document = "old"
+            var readCount = 0
+            var recordedSleeps: [Int] = []
+            strategies.getElementValue = { _ in
+                readCount += 1
+                // Read 1 = before; Read 2 = probe 0ms (stale); Read 3 = probe 8ms (updated)
+                return readCount >= 3 ? "updated" : document
+            }
+            strategies.axSetSelectedText = { _, _ in .success }
+            strategies.sleepMilliseconds = { ms in
+                recordedSleeps.append(ms)
+            }
+            try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(recordedSleeps, [8])
+        }
+
+        // Succeed on probe 5 (after full escalating backoff [8, 20, 40, 52])
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var readCount = 0
+            var recordedSleeps: [Int] = []
+            strategies.getElementValue = { _ in
+                readCount += 1
+                // Read 1 = before; Reads 2..5 = probes 1..4; Read 6 = probe 5
+                return readCount >= 6 ? "updated" : "old"
+            }
+            strategies.axSetSelectedText = { _, _ in .success }
+            strategies.sleepMilliseconds = { ms in
+                recordedSleeps.append(ms)
+            }
+            try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(recordedSleeps, [8, 20, 40, 52])
+            XCTAssertEqual(recordedSleeps.reduce(0, +), 120)
+        }
+
+        // Never matches: throws deliveryUnconfirmed after full 120 ms backoff
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var recordedSleeps: [Int] = []
+            strategies.getElementValue = { _ in "old" }
+            strategies.axSetSelectedText = { _, _ in .success }
+            strategies.sleepMilliseconds = { ms in
+                recordedSleeps.append(ms)
+            }
+            do {
+                try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
+                XCTFail("unchanged value must throw deliveryUnconfirmed")
+            } catch PasteServiceError.deliveryUnconfirmed {}
+            XCTAssertEqual(recordedSleeps, [8, 20, 40, 52])
+            XCTAssertEqual(recordedSleeps.reduce(0, +), 120)
+        }
+    }
 }

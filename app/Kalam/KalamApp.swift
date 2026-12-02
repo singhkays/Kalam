@@ -52,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let snrQuietToStopMsKey = "internal.latency.snrQuietToStopMs"
         static let snrRelativeCapKey = "internal.latency.snrRelativeCap"
         static let snrFloorMarginDbKey = "internal.latency.snrFloorMarginDb"
+        static let speculativeAsrEnabledKey = "internal.latency.speculativeAsrEnabled"
 
         static let defaultPostRollMinMs = 100
         static let defaultPostRollMaxMs = 150
@@ -61,9 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let defaultSnrAwareEnabled = true
         static let defaultSnrTrustDb: Float = 12
         static let defaultSnrAbsoluteCapMs = 1500
-        static let defaultSnrQuietToStopMs = 250
+        static let defaultSnrQuietToStopMs = 100
         static let defaultSnrRelativeCap: Float = 0.30
         static let defaultSnrFloorMarginDb: Float = 3
+        static let defaultSpeculativeAsrEnabled = true
 
         /// Build the Task-3 config from defaults. When the kill switch is OFF,
         /// returns a `.fixed` config identical to the K-49 behavior. When ON,
@@ -100,6 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return defaultSnrAwareEnabled
             }
             return defaults.bool(forKey: snrAwareEnabledKey)
+        }
+
+        nonisolated static func isSpeculativeAsrEnabled(defaults: UserDefaults) -> Bool {
+            guard defaults.object(forKey: speculativeAsrEnabledKey) != nil else {
+                return defaultSpeculativeAsrEnabled
+            }
+            return defaults.bool(forKey: speculativeAsrEnabledKey)
         }
 
         nonisolated static func postRollConfig(postRollMs: Int, defaults: UserDefaults) -> PostRollDecision.Config {
@@ -155,6 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictationTargetElement: AXUIElement?
     private var heldTranscript: PasteService.HeldTranscript?
     private var heldDeliveryTask: Task<Void, Never>?
+    private var speculativeWatcherTask: Task<Void, Never>?
+    private var pendingSpeculativeASR: PendingSpeculativeASR?
+    private var sealedSpeculativeChunks: [SealedChunkASR] = []
+    private var sealedCommittedOffset = 0
 
     // K-52: pure lifecycle decision state (DictationStateMachine). Mutated
     // only through dispatchLifecycle, which realizes the machine's ordered
@@ -290,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             LatencyTuningOptions.snrQuietToStopMsKey: LatencyTuningOptions.defaultSnrQuietToStopMs,
             LatencyTuningOptions.snrRelativeCapKey: LatencyTuningOptions.defaultSnrRelativeCap,
             LatencyTuningOptions.snrFloorMarginDbKey: LatencyTuningOptions.defaultSnrFloorMarginDb,
+            LatencyTuningOptions.speculativeAsrEnabledKey: LatencyTuningOptions.defaultSpeculativeAsrEnabled,
             // Diagnostic console gating (default OFF): high-frequency audio /
             // enumeration telemetry. Enable with:
             // defaults write singhkays.Kalam internal.logging.verboseAudio -bool YES
@@ -838,15 +852,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch phase {
         case .recording:
             pttState.recordingDidStop()
+            cancelSpeculativeASR()
             cancelMicStallWatchdog()
             stopRecordingDucking()
             playRecordingChime()
             discardRecordingAudio()
         case .finalizing:
             // Interrupt post-roll. The existing stop task still owns the drain and teardown.
+            cancelSpeculativeASR()
             recordingStopTask?.cancel()
         default:
-            break
+            cancelSpeculativeASR()
         }
 
         // The lifecycle dispatch presents preserved text as the session settles.
@@ -1015,6 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A bounded start in flight across sleep cannot be trusted to commit:
         // abandon it (self-cleans) so the first post-wake press starts fresh.
         cancelPendingStartIfActive(reason: "wake")
+        cancelSpeculativeASR()
         stopRecordingDucking()
         let wasLifecycleActive = lifecycle.isActive
         if isRecording || wasLifecycleActive {
@@ -1266,6 +1283,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Mid-hold stall watchdog starts only on a committed recording (same
         // gate as the lifecycle machine advance below).
         startMicStallWatchdog(isHoldMode: triggerMode == .hold)
+        let isBluetoothStart = self.audio.lastSessionTiming.transportTag == "bluetooth"
+        startSpeculativeWatcher(
+            sessionID: sessionID,
+            audioGeneration: audio.captureGeneration,
+            padMs: isBluetoothStart ? 1000 : 300,
+            isBluetooth: isBluetoothStart
+        )
 
         // Bluetooth HFP protection: opening the SCO mic flips the whole
         // Bluetooth route (A2DP music -> HFP call). Any output touch during
@@ -1274,7 +1298,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // live (617ms first buffer, then tap starvation to shortfall). The
         // indicator pill is the start cue on Bluetooth; audio stays untouched
         // until the stream settles. Mic-first order is unchanged.
-        let isBluetoothStart = self.audio.lastSessionTiming.transportTag == "bluetooth"
         // Play chime (so user hears it at full volume)
         let chimeDuration: TimeInterval
         if isBluetoothStart {
@@ -1355,6 +1378,254 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// release and retry instead of dictating into a dead mic. On recovery it
     /// re-shows the recording pill (timer restarts — cosmetic, documented).
     /// Warn-only: capture, transcription, and paste behavior are unchanged.
+    private func cancelSpeculativeASR() {
+        speculativeWatcherTask?.cancel()
+        speculativeWatcherTask = nil
+        pendingSpeculativeASR?.task.cancel()
+        pendingSpeculativeASR = nil
+        for chunk in sealedSpeculativeChunks {
+            chunk.task.cancel()
+        }
+        sealedSpeculativeChunks.removeAll()
+        sealedCommittedOffset = 0
+    }
+
+    private func takeSpeculativeSession(for generation: Int) -> SpeculativeSessionState? {
+        speculativeWatcherTask?.cancel()
+        speculativeWatcherTask = nil
+        let pending = pendingSpeculativeASR
+        pendingSpeculativeASR = nil
+        let chunks = sealedSpeculativeChunks
+        sealedSpeculativeChunks.removeAll()
+        let committedOffset = sealedCommittedOffset
+        sealedCommittedOffset = 0
+
+        guard pending != nil || !chunks.isEmpty else { return nil }
+        let matchingChunks = chunks.filter { $0.generation == generation }
+        for chunk in chunks where chunk.generation != generation {
+            chunk.task.cancel()
+        }
+        let matchingPending: PendingSpeculativeASR?
+        if let pending, pending.generation == generation {
+            matchingPending = pending
+        } else {
+            pending?.task.cancel()
+            matchingPending = nil
+        }
+        guard matchingPending != nil || !matchingChunks.isEmpty else { return nil }
+        return SpeculativeSessionState(
+            generation: generation,
+            sealedChunks: matchingChunks,
+            committedSampleOffset: matchingChunks.isEmpty ? 0 : committedOffset,
+            pendingTail: matchingPending
+        )
+    }
+
+    private func startSpeculativeTask(
+        samples: consuming [Float],
+        startSampleOffset: Int = 0,
+        snapshotSampleCount: Int? = nil,
+        padMs: Int,
+        generation: Int
+    ) -> PendingSpeculativeASR {
+        let totalSnapshotCount = snapshotSampleCount ?? (startSampleOffset + samples.count)
+        let captured = CapturedPCM(consume samples)
+        let task = Task<SpeculativeASRTaskResult, Never>(priority: .userInitiated) { [weak self, captured, totalSnapshotCount, padMs] in
+            var input = captured.take()
+            defer { input.secureZero() }
+            guard let self, !Task.isCancelled else { return .failedOrCancelled }
+            var preparationInput: [Float] = []
+            swap(&preparationInput, &input)
+            guard var prepared = await self.audioPreparation.prepare(samples: consume preparationInput, padMs: padMs) else {
+                return .failedOrCancelled
+            }
+            defer { prepared.samples.secureZero() }
+            guard !Task.isCancelled else { return .failedOrCancelled }
+            guard let guardDiag = prepared.quality, guardDiag.verdict else {
+                return .noSpeech(
+                    originalSampleCount: prepared.originalSampleCount,
+                    trimmedSampleCount: prepared.trimmedSampleCount,
+                    quality: prepared.quality
+                )
+            }
+            var normalized: [Float] = []
+            swap(&normalized, &prepared.samples)
+            let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
+            let asrStart = CFAbsoluteTimeGetCurrent()
+            do {
+                let text = try await self.asr.transcribe(samples: consume normalized)
+                guard !Task.isCancelled else { return .failedOrCancelled }
+                let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: totalSnapshotCount,
+                    padMs: padMs,
+                    originalSampleCount: prepared.originalSampleCount,
+                    trimmedSampleCount: prepared.trimmedSampleCount,
+                    trimCompletedAt: prepared.trimCompletedAt,
+                    quality: guardDiag,
+                    asrInputMs: asrInputMs,
+                    text: text,
+                    asrDurationMs: asrDurationMs
+                ))
+            } catch {
+                return .failedOrCancelled
+            }
+        }
+        return PendingSpeculativeASR(
+            generation: generation,
+            startSampleOffset: startSampleOffset,
+            snapshotSampleCount: totalSnapshotCount,
+            padMs: padMs,
+            task: task
+        )
+    }
+
+    private func startSpeculativeWatcher(
+        sessionID: SessionID,
+        audioGeneration: Int,
+        padMs: Int,
+        isBluetooth: Bool
+    ) {
+        cancelSpeculativeASR()
+        let defaults = UserDefaults.standard
+        guard !isBluetooth, LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults) else { return }
+        let snrConstants = LatencyTuningOptions.snrConstants(from: defaults)
+        speculativeWatcherTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var lastCallbacks = self.audio.publishedCallbackCount()
+            var lastSpeculatedCount: Int?
+            var pauseTracker = ChunkedASRPolicy.PauseTracker()
+            while !Task.isCancelled,
+                  self.isRecording,
+                  self.recordingSessions.isCurrentSession(sessionID) {
+                await self.audio.waitForNextBufferOrTimeout(
+                    afterCallbackCount: lastCallbacks,
+                    timeoutNanoseconds: 40_000_000
+                )
+                guard !Task.isCancelled,
+                      self.isRecording,
+                      self.recordingSessions.isCurrentSession(sessionID) else { return }
+                lastCallbacks = self.audio.publishedCallbackCount()
+
+                var ring = self.audio.recentRingSnapshot()
+                let analysis = PostRollDecision.analyzeRingAtKeyUp(
+                    samples: ring,
+                    sampleRate: 16_000,
+                    floorMarginDb: snrConstants.floorMarginDb
+                )
+                ring.secureZero()
+
+                if let existing = self.pendingSpeculativeASR, analysis.trailingQuietMs == 0 {
+                    existing.task.cancel()
+                    self.pendingSpeculativeASR = nil
+                }
+
+                let count = self.audio.capturedSampleCount(expectedGeneration: audioGeneration)
+                let committedOffset = self.sealedCommittedOffset
+                let sustainedQuietMs = pauseTracker.observe(
+                    capturedSamples: count,
+                    committedOffset: committedOffset,
+                    trailingQuietMs: analysis.trailingQuietMs
+                )
+
+                // 1C-2B: On longer holds (>= 6 s uncommitted speech) with a sustained pause
+                // (>= 400 ms), seal the preceding utterance chunk so ASR runs mid-hold.
+                if let splitSample = ChunkedASRPolicy.shouldSealChunk(
+                    committedOffset: committedOffset,
+                    capturedSamples: count,
+                    sustainedQuietMs: sustainedQuietMs,
+                    ringAnalysis: analysis,
+                    trustSnrDb: snrConstants.trustSnrDb,
+                    isBluetooth: isBluetooth,
+                    sealedChunkCount: self.sealedSpeculativeChunks.count
+                ),
+                await self.asr.isReady {
+                    guard !Task.isCancelled,
+                          self.isRecording,
+                          self.recordingSessions.isCurrentSession(sessionID) else { return }
+                    let sealedChunk: SealedChunkASR?
+                    if let existing = self.pendingSpeculativeASR,
+                       existing.generation == audioGeneration,
+                       existing.startSampleOffset == committedOffset,
+                       existing.padMs == padMs,
+                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minChunkSamples {
+                        self.pendingSpeculativeASR = nil
+                        sealedChunk = SealedChunkASR(
+                            generation: audioGeneration,
+                            startSampleOffset: committedOffset,
+                            endSampleOffset: splitSample,
+                            padMs: padMs,
+                            task: existing.task
+                        )
+                    } else if let chunkSamples = self.audio.snapshotCapturedSamples(
+                        expectedGeneration: audioGeneration,
+                        range: committedOffset..<splitSample
+                    ) {
+                        self.pendingSpeculativeASR?.task.cancel()
+                        self.pendingSpeculativeASR = nil
+                        let chunkPending = self.startSpeculativeTask(
+                            samples: consume chunkSamples,
+                            startSampleOffset: committedOffset,
+                            snapshotSampleCount: splitSample,
+                            padMs: padMs,
+                            generation: audioGeneration
+                        )
+                        sealedChunk = SealedChunkASR(
+                            generation: audioGeneration,
+                            startSampleOffset: committedOffset,
+                            endSampleOffset: splitSample,
+                            padMs: padMs,
+                            task: chunkPending.task
+                        )
+                    } else {
+                        sealedChunk = nil
+                    }
+                    if let sealedChunk {
+                        self.sealedSpeculativeChunks.append(sealedChunk)
+                        self.sealedCommittedOffset = splitSample
+                        self.lastSpeculatedCountResetHelper(&lastSpeculatedCount)
+                        pauseTracker.reset()
+                    }
+                    continue
+                }
+
+                guard self.pendingSpeculativeASR == nil else { continue }
+                let uncommittedCount = count - committedOffset
+                guard SpeculativeASRPolicy.shouldTrigger(
+                    capturedSamples: uncommittedCount,
+                    lastSpeculatedSampleCount: lastSpeculatedCount.map { $0 - committedOffset },
+                    ringAnalysis: analysis,
+                    trustSnrDb: snrConstants.trustSnrDb,
+                    isBluetooth: isBluetooth
+                ),
+                await self.asr.isReady else {
+                    continue
+                }
+                guard !Task.isCancelled,
+                      self.isRecording,
+                      self.recordingSessions.isCurrentSession(sessionID),
+                      let snapshot = self.audio.snapshotCapturedSamples(
+                          expectedGeneration: audioGeneration,
+                          range: committedOffset..<count
+                      ) else {
+                    continue
+                }
+                lastSpeculatedCount = count
+                self.pendingSpeculativeASR = self.startSpeculativeTask(
+                    samples: consume snapshot,
+                    startSampleOffset: committedOffset,
+                    snapshotSampleCount: count,
+                    padMs: padMs,
+                    generation: audioGeneration
+                )
+            }
+        }
+    }
+
+    private func lastSpeculatedCountResetHelper(_ value: inout Int?) {
+        value = nil
+    }
+
     private func startMicStallWatchdog(isHoldMode: Bool) {
         cancelMicStallWatchdog()
         micStallWatchdogTask = Task { @MainActor [weak self] in
@@ -1469,6 +1740,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // then no-op instead of draining the new session.
         let audioGeneration = audio.captureGeneration
         let captureTransport = audio.lastSessionTiming.transportTag
+        let speculativeSession = interruptedByDeviceChange ? nil : takeSpeculativeSession(for: audioGeneration)
+        if interruptedByDeviceChange { cancelSpeculativeASR() }
 
         // K-52: the unconditional cancels that lived here (and in
         // startRecording) are replaced by machine policy — a superseded
@@ -1513,7 +1786,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         // Run as an actor-inherited task instead of Task.detached so Swift 6 does not
         // send MainActor app state into an unisolated closure. Add post-roll to preserve trailing phonemes.
-        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, segmentEstimateMs, postRollMs, stopTask, stopSessionID, destination, targetElement] in
+        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, segmentEstimateMs, postRollMs, stopTask, stopSessionID, destination, targetElement, speculativeSession] in
+            defer { speculativeSession?.cancelAll() }
             guard let self else { return }
             defer {
                 if self.transcriptionWork?.session == stopSessionID { self.transcriptionWork = nil }
@@ -1611,54 +1885,225 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Bluetooth a 1000ms pad (both edges; the trailing cost is ~30ms
             // of ASR) so immediate speech survives the ramp.
             let padMs = captureTransport == "bluetooth" ? 1000 : 300
-            var preparationInput: [Float] = []
-            swap(&preparationInput, &samples)
-            guard var prepared = await self.audioPreparation.prepare(samples: consume preparationInput, padMs: padMs) else { return }
-            defer { prepared.samples.secureZero() }
-            guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+            let floorMarginDb = LatencyTuningOptions.snrConstants(from: defaults).floorMarginDb
 
-            // The worker timestamps trim before the quality check so these
-            // measurements keep their previous boundaries.
-            stageMark("trim", at: prepared.trimCompletedAt)
-            let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
-            if KalamDiagnosticFlags.verboseAudio {
-                let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
-                let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(prepared.originalSampleCount) * 100)
-                self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
-            }
-            guard let guardDiag = prepared.quality else {
-                self.logger.info("No speech detected after trimming")
-                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
-                    self.overlay.showInfoAndAutoHide("No speech detected")
+            func awaitTask(_ task: Task<SpeculativeASRTaskResult, Never>) async -> SpeculativeASRTaskResult {
+                await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: {
+                    task.cancel()
+                    speculativeSession?.cancelAll()
                 }
-                return
             }
 
-            // The guard rejects noise-only clips before model inference and
-            // reports levels and window counts without logging audio.
-            guard guardDiag.verdict else {
-                // User-visible no-paste outcome: one info line with the reason.
-                self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
-                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
-                    self.overlay.showInfoAndAutoHide("No speech detected")
-                }
-                return
-            }
-            if KalamDiagnosticFlags.verboseAudio {
-                self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public)")
-            }
-            
             do {
-                // K-52: capture delivered → transcribing, then the ASR marker.
-                guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else { return }
-                self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
-                let asrStart = CFAbsoluteTimeGetCurrent()
-                var normalized: [Float] = []
-                swap(&normalized, &prepared.samples)
-                let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
-                let text = try await self.asr.transcribe(samples: consume normalized)
-                guard !Task.isCancelled else { return }
-                let asrEnd = CFAbsoluteTimeGetCurrent()
+                let text: String
+                let asrInputMs: Int
+                let asrMs: Int
+                let usedSpeculative: Bool
+                var enteredTranscribing = false
+
+                @MainActor
+                func enterTranscribingIfNeeded(_ entered: inout Bool) -> Bool {
+                    if entered { return true }
+                    guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else {
+                        return false
+                    }
+                    self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
+                    entered = true
+                    return true
+                }
+
+                // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
+                // and only prepare/transcribe the tail after `committedSampleOffset`.
+                var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
+                if let session = speculativeSession, !session.sealedChunks.isEmpty {
+                    var parts: [String] = []
+                    var totalInputMs = 0
+                    var totalAsrMs = 0
+                    var allChunksOk = true
+                    for chunk in session.sealedChunks {
+                        switch await awaitTask(chunk.task) {
+                        case .transcribed(let outcome):
+                            parts.append(outcome.text)
+                            totalInputMs += outcome.asrInputMs
+                            totalAsrMs += outcome.asrDurationMs
+                        case .noSpeech:
+                            break
+                        case .failedOrCancelled:
+                            allChunksOk = false
+                        }
+                        if !allChunksOk || Task.isCancelled { break }
+                    }
+                    if allChunksOk && !Task.isCancelled && self.recordingSessions.isCurrentSession(stopSessionID) {
+                        var tailHandled = false
+                        var ranTailASR = false
+                        if let pendingTail = session.pendingTail,
+                           pendingTail.startSampleOffset == session.committedSampleOffset,
+                           pendingTail.padMs == padMs,
+                           SpeculativeASRPolicy.canReuse(
+                               snapshotSampleCount: pendingTail.snapshotSampleCount,
+                               finalSamples: samples,
+                               floorMarginDb: floorMarginDb
+                           ) {
+                            switch await awaitTask(pendingTail.task) {
+                            case .transcribed(let tailOutcome):
+                                parts.append(tailOutcome.text)
+                                totalInputMs += tailOutcome.asrInputMs
+                                totalAsrMs += tailOutcome.asrDurationMs
+                                tailHandled = true
+                            case .noSpeech:
+                                tailHandled = true
+                            case .failedOrCancelled:
+                                tailHandled = false
+                            }
+                        } else {
+                            session.pendingTail?.task.cancel()
+                        }
+
+                        if !tailHandled && samples.count > session.committedSampleOffset {
+                            let tailSlice = Array(samples[session.committedSampleOffset...])
+                            if var tailPrepared = await self.audioPreparation.prepare(samples: consume tailSlice, padMs: padMs) {
+                                defer { tailPrepared.samples.secureZero() }
+                                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                                if let diag = tailPrepared.quality, diag.verdict {
+                                    guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                                    ranTailASR = true
+                                    var tailNorm: [Float] = []
+                                    swap(&tailNorm, &tailPrepared.samples)
+                                    let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
+                                    let tailAsrStart = CFAbsoluteTimeGetCurrent()
+                                    let tailText = try await self.asr.transcribe(samples: consume tailNorm)
+                                    guard !Task.isCancelled else { return }
+                                    parts.append(tailText)
+                                    totalInputMs += tailInputMs
+                                    totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
+                                }
+                            }
+                        }
+                        guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                        stageMark("trim")
+                        chunkedOutcome = (
+                            text: ChunkedASRPolicy.joinTranscripts(parts),
+                            asrInputMs: totalInputMs,
+                            asrMs: totalAsrMs,
+                            ranTailASR: ranTailASR
+                        )
+                    } else {
+                        session.cancelAll()
+                    }
+                }
+
+                if let chunked = chunkedOutcome {
+                    usedSpeculative = true
+                    asrInputMs = chunked.asrInputMs
+                    asrMs = chunked.asrMs
+                    text = chunked.text
+                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chunked.ranTailASR {
+                        self.logger.info("No speech detected across chunked capture")
+                        if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "chunk-no-speech") {
+                            self.overlay.showInfoAndAutoHide("No speech detected")
+                        }
+                        return
+                    }
+                    guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                } else {
+                    var singleSpeculativeResult: SpeculativeASRTaskResult?
+                    if let spec = speculativeSession?.pendingTail,
+                       speculativeSession?.sealedChunks.isEmpty == true,
+                       spec.startSampleOffset == 0,
+                       spec.padMs == padMs,
+                       SpeculativeASRPolicy.canReuse(
+                           snapshotSampleCount: spec.snapshotSampleCount,
+                           finalSamples: samples,
+                           floorMarginDb: floorMarginDb
+                       ) {
+                        singleSpeculativeResult = await awaitTask(spec.task)
+                    } else {
+                        speculativeSession?.cancelAll()
+                    }
+                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+                    switch singleSpeculativeResult {
+                    case .transcribed(let outcome):
+                        usedSpeculative = true
+                        stageMark("trim")
+                        if KalamDiagnosticFlags.verboseAudio {
+                            let trimmedMs = Int(Double(outcome.trimmedSampleCount) / 16_000.0 * 1000)
+                            let originalMs = Int(Double(outcome.originalSampleCount) / 16_000.0 * 1000)
+                            let keepPct = Int(Double(outcome.trimmedSampleCount) / Double(max(1, outcome.originalSampleCount)) * 100)
+                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
+                            let guardDiag = outcome.quality
+                            self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) speculative=hit")
+                        }
+                        guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                        asrInputMs = outcome.asrInputMs
+                        text = outcome.text
+                        asrMs = outcome.asrDurationMs
+
+                    case .noSpeech(let originalSampleCount, let trimmedSampleCount, let quality):
+                        stageMark("trim")
+                        let trimmedMs = Int(Double(trimmedSampleCount) / 16_000.0 * 1000)
+                        if KalamDiagnosticFlags.verboseAudio {
+                            let originalMs = Int(Double(originalSampleCount) / 16_000.0 * 1000)
+                            let keepPct = Int(Double(trimmedSampleCount) / Double(max(1, originalSampleCount)) * 100)
+                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
+                        }
+                        if let guardDiag = quality {
+                            self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
+                        } else {
+                            self.logger.info("No speech detected after trimming")
+                        }
+                        if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
+                            self.overlay.showInfoAndAutoHide("No speech detected")
+                        }
+                        return
+
+                    case .failedOrCancelled, .none:
+                        usedSpeculative = false
+                        var preparationInput: [Float] = []
+                        swap(&preparationInput, &samples)
+                        guard var prepared = await self.audioPreparation.prepare(samples: consume preparationInput, padMs: padMs) else { return }
+                        defer { prepared.samples.secureZero() }
+                        guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+                        stageMark("trim", at: prepared.trimCompletedAt)
+                        let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
+                        if KalamDiagnosticFlags.verboseAudio {
+                            let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
+                            let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(max(1, prepared.originalSampleCount)) * 100)
+                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
+                        }
+                        guard let guardDiag = prepared.quality else {
+                            self.logger.info("No speech detected after trimming")
+                            if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
+                                self.overlay.showInfoAndAutoHide("No speech detected")
+                            }
+                            return
+                        }
+
+                        guard guardDiag.verdict else {
+                            self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
+                            if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
+                                self.overlay.showInfoAndAutoHide("No speech detected")
+                            }
+                            return
+                        }
+                        if KalamDiagnosticFlags.verboseAudio {
+                            self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public)")
+                        }
+
+                        guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                        let asrStart = CFAbsoluteTimeGetCurrent()
+                        var normalized: [Float] = []
+                        swap(&normalized, &prepared.samples)
+                        asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
+                        text = try await self.asr.transcribe(samples: consume normalized)
+                        guard !Task.isCancelled else { return }
+                        let asrEnd = CFAbsoluteTimeGetCurrent()
+                        asrMs = Int((asrEnd - asrStart) * 1000)
+                    }
+                }
                 let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Empty/whitespace-only ASR output is NOT committed: committing it
                 // would enter `inserting` with no paste leg to rest it, leaving the
@@ -1693,7 +2138,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     cleanupConfig: baseCleanupConfig,
                     dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                 )
-                let post = await Self.postProcessTranscript(processor, trimmedText)
+                async let postResult = Self.postProcessTranscript(processor, trimmedText)
+                let prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                    textUTF16Count: trimmedText.utf16.count,
+                    targetElement: targetElement,
+                    destinationPID: destination?.pid
+                )
+                let post = await postResult
                 guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("cleanup+itn+dictionary")
                 // Post-processing (cleanup gate fallback aside) can empty the text:
@@ -1712,9 +2163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self.logger.debug("ValidationGate verdict=\(gateReason, privacy: .public) fallback=\(post.gateRawFallback, privacy: .public) lengthRatio=\(String(format: "%.2f", post.gateMetrics.lengthRatio), privacy: .public) containment=\(String(format: "%.2f", post.gateMetrics.tokenContainment), privacy: .public) trigram=\(post.gateMetrics.trigramOverlap.map { String(format: "%.2f", $0) } ?? "nil", privacy: .public) rawLen=\(trimmedText.count, privacy: .public) cleanedLen=\(post.text.count, privacy: .public)")
                 }
-                let asrMs = Int((asrEnd - asrStart) * 1000)
                 if KalamDiagnosticFlags.verboseAudio {
-                    self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) grammarEdits=\(post.stats.grammarEdits, privacy: .public) grammarAttempted=\(post.stats.grammarAttempted, privacy: .public) grammarTimedOut=\(post.stats.grammarTimedOut, privacy: .public) grammarSkippedForLength=\(post.stats.grammarSkippedForLength, privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
+                    self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) speculative=\(usedSpeculative, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) grammarEdits=\(post.stats.grammarEdits, privacy: .public) grammarAttempted=\(post.stats.grammarAttempted, privacy: .public) grammarTimedOut=\(post.stats.grammarTimedOut, privacy: .public) grammarSkippedForLength=\(post.stats.grammarSkippedForLength, privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
                 }
 
                 self.committedTranscript = CommittedTranscript(session: stopSessionID, text: post.text, destination: destination)
@@ -1724,10 +2174,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
                 )
                 let pidPostingEnabled = defaults.bool(forKey: LatencyTuningOptions.pidPasteEnabledKey)
-                let delayMs = PasteService.requiresFrontmostSettle(route)
-                    ? max(20, min(300, defaults.integer(forKey: segmentEstimateMs < 5000
-                        ? LatencyTuningOptions.pasteDelayShortMsKey : LatencyTuningOptions.pasteDelayLongMsKey)))
+                let configuredPasteDelayMs = max(20, min(300, defaults.integer(forKey: segmentEstimateMs < 5000
+                    ? LatencyTuningOptions.pasteDelayShortMsKey : LatencyTuningOptions.pasteDelayLongMsKey)))
+                let elapsedSinceKeyUpMs = pttUp > 0
+                    ? max(0, Int((CFAbsoluteTimeGetCurrent() - pttUp) * 1000.0))
                     : 0
+                let delayMs = PasteService.frontmostSettleDelayMs(
+                    target: route,
+                    configuredDelayMs: configuredPasteDelayMs,
+                    elapsedSinceKeyUpMs: elapsedSinceKeyUpMs
+                )
 
                 if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
                 try Task.checkCancellation()
@@ -1742,7 +2198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     case .frontmost:
                         try await self.paster.paste(post.text, preferPid: destination.pid,
                                                    pidPostingEnabled: pidPostingEnabled,
-                                                   targetIsAlive: destination.isAlive, expectedElement: targetElement)
+                                                   targetIsAlive: destination.isAlive, expectedElement: targetElement,
+                                                   skipDescendantSearch: targetElement == nil,
+                                                   prefetchedClipboard: prefetchedClipboard)
                     case .capturedElement(let element):
                         do {
                             try await self.paster.paste(into: element, text: post.text, destination: destination)
@@ -1887,6 +2345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func discardRecordingAudio() {
+        cancelSpeculativeASR()
         var samples = audio.finishStop(expectedGeneration: audio.captureGeneration)
         samples.secureZero()
         audioMonitor?.trackRecordingDevice(nil)
