@@ -12,7 +12,7 @@ struct ModelAcquisitionPanel: View {
     let onChooseFolder: () -> Void
     let onOpenInFinder: () -> Void
     let onClearFolder: () -> Void
-    var selectedRepo: ASRModelVersion?
+    var selectedRepo: String?
     var onUseParentFolder: (() -> Void)?
     let onConfirmCLIInstalled: () -> Void
     let onCopyDownloadCommand: () -> Void
@@ -290,9 +290,9 @@ struct ModelAcquisitionPanel: View {
         .accessibilityHidden(true)
     }
 
-    private func repoWarning(_ selectedRepo: ASRModelVersion) -> some View {
+    private func repoWarning(_ selectedRepo: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("This folder is already the \(selectedRepo.displayName) repo.", systemImage: "exclamationmark.triangle.fill")
+            Label("This is the model folder for \(selectedRepo).", systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline.bold())
                 .foregroundStyle(.orange)
 

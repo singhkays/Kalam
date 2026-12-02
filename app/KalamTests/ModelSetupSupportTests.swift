@@ -65,13 +65,13 @@ final class ModelSetupSupportTests: XCTestCase {
         var config = ModelsConfiguration.defaults
         try config.setModelLibraryURL(folderURL)
 
-        let command = ModelSetupSupport.downloadCommand(for: .v3, config: config)
-        let expectedDestination = "'\(folderURL.path)/parakeet-tdt-0.6b-v3'"
+        let command = ModelSetupSupport.downloadCommand(for: .ultra, config: config)
+        let expectedDestination = "'\(folderURL.path)/parakeet-ultra'"
 
         XCTAssertTrue(command.contains("--local-dir \(expectedDestination)"))
     }
 
-    func testDownloadCommandUsesV3JointModelName() throws {
+    func testDownloadCommandUsesUltraRepositoryAndJointModel() throws {
         let folderURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
@@ -79,17 +79,19 @@ final class ModelSetupSupportTests: XCTestCase {
         var config = ModelsConfiguration.defaults
         try config.setModelLibraryURL(folderURL)
 
-        let command = ModelSetupSupport.downloadCommand(for: .v3, config: config)
+        let command = ModelSetupSupport.downloadCommand(for: .ultra, config: config)
 
-        XCTAssertTrue(command.contains("hf download FluidInference/parakeet-tdt-0.6b-v3-coreml"))
+        XCTAssertTrue(command.contains("hf download FluidInference/parakeet-ultra-coreml"))
         XCTAssertTrue(command.contains("--include \"JointDecisionv3.mlmodelc/*\""))
         XCTAssertFalse(command.contains("--include \"JointDecision.mlmodelc/*\""))
     }
 
     func testSelectedModelRepoFolderVersionDetectsKnownRepoFolder() {
-        let repoURL = URL(fileURLWithPath: "/tmp/parakeet-tdt-0.6b-v3", isDirectory: true)
+        let repoURL = URL(fileURLWithPath: "/tmp/parakeet-ultra", isDirectory: true)
 
-        XCTAssertEqual(ModelSetupSupport.selectedModelRepoFolderVersion(for: repoURL), .v3)
+        XCTAssertEqual(ModelSetupSupport.selectedModelRepoDisplayName(for: repoURL), ASRModelVersion.ultra.displayName)
+        let legacyURL = URL(fileURLWithPath: "/tmp/parakeet-tdt-0.6b-v3", isDirectory: true)
+        XCTAssertEqual(ModelSetupSupport.selectedModelRepoDisplayName(for: legacyURL), "Parakeet TDT v3")
     }
 
     func testLoadPersistedNormalizedSelectedModelPromotesInstalledVersion() throws {
@@ -99,8 +101,8 @@ final class ModelSetupSupportTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: rootURL) }
 
         try ModelLayoutFixture.write(
-            ModelSetupSupport.requiredModelFiles(for: .v3),
-            to: ASRModelVersion.v3.directory(in: rootURL)
+            ModelSetupSupport.requiredModelFiles(for: .ultra),
+            to: ASRModelVersion.ultra.directory(in: rootURL)
         )
 
         var config = ModelsConfiguration.defaults
@@ -110,8 +112,77 @@ final class ModelSetupSupportTests: XCTestCase {
 
         let normalized = ModelSetupSupport.loadPersistedNormalizedSelectedModel(from: defaults)
 
-        XCTAssertEqual(normalized.asrVersion, .v3)
-        XCTAssertEqual(ModelsConfiguration.load(from: defaults).asrVersion, .v3)
+        XCTAssertEqual(normalized.asrVersion, .ultra)
+        XCTAssertEqual(ModelsConfiguration.load(from: defaults).asrVersion, .ultra)
+    }
+
+    func testLegacySelectionKeepsUltraSelectedWithOnlyOldModelFiles() throws {
+        let (library, bookmark) = try makeLegacyModelLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        let config = ModelSetupSupport.loadPersistedNormalizedSelectedModel(from: defaults)
+        let ultraFolder = library.appendingPathComponent("parakeet-ultra", isDirectory: true)
+
+        XCTAssertEqual(config.asrVersion.rawValue, "ultra")
+        XCTAssertEqual(defaults.string(forKey: "models.asrVersion"), "ultra")
+        XCTAssertEqual(config.modelLibraryBookmarkData, bookmark)
+        XCTAssertEqual(config.modelLibraryURL, library)
+        XCTAssertEqual(config.installedVersions, [])
+        XCTAssertEqual(config.availability(for: config.asrVersion), .missingModelFolder(expectedPath: ultraFolder.path))
+        XCTAssertTrue(ModelSetupSupport.downloadCommand(for: config.asrVersion, config: config)
+            .contains("hf download FluidInference/parakeet-ultra-coreml"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: library
+            .appendingPathComponent("parakeet-tdt-0.6b-v3/parakeet_vocab.json").path))
+    }
+
+    func testLegacySelectionPrefersInstalledUltraWhenEnglishIsAlsoInstalled() throws {
+        let (library, _) = try makeLegacyModelLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: ASRModelVersion.v2.directory(in: library)
+        )
+        try ModelLayoutFixture.write(
+            ModelNames.ASR.requiredModelsV3().sorted() + [ModelNames.ASR.vocabularyFile],
+            to: library.appendingPathComponent("parakeet-ultra", isDirectory: true)
+        )
+
+        let config = ModelSetupSupport.loadPersistedNormalizedSelectedModel(from: defaults)
+        XCTAssertEqual(config.asrVersion.rawValue, "ultra")
+        XCTAssertTrue(config.availability(for: config.asrVersion).isInstalled)
+        XCTAssertEqual(config.installedVersions.map(\.rawValue), ["v2", "ultra"])
+        XCTAssertEqual(ModelsConfiguration.load(from: defaults).asrVersion.rawValue, "ultra")
+    }
+
+    func testSavedUltraStaysSelectedWhenOnlyEnglishIsInstalled() throws {
+        let (library, _) = try makeLegacyModelLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        defaults.set("ultra", forKey: "models.asrVersion")
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: ASRModelVersion.v2.directory(in: library)
+        )
+
+        let config = ModelSetupSupport.loadPersistedNormalizedSelectedModel(from: defaults)
+        XCTAssertEqual(config.asrVersion.rawValue, "ultra")
+        XCTAssertEqual(config.installedVersions, [.v2])
+    }
+
+    private func makeLegacyModelLibrary() throws -> (URL, Data) {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelSetupSupportTests-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        try ModelLayoutFixture.write(
+            ModelNames.ASR.requiredModelsV3().sorted() + [ModelNames.ASR.vocabularyFile],
+            to: library.appendingPathComponent("parakeet-tdt-0.6b-v3", isDirectory: true)
+        )
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(library)
+        let bookmark = try XCTUnwrap(config.modelLibraryBookmarkData)
+        config.save(to: defaults)
+        defaults.set("v3", forKey: "models.asrVersion")
+        return (library, bookmark)
     }
 
     func testLoadRefreshesStaleModelLibraryBookmark() throws {
@@ -226,7 +297,7 @@ final class ModelSetupSupportTests: XCTestCase {
             let faVersion = version.fluidAudioVersion
 
             var expected: Set<String>
-            if faVersion == .v3 {
+            if faVersion == .ultra {
                 expected = ModelNames.ASR.requiredModelsV3(precision: .int8)
             } else if faVersion.hasFusedEncoder {
                 expected = ModelNames.ASR.requiredModelsFused

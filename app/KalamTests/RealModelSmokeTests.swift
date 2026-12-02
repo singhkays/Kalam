@@ -11,7 +11,7 @@ import XCTest
 /// real artifacts, (2) transcription produces meaningful output, and (3) the
 /// `ModelHub.offlineMode` invariant holds with real models on disk.
 ///
-/// Setup: place model folders (`parakeet-tdt-0.6b-v2`, `-v3`, `-ctc-110m`) in
+/// Setup: place model folders (`parakeet-tdt-0.6b-v2`, `parakeet-ultra`, `parakeet-tdt-ctc-110m`) in
 /// `<repo>/Models/`, or point `KALAM_MODEL_LIBRARY` at a directory containing
 /// them. Tests for absent/incomplete models are SKIPPED (never fail), so the
 /// suite stays green on machines without models. Run via
@@ -48,8 +48,34 @@ final class RealModelSmokeTests: XCTestCase {
         try await runSmoke(for: .v2)
     }
 
-    func testParakeetV3Smoke() async throws {
-        try await runSmoke(for: .v3)
+    func testParakeetUltraRecoversAfterSilenceAndTranscribesAcrossPauses() async throws {
+        let samples = try Self.fixtureSamples(for: .ultra)
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .ultra
+        try config.setModelLibraryURL(Self.modelLibrary)
+        let service = ASRService()
+
+        try await service.initialize(using: config)
+        let activeModel = await service.currentModelVersion
+        XCTAssertEqual(activeModel, .ultra)
+        XCTAssertTrue(ModelHub.offlineMode)
+
+        let blank = try await service.transcribe(samples: [Float](repeating: 0, count: 240_000), using: config)
+        XCTAssertTrue(blank.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        let short = try await service.transcribe(samples: samples, using: config)
+        XCTAssertTrue(short.localizedCaseInsensitiveContains("quick"))
+        XCTAssertTrue(short.localizedCaseInsensitiveContains("meeting"))
+
+        // Three clips separated by pauses exercise multiple 15-second model windows.
+        let pause = [Float](repeating: 0, count: 48_000)
+        let long = samples + pause + samples + pause + samples
+        XCTAssertGreaterThan(long.count, 240_000)
+        let text = try await service.transcribe(samples: long, using: config)
+        let words = text.lowercased().split { !$0.isLetter }
+        for marker in ["fox", "meeting", "tomorrow"] {
+            XCTAssertEqual(words.filter { $0 == marker }.count, 3, "Each clip should include ‘\(marker)’")
+        }
     }
 
     func testParakeetTdtCtc110mSmoke() async throws {
@@ -58,9 +84,8 @@ final class RealModelSmokeTests: XCTestCase {
 
     // MARK: - Core
 
-    private func runSmoke(for version: ASRModelVersion) async throws {
-        let folder = Self.modelLibrary
-            .appendingPathComponent(version.repositoryFolderName, isDirectory: true)
+    private static func fixtureSamples(for version: ASRModelVersion) throws -> [Float] {
+        let folder = version.directory(in: modelLibrary)
         guard FileManager.default.fileExists(atPath: folder.path) else {
             throw XCTSkip(
                 "No model folder at \(folder.path). Place models in <repo>/Models or set KALAM_MODEL_LIBRARY."
@@ -73,12 +98,17 @@ final class RealModelSmokeTests: XCTestCase {
             throw XCTSkip("Missing fixture at fixtures/dictation_fixture.wav.")
         }
 
+        let samples = try Self.decodeWav(fixture)
+        XCTAssertEqual(samples.count, 148_154, "fixture should be 9.26s at 16kHz")
+        return samples
+    }
+
+    private func runSmoke(for version: ASRModelVersion) async throws {
+        let samples = try Self.fixtureSamples(for: version)
+        let folder = version.directory(in: Self.modelLibrary)
         // Production invariant: FluidAudio must never attempt a network fetch /
         // delete-cache-and-redownload (Kalam has no network entitlement).
         XCTAssertTrue(ModelHub.offlineMode, "ModelHub.offlineMode must be true (no network entitlement)")
-
-        let samples = try Self.decodeWav(fixture)
-        XCTAssertEqual(samples.count, 148_154, "fixture should be 9.26s at 16kHz")
 
         let loadStart = Date()
         let models = try await AsrModels.load(from: folder, version: version.fluidAudioVersion)

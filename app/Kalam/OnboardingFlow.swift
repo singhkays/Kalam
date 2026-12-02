@@ -660,8 +660,8 @@ final class OnboardingFlowController: ObservableObject {
         ModelSetupSupport.downloadCommand(for: selectedDownloadVersion, config: ModelsConfiguration.load())
     }
 
-    var selectedModelRepoFolderVersion: ASRModelVersion? {
-        ModelSetupSupport.selectedModelRepoFolderVersion(for: snapshot.modelLibraryURL)
+    var selectedModelRepoDisplayName: String? {
+        ModelSetupSupport.selectedModelRepoDisplayName(for: snapshot.modelLibraryURL)
     }
 
     private func applyModelLibraryFolder(_ folderURL: URL?) {

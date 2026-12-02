@@ -338,7 +338,7 @@ final class SettingsModel {
         _ = revision
         let configured = store.isModelLibraryConfigured
         let exists = store.modelFolderExistsOnDisk
-        let repoGuard = ModelSetupSupport.selectedModelRepoFolderVersion(for: store.modelFolder) != nil
+        let repoGuard = ModelSetupSupport.selectedModelRepoDisplayName(for: store.modelFolder) != nil
         let folderComplete = configured && exists && !repoGuard
         let toolDone = store.hasConfirmedHFCLIInstall
         let size = store.selectedDownloadVersion.modelSize

@@ -53,14 +53,13 @@ enum ModelSetupSupport {
     }
 
     static func downloadCommand(for version: ASRModelVersion, config: ModelsConfiguration) -> String {
-        let repo = "\(version.repositoryFolderName)-coreml"
         let basePath = config.modelLibraryURL?.path ?? "<SELECTED_FOLDER>"
         let destination = shellQuote("\(basePath)/\(version.repositoryFolderName)")
         let includes = version.requiredModelDirectoryNames
             .map { "  --include \"\($0)/*\" \\" }
             .joined(separator: "\n")
         return """
-        hf download FluidInference/\(repo) \\
+        hf download \(version.repository.rawValue) \\
         \(includes)
           --include "*vocab.json" \\
           --local-dir \(destination)
@@ -79,13 +78,12 @@ enum ModelSetupSupport {
 
     /// The exact file set FluidAudio's `AsrModels.modelsExist` validates, derived
     /// from the same public source (`ModelNames.ASR`) so the UI can never
-    /// disagree with the validator. Kalam's own `requiredModelDirectoryNames`
-    /// is deliberately NOT used — it omits the encoder and vocab files.
+    /// use a different manifest from the validator. The manifest includes the vocabulary.
     static func requiredModelFiles(for version: ASRModelVersion) -> [String] {
         let faVersion = version.fluidAudioVersion
         var files: Set<String>
-        if faVersion == .v3 {
-            files = ModelNames.ASR.requiredModelsV3(precision: .int8)
+        if faVersion == .ultra {
+            files = ModelNames.ASR.requiredModelsV3()
         } else if faVersion.hasFusedEncoder {
             files = ModelNames.ASR.requiredModelsFused
         } else {
@@ -135,6 +133,8 @@ enum ModelSetupSupport {
     }
 
     static func normalizedSelectedModel(in config: ModelsConfiguration) -> ModelsConfiguration {
+        // Keep the multilingual choice selected so setup can show its download command.
+        guard config.asrVersion != .ultra else { return config }
         let installed = installedModelVersions(in: config)
         guard !installed.isEmpty else { return config }
         guard !config.availability(for: config.asrVersion).isInstalled, let firstInstalled = installed.first else {
@@ -150,7 +150,7 @@ enum ModelSetupSupport {
         let loaded = ModelsConfiguration.load(from: defaults)
         let normalized = normalizedSelectedModel(in: loaded)
         if normalized != loaded {
-            // Persist the promotion (e.g. v2 -> v3 once v3 is installed) so every
+            // Persist the promotion (e.g. v2 -> Ultra when only Ultra is installed) so every
             // subsequent plain load sees the same selection. Mirrors the existing
             // load-side-effect pattern for stale bookmark refresh.
             normalized.save(to: defaults)
@@ -158,11 +158,12 @@ enum ModelSetupSupport {
         return normalized
     }
 
-    static func selectedModelRepoFolderVersion(for currentURL: URL?) -> ASRModelVersion? {
-        guard let currentURL = currentURL?.standardizedFileURL else { return nil }
-        return ASRModelVersion.allCases.first { version in
-            currentURL.lastPathComponent == version.repositoryFolderName
+    static func selectedModelRepoDisplayName(for currentURL: URL?) -> String? {
+        guard let folderName = currentURL?.standardizedFileURL.lastPathComponent else { return nil }
+        if folderName == Repo.parakeetV3.folderName {
+            return "Parakeet TDT v3"
         }
+        return ASRModelVersion.allCases.first { $0.repositoryFolderName == folderName }?.displayName
     }
 
     @MainActor

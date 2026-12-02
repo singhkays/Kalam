@@ -421,7 +421,7 @@ struct OnboardingDeckCards: View {
                         onChooseFolder: controller.chooseModelFolder,
                         onOpenInFinder: controller.openModelFolderInFinder,
                         onClearFolder: controller.clearModelFolder,
-                        selectedRepo: controller.selectedModelRepoFolderVersion,
+                        selectedRepo: controller.selectedModelRepoDisplayName,
                         onUseParentFolder: controller.useParentFolderForSelectedRepo,
                         onConfirmCLIInstalled: controller.confirmHFCLIInstalled,
                         onCopyDownloadCommand: controller.copyDownloadCommand,

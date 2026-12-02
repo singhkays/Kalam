@@ -2,12 +2,12 @@
 # Real-model Parakeet smoke tests (RealModelSmokeTests).
 #
 # Loads the actual CoreML Parakeet model folders and transcribes a fixed
-# TTS fixture, verifying the FluidAudio 0.15.5 load path end-to-end with
+# TTS fixture, verifying the FluidAudio load path end-to-end with
 # ModelHub.offlineMode enforced (no network entitlement).
 #
 # Requirements:
 #   - macOS with Xcode
-#   - Model folders in <repo>/Models/ (parakeet-tdt-0.6b-v2/-v3/-ctc-110m),
+#   - Model folders in <repo>/Models/ (parakeet-tdt-0.6b-v2, parakeet-ultra, parakeet-tdt-ctc-110m),
 #     or another directory via KALAM_MODEL_LIBRARY
 #   - fixtures/dictation_fixture.wav (already committed)
 #
@@ -34,7 +34,7 @@ if [ -f "$REPORT" ]; then
   echo "=== transcription evidence ==="
   cat "$REPORT"
 else
-  echo "(no transcription report — all tests skipped or failed before transcribing)"
+  echo "(no transcript report written)"
 fi
 passed=$(grep -c "RealModelSmokeTests.*passed" "$LOG" || true)
 failed=$(grep -c "RealModelSmokeTests.*failed" "$LOG" || true)

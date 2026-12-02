@@ -112,9 +112,11 @@ Pick the destination folder in **Settings &rarr; The engine** first, then copy t
 
 | Model | Languages | Size | Notes |
 |---|---|---|---|
-| Parakeet TDT v2 | English | ~450 MB | Highest accuracy (2.1% WER) |
-| Parakeet TDT v3 | 25 European languages | ~450 MB | 2.5% WER |
+| Parakeet TDT v2 | English | ~450 MB | Default for English |
+| Parakeet Ultra | 25 European languages | ~630 MB | Multilingual |
 | Parakeet TDT-CTC 110M | English | ~220 MB | Fastest, lowest memory (3.6% WER) |
+
+If you previously selected Parakeet TDT v3, Kalam selects Ultra and keeps your existing model files. To add Ultra, copy its download command from **Settings → The engine** and run it in Terminal.
 
 ## Trigger modes
 

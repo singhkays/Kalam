@@ -509,20 +509,20 @@ Kalam requires Parakeet TDT models for on-device transcription. Models are loade
    
    Then download a model:
    ```bash
-   # English-only (v2) - highest accuracy
+   # Parakeet TDT v2 - English default
    hf download FluidInference/parakeet-tdt-0.6b-v2-coreml \
      --include "Preprocessor.mlmodelc/*" "Encoder.mlmodelc/*" \
      "Decoder.mlmodelc/*" "JointDecision.mlmodelc/*" "parakeet_vocab.json" \
      --local-dir ~/Models/FluidAudio/parakeet-tdt-0.6b-v2
    
-   # Multilingual (v3) - 25 European languages
-   hf download FluidInference/parakeet-tdt-0.6b-v3-coreml \
+   # Parakeet Ultra - 25 European languages
+   hf download FluidInference/parakeet-ultra-coreml \
      --include "Preprocessor.mlmodelc/*" "Encoder.mlmodelc/*" \
      "Decoder.mlmodelc/*" "JointDecisionv3.mlmodelc/*" "parakeet_vocab.json" \
-     --local-dir ~/Models/FluidAudio/parakeet-tdt-0.6b-v3
+     --local-dir ~/Models/FluidAudio/parakeet-ultra
    ```
    
-   The `--local-dir` path must match your chosen folder from Step 1.
+   The `--local-dir` path must name the model’s subfolder inside the library you chose in Step 1.
 
 4. **Select the model** (Settings → The engine → Step 3)
 
@@ -530,18 +530,20 @@ Onboarding copies the command for the user to run in Terminal; Kalam does not ex
 
 Kalam itself has no outgoing-network entitlement and processes dictation locally. That does not make a user-run `hf` or Homebrew command offline: those commands may contact their external services.
 
+Saved Parakeet TDT v3 selections migrate to Parakeet Ultra. Kalam keeps the selected library and any v3 files in it. If Ultra is missing, use the setup command in **Settings → The engine** to add the `parakeet-ultra` folder to that library.
+
 ### Required Files
 
 Each model folder must contain:
 - `Preprocessor.mlmodelc/`
-- `Encoder.mlmodelc/`
+- `Encoder.mlmodelc/` (the 110M model has a fused encoder)
 - `Decoder.mlmodelc/`
-- `JointDecision.mlmodelc/` for v2, or `JointDecisionv3.mlmodelc/` for v3
+- `JointDecision.mlmodelc/` for v2 and 110M, or `JointDecisionv3.mlmodelc/` for Ultra
 - `parakeet_vocab.json`
 
 ### Why Not the Full Repo?
 
-The full Hugging Face repository is 2.6 GB, but Kalam only needs ~450 MB. The `--include` flag downloads only the required files, saving bandwidth and disk space.
+The `--include` flag downloads the required files. Plan on about 450 MB for v2, 630 MB for Ultra, or 220 MB for 110M.
 
 ## Dependencies
 
@@ -668,7 +670,8 @@ On a signed developer machine, repeat without `CODE_SIGNING_ALLOWED=NO` before r
 
 Requirements:
 
-- Model folders in `<repo>/Models/` (`parakeet-tdt-0.6b-v2`, `parakeet-tdt-0.6b-v3`, `parakeet-tdt-ctc-110m`), or any directory via the `KALAM_MODEL_LIBRARY` env var. Only the versions present are tested; missing versions are skipped, never failed.
+- Model folders in `<repo>/Models/` (`parakeet-tdt-0.6b-v2`, `parakeet-ultra`, `parakeet-tdt-ctc-110m`), or any directory via the `KALAM_MODEL_LIBRARY` env var. Only the versions present are tested; missing versions are skipped, never failed.
+- The Ultra smoke test uses `ASRService` to verify offline initialization, speech after silence, and a longer clip with pauses.
 - `fixtures/dictation_fixture.wav` (committed; regenerate with `say -v Albert "…" && afconvert … -f WAVE -d LEI16@16000 -c 1`).
 - A Mac capable of running CoreML (load times vary; VMs run on CPU).
 

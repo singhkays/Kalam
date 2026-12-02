@@ -11,12 +11,12 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         let micName = "Synthetic Private Microphone"
         let micID = "SYNTHETIC-PRIVATE-MIC-UID"
         let store = InMemorySettingsStore(folder: URL(fileURLWithPath: path))
-        store.activeModelVersion = .v3
+        store.activeModelVersion = .ultra
         store.testSetEnginePresence(.verified(ModelInfo(name: "Synthetic model name", detail: path)))
         store.testSetManifest([
             ASRModelFileEntry(name: "SYNTHETIC-PRIVATE-MODEL-FILE", isPresent: true),
             ASRModelFileEntry(name: "other file", isPresent: false),
-        ], for: .v3)
+        ], for: .ultra)
         store.microphones = [
             Microphone(id: micID, name: micName, isConnected: true, transportTag: "usb", inputChannels: 2),
         ]
@@ -51,7 +51,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
             "itnEnabled", "itnAvailable", "itnVersion", "activationMode", "hotkeySet",
             "axTrusted", "sandbox", "audioInput", "accessibilityEntitlement", "outgoingNetwork",
         ])
-        for expected in ["model=v3", "engine=verified manifest=1/2", "verboseAudio=true", "stageTiming=true",
+        for expected in ["model=ultra", "engine=verified manifest=1/2", "verboseAudio=true", "stageTiming=true",
                          "dictionaryTotal=2", "dictionaryEnabled=1", "usableInputs=1", "connectedTransport=usb",
                          "connectedChannels=2", "activationMode=toggle", "hotkeySet=true"] {
             XCTAssertTrue(lines.contains(expected), expected)

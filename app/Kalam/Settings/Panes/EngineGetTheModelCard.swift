@@ -33,7 +33,7 @@ import SwiftUI
     //     choice; no lead-in), full shell-quoted well from
     //     `model.downloadCommand`, `Copy download command` as the only primary,
 //     quiet `Reveal in Finder` / `Check again` (`Check again` → rescanEngine).
-//     v3 alone offers an `All 25 languages` disclosure (NVIDIA order; hidden
+//     Ultra alone offers an `All 25 languages` disclosure (NVIDIA order; hidden
 //     for v2/110M; collapses on version switch). Incomplete body: chip grid
 //     from `modelFileManifest` + `Copy the command again` primary + S5/S6
 //     quiet rows.
@@ -365,14 +365,14 @@ struct EngineGetTheModelCard: View {
             }
             .padding(.top, 8)
             // Bug A: the collapsed disclosure button row reserves identical
-            // space for every version (hidden placeholder when not v3), so the
-            // well sits at the same Y for v2/v3/110M. Only the expanded grid
-            // (v3, explicit user toggle) reflows content below it.
+            // space for every version (hidden placeholder for the other models), so the
+            // well sits at the same Y for v2/Ultra/110M. Only the expanded grid
+            // (Ultra, explicit user toggle) reflows content below it.
             languageDisclosure
                 .padding(.leading, 24)
-                .opacity(model.selectedDownloadVersion == .v3 ? 1 : 0)
-                .allowsHitTesting(model.selectedDownloadVersion == .v3)
-                .accessibilityHidden(model.selectedDownloadVersion != .v3)
+                .opacity(model.selectedDownloadVersion == .ultra ? 1 : 0)
+                .allowsHitTesting(model.selectedDownloadVersion == .ultra)
+                .accessibilityHidden(model.selectedDownloadVersion != .ultra)
             commandWell(model.downloadCommand)
                 .padding(.top, 10)
             step3ActionBar(primaryTitle: "Copy download command")
@@ -468,10 +468,10 @@ struct EngineGetTheModelCard: View {
         return manifest.isEmpty ? ModelSetupSupport.requiredModelFiles(for: version).count : manifest.count
     }
 
-    // MARK: v3-only language disclosure (progressive disclosure, not decoration)
+    // MARK: Ultra language disclosure (progressive disclosure, not decoration)
 
-    /// Full v3 scope in NVIDIA card order.
-    private static let v3Languages = [
+    /// Full language list in NVIDIA card order.
+    private static let ultraLanguages = [
         "Bulgarian", "Croatian", "Czech", "Danish", "Dutch", "English",
         "Estonian", "Finnish", "French", "German", "Greek", "Hungarian",
         "Italian", "Latvian", "Lithuanian", "Maltese", "Polish", "Portuguese",
@@ -497,7 +497,7 @@ struct EngineGetTheModelCard: View {
             .accessibilityLabel(showAllLanguages ? "All 25 languages, expanded" : "All 25 languages, collapsed")
             if showAllLanguages {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 80), spacing: 6)], spacing: 6) {
-                    ForEach(Self.v3Languages, id: \.self) { language in
+                    ForEach(Self.ultraLanguages, id: \.self) { language in
                         Text(language)
                             .font(SettingsFont.mono(10.5))
                             .foregroundStyle(Color.kInk2)
@@ -814,8 +814,8 @@ private struct SetupFileChip: View {
         .frame(width: 640)
 }
 
-#Preview("D — Step 3 (v3)") {
-    EngineGetTheModelCard(model: DPreview.step3(version: .v3))
+#Preview("D — Step 3 (Ultra)") {
+    EngineGetTheModelCard(model: DPreview.step3(version: .ultra))
         .padding(24)
         .background(Color.kPaper)
         .frame(width: 640)
