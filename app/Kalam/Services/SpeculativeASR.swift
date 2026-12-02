@@ -15,6 +15,12 @@ enum SpeculativeASRPolicy {
     static let maxSpeculativeSamples = 240_000
     /// Trailing quiet duration required while PTT is still held (120 ms).
     static let triggerTrailingQuietMs = 120
+    /// Post-key-up speculative trigger delay (1D-2) after PTT release when no
+    /// pre-release speculative decode is running.
+    static let postKeyUpTriggerDelayMs = 35
+    /// Minimum trailing quiet windows once key-up occurred to avoid burning ANE
+    /// while active trailing phonemes are still arriving.
+    static let postKeyUpMinTrailingQuietMs = 20
     /// Peak amplitude ceiling (~ -34 dBFS) for post-snapshot suffix reuse.
     static let suffixPeakQuietCeiling: Float = 0.02
 
@@ -30,6 +36,21 @@ enum SpeculativeASRPolicy {
               ringAnalysis.snrDb >= trustSnrDb,
               ringAnalysis.trailingQuietMs >= triggerTrailingQuietMs,
               lastSpeculatedSampleCount != capturedSamples else {
+            return false
+        }
+        return true
+    }
+
+    static func shouldTriggerPostKeyUp(
+        uncommittedSamples: Int,
+        ringAnalysis: PostRollDecision.KeyUpRingAnalysis,
+        trustSnrDb: Float,
+        isBluetooth: Bool
+    ) -> Bool {
+        guard !isBluetooth,
+              (minCapturedSamples...maxSpeculativeSamples).contains(uncommittedSamples),
+              ringAnalysis.snrDb >= trustSnrDb,
+              ringAnalysis.trailingQuietMs >= postKeyUpMinTrailingQuietMs else {
             return false
         }
         return true
@@ -82,6 +103,31 @@ struct SpeculativeASROutcome: Sendable {
     let asrInputMs: Int
     let text: String
     let asrDurationMs: Int
+    let postProcessed: TranscriptPostProcessor.Output?
+
+    init(
+        snapshotSampleCount: Int,
+        padMs: Int,
+        originalSampleCount: Int,
+        trimmedSampleCount: Int,
+        trimCompletedAt: CFAbsoluteTime,
+        quality: SpeechQualityGuard.Diagnostics,
+        asrInputMs: Int,
+        text: String,
+        asrDurationMs: Int,
+        postProcessed: TranscriptPostProcessor.Output? = nil
+    ) {
+        self.snapshotSampleCount = snapshotSampleCount
+        self.padMs = padMs
+        self.originalSampleCount = originalSampleCount
+        self.trimmedSampleCount = trimmedSampleCount
+        self.trimCompletedAt = trimCompletedAt
+        self.quality = quality
+        self.asrInputMs = asrInputMs
+        self.text = text
+        self.asrDurationMs = asrDurationMs
+        self.postProcessed = postProcessed
+    }
 }
 
 enum SpeculativeASRTaskResult: Sendable {

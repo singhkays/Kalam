@@ -255,11 +255,11 @@ final class PostRollDecisionTests: XCTestCase {
     func testPreKeyUpCreditAppliesOnlyToTrustedNonBluetoothWithQuietTail() {
         let snrConfig = makeSnrAwareConfig(minMs: 60, maxMs: 150)
 
-        // Trusted builtin room with 100 ms trailing quiet => credited down to 30 ms floor
+        // Trusted builtin room with 100 ms trailing quiet => credited down to 15 ms floor
         let trusted = PostRollDecision.preKeyUpCredit(
             config: snrConfig, snrDb: 20, trailingQuietMs: 100, isBluetooth: false
         )
-        XCTAssertEqual(trusted.effectiveMinMs, 30)
+        XCTAssertEqual(trusted.effectiveMinMs, 15)
         XCTAssertEqual(trusted.creditedQuietMs, 100)
         XCTAssertEqual(trusted.minPostKeyUpChecks, 2)
 
@@ -297,32 +297,48 @@ final class PostRollDecisionTests: XCTestCase {
     func testShouldFinishWithSilenceDurationHonorsCreditAndSpeechReset() {
         let snrConfig = makeSnrAwareConfig(minMs: 60, maxMs: 150)
 
-        // Credited path finishes at 30 ms floor once >= 2 post-key-up checks and >= 100 ms continuous quiet hold
+        // Credited path finishes at 15 ms floor once >= 2 post-key-up checks and >= 100 ms continuous quiet hold
         XCTAssertTrue(PostRollDecision.shouldFinishWithSilenceDuration(
             config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 30, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
-            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+            elapsedMs: 15, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2
         ))
 
         // Blocked if fewer than 2 post-key-up quiet checks
         XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
             config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 30, continuousQuietMs: 110, postKeyUpQuietChecks: 1,
-            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+            elapsedMs: 15, continuousQuietMs: 110, postKeyUpQuietChecks: 1,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2
         ))
 
         // Blocked if below effectiveMinMs
         XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
             config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
-            elapsedMs: 25, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
-            tailIsSpeechLike: false, effectiveMinMs: 30, minPostKeyUpChecks: 2
+            elapsedMs: 10, continuousQuietMs: 110, postKeyUpQuietChecks: 2,
+            tailIsSpeechLike: false, effectiveMinMs: 15, minPostKeyUpChecks: 2
         ))
 
         // Blocked if tail still speech-like
         XCTAssertFalse(PostRollDecision.shouldFinishWithSilenceDuration(
             config: snrConfig, segmentEstimateMs: 2000, snrDb: 20,
             elapsedMs: 40, continuousQuietMs: 120, postKeyUpQuietChecks: 3,
-            tailIsSpeechLike: true, effectiveMinMs: 30, minPostKeyUpChecks: 2
+            tailIsSpeechLike: true, effectiveMinMs: 15, minPostKeyUpChecks: 2
         ))
+    }
+
+    func testQuietStartAfterTailClearBackdatesWithoutCrossingKeyUpStart() {
+        let keyUp = 100.000
+        // Speech stopped right at keyUp; tail (960 samples = 60 ms) finishes clearing at +75 ms.
+        XCTAssertEqual(
+            PostRollDecision.quietStartAfterTailClear(now: keyUp + 0.075, start: keyUp, tailSampleCount: 960),
+            keyUp + 0.015,
+            accuracy: 1e-6
+        )
+        // If tail clears earlier than 60 ms after keyUp, quiet start clamps cleanly to keyUp.
+        XCTAssertEqual(
+            PostRollDecision.quietStartAfterTailClear(now: keyUp + 0.040, start: keyUp, tailSampleCount: 960),
+            keyUp,
+            accuracy: 1e-6
+        )
     }
 }

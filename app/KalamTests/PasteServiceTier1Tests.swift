@@ -425,4 +425,47 @@ final class PasteServiceTier1Tests: XCTestCase {
             XCTAssertEqual(recordedSleeps.reduce(0, +), 120)
         }
     }
+
+    func testTier1AXSkipsKeyEventSettleDelayAndFallbackAppliesIt() async throws {
+        // 1. Native AX succeeds immediately → zero keyEventSettleDelayMs sleep
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var readCount = 0
+            var recordedSleeps: [Int] = []
+            strategies.getElementValue = { _ in
+                readCount += 1
+                return readCount == 1 ? "" : "hello"
+            }
+            strategies.axSetSelectedText = { _, _ in .success }
+            strategies.postUnicodeText = { _ in XCTFail("should not fall back to Unicode"); return false }
+            strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
+
+            try await PasteService(strategies: strategies).paste(
+                "hello",
+                preferPid: 42,
+                pidPostingEnabled: false,
+                keyEventSettleDelayMs: 60
+            )
+            XCTAssertTrue(recordedSleeps.isEmpty)
+        }
+
+        // 2. AX declines → sleeps keyEventSettleDelayMs once before posting key events
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var recordedSleeps: [Int] = []
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postUnicodeText = { _ in true }
+            strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
+
+            try await PasteService(strategies: strategies).paste(
+                "hello",
+                preferPid: 42,
+                pidPostingEnabled: false,
+                keyEventSettleDelayMs: 60
+            )
+            XCTAssertEqual(recordedSleeps, [60])
+        }
+    }
 }

@@ -132,10 +132,10 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
 
         XCTAssertFalse(samples.isEmpty)
         XCTAssertGreaterThanOrEqual(recorder.lastPostRollSNR, 12)
-        XCTAssertGreaterThanOrEqual(elapsedMs, 25)
-        // Pre-key-up silence credit + buffer-driven wakeups finish well under 95 ms
+        XCTAssertGreaterThanOrEqual(elapsedMs, 12)
+        // Pre-key-up silence credit + buffer-driven wakeups finish well under 65 ms
         // (vs 105+ ms uncredited and 255+ ms pre-Track-1).
-        XCTAssertLessThan(elapsedMs, 95)
+        XCTAssertLessThan(elapsedMs, 65)
     }
 
     @MainActor
