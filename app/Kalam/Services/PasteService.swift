@@ -224,7 +224,8 @@ final class PasteService {
         targetIsAlive: () -> Bool = { true },
         expectedElement: AXUIElement? = nil,
         skipDescendantSearch: Bool = false,
-        prefetchedClipboard: PrefetchedClipboardSnapshot? = nil
+        prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
+        keyEventSettleDelayMs: Int = 0
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         let expectedPID = preferPid ?? strategies.frontmostPID()
@@ -255,6 +256,11 @@ final class PasteService {
            try await insertAndVerify(into: element, text: text, validate: validateFrontmost) {
             logLeg("ax", count: text.count)
             return
+        }
+
+        if keyEventSettleDelayMs > 0 {
+            try await strategies.sleepMilliseconds(keyEventSettleDelayMs)
+            try Task.checkCancellation()
         }
 
         try validateFrontmost()

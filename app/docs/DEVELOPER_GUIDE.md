@@ -202,9 +202,11 @@ the ceiling and quiet gate extend per estimated room SNR and segment duration
 p95–p05 windowed energies; SNR < `trustSnrDb` (12 dB default) extends toward the 1.5 s
 absolute backstop and never clips; trusted rooms (≥12 dB) extend while the tail is
 speech-like (`floor+3 dB` sensitive threshold) and stop after ≥100 ms quiet, capped at
-0.30× segment estimate. The 60 ms floor + 3-poll rule stay in ALL modes, except on
+0.30× segment estimate. When the 60 ms tail window clears after key-up,
+`PostRollDecision.quietStartAfterTailClear` back-dates `quietSince` across that window
+so flushing the tail never double-counts against `quietToStopMs`. The 60 ms floor + 3-poll rule stay in ALL modes, except on
 trusted non-Bluetooth rooms where verified pre-key-up ring silence credits down to a
-30 ms hardware-flush floor (≥2 post-key-up buffer checks) and late speech resets the credit;
+15 ms hardware-flush floor (≥2 post-key-up buffer checks) and late speech resets the credit;
 post-roll wakes on audio buffer arrivals (`DispatchSourceUserDataAdd`) rather than fixed
 sleep polling. The active mode,
 room SNR, and configured `postRollMs` are appended to the `Recording timing` info log
@@ -213,18 +215,17 @@ kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 `internal.latency.snrTrustDb` / `snrAbsoluteCapMs` / `snrQuietToStopMs` / `snrRelativeCap` /
 `snrFloorMarginDb` (restart required).
 
-**Zero-alloc HAL sink capture, speculative & chunk-pipelined ASR, and single-pass DSP (Track 1C).** `AudioRecorder`
-attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
+**Zero-alloc HAL sink capture, speculative & chunk-pipelined ASR, and single-pass DSP (Track 1C/1D).** `AudioRecorder`
+requests a best-effort `256`-frame non-Bluetooth HAL ring buffer and attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
 audio callbacks arrive at the hardware HAL slice cadence rather than coalesced ~90 ms tap
 bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`. When
 `internal.latency.speculativeAsrEnabled` (default `true`) is enabled on trusted
 non-Bluetooth sessions: (1) a background watcher snapshots the buffer after ≥120 ms of
 pre-release silence (`0.5–15 s` uncommitted audio) and begins `AudioPreparation` +
-`ASRService` before key-up, reusing the result if no speech follows the snapshot; and
-(2) on longer holds (`≥6 s` uncommitted speech followed by a `≥400 ms` sustained pause),
+`ASRService` (plus `TranscriptPostProcessor` on single-window holds) before key-up, reusing the result if no speech follows the snapshot; (2) on longer holds (`≥6 s` uncommitted speech followed by a `≥400 ms` sustained pause),
 `ChunkedASRPolicy` seals completed chunks mid-hold so ASR overlaps with speaking, then
 prepares/transcribes only the remaining tail at key-up (falling back cleanly to whole-clip
-ASR if any chunk fails). `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
+ASR if any chunk fails); and (3) on immediate release with no pre-key-up speculative decode, a post-key-up overlap task triggers `SpeculativeASRPolicy.shouldTriggerPostKeyUp` at ≥35 ms if ≥20 ms trailing quiet is present so ASR overlaps the remaining post-roll wait. `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
 RMS energy once via `vDSP_svesq` and passes the normalized energy array directly to
 `SpeechQualityGuard.diagnose(energiesDb:)` inside `AudioPreparation`.
 
@@ -239,8 +240,7 @@ recording began and its AX element when available. When the transcript looks bou
 pasteboard fallback (`>200` UTF-16 units with no AX element or force-paste quirk),
 `PasteService.prefetchClipboardSnapshotIfLikelyCmdV` snapshots the pasteboard on
 `@MainActor` while `postProcessTranscript` runs concurrently off-main (reused only if
-`changeCount` is still unchanged at write time). The frontmost route settles for
-only the remaining portion of the 50 or 80 ms settle budget elapsed since key-up, and skips
+`changeCount` is still unchanged at write time). On the `.frontmost` route, Tier-1 AX insertion runs immediately with zero settle sleep, and `PasteService.frontmostSettleDelayMs` applies the remaining 50 or 80 ms settle budget only if falling back to CGEvent Unicode or Cmd+V; it also skips
 redundant depth-12 AX descendant crawls when key-down already found the app partial-AX. If the app changes, Kalam can write directly to the captured
 element or reactivate the original process and wait for it to become frontmost.
 Kalam rechecks the destination before posting events, including after the clipboard wait.

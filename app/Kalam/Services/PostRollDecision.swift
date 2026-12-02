@@ -17,7 +17,7 @@ enum PostRollDecision {
     /// (the operative speech-like margin is `floorMarginDb`).
     struct ExtensionConstants: Sendable, Equatable {
         var quietToStopMs: Int = 100
-        var creditedMinMs: Int = 30
+        var creditedMinMs: Int = 15
         var absoluteCapMs: Int = 1500
         var floorMarginDb: Float = 3
         var trustSnrDb: Float = 12
@@ -239,6 +239,19 @@ enum PostRollDecision {
             creditedQuietMs: trailingQuietMs,
             minPostKeyUpChecks: minChecks
         )
+    }
+
+    /// Back-dates the start of continuous silence by the already-silent tail
+    /// window duration (clamped to `start`) so flushing a 60 ms tail window
+    /// does not double-count on top of `quietToStopMs`.
+    static func quietStartAfterTailClear(
+        now: CFAbsoluteTime,
+        start: CFAbsoluteTime,
+        tailSampleCount: Int,
+        sampleRate: Int = 16_000
+    ) -> CFAbsoluteTime {
+        let tailSeconds = Double(max(0, tailSampleCount)) / Double(max(1, sampleRate))
+        return max(start, now - tailSeconds)
     }
 
     /// Wall-clock continuous quiet duration finish predicate (immune to variable

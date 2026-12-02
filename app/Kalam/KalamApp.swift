@@ -1426,11 +1426,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startSampleOffset: Int = 0,
         snapshotSampleCount: Int? = nil,
         padMs: Int,
-        generation: Int
+        generation: Int,
+        postProcessor: TranscriptPostProcessor? = nil
     ) -> PendingSpeculativeASR {
         let totalSnapshotCount = snapshotSampleCount ?? (startSampleOffset + samples.count)
         let captured = CapturedPCM(consume samples)
-        let task = Task<SpeculativeASRTaskResult, Never>(priority: .userInitiated) { [weak self, captured, totalSnapshotCount, padMs] in
+        let task = Task<SpeculativeASRTaskResult, Never>(priority: .userInitiated) { [weak self, captured, totalSnapshotCount, padMs, postProcessor] in
             var input = captured.take()
             defer { input.secureZero() }
             guard let self, !Task.isCancelled else { return .failedOrCancelled }
@@ -1456,6 +1457,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let text = try await self.asr.transcribe(samples: consume normalized)
                 guard !Task.isCancelled else { return .failedOrCancelled }
                 let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
+                let preProcessed: TranscriptPostProcessor.Output?
+                if let postProcessor, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    preProcessed = await Self.postProcessTranscript(postProcessor, text.trimmingCharacters(in: .whitespacesAndNewlines))
+                } else {
+                    preProcessed = nil
+                }
+                guard !Task.isCancelled else { return .failedOrCancelled }
                 return .transcribed(SpeculativeASROutcome(
                     snapshotSampleCount: totalSnapshotCount,
                     padMs: padMs,
@@ -1465,7 +1473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     quality: guardDiag,
                     asrInputMs: asrInputMs,
                     text: text,
-                    asrDurationMs: asrDurationMs
+                    asrDurationMs: asrDurationMs,
+                    postProcessed: preProcessed
                 ))
             } catch {
                 return .failedOrCancelled
@@ -1611,12 +1620,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     continue
                 }
                 lastSpeculatedCount = count
+                let specProcessor: TranscriptPostProcessor? = committedOffset == 0
+                    ? TranscriptPostProcessor(
+                        cleanupConfig: ModelsConfiguration.load().textCleanup,
+                        dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+                    )
+                    : nil
                 self.pendingSpeculativeASR = self.startSpeculativeTask(
                     samples: consume snapshot,
                     startSampleOffset: committedOffset,
                     snapshotSampleCount: count,
                     padMs: padMs,
-                    generation: audioGeneration
+                    generation: audioGeneration,
+                    postProcessor: specProcessor
                 )
             }
         }
@@ -1808,8 +1824,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             
             let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
+            let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
+            let snrConstantsForStop = LatencyTuningOptions.snrConstants(from: defaults)
+            let preBaseCleanupConfig = ModelsConfiguration.load().textCleanup
+            let preProcessor = TranscriptPostProcessor(
+                cleanupConfig: preBaseCleanupConfig,
+                dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+            )
+            var postKeyUpSpecTask: Task<PendingSpeculativeASR?, Never>?
+            if !interruptedByDeviceChange,
+               captureTransport != "bluetooth",
+               LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults),
+               speculativeSession?.pendingTail == nil {
+                let committedOffset = speculativeSession?.committedSampleOffset ?? 0
+                let specProcessor: TranscriptPostProcessor? = committedOffset == 0 ? preProcessor : nil
+                let keyUpStartedAt = keyUpToStopStart
+                postKeyUpSpecTask = Task<PendingSpeculativeASR?, Never>(priority: .userInitiated) { [weak self, audioGeneration, committedOffset, prePostPadMs, snrConstantsForStop, specProcessor, keyUpStartedAt, stopSessionID] in
+                    guard let self else { return nil }
+                    var lastCallbacks = self.audio.publishedCallbackCount()
+                    while !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) {
+                        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - keyUpStartedAt) * 1000.0)
+                        if elapsedMs >= SpeculativeASRPolicy.postKeyUpTriggerDelayMs {
+                            var ring = self.audio.recentRingSnapshot()
+                            let analysis = PostRollDecision.analyzeRingAtKeyUp(
+                                samples: ring,
+                                sampleRate: 16_000,
+                                floorMarginDb: snrConstantsForStop.floorMarginDb
+                            )
+                            ring.secureZero()
+                            let count = self.audio.capturedSampleCount(expectedGeneration: audioGeneration)
+                            let uncommitted = count - committedOffset
+                            if SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+                                uncommittedSamples: uncommitted,
+                                ringAnalysis: analysis,
+                                trustSnrDb: snrConstantsForStop.trustSnrDb,
+                                isBluetooth: false
+                            ),
+                            await self.asr.isReady,
+                            !Task.isCancelled,
+                            self.recordingSessions.isCurrentSession(stopSessionID),
+                            let snapshot = self.audio.snapshotCapturedSamples(
+                                expectedGeneration: audioGeneration,
+                                range: committedOffset..<count
+                            ) {
+                                return self.startSpeculativeTask(
+                                    samples: consume snapshot,
+                                    startSampleOffset: committedOffset,
+                                    snapshotSampleCount: count,
+                                    padMs: prePostPadMs,
+                                    generation: audioGeneration,
+                                    postProcessor: specProcessor
+                                )
+                            }
+                            return nil
+                        }
+                        let remainingNs = UInt64(max(1, SpeculativeASRPolicy.postKeyUpTriggerDelayMs - elapsedMs)) * 1_000_000
+                        await self.audio.waitForNextBufferOrTimeout(
+                            afterCallbackCount: lastCallbacks,
+                            timeoutNanoseconds: remainingNs
+                        )
+                        lastCallbacks = self.audio.publishedCallbackCount()
+                    }
+                    return nil
+                }
+            }
+
+            defer { postKeyUpSpecTask?.cancel() }
             var samples = await stopTask.value.take()
             defer { samples.secureZero() }
+            postKeyUpSpecTask?.cancel()
+            let postKeyUpPending = await postKeyUpSpecTask?.value
+            let effectiveSpeculativeSession: SpeculativeSessionState? = {
+                if let existing = speculativeSession {
+                    if existing.pendingTail != nil || postKeyUpPending == nil {
+                        return existing
+                    }
+                    return SpeculativeSessionState(
+                        generation: existing.generation,
+                        sealedChunks: existing.sealedChunks,
+                        committedSampleOffset: existing.committedSampleOffset,
+                        pendingTail: postKeyUpPending
+                    )
+                } else if let postKeyUpPending {
+                    return SpeculativeSessionState(
+                        generation: audioGeneration,
+                        sealedChunks: [],
+                        committedSampleOffset: 0,
+                        pendingTail: postKeyUpPending
+                    )
+                }
+                return nil
+            }()
+            defer { effectiveSpeculativeSession?.cancelAll() }
             let interruptedDuringDrain = self.interruptedDrainGeneration == audioGeneration
             if interruptedDuringDrain { self.interruptedDrainGeneration = nil }
             let captureWasInterrupted = interruptedByDeviceChange || interruptedDuringDrain
@@ -1892,7 +1998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     await task.value
                 } onCancel: {
                     task.cancel()
-                    speculativeSession?.cancelAll()
+                    effectiveSpeculativeSession?.cancelAll()
                 }
             }
 
@@ -1901,6 +2007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let asrInputMs: Int
                 let asrMs: Int
                 let usedSpeculative: Bool
+                var precomputedPostProcess: TranscriptPostProcessor.Output?
                 var enteredTranscribing = false
 
                 @MainActor
@@ -1917,7 +2024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
                 // and only prepare/transcribe the tail after `committedSampleOffset`.
                 var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
-                if let session = speculativeSession, !session.sealedChunks.isEmpty {
+                if let session = effectiveSpeculativeSession, !session.sealedChunks.isEmpty {
                     var parts: [String] = []
                     var totalInputMs = 0
                     var totalAsrMs = 0
@@ -2009,8 +2116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
                 } else {
                     var singleSpeculativeResult: SpeculativeASRTaskResult?
-                    if let spec = speculativeSession?.pendingTail,
-                       speculativeSession?.sealedChunks.isEmpty == true,
+                    if let spec = effectiveSpeculativeSession?.pendingTail,
+                       effectiveSpeculativeSession?.sealedChunks.isEmpty == true,
                        spec.startSampleOffset == 0,
                        spec.padMs == padMs,
                        SpeculativeASRPolicy.canReuse(
@@ -2020,7 +2127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        ) {
                         singleSpeculativeResult = await awaitTask(spec.task)
                     } else {
-                        speculativeSession?.cancelAll()
+                        effectiveSpeculativeSession?.cancelAll()
                     }
                     guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
 
@@ -2040,6 +2147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         asrInputMs = outcome.asrInputMs
                         text = outcome.text
                         asrMs = outcome.asrDurationMs
+                        precomputedPostProcess = outcome.postProcessed
 
                     case .noSpeech(let originalSampleCount, let trimmedSampleCount, let quality):
                         stageMark("trim")
@@ -2133,18 +2241,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // processor falls back to raw. The K-55 auto-degrade trip
                 // store + banner were removed 2026-10-02 (owner: unrequested
                 // feature) — rejects fall back silently, every time.
-                let baseCleanupConfig = ModelsConfiguration.load().textCleanup
-                let processor = TranscriptPostProcessor(
-                    cleanupConfig: baseCleanupConfig,
-                    dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
-                )
-                async let postResult = Self.postProcessTranscript(processor, trimmedText)
-                let prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
-                    textUTF16Count: trimmedText.utf16.count,
-                    targetElement: targetElement,
-                    destinationPID: destination?.pid
-                )
-                let post = await postResult
+                let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
+                let post: TranscriptPostProcessor.Output
+                if let precomputedPostProcess {
+                    post = precomputedPostProcess
+                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                        textUTF16Count: trimmedText.utf16.count,
+                        targetElement: targetElement,
+                        destinationPID: destination?.pid
+                    )
+                } else {
+                    let baseCleanupConfig = ModelsConfiguration.load().textCleanup
+                    let processor = TranscriptPostProcessor(
+                        cleanupConfig: baseCleanupConfig,
+                        dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+                    )
+                    async let postResult = Self.postProcessTranscript(processor, trimmedText)
+                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                        textUTF16Count: trimmedText.utf16.count,
+                        targetElement: targetElement,
+                        destinationPID: destination?.pid
+                    )
+                    post = await postResult
+                }
                 guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("cleanup+itn+dictionary")
                 // Post-processing (cleanup gate fallback aside) can empty the text:
@@ -2185,7 +2304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     elapsedSinceKeyUpMs: elapsedSinceKeyUpMs
                 )
 
-                if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
                 try Task.checkCancellation()
                 guard self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                 stageMark("paste-wait")
@@ -2200,7 +2318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                    pidPostingEnabled: pidPostingEnabled,
                                                    targetIsAlive: destination.isAlive, expectedElement: targetElement,
                                                    skipDescendantSearch: targetElement == nil,
-                                                   prefetchedClipboard: prefetchedClipboard)
+                                                   prefetchedClipboard: prefetchedClipboard,
+                                                   keyEventSettleDelayMs: delayMs)
                     case .capturedElement(let element):
                         do {
                             try await self.paster.paste(into: element, text: post.text, destination: destination)

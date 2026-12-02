@@ -169,4 +169,38 @@ final class SpeculativeASRTests: XCTestCase {
         )
         XCTAssertEqual(ChunkedASRPolicy.joinTranscripts(["", "   "]), "")
     }
+
+    func testShouldTriggerPostKeyUpGuardsBluetoothLowSnrBoundsAndQuietWindow() {
+        let trustedPostQuiet = PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 20)
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: trustedPostQuiet,
+            trustSnrDb: 12,
+            isBluetooth: false
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: trustedPostQuiet,
+            trustSnrDb: 12,
+            isBluetooth: true
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 8, trailingQuietMs: 40),
+            trustSnrDb: 12,
+            isBluetooth: false
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 0),
+            trustSnrDb: 12,
+            isBluetooth: false
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 4_000,
+            ringAnalysis: trustedPostQuiet,
+            trustSnrDb: 12,
+            isBluetooth: false
+        ))
+    }
 }

@@ -472,7 +472,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// audio sits in the driver at key-up. Best-effort: devices may clamp or
     /// refuse; the APPLIED value is returned after read-back, or nil when the
     /// set failed. Never fatal — recording proceeds either way.
-    static func shrinkDeviceRingBuffer(deviceID: AudioDeviceID, requestedFrames: UInt32 = 512) -> UInt32? {
+    static func shrinkDeviceRingBuffer(deviceID: AudioDeviceID, requestedFrames: UInt32 = 256) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyBufferFrameSize,
             mScope: kAudioObjectPropertyScopeInput,
@@ -915,7 +915,11 @@ final class AudioRecorder: @unchecked Sendable {
                 )
                 if tailStatus.isSilent && !tailStatus.isSpeechLike {
                     postKeyUpQuietChecks += 1
-                    if quietSince == nil { quietSince = now }
+                    if quietSince == nil {
+                        quietSince = PostRollDecision.quietStartAfterTailClear(
+                            now: now, start: start, tailSampleCount: tail.count, sampleRate: 16_000
+                        )
+                    }
                     consecutiveSilent += 1
                 } else {
                     postKeyUpQuietChecks = 0
