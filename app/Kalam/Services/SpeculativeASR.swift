@@ -21,6 +21,19 @@ enum SpeculativeASRPolicy {
     /// Immediate t=0 speculative trigger threshold when trailing quiet already
     /// spans >= 40 ms at PTT key-up.
     static let postKeyUpImmediateQuietMs = 40
+    /// Optimistic falling-energy speculative trigger delay (1F-1) when trailing
+    /// energy drops sharply (`>= 12 dB` below prior ring peak) and finishes
+    /// below `-40 dBFS`.
+    static let postKeyUpFallingDelayMs = 5
+    /// Minimum trailing energy drop (dB) below prior ring peak for falling-energy trigger.
+    static let postKeyUpFallingDropDb: Float = 12
+    /// Maximum latest-window RMS (dBFS) required for falling-energy trigger.
+    static let postKeyUpFallingCeilingDb: Float = -40
+    /// Conservative Bluetooth/HFP post-key-up overlap delay (1F-3) to stay
+    /// safely behind Bluetooth SCO codec drain before snapshotting.
+    static let bluetoothPostKeyUpTriggerDelayMs = 90
+    /// Minimum contiguous quiet windows required for Bluetooth/HFP key-up overlap.
+    static let bluetoothPostKeyUpMinTrailingQuietMs = 40
     /// Minimum trailing quiet windows once key-up occurred to avoid burning ANE
     /// while active trailing phonemes are still arriving.
     static let postKeyUpMinTrailingQuietMs = 20
@@ -44,8 +57,23 @@ enum SpeculativeASRPolicy {
         return true
     }
 
-    static func postKeyUpDelaySatisfied(elapsedMs: Int, trailingQuietMs: Int) -> Bool {
+    static func postKeyUpDelaySatisfied(
+        elapsedMs: Int,
+        trailingQuietMs: Int,
+        trailingEnergyDropDb: Float = 0,
+        lastWindowDb: Float = 0,
+        isBluetooth: Bool = false
+    ) -> Bool {
+        if isBluetooth {
+            return elapsedMs >= bluetoothPostKeyUpTriggerDelayMs &&
+                trailingQuietMs >= bluetoothPostKeyUpMinTrailingQuietMs
+        }
         if trailingQuietMs >= postKeyUpImmediateQuietMs { return true }
+        if elapsedMs >= postKeyUpFallingDelayMs,
+           trailingEnergyDropDb >= postKeyUpFallingDropDb,
+           lastWindowDb <= postKeyUpFallingCeilingDb {
+            return true
+        }
         return elapsedMs >= postKeyUpTriggerDelayMs && trailingQuietMs >= postKeyUpMinTrailingQuietMs
     }
 
@@ -55,13 +83,18 @@ enum SpeculativeASRPolicy {
         trustSnrDb: Float,
         isBluetooth: Bool
     ) -> Bool {
-        guard !isBluetooth,
-              (minCapturedSamples...maxSpeculativeSamples).contains(uncommittedSamples),
-              ringAnalysis.snrDb >= trustSnrDb,
-              ringAnalysis.trailingQuietMs >= postKeyUpMinTrailingQuietMs else {
+        guard (minCapturedSamples...maxSpeculativeSamples).contains(uncommittedSamples),
+              ringAnalysis.snrDb >= trustSnrDb else {
             return false
         }
-        return true
+        if isBluetooth {
+            return ringAnalysis.trailingQuietMs >= bluetoothPostKeyUpMinTrailingQuietMs
+        }
+        if ringAnalysis.trailingQuietMs >= postKeyUpMinTrailingQuietMs {
+            return true
+        }
+        return ringAnalysis.trailingEnergyDropDb >= postKeyUpFallingDropDb &&
+            ringAnalysis.lastWindowDb <= postKeyUpFallingCeilingDb
     }
 
     static func canReuse(
@@ -86,15 +119,25 @@ enum SpeculativeASRPolicy {
         if suffixPeak > suffixPeakQuietCeiling {
             return false
         }
-        let boundaryStart = max(0, snapshotSampleCount - 320)
-        var boundarySlice = Array(finalSamples[boundaryStart...])
-        defer { boundarySlice.secureZero() }
-        if PostRollDecision.tailIsSpeechLike(
-            samples: boundarySlice,
+        let contextStart = max(0, snapshotSampleCount - 4_096)
+        var contextSlice = Array(finalSamples[contextStart...])
+        defer { contextSlice.secureZero() }
+        let contextEnergies = SilenceTrimmer.windowedEnergiesDb(
+            samples: contextSlice,
             sampleRate: sampleRate,
-            floorMarginDb: floorMarginDb,
-            absoluteCapDb: absoluteCapDb
-        ) {
+            windowMs: 20
+        )
+        let floorDb = contextEnergies.isEmpty ? -120 : SilenceTrimmer.percentile(contextEnergies, p: 0.05)
+        let quietThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
+
+        var suffixSlice = Array(finalSamples[snapshotSampleCount...])
+        defer { suffixSlice.secureZero() }
+        let suffixEnergies = SilenceTrimmer.windowedEnergiesDb(
+            samples: suffixSlice,
+            sampleRate: sampleRate,
+            windowMs: 20
+        )
+        for db in suffixEnergies where db > quietThreshold {
             return false
         }
         return true
@@ -174,20 +217,33 @@ struct SpeculativeSessionState {
     }
 }
 
-/// Pure policy and pause tracking for 1C-2B sentence-pause chunk pipelining
-/// on long dictations (`>= 6 s` uncommitted speech followed by a `>= 400 ms` pause,
-/// tightening to `>= 160 ms` once uncommitted audio reaches `>= 12 s`).
+/// Pure policy and pause tracking for 1C-2B / 1F-1 / 1F-3 sentence-pause chunk
+/// pipelining on long dictations (`>= 4 s` uncommitted speech followed by a
+/// `>= 320 ms` pause on wired/built-in mics, tightening to `>= 160 ms` once
+/// uncommitted audio reaches `>= 12 s`; conservative `>= 6 s` / `>= 600 ms` with
+/// `>= 160 ms` trailing quiet on Bluetooth/HFP, tightening to `>= 320 ms` at `>= 12 s`).
 enum ChunkedASRPolicy {
-    static let minChunkSamples = 96_000
+    static let minChunkSamples = 64_000
+    static let bluetoothMinChunkSamples = 96_000
     static let maxChunkSamples = SpeculativeASRPolicy.maxSpeculativeSamples
-    static let sealPauseMs = 400
+    static let sealPauseMs = 320
+    static let bluetoothSealPauseMs = 600
     static let longUncommittedSamples = 192_000
     static let longSealPauseMs = 160
+    static let bluetoothLongSealPauseMs = 320
+    static let bluetoothMinTrailingQuietMs = 160
     static let splitLeadBackSamples = 1_600
     static let maxSealedChunks = 12
 
-    static func requiredSealPauseMs(uncommittedSamples: Int) -> Int {
-        uncommittedSamples >= longUncommittedSamples ? longSealPauseMs : sealPauseMs
+    static func minimumChunkSamples(isBluetooth: Bool) -> Int {
+        isBluetooth ? bluetoothMinChunkSamples : minChunkSamples
+    }
+
+    static func requiredSealPauseMs(uncommittedSamples: Int, isBluetooth: Bool = false) -> Int {
+        if isBluetooth {
+            return uncommittedSamples >= longUncommittedSamples ? bluetoothLongSealPauseMs : bluetoothSealPauseMs
+        }
+        return uncommittedSamples >= longUncommittedSamples ? longSealPauseMs : sealPauseMs
     }
 
     struct PauseTracker: Equatable, Sendable {
@@ -228,12 +284,15 @@ enum ChunkedASRPolicy {
         sealedChunkCount: Int
     ) -> Int? {
         let uncommitted = capturedSamples - committedOffset
-        let requiredPauseMs = requiredSealPauseMs(uncommittedSamples: uncommitted)
-        guard !isBluetooth,
-              sealedChunkCount < maxSealedChunks,
-              (minChunkSamples...maxChunkSamples).contains(uncommitted),
+        let minSamples = minimumChunkSamples(isBluetooth: isBluetooth)
+        let requiredPauseMs = requiredSealPauseMs(uncommittedSamples: uncommitted, isBluetooth: isBluetooth)
+        let requiredTrailingQuietMs = isBluetooth
+            ? bluetoothMinTrailingQuietMs
+            : SpeculativeASRPolicy.triggerTrailingQuietMs
+        guard sealedChunkCount < maxSealedChunks,
+              (minSamples...maxChunkSamples).contains(uncommitted),
               ringAnalysis.snrDb >= trustSnrDb,
-              ringAnalysis.trailingQuietMs >= SpeculativeASRPolicy.triggerTrailingQuietMs,
+              ringAnalysis.trailingQuietMs >= requiredTrailingQuietMs,
               sustainedQuietMs >= requiredPauseMs else {
             return nil
         }

@@ -1541,7 +1541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         cancelSpeculativeASR()
         let defaults = UserDefaults.standard
-        guard !isBluetooth, LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults) else { return }
+        guard LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults) else { return }
         let snrConstants = LatencyTuningOptions.snrConstants(from: defaults)
         speculativeWatcherTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1581,8 +1581,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     trailingQuietMs: analysis.trailingQuietMs
                 )
 
-                // 1C-2B: On longer holds (>= 6 s uncommitted speech) with a sustained pause
-                // (>= 400 ms), seal the preceding utterance chunk so ASR runs mid-hold.
+                // 1C-2B / 1F-1 / 1F-3: On longer holds (>= 4 s wired / >= 6 s Bluetooth uncommitted
+                // speech) with a sustained clause pause, seal the preceding chunk so ASR runs mid-hold.
                 if let splitSample = ChunkedASRPolicy.shouldSealChunk(
                     committedOffset: committedOffset,
                     capturedSamples: count,
@@ -1601,7 +1601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        existing.generation == audioGeneration,
                        existing.startSampleOffset == committedOffset,
                        existing.padMs == padMs,
-                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minChunkSamples {
+                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minimumChunkSamples(isBluetooth: isBluetooth) {
                         self.pendingSpeculativeASR = nil
                         sealedChunk = SealedChunkASR(
                             generation: audioGeneration,
@@ -1883,15 +1883,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 destinationPID: destination?.pid
             )
             var postKeyUpSpecTask: Task<PendingSpeculativeASR?, Never>?
+            let isBluetoothStop = (captureTransport == "bluetooth")
             if !interruptedByDeviceChange,
-               captureTransport != "bluetooth",
                LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults),
                speculativeSession?.pendingTail == nil {
                 let committedOffset = speculativeSession?.committedSampleOffset ?? 0
                 let keyUpStartedAt = keyUpToStopStart
-                postKeyUpSpecTask = Task<PendingSpeculativeASR?, Never>(priority: .userInitiated) { [weak self, audioGeneration, committedOffset, prePostPadMs, snrConstantsForStop, preProcessor, keyUpStartedAt, stopSessionID] in
+                postKeyUpSpecTask = Task<PendingSpeculativeASR?, Never>(priority: .userInitiated) { [weak self, audioGeneration, committedOffset, prePostPadMs, snrConstantsForStop, preProcessor, keyUpStartedAt, stopSessionID, isBluetoothStop] in
                     guard let self else { return nil }
                     var lastCallbacks = self.audio.publishedCallbackCount()
+                    let minDelayMs = isBluetoothStop
+                        ? SpeculativeASRPolicy.bluetoothPostKeyUpTriggerDelayMs
+                        : SpeculativeASRPolicy.postKeyUpTriggerDelayMs
+                    let minQuietMs = isBluetoothStop
+                        ? SpeculativeASRPolicy.bluetoothPostKeyUpMinTrailingQuietMs
+                        : SpeculativeASRPolicy.postKeyUpMinTrailingQuietMs
                     while !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) {
                         var ring = self.audio.recentRingSnapshot()
                         let analysis = PostRollDecision.analyzeRingAtKeyUp(
@@ -1906,20 +1912,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             return nil
                         }
                         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - keyUpStartedAt) * 1000.0)
-                        if elapsedMs >= SpeculativeASRPolicy.postKeyUpTriggerDelayMs,
-                           analysis.trailingQuietMs >= SpeculativeASRPolicy.postKeyUpMinTrailingQuietMs,
+                        if elapsedMs >= minDelayMs,
+                           analysis.trailingQuietMs >= minQuietMs,
                            analysis.snrDb < snrConstantsForStop.trustSnrDb {
                             return nil
                         }
                         if SpeculativeASRPolicy.postKeyUpDelaySatisfied(
                             elapsedMs: elapsedMs,
-                            trailingQuietMs: analysis.trailingQuietMs
+                            trailingQuietMs: analysis.trailingQuietMs,
+                            trailingEnergyDropDb: analysis.trailingEnergyDropDb,
+                            lastWindowDb: analysis.lastWindowDb,
+                            isBluetooth: isBluetoothStop
                         ),
                         SpeculativeASRPolicy.shouldTriggerPostKeyUp(
                             uncommittedSamples: uncommitted,
                             ringAnalysis: analysis,
                             trustSnrDb: snrConstantsForStop.trustSnrDb,
-                            isBluetooth: false
+                            isBluetooth: isBluetoothStop
                         ),
                         await self.asr.isReady {
                             guard !Task.isCancelled,
