@@ -202,6 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// tap callbacks stop arriving mid-recording. Cancelled on every stop,
     /// cancel, wake-teardown, and terminate path alongside transcription work.
     private var micStallWatchdogTask: Task<Void, Never>?
+    /// Overlay watchdog (stranded-capsule backstop): armed on every lifecycle
+    /// transition, cancelled on terminal states. If the overlay shows a
+    /// non-idle state with no lifecycle event for the full timeout, the
+    /// capsule is stranded (every live session died without a terminal
+    /// presentation) and gets reset. See SessionRecoveryPolicy.OverlayWatchdog.
+    private var overlayWatchdogTask: Task<Void, Never>?
+    private var overlayWatchdogGeneration = 0
+    private var lastLifecycleEventAt: CFAbsoluteTime?
     /// Audio teardown for the current stop/cancel (post-roll + drain + engine stop).
     /// New recordings await its completion before collecting, so sessions never
     /// overlap in the audio layer even when the transcription task is cancelled.
@@ -1095,6 +1103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // lifecycle event in the vocabulary. The one sanctioned bypass of
         // dispatchLifecycle (logged alongside the wake line above).
         lifecycle = .idle
+        cancelOverlayWatchdog()
         pendingHeldNotice = false
         // wake handler PTT field reset: abandon (recordingDidStop + flag clear), NOT
         // resetForConfigurationChange — the latter keeps isRecording == true,
@@ -1282,7 +1291,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sessionID = recordingSessions.currentSessionID!
         let triggerMode = pttState.recordingTriggerMode ?? .hold
         audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
-        overlay.showRecording(isHoldMode: triggerMode == .hold)
+        // Present "recording" only once audio is actually flowing. The capsule is
+        // the user's "speak now" signal; showing it at engine-start invites
+        // speech into a ~90 ms blind window (tap install + buffer fill +
+        // converter prime on Bluetooth) and the opening fragment is lost. The
+        // lifecycle still advances immediately below — only the visual signal
+        // waits, bounded by a timeout so a dead mic can never suppress the UI
+        // forever (the stall watchdog owns that case).
+        do {
+            let presentedSession = sessionID
+            let presentedHoldMode = triggerMode == .hold
+            Task { @MainActor [weak self] in
+                let deadline = CFAbsoluteTimeGetCurrent() + 0.5
+                while self?.audio.lastSessionTiming.firstBufferAt == nil,
+                      CFAbsoluteTimeGetCurrent() < deadline {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    guard let self,
+                          self.recordingSessions.isCurrentSession(presentedSession),
+                          case .recording = self.lifecycle.phase else { return }
+                }
+                guard let self,
+                      self.recordingSessions.isCurrentSession(presentedSession),
+                      case .recording = self.lifecycle.phase else { return }
+                self.overlay.showRecording(isHoldMode: presentedHoldMode)
+                self.startLatencyProbe?.mark(.indicatorShown)
+                if UserDefaults.standard.bool(forKey: LatencyTuningOptions.startStageTimingKey),
+                   let line = self.startLatencyProbe?.summaryLine() {
+                    self.logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
+                }
+                self.startLatencyProbe = nil
+            }
+        }
         // K-52: the start committed — advance the machine (this is where a
         // superseded session's transcript gets preserved / its tasks killed).
         dispatchLifecycle(.keyDown(session: sessionID), context: "start")
@@ -1291,13 +1330,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // policy (abandon / Esc) stays exercised headlessly in the machine
         // tests; `locked` mirrors the PTT trigger mode (toggle = latched).
         dispatchLifecycle(.captureStarted(session: sessionID, locked: triggerMode == .toggle), context: "capture")
-        startLatencyProbe?.mark(.indicatorShown)
-        if UserDefaults.standard.bool(forKey: LatencyTuningOptions.startStageTimingKey),
-           let line = startLatencyProbe?.summaryLine() {
-            // Task 0: route tag lets Appendix-B baseline rows filter by mic transport.
-            logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
-        }
-        startLatencyProbe = nil
+        // NOTE: indicatorShown + the latency summary line now live in the
+        // first-buffer-gated presentation task above, so toIndicatorMs measures
+        // the honest "speak now" signal rather than engine start.
         // Mid-hold stall watchdog starts only on a committed recording (same
         // gate as the lifecycle machine advance below).
         startMicStallWatchdog(isHoldMode: triggerMode == .hold)
@@ -1434,6 +1469,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func cancelMicStallWatchdog() {
         micStallWatchdogTask?.cancel()
         micStallWatchdogTask = nil
+    }
+
+    /// (Re)arms the overlay watchdog after a lifecycle transition. Terminal
+    /// states cancel it — nothing can strand from idle/done/cancelled/failed.
+    private func updateOverlayWatchdog() {
+        overlayWatchdogTask?.cancel()
+        overlayWatchdogTask = nil
+        guard lifecycle.phase != nil else { return }
+        lastLifecycleEventAt = CFAbsoluteTimeGetCurrent()
+        overlayWatchdogGeneration &+= 1
+        let generation = overlayWatchdogGeneration
+        overlayWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(SessionRecoveryPolicy.OverlayWatchdog.timeoutSeconds * 1_000_000_000))
+            guard let self, generation == self.overlayWatchdogGeneration else { return }
+            let idleSeconds = CFAbsoluteTimeGetCurrent() - (self.lastLifecycleEventAt ?? 0)
+            guard SessionRecoveryPolicy.OverlayWatchdog.shouldReset(
+                isTerminalState: self.lifecycle.phase == nil,
+                isRecording: self.isRecording,
+                transcriptionActive: self.transcriptionWork != nil,
+                idleSeconds: idleSeconds
+            ) else { return }
+            // Stranded: every live session died without a terminal presentation
+            // (superseded stops return early by design, so nobody cleared the
+            // overlay). Reset to idle rather than leaving transcribing up until
+            // relaunch. Held transcripts survive — this only clears the chrome.
+            self.logger.warning("Overlay watchdog fired: no lifecycle event for \(Int(idleSeconds))s with a non-idle overlay; resetting to idle")
+            self.overlay.hide()
+            self.lifecycle = .idle
+            self.pendingHeldNotice = false
+            self.pttState.abandonActiveSession()
+        }
+    }
+
+    private func cancelOverlayWatchdog() {
+        overlayWatchdogTask?.cancel()
+        overlayWatchdogTask = nil
     }
 
     private func stopRecordingAndTranscribe(interruptedByDeviceChange: Bool = false) {
@@ -1925,6 +1996,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
         lifecycle = transition.next
+        // Every transition re-arms the stranded-capsule watchdog; terminal
+        // states cancel it (updateOverlayWatchdog no-ops on phase == nil).
+        updateOverlayWatchdog()
 
         for effect in transition.effects {
             switch effect {

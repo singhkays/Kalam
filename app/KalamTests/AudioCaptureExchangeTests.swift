@@ -119,9 +119,10 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertFalse(drained.allSatisfy { $0 == 0 }, "content must not be silent")
     }
 
-    func testPublishReturnsCountedDropWhileConsumerHoldsLock() {
+    func testPublishDefersInsteadOfDroppingWhileConsumerHoldsLock() {
         let exchange = AudioCaptureExchange()
         exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
         let retained = makeSyntheticBuffer(sampleRate: 16_000, frames: 16)
         let expectedSamples = Array(UnsafeBufferPointer(start: retained.floatChannelData![0], count: 16))
         XCTAssertTrue(exchange.publish(retained))
@@ -144,8 +145,18 @@ final class AudioCaptureExchangeTests: XCTestCase {
 
         let producerFinished = DispatchSemaphore(value: 0)
         Thread {
-            let dropped = !exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 32))
-            XCTAssertTrue(dropped, "A publish with the capture lock held must drop")
+            let start = CFAbsoluteTimeGetCurrent()
+            let accepted = exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 32))
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            // CHANGED 2026-10-02 (lossless capture): the render thread still must
+            // NOT block while a consumer holds the lock — that invariant is
+            // unchanged and is the whole reason the try-lock exists. What changed is
+            // the CONSEQUENCE of contention: the buffer used to be discarded here
+            // (asserted previously as `dropped == 1`), which silently deleted ~90 ms of
+            // speech per collision. It is now deferred into a bounded ring and
+            // recovered at stop, so `dropped` stays 0 and the samples survive.
+            XCTAssertTrue(accepted, "publish must be accepted while the lock is held")
+            XCTAssertLessThan(elapsed, 0.05, "publish must never block (stalled \(Int(elapsed * 1000)) ms)")
             producerFinished.signal()
         }.start()
 
@@ -163,9 +174,44 @@ final class AudioCaptureExchangeTests: XCTestCase {
         }
 
         let stats = exchange.stats()
-        XCTAssertEqual(stats.dropped, 1)
-        XCTAssertEqual(stats.callbacks, 1)
-        XCTAssertEqual(exchange.stopCapture(), expectedSamples)
+        XCTAssertEqual(stats.dropped, 0, "contention must defer, never discard")
+        XCTAssertEqual(stats.callbacks, 1, "a deferred buffer is not counted until it is converted")
+        let drained = exchange.stopCapture()
+        let recovered = exchange.drainDeferredChunks(expectedGeneration: generation)
+        XCTAssertEqual(drained, expectedSamples)
+        XCTAssertEqual(recovered.count, 32)
+    }
+
+    /// A publish that loses the try-lock must be recoverable: the samples are
+    /// held in the deferral ring and converted in order on the next successful
+    /// acquisition (or at stop). This is the property that replaces the old
+    /// "discard on contention" behavior that deleted speech.
+    func testDeferredBufferIsRecoveredAfterContentionReleases() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
+
+        let lockHeld = expectation(description: "consumer holds the lock")
+        let release = DispatchSemaphore(value: 0)
+        let hog = Thread {
+            exchange.withExclusiveAccess { _ in
+                lockHeld.fulfill()
+                release.wait()
+            }
+        }
+        hog.start()
+        wait(for: [lockHeld], timeout: 2)
+
+        // Publish while the lock is unavailable: must defer, not drop.
+        XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 4096)))
+        // Release before reading counters: `stats()` blocks on the capture lock.
+        release.signal()
+        XCTAssertEqual(exchange.stats().dropped, 0)
+        // Consumer-side drain may block; it must now complete and return the audio.
+        let recovered = exchange.drainDeferredChunks(expectedGeneration: generation)
+        XCTAssertGreaterThanOrEqual(recovered.count, 4096,
+            "deferred audio must be recovered, not lost (got \(recovered.count) samples)")
+        XCTAssertFalse(recovered.allSatisfy { $0 == 0 }, "recovered audio must not be silent")
     }
 
     func testPublishAfterStopIsSkippedNotDropped() {
@@ -175,6 +221,132 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertTrue(exchange.publish(makeSyntheticBuffer(frames: 1024)), "post-stop publishes are skipped, not dropped")
         XCTAssertEqual(exchange.stats().dropped, 0)
         XCTAssertEqual(exchange.stopCapture().count, 0)
+    }
+
+    // MARK: - Lossless capture under consumer contention (2026-10-02)
+
+    /// THE REGRESSION PIN. A consumer polling `waveform()` every 33 ms (the
+    /// overlay's meter loop) must never cost the render thread a single buffer.
+    ///
+    /// Before the fix, `publish` try-locked and DISCARDED on contention, so a
+    /// burst of concurrent polls punched ~90 ms holes in the recording — observed
+    /// live as `dropped=5` on every dictation, i.e. roughly half a second of
+    /// speech deleted mid-sentence. The trimmer then bridged each hole
+    /// (hangover 300 ms >> 90 ms gap), so downstream stages saw "clean
+    /// continuous speech" and the ASR filled the holes with wrong syllables.
+    ///
+    /// This asserts the two properties that matter: no buffer is dropped, and
+    /// every published sample survives the poll storm.
+    func testConcurrentWaveformPollingNeverCostsAudio() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+
+        // Stay within the deferral ring's capacity: this test asserts that NORMAL
+        // contention loses nothing. Overflow-beyond-capacity is a separate
+        // concern pinned by testDeferralRingOverflowIsBoundedAndCounted.
+        let iterations = 16
+        let perBufferFrames: AVAudioFrameCount = 1024
+        // 16 kHz in == 16 kHz out, so sample accounting is exact per buffer.
+        let expectedSamples = iterations * Int(perBufferFrames)
+
+        // DETERMINISTIC contention: hold the capture lock across every publish,
+        // forcing the deferral path 100% of the time. A thread-timing race (the
+        // pre-fix version of this test) cannot reproduce the real-world
+        // collision reliably and passed even on the dropping implementation.
+        let lockHeld = expectation(description: "consumer holds the lock")
+        let release = DispatchSemaphore(value: 0)
+        let hog = Thread {
+            exchange.withExclusiveAccess { _ in
+                lockHeld.fulfill()
+                release.wait()
+            }
+        }
+        hog.start()
+        wait(for: [lockHeld], timeout: 2)
+
+        var published = 0
+        for _ in 0..<iterations {
+            if exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: perBufferFrames)) {
+                published += 1
+            }
+        }
+        // Release BEFORE reading counters: `stats()` takes the capture lock
+        // (blocking by design), so reading it here would deadlock against the
+        // hog thread. Counters are cumulative, so this still measures the
+        // contention window above.
+        release.signal()
+        let statsDuringContention = exchange.stats()
+
+        XCTAssertEqual(published, iterations, "every publish must be accepted under contention")
+        XCTAssertEqual(statsDuringContention.dropped, 0,
+            "contention must defer, never discard (lost \(statsDuringContention.dropped) of \(iterations))")
+
+        // Release first: the drain is consumer-side and may block on the lock.
+        let deferred = exchange.drainDeferredChunks(expectedGeneration: exchange.currentGeneration())
+        let drained = exchange.stopCapture()
+
+        // Every published sample must be accounted for: either converted on the
+        // spot or recovered from the deferral ring.
+        XCTAssertGreaterThanOrEqual(
+            deferred.count + drained.count, expectedSamples,
+            "no published sample may be lost to contention (deferred \(deferred.count) + drained \(drained.count), expected >= \(expectedSamples))"
+        )
+    }
+
+    /// The deferral ring is bounded: a wedged consumer must not grow memory
+    /// without limit. Overflow is counted as a drop (and only then).
+    func testDeferralRingOverflowIsBoundedAndCounted() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+
+        let lockHeld = expectation(description: "consumer holds the lock")
+        let release = DispatchSemaphore(value: 0)
+        let hog = Thread {
+            exchange.withExclusiveAccess { _ in
+                lockHeld.fulfill()
+                release.wait()
+            }
+        }
+        hog.start()
+        wait(for: [lockHeld], timeout: 2)
+
+        // Far more than the ring can hold, all while the lock is unavailable.
+        let attempts = 400
+        for _ in 0..<attempts {
+            _ = exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 1024))
+        }
+        // Release first: `stats()` takes the capture lock and would deadlock.
+        release.signal()
+        let stats = exchange.stats()
+
+        XCTAssertGreaterThan(stats.dropped, 0, "ring overflow must be counted, not silent")
+        XCTAssertLessThan(stats.dropped, attempts,
+            "the ring must absorb normal contention, not reject everything")
+    }
+
+    /// The waveform read itself must never block the render thread: it is a
+    /// display refresh, so under contention it reuses the last value instead of
+    /// holding the capture lock (which is what caused the drops above).
+    func testWaveformReadDoesNotBlockRenderThread() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let lockAcquired = expectation(description: "consumer holds the lock")
+        let hog = Thread {
+            exchange.withExclusiveAccess { _ in
+                lockAcquired.fulfill()
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+        }
+        hog.start()
+        wait(for: [lockAcquired], timeout: 2)
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let wave = exchange.waveform(sampleCount: 512)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        XCTAssertLessThan(elapsed, 0.05,
+            "waveform read blocked for \(Int(elapsed * 1000)) ms — it must never stall the audio path")
+        XCTAssertTrue(wave.isEmpty || !wave.allSatisfy { $0 == 0 })
     }
 
     func testStopCaptureIncludesPublishInFlight() {

@@ -527,6 +527,32 @@ final class AudioRecorder: @unchecked Sendable {
         exchange.resetForNewSession()
         timingMarks.beginSession()
 
+        if !tapInstalled {
+            // Install BEFORE engine.start(): audio flowing between start and a
+            // later install has no observer and is lost. With the tap attached
+            // up front, delivery begins on the first render cycle. The input
+            // bus hardware format is valid once the engine is prepared, so no
+            // running engine is needed to install.
+            let tapFormat = engine.inputNode.inputFormat(forBus: 0)
+            if tapFormat.sampleRate > 0, tapFormat.channelCount > 0 {
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Installing tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)") }
+                engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
+                    self?.process(buffer: buffer)
+                }
+                tapInstalled = true
+
+                // K-49 lever (b): pre-build the resample converter so the render
+                // thread's first buffer skips construction.
+                let prebuilt = exchange.prebuildConverter(
+                    inputSampleRate: tapFormat.sampleRate,
+                    inputChannelCount: tapFormat.channelCount
+                )
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(tapFormat.sampleRate, privacy: .public)") }
+            } else if KalamDiagnosticFlags.verboseAudio {
+                logger.debug("Deferring tap install: input format not yet valid")
+            }
+        }
+
         if !engine.isRunning {
             do {
                 try engine.start()
@@ -554,6 +580,10 @@ final class AudioRecorder: @unchecked Sendable {
         timingMarks.markEngineStart()
 
         if !tapInstalled {
+            // Fallback for the pre-start install above (input format was not
+            // yet valid there): attach now that the engine is running. Audio
+            // between start and this install is unobserved — the reason the
+            // pre-start path exists.
             // For input node taps, AVAudioEngine expects the input bus hardware format.
             let tapFormat = engine.inputNode.inputFormat(forBus: 0)
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Installing tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)") }
@@ -736,6 +766,16 @@ final class AudioRecorder: @unchecked Sendable {
         }
 
         var out = exchange.stopCapture(expectedGeneration: expectedGeneration)
+
+        // Fold in buffers the render thread deferred while a consumer held the
+        // capture lock (lossless capture, 2026-10-02). Without this they would
+        // be dropped at session end — the tail of a fast dictation is exactly
+        // when the waveform poll is most likely to collide.
+        let deferred = exchange.drainDeferredChunks(expectedGeneration: expectedGeneration)
+        if !deferred.isEmpty {
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Recovered deferred buffers samples=\(deferred.count, privacy: .public) durationMs=\(Int(Double(deferred.count) / 16_000.0 * 1000), privacy: .public)") }
+            out.append(contentsOf: deferred)
+        }
 
         // Stop the engine on the main thread to turn off the microphone indicator.
         // Bounded-start guard: while an off-main engine start holds the engine

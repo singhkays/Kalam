@@ -88,6 +88,7 @@ ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager
 - **Change paste behavior** → `Services/PasteService.swift`; respect the clipboard guard; test the failure path (clipboard restore on failed paste).
 - **Touch the grammar pass** → `app/Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` (AppKit-gated section); tests are headless via `./scripts/test-engine.sh`.
 - **Add Settings UI** → one dive pane per destination in `Kalam/Settings/Panes/` (shared controls in `Kalam/Settings/Controls/`); state flows through `SettingsModel` over the `SettingsBacking` protocol, never direct store access. Use `KalamTheme`/`KalamControlStyles`; label icon-only buttons (accessibility labels for icon-only buttons).
+- **Fix a concurrency / timing bug, or write a regression test for one** → read `app/docs/dev-design/2026-10-03-investigation-discipline.md` FIRST. Non-negotiable core rule: **a test that passes on the broken code is worthless — revert the fix and watch it fail before you trust it.** Also covers: force the condition deterministically instead of by thread timing; know which lock each call takes or your test deadlocks (`sample` the hung pid); and when a "fix" would contradict an adjacent code comment, the comment is evidence about intent — simulate both variants before editing.
 
 ## Shared-mount git workflow (IMPORTANT)
 
