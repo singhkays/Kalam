@@ -1,5 +1,40 @@
 import Foundation
 
+struct OnboardingMicrophoneRow: Identifiable {
+    var id: String { device.uid }
+    let device: MicrophoneDeviceDescriptor
+    let detail: String?
+    let isSelected: Bool
+
+    static func makeRows(devices: [MicrophoneDeviceDescriptor], selectedUID: String?) -> [Self] {
+        let byName = Dictionary(grouping: devices) { $0.name.lowercased() }
+        return devices.map { device in
+            let sameName = byName[device.name.lowercased(), default: []]
+            let detail: String?
+            if sameName.count > 1 {
+                let metadata = metadata(for: device)
+                let matching = sameName.filter { Self.metadata(for: $0) == metadata }.sorted { $0.uid < $1.uid }
+                let ordinal = matching.count > 1 ? matching.firstIndex { $0.uid == device.uid }.map { "Input \($0 + 1)" } : nil
+                detail = (metadata + [ordinal].compactMap { $0 }).joined(separator: " · ")
+            } else {
+                detail = nil
+            }
+            return Self(device: device, detail: detail, isSelected: device.uid == selectedUID)
+        }
+    }
+
+    private static func metadata(for device: MicrophoneDeviceDescriptor) -> [String] {
+        let transport: String? = switch device.transportTag {
+        case "builtin": "Built-in"
+        case "usb": "USB"
+        case "bluetooth": "Bluetooth"
+        default: nil
+        }
+        let channels = device.channelCount == 1 ? "1 channel" : "\(device.channelCount) channels"
+        return [transport, device.channelCount > 0 ? channels : nil].compactMap { $0 }
+    }
+}
+
 enum OnboardingDeckRoute: Equatable {
     case welcome
     case microphone

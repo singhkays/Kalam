@@ -100,34 +100,47 @@ public struct TextCleanupEngine: Sendable {
     }
 
     private func removeFillers(in text: String) -> (String, Int) {
-        var out = text
-        var total = 0
-
-        for regex in Self.multiWordFillerPatterns {
-            let (updated, count) = replacingMatches(in: out, regex: regex, with: " ")
-            out = updated
-            total += count
+        let searchRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var ranges = Self.multiWordFillerPatterns.flatMap { regex in
+            regex.matches(in: text, range: searchRange).compactMap { Range($0.range, in: text) }
         }
 
         let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = out
-
-        var ranges: [Range<String.Index>] = []
-        tokenizer.enumerateTokens(in: out.startIndex..<out.endIndex) { range, _ in
-            if Self.singleWordFillerSet.contains(out[range].lowercased()) {
+        tokenizer.string = text
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            if Self.singleWordFillerSet.contains(text[range].lowercased()) {
                 ranges.append(range)
             }
             return true
         }
 
-        if !ranges.isEmpty {
-            for range in ranges.reversed() {
-                out.replaceSubrange(range, with: " ")
-            }
-            total += ranges.count
-        }
+        var out = ""
+        var cursor = text.startIndex
+        for filler in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            let before = text[..<filler.lowerBound].lastIndex(where: { !$0.isWhitespace || $0.isNewline })
+            let after = text[filler.upperBound...].firstIndex(where: { !$0.isWhitespace || $0.isNewline })
+            let followedByComma = after.map { text[$0] == "," } ?? false
+            let endsClause = after.map { Self.clauseBoundaryCharacters.contains(text[$0]) } ?? true
+            var start = filler.lowerBound
+            var end = filler.upperBound
 
-        return (out, total)
+            // A lone preceding comma can separate prose, as in "If it works, uh ship it."
+            if let before, text[before] == ",", followedByComma || endsClause {
+                start = before
+            }
+            if let after, followedByComma {
+                end = text.index(after: after)
+            }
+
+            if cursor <= start {
+                out += text[cursor..<start]
+                out += " "
+            }
+            // Adjacent fillers may share a comma.
+            cursor = max(cursor, end)
+        }
+        out += text[cursor...]
+        return (out, ranges.count)
     }
 
     private func applyBacktrack(in text: String) -> (String, Int) {
@@ -143,10 +156,26 @@ public struct TextCleanupEngine: Sendable {
                 break
             }
 
-            let clauseStart = startOfPreviousClause(before: cueRange.lowerBound, in: out)
-            let removalStart = listAwareBacktrackStart(before: cueRange.lowerBound, clauseStart: clauseStart, in: out) ?? clauseStart
-            out.removeSubrange(removalStart..<cueRange.upperBound)
-            edits += 1
+            var end = cueRange.upperBound
+            var cueCount = 1
+            // Consecutive cues cancel the same text, even when each cue has a full stop.
+            while let next = Self.backtrackCuePattern.firstMatch(
+                in: out, options: [.anchored, .withTransparentBounds], range: NSRange(end..<out.endIndex, in: out)
+            ), let nextRange = Range(next.range, in: out) {
+                end = nextRange.upperBound
+                cueCount += 1
+            }
+
+            let delimited = match.range(at: 1).location != NSNotFound || cueRange.upperBound == out.endIndex
+            let clauseStart = startOfPreviousClause(before: cueRange.lowerBound, in: out, crossTerminator: delimited)
+            let listStart = listAwareBacktrackStart(before: cueRange.lowerBound, clauseStart: clauseStart, in: out)
+            var start = listStart ?? clauseStart
+            if start != out.startIndex {
+                // Keep the separator after any retained clause or line.
+                start = out[start..<cueRange.lowerBound].drop(while: \.isWhitespace).startIndex
+            }
+            out.removeSubrange(start..<end)
+            edits += cueCount
         }
 
         return (out, edits)
@@ -470,8 +499,21 @@ public struct TextCleanupEngine: Sendable {
         return lastRange.range.lowerBound
     }
 
-    private func startOfPreviousClause(before index: String.Index, in text: String) -> String.Index {
+    private func startOfPreviousClause(
+        before index: String.Index, in text: String, crossTerminator: Bool
+    ) -> String.Index {
         let prefix = text[..<index]
+        if crossTerminator,
+           let last = prefix.lastIndex(where: { !$0.isWhitespace || $0.isNewline }),
+           Self.clauseBoundaryCharacters.contains(text[last]), !text[last].isNewline {
+            // Skip the corrected clause's own terminator, staying on the same line.
+            let contentEnd = text[..<text.index(after: last)].lastIndex {
+                !Self.clauseBoundaryCharacters.contains($0) || $0.isNewline
+            }.map { text.index(after: $0) } ?? last
+            let searchRange = NSRange(text.startIndex..<contentEnd, in: text)
+            let boundaries = Self.completedClauseBoundaryPattern.matches(in: text, range: searchRange)
+            return boundaries.last.flatMap { Range($0.range, in: text)?.upperBound } ?? text.startIndex
+        }
         if let boundary = prefix.lastIndex(where: { Self.clauseBoundaryCharacters.contains($0) }) {
             return text.index(after: boundary)
         }
@@ -550,8 +592,14 @@ public struct TextCleanupEngine: Sendable {
     /// preceding clause, destroying valid text. The multi-word cues are
     /// unambiguous self-correction markers.
     private static let backtrackCuePattern = try! NSRegularExpression(
-        pattern: "(?i)(?:\\b(?:scratch\\s+that|ignore\\s+that|delete\\s+that)\\b[,;:\\-]*\\s*)",
+        pattern: "(?i)\\b(?:scratch\\s+that|ignore\\s+that|delete\\s+that)\\b(?:\\h*([,;:\\-–—]+|\\.(?=\\s|$)))?\\s*",
         options: []
+    )
+
+    // Periods inside numbers and common titles do not end a clause.
+    private static let completedClauseBoundaryPattern = try! NSRegularExpression(
+        pattern: #"\R|[!?;]|(?<!\b(?:Mr|Mrs|Ms|Dr|Prof))\.(?=\s)"#,
+        options: .caseInsensitive
     )
 
     private static let numberMarkerPattern = try! NSRegularExpression(

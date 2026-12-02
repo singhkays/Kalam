@@ -637,6 +637,8 @@ The onboarding deck is a presentation layer over `OnboardingFlowController`; it 
 
 `OnboardingStatusSnapshot.evaluate(...)` is the status seam. A card action never marks a requirement complete by itself; the controller invokes the real permission/configuration action and the app refreshes the snapshot through `refresh → prepareRuntimeIfPossible → refresh`. The final Start Dictating action remains disabled until all requirements and runtime preparation are ready.
 
+Microphone selection uses the saved Core Audio UID. Rows with the same name show transport and channel count when available. The optional input check opens a separate AVFoundation session for up to ten seconds and reads only channel power. It stops on selection or device changes, when the card or window loses focus through navigation, when dictation takes over, and when permission or capture fails.
+
 The DEBUG Option/Alt reset clears only onboarding progress flags: `hasCompletedRequiredSetup`, `hasAttemptedAccessibilitySetup`, `hasPickedHotkey`, and `hasConfirmedHFCLIInstall`. It never clears the selected microphone, hotkey chord, model version, or security-scoped model-library bookmark.
 
 ## Sandbox, Network, And Permissions
