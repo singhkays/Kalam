@@ -547,7 +547,7 @@ The full Hugging Face repository is 2.6 GB, but Kalam only needs ~450 MB. The `-
 
 SwiftPM packages:
 
-- `FluidAudio` (ASR integration), pinned to `0.15.5` in `Kalam.xcodeproj/project.pbxproj`
+- `FluidAudio` (ASR integration), pinned to `0.18.5` in `Kalam.xcodeproj/project.pbxproj`. It supplies the NeMo Text Processing 0.3.4 binary used for ITN.
 - `HotKey` (global hotkeys), pinned to `0.2.1` in `Kalam.xcodeproj/project.pbxproj`
 - transitive packages pinned in `Kalam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
 
@@ -561,23 +561,16 @@ System frameworks:
 - `CoreAudio`, `AudioToolbox`
 - `NaturalLanguage` (used for tokenization in cleanup)
 
-## Optional: Enable ITN (`NemoTextProcessing.xcframework`)
+## Inverse Text Normalization (ITN)
 
-ITN is wired into the app pipeline and enabled by default.
-When the framework is linked, it adds spoken-form to written-form normalization:
+ITN is enabled by default and converts spoken forms to written forms.
 
 - `two hundred` -> `200`
 - `five dollars and fifty cents` -> `$5.50`
 - `test at gmail dot com` -> `test@gmail.com`
 
-In this app, ITN is called through the generated `NemoTextProcessing.swift` wrapper from `text-processing-rs`.
-If unavailable, ITN is skipped and the app continues with cleanup + dictionary stages.
-
-Setup:
-
-1. Build `NemoTextProcessing.xcframework` using `text-processing-rs`.
-2. Add `NemoTextProcessing.xcframework` and `NemoTextProcessing.swift` to the app target.
-3. Build and run. ITN applies automatically when available.
+Kalam's `NemoTextProcessing.swift` wrapper calls the C API from FluidAudio's bundled XCFramework.
+If the module is unavailable, the app skips ITN and continues with cleanup and dictionary processing.
 
 Internal (non-UI) override keys:
 

@@ -98,15 +98,10 @@ final class ModelSetupSupportTests: XCTestCase {
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: rootURL) }
 
-        let modelURL = rootURL.appendingPathComponent(ASRModelVersion.v3.repositoryFolderName, isDirectory: true)
-        try FileManager.default.createDirectory(at: modelURL, withIntermediateDirectories: true)
-        for modelDirectoryName in ASRModelVersion.v3.requiredModelDirectoryNames {
-            try FileManager.default.createDirectory(
-                at: modelURL.appendingPathComponent(modelDirectoryName, isDirectory: true),
-                withIntermediateDirectories: true
-            )
-        }
-        FileManager.default.createFile(atPath: modelURL.appendingPathComponent("parakeet_vocab.json").path, contents: Data("{}".utf8))
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v3),
+            to: ASRModelVersion.v3.directory(in: rootURL)
+        )
 
         var config = ModelsConfiguration.defaults
         config.asrVersion = .v2
