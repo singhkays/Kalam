@@ -21,8 +21,9 @@ The comparison uses four short human speech excerpts at three gain levels, six g
 | Fan-like noise | 6 | 2 | 3 accepted | 1 accepted |
 
 On an arm64 Mac running macOS 26.5, the five scored clips added 1.55 ms median
-wall time after warmup (0.92–2.46 ms). The timing covers FluidAudio scoring and
-the decision, with model loading measured outside this interval. All three
+wall time after warmup (0.92–2.46 ms) during the full suite. A focused rerun
+gave the same error counts with a 3.58 ms median (2.72–16.85 ms). Both runs
+timed FluidAudio scoring and the decision after model loading. All three
 keyboard false positives fell outside the borderline window. This prototype
 runs only in the test target.
 
