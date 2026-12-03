@@ -19,17 +19,54 @@ extension DispatchWorkItem: WarmEnginePoolCancellable {}
 
 typealias WarmEnginePoolScheduler = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> WarmEnginePoolCancellable
 
+struct MicrophoneCandidatesCache {
+    private(set) var cached: [MicrophoneDeviceDescriptor]?
+
+    mutating func resolve(
+        forceRefresh: Bool = false,
+        loader: () -> [MicrophoneDeviceDescriptor]
+    ) -> (candidates: [MicrophoneDeviceDescriptor], fromCache: Bool) {
+        if !forceRefresh, let cached {
+            return (cached, true)
+        }
+        let fresh = loader()
+        cached = fresh
+        return (fresh, false)
+    }
+
+    mutating func invalidate() {
+        cached = nil
+    }
+}
+
 final class WarmEnginePool: @unchecked Sendable {
     struct PreparedGraph {
         let deviceUID: String?
         let engine: AVAudioEngine
+        let converter: AVAudioConverter?
+        let converterInputSampleRate: Double
+        let converterInputChannelCount: AVAudioChannelCount
+
+        init(
+            deviceUID: String?,
+            engine: AVAudioEngine,
+            converter: AVAudioConverter? = nil,
+            converterInputSampleRate: Double = 0,
+            converterInputChannelCount: AVAudioChannelCount = 0
+        ) {
+            self.deviceUID = deviceUID
+            self.engine = engine
+            self.converter = converter
+            self.converterInputSampleRate = converterInputSampleRate
+            self.converterInputChannelCount = converterInputChannelCount
+        }
     }
 
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "WarmEnginePool")
     private let debounceInterval: TimeInterval
     private let permissionCheck: () -> Bool
     private let currentDeviceProvider: () -> String?
-    private let engineFactory: (String?) throws -> AVAudioEngine
+    private let graphFactory: (String?) throws -> PreparedGraph
     private let scheduler: WarmEnginePoolScheduler
 
     private let lock = NSLock()
@@ -77,8 +114,8 @@ final class WarmEnginePool: @unchecked Sendable {
                 let lastUsed = UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID)
                 return WarmEnginePool.preferredSpareUID(lastUsedUID: lastUsed, availableUIDs: availableUIDs)
             },
-            engineFactory: { uid in
-                try WarmEnginePool.defaultEngineFactory(for: uid)
+            graphFactory: { uid in
+                try WarmEnginePool.defaultPreparedGraphFactory(for: uid)
             },
             scheduler: { delay, work in
                 let item = DispatchWorkItem(block: work)
@@ -102,7 +139,23 @@ final class WarmEnginePool: @unchecked Sendable {
         self.debounceInterval = debounceInterval
         self.permissionCheck = permissionCheck
         self.currentDeviceProvider = currentDeviceProvider
-        self.engineFactory = engineFactory
+        self.graphFactory = { uid in
+            PreparedGraph(deviceUID: uid, engine: try engineFactory(uid))
+        }
+        self.scheduler = scheduler
+    }
+
+    init(
+        debounceInterval: TimeInterval = 0.25,
+        permissionCheck: @escaping () -> Bool,
+        currentDeviceProvider: @escaping () -> String?,
+        graphFactory: @escaping (String?) throws -> PreparedGraph,
+        scheduler: @escaping WarmEnginePoolScheduler
+    ) {
+        self.debounceInterval = debounceInterval
+        self.permissionCheck = permissionCheck
+        self.currentDeviceProvider = currentDeviceProvider
+        self.graphFactory = graphFactory
         self.scheduler = scheduler
     }
 
@@ -166,12 +219,18 @@ final class WarmEnginePool: @unchecked Sendable {
 
     private func buildAndInstallSpare(for target: String?, context: String, successVerb: String) {
         do {
-            let engine = try engineFactory(target)
-            if engine.isRunning {
+            let built = try graphFactory(target)
+            if built.engine.isRunning {
                 logger.warning("WarmEnginePool factory returned RUNNING engine — stopping (invariant violation)")
-                engine.stop()
+                built.engine.stop()
             }
-            spare = PreparedGraph(deviceUID: target, engine: engine)
+            spare = PreparedGraph(
+                deviceUID: target,
+                engine: built.engine,
+                converter: built.converter,
+                converterInputSampleRate: built.converterInputSampleRate,
+                converterInputChannelCount: built.converterInputChannelCount
+            )
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public)") }
         } catch {
             logger.warning("WarmEnginePool \(context, privacy: .public) failed code=\((error as NSError).code, privacy: .public)")
@@ -320,7 +379,30 @@ final class WarmEnginePool: @unchecked Sendable {
 
     // MARK: - Default engine factory (construct + prepare ONLY)
 
-    static func defaultEngineFactory(for deviceUID: String?) throws -> AVAudioEngine {
+    static func prebuiltConverter(
+        sampleRate: Double,
+        channelCount: AVAudioChannelCount
+    ) -> (converter: AVAudioConverter, sampleRate: Double, channelCount: AVAudioChannelCount)? {
+        guard sampleRate > 0, channelCount > 0,
+              let inputFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: sampleRate,
+                  channels: channelCount,
+                  interleaved: false
+              ),
+              let targetFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: 16_000,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            return nil
+        }
+        return (converter, sampleRate, channelCount)
+    }
+
+    static func defaultPreparedGraphFactory(for deviceUID: String?) throws -> PreparedGraph {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw AudioRecorderError.micPermissionDenied
         }
@@ -345,14 +427,26 @@ final class WarmEnginePool: @unchecked Sendable {
         // idle) owns it, and the setting persists on the device — re-applying
         // it from a background refill while the live engine streams
         // reconfigures the HAL mid-hold (overload → dropped tap callbacks →
-        // builtin mic stall). The pool only constructs + binds + prepares.
+        // builtin mic stall). The pool only constructs + binds + prepares +
+        // prebuilds converter metadata (Track 2D).
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.channelCount > 0, fmt.sampleRate > 0 else {
             throw AudioRecorderError.invalidInputFormat
         }
         engine.prepare()
         assert(!engine.isRunning, "engine must not be running after prepare")
-        return engine
+        let built = prebuiltConverter(sampleRate: fmt.sampleRate, channelCount: fmt.channelCount)
+        return PreparedGraph(
+            deviceUID: deviceUID,
+            engine: engine,
+            converter: built?.converter,
+            converterInputSampleRate: built?.sampleRate ?? 0,
+            converterInputChannelCount: built?.channelCount ?? 0
+        )
+    }
+
+    static func defaultEngineFactory(for deviceUID: String?) throws -> AVAudioEngine {
+        try defaultPreparedGraphFactory(for: deviceUID).engine
     }
 
     // MARK: - Test hooks

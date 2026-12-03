@@ -362,6 +362,13 @@ final class AudioRecorder: @unchecked Sendable {
             if let graph = pool.takeIfFresh(for: uid) {
                 tearDownCurrentEngineAndConverter()
                 engine = graph.engine
+                if let converter = graph.converter {
+                    exchange.installPrebuiltConverter(
+                        converter,
+                        inputSampleRate: graph.converterInputSampleRate,
+                        inputChannelCount: graph.converterInputChannelCount
+                    )
+                }
                 isPrepared = true
                 preparedInputDeviceID = preferredInputDeviceID
                 preparedStateInvalidated = false

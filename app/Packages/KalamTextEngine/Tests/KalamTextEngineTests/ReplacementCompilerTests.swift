@@ -204,3 +204,53 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
         #expect(count == 3)
     }
 }
+
+@Test func indexedEngineMatchesReferenceSemanticsAcrossTwoHundredMixedRules() {
+    var entries: [DictionaryEntry] = []
+    for i in 0..<190 {
+        if i % 3 == 0 {
+            entries.append(DictionaryEntry(
+                trigger: "termphrase\(i) alpha",
+                replacement: "ResolvedPhrase\(i)",
+                caseInsensitive: true,
+                preserveCase: true
+            ))
+        } else {
+            entries.append(DictionaryEntry(
+                trigger: "customword\(i)",
+                replacement: "MappedWord\(i)",
+                caseInsensitive: i % 2 == 0,
+                preserveCase: i % 2 == 0
+            ))
+        }
+    }
+    // Add edge-case triggers: punctuation/symbol-leading, contractions, dotted names, accented, chained rules
+    entries.append(contentsOf: [
+        DictionaryEntry(trigger: "@team", replacement: "Engineering", caseInsensitive: true, preserveCase: false),
+        DictionaryEntry(trigger: "#1", replacement: "number one", caseInsensitive: false, preserveCase: false),
+        DictionaryEntry(trigger: "don't", replacement: "do not", caseInsensitive: true, preserveCase: true),
+        DictionaryEntry(trigger: "Node.js", replacement: "Deno", caseInsensitive: true, preserveCase: false),
+        DictionaryEntry(trigger: "café", replacement: "bistro", caseInsensitive: true, preserveCase: true),
+        DictionaryEntry(trigger: "chainstarter1", replacement: "chainmid", caseInsensitive: true, preserveCase: false),
+        DictionaryEntry(trigger: "chainmid", replacement: "chainfinal", caseInsensitive: true, preserveCase: false),
+    ])
+
+    let engine = ReplacementCompiler.compile(entries: entries)
+    // Verify indexed multi-hit, inflection, non-word-leading, NFD accent, and chained rules all resolve accurately
+    let hitInput = "Ping @team for #1 priority: don't deploy Node.js without cafe\u{301}s, customword4s, customword10's, and Termphrase6 Alpha; also chainstarter1!"
+    let (out, count) = engine.apply(to: hitInput)
+    #expect(out == "Ping Engineering for number one priority: do not deploy Deno without bistros, MappedWord4s, MappedWord10's, and ResolvedPhrase6; also chainfinal!")
+    #expect(count == 10)
+
+    // Verify exact parity with brute-force unindexed linear evaluation (reordered rule chain too)
+    let linearOnly = CompiledReplacementEngine(rules: engine.rules)
+    let parity = linearOnly.apply(to: hitInput)
+    #expect(out == parity.0)
+    #expect(count == parity.1)
+
+    // Verify miss-heavy transcript preserves text untouched with 0 replacements
+    let missInput = "basically we need to ship two hundred thirty two units cleanly across every workspace"
+    let (missOut, missCount) = engine.apply(to: missInput)
+    #expect(missOut == missInput)
+    #expect(missCount == 0)
+}

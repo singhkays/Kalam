@@ -1,3 +1,4 @@
+@preconcurrency import CoreML
 import Foundation
 @preconcurrency import FluidAudio
 import OSLog
@@ -79,10 +80,16 @@ actor ASRService {
     private var warmupTask: Task<Void, Never>?
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion) async throws -> AsrManager
+    typealias WarmUpHook = @Sendable (AsrManager) async -> Void
     private let loadModel: ModelLoader
+    private let warmUpHook: WarmUpHook?
 
-    init(loadModel: @escaping ModelLoader = ASRService.loadFromDisk) {
+    init(
+        loadModel: @escaping ModelLoader = ASRService.loadFromDisk,
+        warmUpHook: WarmUpHook? = nil
+    ) {
         self.loadModel = loadModel
+        self.warmUpHook = warmUpHook
     }
 
     // Public read-only property for readiness check
@@ -177,8 +184,13 @@ actor ASRService {
             asrManager = manager
             currentSelection = selection
             logger.info("ASR initialized with model=\(version.displayName, privacy: .public)")
+            let hook = warmUpHook
             warmupTask = Task(priority: .utility) {
-                await self.warmUpCurrentManager(generation: generation)
+                if let hook {
+                    await hook(manager)
+                } else {
+                    await self.warmUpCurrentManager(generation: generation)
+                }
             }
         } catch {
             guard generation == loadGeneration else { throw CancellationError() }
@@ -189,11 +201,146 @@ actor ASRService {
         }
     }
 
+    private struct SendableMLModel: @unchecked Sendable {
+        let model: MLModel
+    }
+
+    private enum ParallelLoadedPart: Sendable {
+        case preprocessor(SendableMLModel)
+        case encoder(SendableMLModel)
+        case decoder(SendableMLModel)
+        case joint(SendableMLModel)
+        case vocabulary([Int: String])
+    }
+
+    static func parseVocabularyData(_ data: Data) throws -> [Int: String] {
+        let json = try JSONSerialization.jsonObject(with: data)
+        var vocabulary: [Int: String] = [:]
+        if let jsonArray = json as? [String] {
+            for (index, token) in jsonArray.enumerated() {
+                vocabulary[index] = token
+            }
+        } else if let jsonDict = json as? [String: String] {
+            for (key, value) in jsonDict {
+                if let tokenId = Int(key) {
+                    vocabulary[tokenId] = value
+                }
+            }
+        } else {
+            throw AsrModelsError.loadingFailed("Vocabulary file has unexpected format")
+        }
+        return vocabulary
+    }
+
+    /// Track 3B: Load split-frontend Parakeet submodels (`Preprocessor`, `Encoder`,
+    /// `Decoder`, `JointDecision[v3]`, and vocabulary) concurrently under the active
+    /// security-scoped access token. Falls back to `AsrModels.load(...)` whenever
+    /// a fused model or multifunction `encoderLadder` is present.
+    static func loadSplitModelsInParallel(
+        from modelDirectory: URL,
+        version: ASRModelVersion
+    ) async throws -> AsrModels? {
+        let fluidVersion = version.fluidAudioVersion
+        guard !fluidVersion.hasFusedEncoder else { return nil }
+
+        let encoderName = ModelNames.ASR.encoderFile
+        let preprocessorName = ModelNames.ASR.preprocessorFile
+        let decoderName = ModelNames.ASR.decoderFile
+        let jointName = fluidVersion.isV3Family ? ModelNames.ASR.jointV3File : ModelNames.ASR.jointFile
+        let vocabName = ModelNames.ASR.vocabularyFile
+
+        let preprocessorURL = modelDirectory.appendingPathComponent(preprocessorName)
+        let encoderURL = modelDirectory.appendingPathComponent(encoderName)
+        let decoderURL = modelDirectory.appendingPathComponent(decoderName)
+        let jointURL = modelDirectory.appendingPathComponent(jointName)
+        let vocabURL = modelDirectory.appendingPathComponent(vocabName)
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: preprocessorURL.path),
+              fm.fileExists(atPath: encoderURL.path),
+              fm.fileExists(atPath: decoderURL.path),
+              fm.fileExists(atPath: jointURL.path),
+              fm.fileExists(atPath: vocabURL.path) else {
+            return nil
+        }
+
+        if #available(macOS 15.0, *),
+           let asset = try? MLModelAsset(url: encoderURL),
+           let names = try? await asset.functionNames,
+           names.contains(where: { $0.hasPrefix("enc_") && $0.hasSuffix("ms") }) {
+            return nil
+        }
+
+        let defaultConfig = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)
+        var preprocessor: MLModel?
+        var encoder: MLModel?
+        var decoder: MLModel?
+        var joint: MLModel?
+        var vocabulary: [Int: String]?
+
+        try await withThrowingTaskGroup(of: ParallelLoadedPart.self) { group in
+            group.addTask {
+                let cfg = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuOnly)
+                return .preprocessor(SendableMLModel(model: try MLModel(contentsOf: preprocessorURL, configuration: cfg)))
+            }
+            group.addTask {
+                let cfg = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)
+                return .encoder(SendableMLModel(model: try MLModel(contentsOf: encoderURL, configuration: cfg)))
+            }
+            group.addTask {
+                let cfg = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)
+                return .decoder(SendableMLModel(model: try MLModel(contentsOf: decoderURL, configuration: cfg)))
+            }
+            group.addTask {
+                let cfg = MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)
+                return .joint(SendableMLModel(model: try MLModel(contentsOf: jointURL, configuration: cfg)))
+            }
+            group.addTask {
+                let data = try Data(contentsOf: vocabURL)
+                return .vocabulary(try Self.parseVocabularyData(data))
+            }
+
+            for try await part in group {
+                switch part {
+                case .preprocessor(let wrapped): preprocessor = wrapped.model
+                case .encoder(let wrapped): encoder = wrapped.model
+                case .decoder(let wrapped): decoder = wrapped.model
+                case .joint(let wrapped): joint = wrapped.model
+                case .vocabulary(let parsed): vocabulary = parsed
+                }
+            }
+        }
+
+        guard let preprocessor, let encoder, let decoder, let joint, let vocabulary else {
+            return nil
+        }
+        return AsrModels(
+            encoder: encoder,
+            preprocessor: preprocessor,
+            decoder: decoder,
+            joint: joint,
+            ctcHead: nil,
+            encoderLadder: [],
+            configuration: defaultConfig,
+            vocabulary: vocabulary,
+            version: fluidVersion
+        )
+    }
+
     private static func loadFromDisk(
         _ modelDirectory: URL, _ modelLibraryURL: URL, _ version: ASRModelVersion
     ) async throws -> AsrManager {
-        let models = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
-            try await AsrModels.load(
+        let models: AsrModels = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
+            do {
+                if let parallel = try await loadSplitModelsInParallel(from: modelDirectory, version: version) {
+                    return parallel
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to FluidAudio's standard loader on unexpected parallel load error.
+            }
+            return try await AsrModels.load(
                 from: modelDirectory,
                 version: version.fluidAudioVersion
             )
@@ -237,6 +384,11 @@ actor ASRService {
         try await initialize(using: config)
         guard currentSelection == config.asrSelection, let asrManager else {
             throw ASRError.notInitialized
+        }
+        // Preempt background 15 s warmup if the user starts dictating right after launch.
+        if let pendingWarmup = warmupTask {
+            pendingWarmup.cancel()
+            warmupTask = nil
         }
         // Parakeet TDT expects 16kHz mono Float32
         try Task.checkCancellation()

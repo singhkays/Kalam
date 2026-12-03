@@ -116,6 +116,63 @@ final class ASRModelSelectionTests: XCTestCase {
         try config.setModelLibraryURL(library)
         return config
     }
+
+    func testParseVocabularyDataSupportsDictionaryAndArrayFormats() throws {
+        let dictData = Data(#"{"0": "<unk>", "42": "hello"}"#.utf8)
+        let dictVocab = try ASRService.parseVocabularyData(dictData)
+        XCTAssertEqual(dictVocab[0], "<unk>")
+        XCTAssertEqual(dictVocab[42], "hello")
+
+        let arrayData = Data(#"["<unk>", "world"]"#.utf8)
+        let arrayVocab = try ASRService.parseVocabularyData(arrayData)
+        XCTAssertEqual(arrayVocab[0], "<unk>")
+        XCTAssertEqual(arrayVocab[1], "world")
+
+        XCTAssertThrowsError(try ASRService.parseVocabularyData(Data("123".utf8)))
+    }
+
+    func testTranscribeCancelsPendingWarmupTaskBeforeFirstUtterance() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamWarmupPreempt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = try makeConfiguration(.v2, in: directory)
+
+        let started = ExpectationFlag()
+        let cancelled = ExpectationFlag()
+        let service = ASRService(
+            loadModel: { _, _, _ in AsrManager() },
+            warmUpHook: { _ in
+                await started.mark()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                await cancelled.mark()
+            }
+        )
+
+        try await service.initialize(using: config)
+        await started.waitUntilTrue()
+        // Transcribe on an uninitialized AsrManager throws after preempting warmupTask.
+        _ = try? await service.transcribe(samples: [0, 0, 0], using: config)
+        await cancelled.waitUntilTrue()
+        let wasCancelled = await cancelled.value
+        XCTAssertTrue(wasCancelled, "First real transcribe must preempt an in-flight background warmup")
+    }
+}
+
+private actor ExpectationFlag {
+    private(set) var value = false
+
+    func mark() {
+        value = true
+    }
+
+    func waitUntilTrue() async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !value && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
 }
 
 private actor ControlledModelLoader {

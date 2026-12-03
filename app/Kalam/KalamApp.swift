@@ -254,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var globalKeyDownMonitor: Any?
     private var audioMonitor: AudioDeviceMonitor?
     private var inputRefreshPending = false
+    private var microphoneCandidatesCache = MicrophoneCandidatesCache()
     private var interruptedDrainGeneration: Int?
     private var duckingStartWorkItem: DispatchWorkItem?
     private let recordingChime = NSSound(named: NSSound.Name("Breeze"))
@@ -437,6 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let normalized = MicrophoneDeviceService.normalize(config: priority)
             normalized.save()
             Task { @MainActor [weak self] in
+                self?.microphoneCandidatesCache.invalidate()
                 self?.invalidateOnboardingSnapshot()
             }
         })
@@ -997,6 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onboardingController?.microphoneCheck.stop()
         NotificationCenter.default.post(name: .audioDevicesDidChange, object: nil)
         invalidateOnboardingSnapshot()
+        microphoneCandidatesCache.invalidate()
         inputRefreshPending = true
         warmPool.invalidate(reason: "deviceChange")
 
@@ -1050,6 +1053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 2. A stale audio-graph binding — same refresh as a device change.
     private func handleSystemWake() {
         invalidateOnboardingSnapshot()
+        microphoneCandidatesCache.invalidate()
         warmPool.invalidate(reason: "wake")
         logger.info("System wake: resetting PTT state and refreshing audio input")
         // A bounded start in flight across sleep cannot be trusted to commit:
@@ -1160,25 +1164,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .filter(\.isAvailable)
     }
 
+    private func tryBindCandidate(_ candidate: MicrophoneDeviceDescriptor) -> String? {
+        do {
+            // K-61: pass the already-resolved UID so the pool consult costs
+            // zero extra CoreAudio enumerations (single sweep per press).
+            try audio.prepare(preferredInputDeviceID: candidate.deviceID, preferredUID: candidate.uid, warmPool: warmPool)
+            // Last-used convergence: a prepare that misses the spare
+            // schedules nothing by itself, so nudge toward the just-used
+            // device (no-op when fresh or when a refill is in flight).
+            warmPool.ensureSpare(for: candidate.uid)
+            return candidate.uid
+        } catch {
+            logger.warning("Audio input bind failed code=\((error as NSError).code, privacy: .public)")
+            return nil
+        }
+    }
+
     private func prepareAudioForRecording() throws -> String? {
         if inputRefreshPending {
             audio.invalidatePreparedState()
+            microphoneCandidatesCache.invalidate()
             inputRefreshPending = false
         }
-        let candidates = resolvePriorityOrderedMicrophones()
+        var (candidates, fromCache) = microphoneCandidatesCache.resolve {
+            resolvePriorityOrderedMicrophones()
+        }
         for candidate in candidates {
-            do {
-                // K-61: pass the already-resolved UID so the pool consult costs
-                // zero extra CoreAudio enumerations (single sweep per press).
-                try audio.prepare(preferredInputDeviceID: candidate.deviceID, preferredUID: candidate.uid, warmPool: warmPool)
-                // Last-used convergence: a prepare that misses the spare
-                // schedules nothing by itself, so nudge toward the just-used
-                // device (no-op when fresh or when a refill is in flight).
-                warmPool.ensureSpare(for: candidate.uid)
-                return candidate.uid
-            } catch {
-                logger.warning("Audio input bind failed code=\((error as NSError).code, privacy: .public)")
-                continue
+            if let bound = tryBindCandidate(candidate) {
+                return bound
+            }
+        }
+        if fromCache {
+            (candidates, _) = microphoneCandidatesCache.resolve(forceRefresh: true) {
+                resolvePriorityOrderedMicrophones()
+            }
+            for candidate in candidates {
+                if let bound = tryBindCandidate(candidate) {
+                    return bound
+                }
             }
         }
         try audio.prepare(preferredInputDeviceID: nil, preferredUID: nil, warmPool: warmPool)

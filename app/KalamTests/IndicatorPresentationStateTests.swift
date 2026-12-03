@@ -72,4 +72,30 @@ final class IndicatorPresentationStateTests: XCTestCase {
         XCTAssertTrue(state.waveform.envelope.history.isEmpty)
         XCTAssertGreaterThan(state.waveform.glyph.smoothed.max() ?? 0, 0)
     }
+
+    func testIndicatorRingLayerCacheBuildsConicAndGlowTexturesAndManagesSweepLifecycle() {
+        let cache = IndicatorRingTextureCache.shared
+        let conic = cache.conicImage(span: 480, scale: 2.0)
+        let glow = cache.glowMaskImage(size: CGSize(width: 240, height: 72), cornerRadius: 14, scale: 2.0)
+        XCTAssertNotNil(conic)
+        XCTAssertNotNil(glow)
+        XCTAssertEqual(conic?.width, 960)
+        XCTAssertEqual(conic?.height, 960)
+        XCTAssertGreaterThan(glow?.width ?? 0, 480)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 72),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let host = IndicatorRingHostView(frame: NSRect(x: 0, y: 0, width: 240, height: 72))
+        window.contentView?.addSubview(host)
+        host.layout()
+        host.update(period: IndicatorTokens.ringTranscribingPeriod, cornerRadius: 14, isAnimating: true)
+        XCTAssertTrue(host.hasSweepAnimationForTesting)
+
+        host.update(period: IndicatorTokens.ringTranscribingPeriod, cornerRadius: 14, isAnimating: false)
+        XCTAssertFalse(host.hasSweepAnimationForTesting)
+    }
 }
