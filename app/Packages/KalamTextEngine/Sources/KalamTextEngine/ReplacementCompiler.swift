@@ -8,28 +8,131 @@ public struct CompiledRule: @unchecked Sendable {
 
 public struct CompiledReplacementEngine: @unchecked Sendable {
     public var rules: [CompiledRule] = []
+    private let rulesByAnchorToken: [String: [Int]]
+    private let alwaysCheckRuleIndices: [Int]
 
     public static let empty = CompiledReplacementEngine(rules: [])
 
     public init(rules: [CompiledRule] = []) {
         self.rules = rules
+        var byToken: [String: [Int]] = [:]
+        var alwaysCheck: [Int] = []
+        byToken.reserveCapacity(rules.count)
+        for (index, rule) in rules.enumerated() {
+            if let anchor = Self.anchorToken(for: rule.entry.trigger) {
+                byToken[anchor, default: []].append(index)
+            } else {
+                alwaysCheck.append(index)
+            }
+        }
+        self.rulesByAnchorToken = byToken
+        self.alwaysCheckRuleIndices = alwaysCheck
     }
 
     public func apply(to text: String) -> (String, Int) {
+        guard !rules.isEmpty, !text.isEmpty else { return (text, 0) }
         var total = 0
         var out = text
-        var cachedInput: MatchInput?
-        for rule in rules {
-            let input = cachedInput ?? MatchInput(out)
-            if let (updated, count) = Self.apply(rule: rule, to: input) {
-                out = updated
-                total += count
-                cachedInput = nil
-            } else {
-                cachedInput = input
+        var input = MatchInput(out)
+        var minIndex = 0
+
+        while minIndex < rules.count {
+            let candidates = candidateRuleIndices(for: input.normalized, minIndex: minIndex)
+            var mutated = false
+            for idx in candidates {
+                let rule = rules[idx]
+                if let (updated, count) = Self.apply(rule: rule, to: input) {
+                    out = updated
+                    total += count
+                    input = MatchInput(out)
+                    minIndex = idx + 1
+                    mutated = true
+                    break
+                }
+            }
+            if !mutated {
+                break
             }
         }
         return (out, total)
+    }
+
+    @inline(__always)
+    private static func isWordCharacter(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber || c == "_"
+    }
+
+    /// Extracts the lowercased NFC leading word token used to index a rule, or
+    /// `nil` if the trigger does not start with a Unicode word character (those
+    /// rules fall back to `alwaysCheckRuleIndices`).
+    private static func anchorToken(for trigger: String) -> String? {
+        let normalized = trigger.precomposedStringWithCanonicalMapping
+        guard let first = normalized.first, isWordCharacter(first) else {
+            return nil
+        }
+        var prefix = ""
+        for ch in normalized {
+            if isWordCharacter(ch) {
+                prefix.append(ch)
+            } else {
+                break
+            }
+        }
+        return prefix.isEmpty ? nil : prefix.lowercased()
+    }
+
+    private func candidateRuleIndices(for normalizedText: String, minIndex: Int) -> [Int] {
+        var seenTokens = Set<String>()
+        var indices: [Int] = []
+        var tokenBuffer = ""
+
+        @inline(__always)
+        func collectIndices(for key: String) {
+            guard let bucket = rulesByAnchorToken[key] else { return }
+            for idx in bucket where idx >= minIndex {
+                indices.append(idx)
+            }
+        }
+
+        func flushToken() {
+            guard !tokenBuffer.isEmpty else { return }
+            let lower = tokenBuffer.lowercased()
+            tokenBuffer.removeAll(keepingCapacity: true)
+            guard seenTokens.insert(lower).inserted else { return }
+
+            collectIndices(for: lower)
+            if lower.count > 1, lower.hasSuffix("s") {
+                let stemS = String(lower.dropLast(1))
+                collectIndices(for: stemS)
+            }
+            if lower.count > 2, lower.hasSuffix("es") {
+                let stemES = String(lower.dropLast(2))
+                collectIndices(for: stemES)
+            }
+        }
+
+        for ch in normalizedText {
+            if Self.isWordCharacter(ch) {
+                tokenBuffer.append(ch)
+            } else {
+                flushToken()
+            }
+        }
+        flushToken()
+
+        for idx in alwaysCheckRuleIndices where idx >= minIndex {
+            indices.append(idx)
+        }
+        guard indices.count > 1 else { return indices }
+        indices.sort()
+        var deduped: [Int] = []
+        deduped.reserveCapacity(indices.count)
+        var last = -1
+        for idx in indices where idx != last {
+            deduped.append(idx)
+            last = idx
+        }
+        return deduped
     }
 
     /// Match and classify case in NFC, with source UTF-16 ranges for edits and suffixes.

@@ -62,7 +62,7 @@ Core files:
 - `DictationOverlayController.swift`
   - Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry, and style-gated 30 Hz waveform/glyph ingestion). Content is SwiftUI — see the `Indicator*` files below.
 - `IndicatorSurfaces.swift` / `IndicatorTokens.swift` / `IndicatorWaveformView.swift`
-  - SwiftUI indicator surfaces (`IndicatorDeckSurface` / `IndicatorPillSurface`), leaf-scoped waveform/glyph observers (`IndicatorWaveformView` / `IndicatorLiveLevelGlyph`), 30 fps `IndicatorRing` `TimelineView` cap, design tokens (the AppKit content layer was deleted at the SwiftUI cutover `556d70a`)
+  - SwiftUI indicator surfaces (`IndicatorDeckSurface` / `IndicatorPillSurface`), leaf-scoped waveform/glyph observers (`IndicatorWaveformView` single batched path / `IndicatorLiveLevelGlyph`), GPU-composited `IndicatorRing` over cached conic/glow textures (`IndicatorRingTextureCache`), design tokens (the AppKit content layer was deleted at the SwiftUI cutover `556d70a`)
 - `IndicatorStateModel.swift` / `IndicatorStyle.swift`
   - Pure 5-state model + fallback law; persisted style enum (`machined`/`whisper`; the at-the-caret chip was rejected and removed 2026-09-12)
 - `IndicatorWaveformMath.swift`
@@ -154,12 +154,21 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    mic-priority config notifications, app activation, wake, device change,
    ASR readiness updates, and `refreshOnboardingState`. New readiness inputs need a new hook.
    At launch, `prepareRuntimeIfPossible()` starts `asr.initialize(using:)` concurrently
-   (`async let`) so CoreML/ANE model loading overlaps audio graph prewarm.
-2. `prepareAudioForRecording()` checks `AudioPrepareDecision.shouldReconfigure(...)`
+   (`async let`) so CoreML/ANE model loading overlaps audio graph prewarm; split-frontend
+   Parakeet models (`0.6b-v2` / `Ultra`) load their four CoreML submodels and vocabulary
+   in parallel (`ASRService.loadSplitModelsInParallel`, falling back to `AsrModels.load`
+   when a multifunction encoder ladder or fused model is present), and an immediate first
+   `ASRService.transcribe` cancels any in-flight background 15 s warmup task (`warmupTask`)
+   so it cannot contend with the user's real utterance.
+2. `prepareAudioForRecording()` reads priority-ordered microphones from a topology-cached
+   `MicrophoneCandidatesCache` (invalidated on `AudioDeviceMonitor` topology changes,
+   system wake, `.microphonePriorityDidChange`, and bind fallback) with zero press-time
+   CoreAudio sweeps, then checks `AudioPrepareDecision.shouldReconfigure(...)`
    **before** consulting `WarmEnginePool.takeIfFresh`, so steady-state same-mic presses
    reuse the prepared graph, `AVAudioSinkNode`, and prebuilt `AVAudioConverter` in ~11 µs
-   without churning a 100+ ms background rebuild; the warm spare is reserved for initial
-   prepare, device switch, sleep/wake, or invalidation.
+   without churning a 100+ ms background rebuild; when `WarmEnginePool` adopts a spare
+   (initial prepare, device switch, wake), `PreparedGraph` carries prebuilt `AVAudioConverter`
+   metadata (`AudioCaptureExchange.installPrebuiltConverter`).
 3. `startCollecting()` (engine start) -> PTT state sync -> overlay shown via
    event-driven first-buffer wakeup (`audio.waitForNextBufferOrTimeout`, replacing 10 ms
    sleep polling) with a fast recording-state fade from a prewarmed window
@@ -849,4 +858,4 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
 - Grammar/cleanup unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
 - Startup logs print ITN status/version and a smoke normalization example.
-- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2C) + 3A + 3B profiling + 4 (4A–4B): Track `1F-2` (multifunction `encoderLadder` 3s/7s/15s for `0.6b-v2`), Track `2D` (`WarmEnginePool` prebuilt converter metadata), Track `3B` parallel warm submodel loading (`~171.5 ms` sequential -> `~105.6 ms` parallel, since profiling showed `28.1 s` is one-time first-compile `Encoder` ANE compilation rather than normal launch overhead), and Track `4C` (pre-rasterized `IndicatorRing` glow / lighter `machined` render). (`1E-5` / `parakeet-tdt-ctc-110m` is intentionally deferred to preserve full `0.6b` accuracy.)
+- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary: Track `1F-2` (multifunction `encoderLadder` 3s/7s/15s for `0.6b-v2`), `BatchWindowReuseContext` for pause-free and noisy-room `> 15 s` dictations (with stop/cancel zeroing audit), and optional GPU-composited `ShimmerDots` layer conversion. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)

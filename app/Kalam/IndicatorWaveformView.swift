@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The machined deck's waveform: one canvas draw per tick, isolated from the
-/// rest of the surface tree (plan §6.4). Geometry uses a uniform green alpha;
-/// SwiftUI waveform bars for the machined deck (the sole content path since
-/// the Phase 4 cutover; values mirror the deleted AppKit implementation).
+/// The machined deck's waveform: one batched canvas fill per tick, isolated from
+/// the rest of the surface tree (plan §6.4 / Track 4C). Geometry uses a uniform
+/// green alpha so every visible bar shares a single CoreGraphics path fill with no
+/// offscreen `.drawingGroup()` render target churn.
 struct IndicatorWaveformView: View {
     @ObservedObject var waveform: IndicatorWaveformState
 
@@ -17,7 +17,12 @@ struct IndicatorWaveformView: View {
             let centerY = size.height / 2
             let history = waveform.envelope.history
             let barCount = Int(size.width / step) + 2
+            let cornerSize = CGSize(
+                width: IndicatorTokens.barWidth / 2,
+                height: IndicatorTokens.barWidth / 2
+            )
 
+            var barsPath = Path()
             for barsFromRight in 0..<barCount {
                 let x = entryX - CGFloat(barsFromRight + 1) * step
                 guard x + IndicatorTokens.barWidth >= 0, x <= size.width else { continue }
@@ -25,13 +30,12 @@ struct IndicatorWaveformView: View {
                 let amplitude = historyIndex >= 0 ? history[historyIndex] : 0.0
                 let height = minHeight + (maxHeight - minHeight) * amplitude
                 let rect = CGRect(x: x, y: centerY - height / 2, width: IndicatorTokens.barWidth, height: height)
-                let alpha = IndicatorTokens.barAlpha
-                context.fill(
-                    Path(roundedRect: rect, cornerRadius: IndicatorTokens.barWidth / 2),
-                    with: .color(IndicatorTokens.brandGreen.opacity(Double(alpha)))
-                )
+                barsPath.addRoundedRect(in: rect, cornerSize: cornerSize)
             }
+            context.fill(
+                barsPath,
+                with: .color(IndicatorTokens.brandGreen.opacity(Double(IndicatorTokens.barAlpha)))
+            )
         }
-        .drawingGroup()
     }
 }

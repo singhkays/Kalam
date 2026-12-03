@@ -467,4 +467,58 @@ final class WarmEnginePoolTests: XCTestCase {
         try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
         XCTAssertNil(pool.spareForTesting, "reconfigure must adopt the warm spare")
     }
+
+    func testPreparedGraphInstallsPrebuiltConverterIntoAudioCaptureExchange() {
+        let built = WarmEnginePool.prebuiltConverter(sampleRate: 48_000, channelCount: 1)
+        XCTAssertNotNil(built)
+        let (converter, rate, channels) = built!
+        let exchange = AudioCaptureExchange()
+        XCTAssertNil(exchange.converterInfoForTesting)
+
+        XCTAssertTrue(exchange.installPrebuiltConverter(converter, inputSampleRate: rate, inputChannelCount: channels))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 48_000)
+        XCTAssertEqual(exchange.converterInfoForTesting?.channelCount, 1)
+
+        // Must not overwrite an already-installed converter.
+        let other = WarmEnginePool.prebuiltConverter(sampleRate: 44_100, channelCount: 2)!
+        XCTAssertFalse(exchange.installPrebuiltConverter(other.converter, inputSampleRate: other.sampleRate, inputChannelCount: other.channelCount))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 48_000)
+    }
+
+    func testMicrophoneCandidatesCacheAvoidsReenumerationUntilInvalidated() {
+        var loads = 0
+        let sampleDevice = MicrophoneDeviceDescriptor(
+            uid: "mic-1", name: "Built-in Mic", deviceID: 7, isAvailable: true, channelCount: 1, transportTag: "builtin"
+        )
+        var cache = MicrophoneCandidatesCache()
+        let first = cache.resolve {
+            loads += 1
+            return [sampleDevice]
+        }
+        XCTAssertFalse(first.fromCache)
+        XCTAssertEqual(first.candidates.map(\.uid), ["mic-1"])
+        XCTAssertEqual(loads, 1)
+
+        let second = cache.resolve {
+            loads += 1
+            return [sampleDevice]
+        }
+        XCTAssertTrue(second.fromCache)
+        XCTAssertEqual(loads, 1, "cached lookup must not invoke CoreAudio enumeration closure")
+
+        cache.invalidate()
+        let third = cache.resolve {
+            loads += 1
+            return [sampleDevice]
+        }
+        XCTAssertFalse(third.fromCache)
+        XCTAssertEqual(loads, 2)
+
+        let fourth = cache.resolve(forceRefresh: true) {
+            loads += 1
+            return [sampleDevice]
+        }
+        XCTAssertFalse(fourth.fromCache)
+        XCTAssertEqual(loads, 3)
+    }
 }
