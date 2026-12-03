@@ -428,4 +428,47 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
 
         XCTAssertGreaterThan(visited.count, 100, "Expected substantive reachable product state space")
     }
+
+    func testAppNapActivityGuardScopesTokenToActiveSessions() {
+        var beginCalls: [(options: ProcessInfo.ActivityOptions, reason: String)] = []
+        var endCount = 0
+        final class FakeToken: NSObject {}
+
+        let guardObj = AppNapActivityGuard(
+            beginActivity: { options, reason in
+                beginCalls.append((options, reason))
+                return FakeToken()
+            },
+            endActivity: { _ in
+                endCount += 1
+            }
+        )
+
+        // Idle start does not hold a token.
+        guardObj.sync(active: false, keepAlwaysAwake: false)
+        XCTAssertFalse(guardObj.isHoldingActivityForTesting)
+        XCTAssertEqual(beginCalls.count, 0)
+        XCTAssertEqual(endCount, 0)
+
+        // Active transition acquires exactly one `.userInitiatedAllowingIdleSystemSleep` token.
+        guardObj.sync(active: true, keepAlwaysAwake: false)
+        guardObj.sync(active: true, keepAlwaysAwake: false)
+        XCTAssertTrue(guardObj.isHoldingActivityForTesting)
+        XCTAssertEqual(beginCalls.count, 1)
+        XCTAssertEqual(beginCalls.first?.options, [.userInitiatedAllowingIdleSystemSleep])
+        XCTAssertEqual(endCount, 0)
+
+        // Returning to idle releases the token immediately.
+        guardObj.sync(active: false, keepAlwaysAwake: false)
+        XCTAssertFalse(guardObj.isHoldingActivityForTesting)
+        XCTAssertEqual(endCount, 1)
+
+        // Always-awake override keeps token across idle states until explicit teardown.
+        guardObj.sync(active: false, keepAlwaysAwake: true)
+        XCTAssertTrue(guardObj.isHoldingActivityForTesting)
+        XCTAssertEqual(beginCalls.count, 2)
+        guardObj.endIfNeeded()
+        XCTAssertFalse(guardObj.isHoldingActivityForTesting)
+        XCTAssertEqual(endCount, 2)
+    }
 }

@@ -144,12 +144,7 @@ final class IndicatorRingTextureCache {
             return nil
         }
         ctx.scaleBy(x: scale, y: scale)
-        let brandGreen = NSColor(
-            srgbRed: 82.0 / 255.0,
-            green: 183.0 / 255.0,
-            blue: 136.0 / 255.0,
-            alpha: 1.0
-        ).cgColor
+        let brandGreen = kalamBrandGreenCGColor
         let clear = NSColor.clear.cgColor
         let gradient = CAGradientLayer()
         gradient.type = .conic
@@ -195,6 +190,13 @@ final class IndicatorRingTextureCache {
         return ctx.makeImage()
     }
 }
+
+private let kalamBrandGreenCGColor: CGColor = NSColor(
+    srgbRed: 82.0 / 255.0,
+    green: 183.0 / 255.0,
+    blue: 136.0 / 255.0,
+    alpha: 1.0
+).cgColor
 
 @MainActor
 final class IndicatorRingHostView: NSView {
@@ -366,49 +368,278 @@ private struct IndicatorRingCALayerView: NSViewRepresentable {
 
 // MARK: - Shimmer + breathing dot
 
+/// Shared host base behavior isn't needed for two small single-purpose layer views,
+/// but keep their CA opacity animation setup parameterized via one helper.
+@MainActor
+private func attachInfiniteOpacityPulse(
+    to layer: CALayer,
+    key: String,
+    fromValue: Double,
+    toValue: Double,
+    duration: Double,
+    beginTime: CFTimeInterval
+) {
+    let anim = CABasicAnimation(keyPath: "opacity")
+    anim.fromValue = fromValue
+    anim.toValue = toValue
+    anim.duration = duration
+    anim.autoreverses = true
+    anim.repeatCount = .infinity
+    anim.isRemovedOnCompletion = false
+    anim.timingFunction = CAMediaTimingFunction(name: .linear)
+    anim.beginTime = beginTime
+    anim.fillMode = .backwards
+    layer.add(anim, forKey: key)
+}
+
+@MainActor
+final class ShimmerDotsHostView: NSView {
+    private let dotLayers: [CALayer] = (0..<3).map { _ in
+        let layer = CALayer()
+        let size = IndicatorTokens.shimmerDotSize
+        layer.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        layer.cornerRadius = size / 2
+        layer.backgroundColor = kalamBrandGreenCGColor
+        layer.opacity = Float(IndicatorTokens.shimmerOpacityFloor)
+        return layer
+    }
+    private var isAnimating = false
+
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let size = IndicatorTokens.shimmerDotSize
+        let width = size * 3 + IndicatorTokens.shimmerDotSpacing * 2
+        return NSSize(width: width, height: size)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let root = CALayer()
+        root.masksToBounds = false
+        root.isGeometryFlipped = true
+        self.layer = root
+        for dot in dotLayers {
+            root.addSublayer(dot)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(isAnimating: Bool) {
+        guard self.isAnimating != isAnimating else { return }
+        self.isAnimating = isAnimating
+        updateAnimation()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+        layout()
+        updateAnimation()
+    }
+
+    override func layout() {
+        super.layout()
+        let size = IndicatorTokens.shimmerDotSize
+        let spacing = IndicatorTokens.shimmerDotSpacing
+        let cy = bounds.height > 0 ? bounds.midY : size / 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, dot) in dotLayers.enumerated() {
+            let cx = CGFloat(index) * (size + spacing) + size / 2
+            dot.position = CGPoint(x: cx, y: cy)
+        }
+        CATransaction.commit()
+    }
+
+    private func updateAnimation() {
+        let shouldRun = isAnimating && window != nil
+        guard shouldRun else {
+            for dot in dotLayers {
+                dot.removeAnimation(forKey: "shimmer")
+            }
+            return
+        }
+        if dotLayers.allSatisfy({ $0.animation(forKey: "shimmer") != nil }) {
+            return
+        }
+        let now = CACurrentMediaTime()
+        for (index, dot) in dotLayers.enumerated() {
+            attachInfiniteOpacityPulse(
+                to: dot,
+                key: "shimmer",
+                fromValue: IndicatorTokens.shimmerOpacityFloor,
+                toValue: 1.0,
+                duration: IndicatorTokens.shimmerCycleDuration,
+                beginTime: now + Double(index) * IndicatorTokens.shimmerStagger
+            )
+        }
+    }
+
+    var hasShimmerAnimationForTesting: Bool {
+        dotLayers.allSatisfy { $0.animation(forKey: "shimmer") != nil }
+    }
+}
+
+private struct ShimmerDotsCALayerView: NSViewRepresentable {
+    let isAnimating: Bool
+
+    func makeNSView(context: Context) -> ShimmerDotsHostView {
+        let view = ShimmerDotsHostView(frame: .zero)
+        view.update(isAnimating: isAnimating)
+        return view
+    }
+
+    func updateNSView(_ nsView: ShimmerDotsHostView, context: Context) {
+        nsView.update(isAnimating: isAnimating)
+    }
+}
+
 /// Transcribing shimmer: three brand-green dots, phase-staggered opacity cycle.
 /// Reduce Motion freezes them at a mid opacity.
 struct ShimmerDots: View {
     let reduceMotion: Bool
-
-    @State private var phase = false
+    var isAnimating: Bool = true
 
     var body: some View {
-        HStack(spacing: IndicatorTokens.shimmerDotSpacing) {
-            ForEach(0..<3, id: \.self) { index in
-                Circle()
-                    .fill(IndicatorTokens.brandGreen)
-                    .frame(width: IndicatorTokens.shimmerDotSize, height: IndicatorTokens.shimmerDotSize)
-                    .opacity(reduceMotion ? 0.8 : (phase ? 1.0 : IndicatorTokens.shimmerOpacityFloor))
-                    .animation(
-                        reduceMotion ? nil : .linear(duration: IndicatorTokens.shimmerCycleDuration)
-                            .repeatForever(autoreverses: true)
-                            .delay(Double(index) * IndicatorTokens.shimmerStagger),
-                        value: phase
-                    )
+        if reduceMotion {
+            HStack(spacing: IndicatorTokens.shimmerDotSpacing) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(IndicatorTokens.brandGreen)
+                        .frame(width: IndicatorTokens.shimmerDotSize, height: IndicatorTokens.shimmerDotSize)
+                        .opacity(0.8)
+                }
             }
+        } else {
+            ShimmerDotsCALayerView(isAnimating: isAnimating)
+                .frame(
+                    width: IndicatorTokens.shimmerDotSize * 3 + IndicatorTokens.shimmerDotSpacing * 2,
+                    height: IndicatorTokens.shimmerDotSize
+                )
         }
-        .onAppear { phase = true }
+    }
+}
+
+@MainActor
+final class BreathingDotHostView: NSView {
+    private let dotLayer: CALayer = {
+        let layer = CALayer()
+        let size = IndicatorTokens.recordingDotSize
+        layer.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        layer.cornerRadius = size / 2
+        layer.backgroundColor = kalamBrandGreenCGColor
+        layer.shadowColor = kalamBrandGreenCGColor
+        layer.shadowOpacity = 0.6
+        layer.shadowRadius = 2
+        layer.shadowOffset = .zero
+        layer.opacity = 0.55
+        return layer
+    }()
+    private var isAnimating = false
+
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let size = IndicatorTokens.recordingDotSize
+        return NSSize(width: size, height: size)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        let root = CALayer()
+        root.masksToBounds = false
+        root.isGeometryFlipped = true
+        self.layer = root
+        root.addSublayer(dotLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(isAnimating: Bool) {
+        guard self.isAnimating != isAnimating else { return }
+        self.isAnimating = isAnimating
+        updateAnimation()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+        layout()
+        updateAnimation()
+    }
+
+    override func layout() {
+        super.layout()
+        let size = IndicatorTokens.recordingDotSize
+        let cx = bounds.width > 0 ? bounds.midX : size / 2
+        let cy = bounds.height > 0 ? bounds.midY : size / 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dotLayer.position = CGPoint(x: cx, y: cy)
+        CATransaction.commit()
+    }
+
+    private func updateAnimation() {
+        let shouldRun = isAnimating && window != nil
+        guard shouldRun else {
+            dotLayer.removeAnimation(forKey: "breathe")
+            return
+        }
+        guard dotLayer.animation(forKey: "breathe") == nil else { return }
+        attachInfiniteOpacityPulse(
+            to: dotLayer,
+            key: "breathe",
+            fromValue: 0.55,
+            toValue: 1.0,
+            duration: 1.6,
+            beginTime: CACurrentMediaTime()
+        )
+    }
+
+    var hasBreathingAnimationForTesting: Bool {
+        dotLayer.animation(forKey: "breathe") != nil
+    }
+}
+
+private struct BreathingDotCALayerView: NSViewRepresentable {
+    let isAnimating: Bool
+
+    func makeNSView(context: Context) -> BreathingDotHostView {
+        let view = BreathingDotHostView(frame: .zero)
+        view.update(isAnimating: isAnimating)
+        return view
+    }
+
+    func updateNSView(_ nsView: BreathingDotHostView, context: Context) {
+        nsView.update(isAnimating: isAnimating)
     }
 }
 
 /// The recording dot: brand green with a soft glow, breathing while live.
 struct BreathingDot: View {
     let reduceMotion: Bool
-
-    @State private var phase = false
+    var isAnimating: Bool = true
 
     var body: some View {
-        Circle()
-            .fill(IndicatorTokens.brandGreen)
-            .frame(width: IndicatorTokens.recordingDotSize, height: IndicatorTokens.recordingDotSize)
-            .shadow(color: IndicatorTokens.brandGreen.opacity(0.6), radius: 2)
-            .opacity(reduceMotion ? 1.0 : (phase ? 1.0 : 0.55))
-            .animation(
-                reduceMotion ? nil : .linear(duration: 1.6).repeatForever(autoreverses: true),
-                value: phase
-            )
-            .onAppear { phase = true }
+        if reduceMotion {
+            Circle()
+                .fill(IndicatorTokens.brandGreen)
+                .frame(width: IndicatorTokens.recordingDotSize, height: IndicatorTokens.recordingDotSize)
+                .shadow(color: IndicatorTokens.brandGreen.opacity(0.6), radius: 2)
+        } else {
+            BreathingDotCALayerView(isAnimating: isAnimating)
+                .frame(width: IndicatorTokens.recordingDotSize, height: IndicatorTokens.recordingDotSize)
+        }
     }
 }
 
@@ -463,13 +694,14 @@ private struct IndicatorTranscribingRow: View {
     let message: String
     let font: Font
     let reduceMotion: Bool
+    var isAnimating: Bool = true
 
     var body: some View {
         HStack(spacing: 6) {
             Text(message)
                 .font(font)
                 .foregroundStyle(.white)
-            ShimmerDots(reduceMotion: reduceMotion)
+            ShimmerDots(reduceMotion: reduceMotion, isAnimating: isAnimating)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, IndicatorTokens.hPadding)
@@ -484,6 +716,7 @@ struct IndicatorDeckSurface: View {
     let reduceMotion: Bool
     let elapsed: String
     let waveform: IndicatorWaveformState
+    var isAnimating: Bool = true
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.cornerRadius) {
@@ -497,7 +730,7 @@ struct IndicatorDeckSurface: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 8)
-                        BreathingDot(reduceMotion: reduceMotion)
+                        BreathingDot(reduceMotion: reduceMotion, isAnimating: isAnimating)
                         Text(elapsed)
                             .font(IndicatorTokens.timerFont(compact: false))
                             .foregroundStyle(.white.opacity(0.55))
@@ -512,7 +745,8 @@ struct IndicatorDeckSurface: View {
                 IndicatorTranscribingRow(
                     message: presentation.message,
                     font: IndicatorTokens.messageFont,
-                    reduceMotion: reduceMotion
+                    reduceMotion: reduceMotion,
+                    isAnimating: isAnimating
                 )
             } else {
                 HStack(spacing: 8) {
@@ -557,6 +791,7 @@ struct IndicatorPillSurface: View {
     let reduceMotion: Bool
     let elapsed: String
     let waveform: IndicatorWaveformState
+    var isAnimating: Bool = true
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.pillCornerRadius) {
@@ -564,7 +799,8 @@ struct IndicatorPillSurface: View {
                 IndicatorTranscribingRow(
                     message: presentation.message,
                     font: IndicatorTokens.appNameFont(compact: true),
-                    reduceMotion: reduceMotion
+                    reduceMotion: reduceMotion,
+                    isAnimating: isAnimating
                 )
             } else {
                 HStack(spacing: 7) {
@@ -614,14 +850,16 @@ struct IndicatorCapsuleRootView: View {
                         presentation: state.presentation,
                         reduceMotion: state.session.reduceMotion,
                         elapsed: state.elapsed,
-                        waveform: state.waveform
+                        waveform: state.waveform,
+                        isAnimating: state.isAnimating
                     )
                 } else {
                     IndicatorDeckSurface(
                         presentation: state.presentation,
                         reduceMotion: state.session.reduceMotion,
                         elapsed: state.elapsed,
-                        waveform: state.waveform
+                        waveform: state.waveform,
+                        isAnimating: state.isAnimating
                     )
                 }
             }

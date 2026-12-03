@@ -98,4 +98,29 @@ final class IndicatorPresentationStateTests: XCTestCase {
         host.update(period: IndicatorTokens.ringTranscribingPeriod, cornerRadius: 14, isAnimating: false)
         XCTAssertFalse(host.hasSweepAnimationForTesting)
     }
+
+    func testShimmerDotsAndBreathingDotAttachAndRemoveCAAnimationsWithIsAnimating() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 72),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+
+        let shimmer = ShimmerDotsHostView(frame: NSRect(x: 0, y: 0, width: 18, height: 4))
+        window.contentView?.addSubview(shimmer)
+        shimmer.layout()
+        shimmer.update(isAnimating: true)
+        XCTAssertTrue(shimmer.hasShimmerAnimationForTesting)
+        shimmer.update(isAnimating: false)
+        XCTAssertFalse(shimmer.hasShimmerAnimationForTesting)
+
+        let dot = BreathingDotHostView(frame: NSRect(x: 0, y: 0, width: 7, height: 7))
+        window.contentView?.addSubview(dot)
+        dot.layout()
+        dot.update(isAnimating: true)
+        XCTAssertTrue(dot.hasBreathingAnimationForTesting)
+        dot.update(isAnimating: false)
+        XCTAssertFalse(dot.hasBreathingAnimationForTesting)
+    }
 }

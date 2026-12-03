@@ -29,6 +29,51 @@ struct KalamApp: App {
     }
 }
 
+// MARK: - App Nap Guard
+
+/// Scopes macOS App Nap timer-coalescing prevention to active dictation/runtime-prep
+/// sessions unless overridden by `internal.energy.keepAlwaysAwake`.
+@MainActor
+final class AppNapActivityGuard {
+    static let keepAlwaysAwakeDefaultsKey = "internal.energy.keepAlwaysAwake"
+    static let defaultReason = "Dictation session responsiveness"
+
+    private let beginActivity: (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol
+    private let endActivity: (NSObjectProtocol) -> Void
+    private var token: NSObjectProtocol?
+
+    init(
+        beginActivity: @escaping (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol = { options, reason in
+            ProcessInfo.processInfo.beginActivity(options: options, reason: reason)
+        },
+        endActivity: @escaping (NSObjectProtocol) -> Void = { token in
+            ProcessInfo.processInfo.endActivity(token)
+        }
+    ) {
+        self.beginActivity = beginActivity
+        self.endActivity = endActivity
+    }
+
+    func sync(active: Bool, keepAlwaysAwake: Bool) {
+        if active || keepAlwaysAwake {
+            guard token == nil else { return }
+            token = beginActivity([.userInitiatedAllowingIdleSystemSleep], Self.defaultReason)
+        } else {
+            endIfNeeded()
+        }
+    }
+
+    func endIfNeeded() {
+        guard let token else { return }
+        self.token = nil
+        endActivity(token)
+    }
+
+    var isHoldingActivityForTesting: Bool {
+        token != nil
+    }
+}
+
 // MARK: - App Delegate
 
 @MainActor
@@ -205,7 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isAudioReady = false
     private var pttDownTime: CFAbsoluteTime = 0
     private var startLatencyProbe: RecordingStartLatencyProbe?
-    private var napActivity: NSObjectProtocol?
+    private let appNapGuard = AppNapActivityGuard()
+    private var isPreparingRuntime = false
     private var cachedOnboardingSnapshot: OnboardingStatusSnapshot?
     private var cachedOnboardingSnapshotAt: ContinuousClock.Instant?
     /// Freshness backstop; event-driven invalidation below is the primary mechanism.
@@ -314,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             LatencyTuningOptions.snrRelativeCapKey: LatencyTuningOptions.defaultSnrRelativeCap,
             LatencyTuningOptions.snrFloorMarginDbKey: LatencyTuningOptions.defaultSnrFloorMarginDb,
             LatencyTuningOptions.speculativeAsrEnabledKey: LatencyTuningOptions.defaultSpeculativeAsrEnabled,
+            AppNapActivityGuard.keepAlwaysAwakeDefaultsKey: false,
             // Diagnostic console gating (default OFF): high-frequency audio /
             // enumeration telemetry. Enable with:
             // defaults write singhkays.Kalam internal.logging.verboseAudio -bool YES
@@ -322,12 +369,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Dead keys from removed features must not linger (see above).
         Self.removeLegacyDefaults()
 
-        // App Nap guard: defeats timer coalescing while allowing idle system sleep
-        // (plain .userInitiated disables idle system sleep).
-        napActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep],
-            reason: "Dictation hotkey responsiveness"
-        )
+        // App Nap guard: scoped to active prep/dictation sessions (defeats timer coalescing
+        // with `.userInitiatedAllowingIdleSystemSleep` while active; override with
+        // `internal.energy.keepAlwaysAwake` to hold continuously).
+        syncAppNapActivity()
 
         SystemAudioDucker.shared.initialize()
         overlay.setWaveformProvider { [weak self] in
@@ -528,10 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(globalKeyDownMonitor)
             self.globalKeyDownMonitor = nil
         }
-        if let napActivity {
-            ProcessInfo.processInfo.endActivity(napActivity)
-            self.napActivity = nil
-        }
+        appNapGuard.endIfNeeded()
     }
     
     @objc private func openSettings() {
@@ -944,6 +986,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func prepareRuntimeIfPossible() async {
+        isPreparingRuntime = true
+        syncAppNapActivity()
+        defer {
+            isPreparingRuntime = false
+            syncAppNapActivity()
+        }
         runtimePrepGeneration += 1
         let generation = runtimePrepGeneration
 
@@ -1079,6 +1127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // lifecycle event in the vocabulary. The one sanctioned bypass of
         // dispatchLifecycle (logged alongside the wake line above).
         lifecycle = .idle
+        syncAppNapActivity()
         cancelOverlayWatchdog()
         pendingHeldNotice = false
         // wake handler PTT field reset: abandon (recordingDidStop + flag clear), NOT
@@ -1146,6 +1195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self?.clearPendingStart(generation: pendingGeneration)
                 }
+                syncAppNapActivity()
             case .stop:
                 pttUpTime = now
                 stopRecordingAndTranscribe()
@@ -1431,6 +1481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingStartTask = nil
         pendingStartGeneration &+= 1
         warmPool.setRecordingActive(false)
+        syncAppNapActivity()
         logger.debug("Pending engine start abandoned reason=\(reason, privacy: .public)")
         return true
     }
@@ -1441,6 +1492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func clearPendingStart(generation: Int) {
         guard pendingStartGeneration == generation else { return }
         pendingStartTask = nil
+        syncAppNapActivity()
     }
 
     private func cancelSpeculativeASR() {
@@ -1526,6 +1578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.logger.warning("Overlay watchdog fired: no lifecycle event for \(Int(idleSeconds))s with a non-idle overlay; resetting to idle")
             self.overlay.hide()
             self.lifecycle = .idle
+            self.syncAppNapActivity()
             self.pendingHeldNotice = false
             self.pttState.abandonActiveSession()
         }
@@ -2244,6 +2297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - K-52 lifecycle plumbing
 
+    private func syncAppNapActivity(defaults: UserDefaults = .standard) {
+        let active = isPreparingRuntime || pendingStartTask != nil || lifecycle.isActive
+        let keepAlwaysAwake = defaults.bool(forKey: AppNapActivityGuard.keepAlwaysAwakeDefaultsKey)
+        appNapGuard.sync(active: active, keepAlwaysAwake: keepAlwaysAwake)
+    }
+
     /// Single mutation point for the dictation lifecycle: applies the pure
     /// machine, then realizes its ordered effects against app state. Illegal
     /// and stale events change nothing (machine contract).
@@ -2258,6 +2317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
         lifecycle = transition.next
+        syncAppNapActivity()
         // Every transition re-arms the stranded-capsule watchdog; terminal
         // states cancel it (updateOverlayWatchdog no-ops on phase == nil).
         updateOverlayWatchdog()
