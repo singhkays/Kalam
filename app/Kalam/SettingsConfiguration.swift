@@ -181,7 +181,7 @@ enum MicrophoneDeviceService {
                 if !alreadyLogged { loggedOfflineFallbackUIDs.insert(uid) }
                 offlineFallbackLogLock.unlock()
                 if !alreadyLogged, KalamDiagnosticFlags.verboseAudio {
-                    logger.debug("Mic priority: uid=\(uid, privacy: .public) ('\("\(fallbackName)", privacy: .public)') not in live enumeration — showing OFFLINE fallback")
+                    logger.debug("Mic priority: input absent from live enumeration, showing offline fallback")
                 }
                 // Idle-BT presence can hide under a sibling UID: the stored
                 // priority UID is the HFP-live "<base>:input" form, while the
@@ -193,7 +193,7 @@ enum MicrophoneDeviceService {
                     ?? uidCandidates.dropFirst().compactMap { presentTransportTags[$0] }.first
                 let isWakeable = uidCandidates.contains { presentTransportTags[$0] == "bluetooth" }
                 if isWakeable, presentTransportTags[uid] == nil, KalamDiagnosticFlags.verboseAudio {
-                    logger.debug("Mic priority: uid=\(uid, privacy: .public) idle Bluetooth present under a sibling UID — offering wake")
+                    logger.debug("Mic priority: idle Bluetooth input found via sibling match, offering wake")
                 }
                 result.append(
                     MicrophoneDeviceDescriptor(
@@ -280,14 +280,11 @@ enum AudioDeviceDebug {
         do {
             let (deviceID, status) = defaultInputDeviceID()
             guard status == noErr else { throw error(status) }
-            let name = try getCFString(deviceID, selector: kAudioObjectPropertyName)
             let sampleRate: Double = try getScalar(deviceID, selector: kAudioDevicePropertyNominalSampleRate, scope: kAudioDevicePropertyScopeInput, initial: 0)
             let channels = try getInputChannelCount(deviceID)
-            let isLogitech = name.localizedCaseInsensitiveContains("logitech") ||
-                name.localizedCaseInsensitiveContains("c920")
-            logger.debug("Input device name=\(name, privacy: .public) channels=\(channels) sampleRate=\(sampleRate) logitech=\(isLogitech)")
+            logger.debug("Default input channels=\(channels, privacy: .public) sampleRate=\(sampleRate, privacy: .public)")
         } catch {
-            logger.error("Failed to query default input device domain=\((error as NSError).domain, privacy: .public) code=\((error as NSError).code)")
+            logger.error("Failed to query default input device code=\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -373,7 +370,8 @@ enum AudioDeviceDebug {
                         enumerationLogLock.unlock()
                         if !seen {
                             let transport = try? getScalar(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0))
-                            logger.debug("Input enumeration: dropped id=\(id, privacy: .public) — 0 input channels (output-only or Bluetooth A2DP-idle) transport=\(transport ?? 0, privacy: .public)")
+                            let transportTag = AudioTransportTag.label(forTransportType: transport)
+                            logger.debug("Input enumeration: dropped device with 0 input channels (output-only or Bluetooth A2DP-idle) transport=\(transportTag, privacy: .public)")
                         }
                     }
                     return nil
@@ -394,20 +392,21 @@ enum AudioDeviceDebug {
                 )
             } catch {
                 if KalamDiagnosticFlags.verboseAudio {
-                    logger.debug("Input enumeration: dropped id=\(id, privacy: .public) status=\((error as NSError).code, privacy: .public)")
+                    logger.debug("Input enumeration: dropped device after property query failed status=\((error as NSError).code, privacy: .public)")
                 }
                 return nil
             }
         }
-        // Summary logs only on topology change (and only when verbose): one
+        // Log only when summary counts change (and only when verbose): one
         // press previously cost 2-3 identical summaries.
-        let summary = "\(ids.count)→\(infos.count):\(infos.map { "\($0.name)/\($0.inputChannels)ch" }.joined(separator: ","))"
+        let channelCounts = infos.map { String($0.inputChannels) }.joined(separator: ", ")
+        let summary = "\(ids.count) CoreAudio devices, \(infos.count) usable inputs, channels=[\(channelCounts)]"
         enumerationLogLock.lock()
         let changed = summary != lastEnumerationSummary
         if changed { lastEnumerationSummary = summary }
         enumerationLogLock.unlock()
         if changed, KalamDiagnosticFlags.verboseAudio {
-            logger.debug("Input enumeration: \(ids.count) CoreAudio devices → \(infos.count) usable inputs [\(infos.map { "\($0.name)/\($0.inputChannels)ch" }.joined(separator: ", "), privacy: .public)]")
+            logger.debug("Input enumeration: \(summary, privacy: .public)")
         }
         return infos
     }
@@ -561,13 +560,13 @@ enum BluetoothMicWaker {
             if let id = AudioDeviceDebug.deviceID(forUID: candidate) {
                 resolvedDeviceID = id
                 if candidate != uid {
-                    logger.info("BT wake uid=\(uid, privacy: .public) resolved via sibling UID=\(candidate, privacy: .public)")
+                    logger.info("BT wake resolved via sibling match")
                 }
                 break
             }
         }
         guard resolvedDeviceID != 0 else {
-            logger.info("BT wake skipped: uid=\(uid, privacy: .public) no longer present")
+            logger.info("BT wake skipped: input no longer present")
             return false
         }
         let deviceID = resolvedDeviceID
@@ -577,7 +576,7 @@ enum BluetoothMicWaker {
             // Bind the I/O unit to the headset's input side; mirrors the
             // technique AudioRecorder.prepare uses when a preferred device is set.
             guard let audioUnit = input.audioUnit else {
-                logger.error("BT wake skipped: no audio unit uidPrefix=\(String(uid.prefix(24)), privacy: .public)")
+                logger.error("BT wake skipped: no audio unit")
                 return false
             }
             var boundDeviceID = deviceID
@@ -590,7 +589,7 @@ enum BluetoothMicWaker {
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             guard bindStatus == noErr else {
-                logger.error("BT wake bind failed osStatus=\(Int(bindStatus)) uidPrefix=\(String(uid.prefix(24)), privacy: .public)")
+                logger.error("BT wake bind failed osStatus=\(Int(bindStatus), privacy: .public)")
                 return false
             }
 
@@ -599,13 +598,12 @@ enum BluetoothMicWaker {
             Thread.sleep(forTimeInterval: holdSeconds)
             engine.stop()
             input.removeTap(onBus: 0)
-            logger.info("BT wake opened mic stream uidPrefix=\(String(uid.prefix(24)), privacy: .public) heldMs=\(Int(holdSeconds * 1000))")
+            logger.info("BT wake opened mic stream heldMs=\(Int(holdSeconds * 1000), privacy: .public)")
             return true
         } catch {
             engine.stop()
             input.removeTap(onBus: 0)
-            let nsError = error as NSError
-            logger.error("BT wake failed domain=\(nsError.domain, privacy: .public) code=\(nsError.code) uidPrefix=\(String(uid.prefix(24)), privacy: .public)")
+            logger.error("BT wake failed code=\((error as NSError).code, privacy: .public)")
             return false
         }
     }

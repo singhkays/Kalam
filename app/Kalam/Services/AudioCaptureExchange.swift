@@ -37,6 +37,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         var recentWaveformSamples = [Float](repeating: 0, count: AudioCaptureExchange.waveformCapacity)
         var waveformEnd = 0
         var waveformCount = 0
+        var waveformCallbackCount = 0
         var converter: AVAudioConverter?
         var converterInputSampleRate: Double = 0
         var converterInputChannelCount: AVAudioChannelCount = 0
@@ -76,7 +77,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
     private static let deferredCapacity = 24
     /// Last waveform successfully read, served to the meter when the capture
     /// lock is busy. A display refresh may be one poll stale; that is invisible,
-    /// whereas blocking the audio path is not.
+    /// whereas blocking the audio path is not. The render thread never takes
+    /// this lock. Display reads and capture boundaries take it before `lock`
+    /// so a pre-boundary snapshot cannot be cached after a stop or reset.
     private let waveformCacheLock = OSAllocatedUnfairLock(initialState: [Float]())
 
     private static let waveformCapacity = 4096
@@ -330,9 +333,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// Deferred buffers are session-scoped: a new session must never inherit
     /// the previous one's queued audio.
     func resetForNewSession() {
-        _ = takeDeferred()
-        waveformCacheLock.withLock { $0.removeAll(keepingCapacity: true) }
-        lock.withLock { state in
+        withCaptureBoundary { state in
+            _ = takeDeferred()
             state.sessionGeneration += 1
             state.collecting = true
             state.callbackCount = 0
@@ -343,7 +345,6 @@ final class AudioCaptureExchange: @unchecked Sendable {
             }
             Self.zeroPCMBuffer(state.scratchInputBuffer)
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
-            clearWaveform(&state)
             state.converter?.reset()
         }
     }
@@ -428,18 +429,14 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// still matches. A stale stop (belonging to an older session) no-ops and
     /// returns empty — it must never drain a newer session's audio.
     func stopCapture(expectedGeneration: Int?) -> [Float] {
-        lock.withLock { state in
-            guard expectedGeneration == nil || state.sessionGeneration == expectedGeneration else {
-                return []
-            }
+        withCaptureBoundary(expectedGeneration: expectedGeneration) { state in
             state.collecting = false
             var out: [Float] = []
             swap(&out, &state.sampleBuffer)
             Self.zeroPCMBuffer(state.scratchInputBuffer)
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
-            clearWaveform(&state)
             return out
-        }
+        } ?? []
     }
 
     /// Unconditional stop (test seam / legacy): ignores generations.
@@ -447,25 +444,79 @@ final class AudioCaptureExchange: @unchecked Sendable {
         stopCapture(expectedGeneration: nil)
     }
 
-    /// Waveform read for the overlay meter. NEVER blocks the render thread: a
-    /// display refresh is not worth stalling audio for, which is precisely what
-    /// caused the drops this method used to cause by holding the capture lock.
-    /// On contention it serves the previous snapshot (one poll stale — invisible
-    /// on a 30 fps meter) instead of waiting.
+    /// Display-only read. If capture is busy, copy the last display snapshot
+    /// without waiting for capture. If the cache itself is busy, skip the frame.
     func waveform(sampleCount: Int) -> [Float] {
-        if let snapshot = lock.withLockIfAvailable({ state -> [Float] in
-            let count = min(max(8, sampleCount), state.waveformCount)
-            let start = (state.waveformEnd + recentWaveformCapacity - count) % recentWaveformCapacity
-            let end = min(start + count, recentWaveformCapacity)
-            var result = Array(state.recentWaveformSamples[start..<end])
-            result.append(contentsOf: state.recentWaveformSamples.prefix(count - (end - start)))
-            return result
-        }) {
-            waveformCacheLock.withLock { $0 = snapshot }
+        waveformCacheLock.withLockIfAvailable { cache in
+            guard let snapshot = lock.withLockIfAvailable({ state in
+                self.copyWaveform(sampleCount: sampleCount, state: state)
+            }) else {
+                return cache.withUnsafeBufferPointer { Array($0) }
+            }
+            cache.secureZero()
+            // Array assignment would share storage with the returned snapshot.
+            // Make the cache its sole owner so the next wipe zeros its bytes.
+            cache = snapshot.withUnsafeBufferPointer { Array($0) }
             return snapshot
+        } ?? []
+    }
+
+    struct WaveformSnapshot: Sendable {
+        var samples: [Float]
+        let callbackCount: Int
+        let capturedSampleCount: Int
+    }
+
+    /// An owned copy for analysis. The generation, callback that produced PCM,
+    /// and sample count are checked/read together, with no display fallback.
+    /// Pass nil for a one-shot read at key-up. The caller wipes `samples`.
+    func freshWaveform(
+        sampleCount: Int,
+        expectedGeneration: Int,
+        afterCallbackCount: Int? = nil
+    ) -> WaveformSnapshot? {
+        lock.withLockIfAvailable { state -> WaveformSnapshot? in
+            guard state.collecting, state.sessionGeneration == expectedGeneration,
+                  state.waveformCount > 0,
+                  state.waveformCallbackCount > (afterCallbackCount ?? 0) else { return nil }
+            return WaveformSnapshot(
+                samples: self.copyWaveform(sampleCount: sampleCount, state: state),
+                callbackCount: state.waveformCallbackCount,
+                capturedSampleCount: state.sampleBuffer.count
+            )
+        } ?? nil
+    }
+
+    private func copyWaveform(sampleCount: Int, state: borrowing State) -> [Float] {
+        let count = min(max(8, sampleCount), state.waveformCount)
+        let start = (state.waveformEnd + recentWaveformCapacity - count) % recentWaveformCapacity
+        let end = min(start + count, recentWaveformCapacity)
+        return state.recentWaveformSamples.withUnsafeBufferPointer { ring in
+            var result: [Float] = []
+            result.reserveCapacity(count)
+            result.append(contentsOf: UnsafeBufferPointer(rebasing: ring[start..<end]))
+            result.append(contentsOf: UnsafeBufferPointer(rebasing: ring[..<(count - (end - start))]))
+            return result
         }
-        // Busy: serve the last good snapshot rather than blocking the audio path.
-        return waveformCacheLock.withLock { $0 }
+    }
+
+    @discardableResult
+    private func withCaptureBoundary<Result: Sendable>(
+        expectedGeneration: Int? = nil,
+        _ update: @Sendable (inout State) -> Result
+    ) -> Result? {
+        waveformCacheLock.withLock { cache in
+            let result = lock.withLock { state -> Result? in
+                guard expectedGeneration == nil || state.sessionGeneration == expectedGeneration else { return nil }
+                self.clearWaveform(&state)
+                return update(&state)
+            }
+            if result != nil {
+                cache.secureZero()
+                cache.removeAll()
+            }
+            return result
+        }
     }
 
     /// Deferred buffers are session-scoped: a new session must not inherit the
@@ -545,8 +596,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     func discardCapture(expectedGeneration: Int) {
-        lock.withLock { state in
-            guard state.sessionGeneration == expectedGeneration else { return }
+        withCaptureBoundary(expectedGeneration: expectedGeneration) { state in
             _ = takeDeferred()
             state.collecting = false
             state.sampleBuffer.secureZero()
@@ -555,7 +605,6 @@ final class AudioCaptureExchange: @unchecked Sendable {
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
             state.scratchInputBuffer = nil
             state.scratchOutputBuffer = nil
-            clearWaveform(&state)
             state.converter?.reset()
         }
     }
@@ -571,10 +620,15 @@ final class AudioCaptureExchange: @unchecked Sendable {
         state.recentWaveformSamples.secureZero()
         state.waveformEnd = 0
         state.waveformCount = 0
+        state.waveformCallbackCount = 0
     }
 
     private func append(_ samples: UnsafeBufferPointer<Float>, into state: inout State) {
         state.sampleBuffer.append(contentsOf: samples)
+        // The final deferred drain still contributes to ASR input after stop.
+        // It must not repopulate the waveform ring.
+        guard state.collecting, !samples.isEmpty else { return }
+        state.waveformCallbackCount = state.callbackCount
         let recent = samples.suffix(recentWaveformCapacity)
         let firstCount = min(recent.count, recentWaveformCapacity - state.waveformEnd)
         state.recentWaveformSamples.replaceSubrange(
@@ -802,9 +856,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             return w
         }
         waiter?.resolve()
-        lock.withLock { state in
+        withCaptureBoundary { state in
             state.sampleBuffer.secureZero()
-            state.recentWaveformSamples.secureZero()
             Self.zeroPCMBuffer(state.scratchInputBuffer)
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
             state.scratchInputBuffer = nil

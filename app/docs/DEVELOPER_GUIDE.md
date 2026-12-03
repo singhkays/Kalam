@@ -230,11 +230,33 @@ kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 **Zero-alloc HAL sink capture, speculative & chunk-pipelined ASR, and single-pass DSP (Track 1C/1D/1E/1F).** `AudioRecorder`
 requests a best-effort `256`-frame non-Bluetooth HAL ring buffer and attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
 audio callbacks arrive at the hardware HAL slice cadence rather than coalesced ~90 ms tap
-bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`. When
-`internal.latency.speculativeAsrEnabled` (default `true`) is enabled: (1) on trusted
-non-Bluetooth sessions, a background watcher snapshots the buffer after ≥80 ms of
-pre-release silence (`triggerTrailingQuietMs`, `0.5–15 s` uncommitted audio) and begins `AudioPreparation` +
-`ASRService` + `TranscriptPostProcessor` before key-up, reusing the result via suffix-only `SpeculativeASRPolicy.canReuse` (checking `[snapshotSampleCount...]` against the room floor computed from a `4_096`-sample context slice) when no speech follows the snapshot; (2) on longer holds, `ChunkedASRPolicy` seals completed chunks mid-hold (`≥4 s` uncommitted speech followed by a `≥320 ms` pause on wired/built-in mics, tightening to `≥160 ms` once uncommitted audio reaches `≥12 s` via `longUncommittedSamples`; or conservative `≥6 s` uncommitted speech followed by a `≥600 ms` sustained pause and `≥160 ms` trailing quiet on Bluetooth/HFP via `1F-3`, tightening to `≥320 ms` at `≥12 s`) and pre-runs `TranscriptPostProcessor` per chunk so ASR and formatting overlap with speaking, then prepares/transcribes/formats only the remaining tail at key-up and merges chunk outputs via `TranscriptPostProcessor.Output.merged` (falling back cleanly to whole-clip ASR/post-processing if any chunk fails or text cleanup config changes mid-hold); and (3) on immediate release with no pre-key-up speculative decode, a callback-driven post-key-up overlap loop (`postKeyUpSpecTask`) retries across incoming audio slices until `SpeculativeASRPolicy.postKeyUpDelaySatisfied` holds (`t = 0` when trailing quiet is already ≥40 ms, `elapsedMs ≥ 5 ms` when trailing ring energy drops `≥12 dB` below prior peak to `≤-40 dBFS` under `1F-1`, or `elapsedMs ≥ 15 ms` with ≥20 ms full-window quiet on wired mics; or conservative post-codec-drain `elapsedMs ≥ 90 ms` with ≥40 ms trailing quiet on Bluetooth under `1F-3`) so ASR + formatting overlap the remaining post-roll wait. `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
+bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`.
+With `internal.latency.speculativeAsrEnabled` (default `true`) enabled,
+`SpeculativeASRSession` owns the recording and post-roll watchers, pending decode,
+and sealed chunks for one capture generation. AppDelegate hands the session to
+finalization at key-up and owns recorder teardown and paste.
+
+1. During trusted non-Bluetooth recording, the watcher snapshots the buffer after
+   ≥80 ms of quiet (`triggerTrailingQuietMs`, with 0.5–15 s of uncommitted audio)
+   and starts preparation, ASR, and text processing. Finalization can reuse the
+   result if the audio after the snapshot stays quiet. The reuse check estimates
+   the room floor using 4,096 samples of context before the snapshot boundary.
+2. `ChunkedASRPolicy` seals chunks on wired and built-in mics after ≥4 s of
+   uncommitted audio and a ≥320 ms pause, tightening to ≥160 ms at ≥12 s. On
+   Bluetooth/HFP it requires ≥6 s of uncommitted audio, a ≥600 ms pause, and
+   ≥160 ms of trailing quiet. At ≥12 s the Bluetooth pause threshold drops to
+   ≥320 ms. Finalization processes the remaining tail and merges chunk outputs
+   using `TranscriptPostProcessor.Output.merged`. A failed sealed chunk falls
+   back to whole-clip ASR. A changed cleanup configuration triggers fresh text
+   processing.
+3. If key-up has no pending decode, the post-roll watcher analyzes the first
+   available snapshot and retries on fresh audio callbacks. On wired and built-in
+   mics it can start immediately with ≥40 ms of quiet, after ≥5 ms if energy
+   falls ≥12 dB from the prior peak to ≤−40 dBFS, or after ≥15 ms with ≥20 ms of
+   quiet. Bluetooth/HFP requires ≥90 ms and ≥40 ms of quiet to allow the codec
+   to drain. All paths require sufficient SNR and uncommitted audio.
+
+`SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
 RMS energy once via `vDSP_svesq` and passes the normalized energy array directly to
 `SpeechQualityGuard.diagnose(energiesDb:)` inside `AudioPreparation`.
 

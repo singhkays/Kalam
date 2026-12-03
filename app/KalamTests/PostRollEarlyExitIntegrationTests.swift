@@ -55,6 +55,23 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testTimeoutsWithoutNewCallbacksDoNotCountAsQuietPolls() async {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0))
+
+        let ceilingMs = 160
+        let config = PostRollDecision.Config(minMs: 20, maxMs: ceilingMs)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let samples = await recorder.stopWithEarlyExit(pinnedGeneration: generation, config: config)
+
+        XCTAssertFalse(samples.isEmpty)
+        XCTAssertGreaterThanOrEqual(start.duration(to: clock.now), .milliseconds(ceilingMs - 1))
+    }
+
+    @MainActor
     func testActiveSpeechWaitsToTheCeiling() async throws {
         let recorder = AudioRecorder()
         recorder.beginCollectingForTesting()
@@ -107,7 +124,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         // p95 - p05 gives trusted SNR (>= 12 dB) while the 960-sample tail is quiet.
         recorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
         recorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
-        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(), 12)
+        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(expectedGeneration: generation), 12)
 
         let feeder = Task { [weak recorder] in
             for _ in 0..<200 {
@@ -148,7 +165,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         // loud speech right at the end ensures 0 ms pre-key-up quiet credit.
         recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0.0))
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
-        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(), 12)
+        XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(expectedGeneration: generation), 12)
 
         let feeder = Task { [weak recorder] in
             // Let stopWithEarlyExit sample the active-speech key-up ring before post-key-up silence arrives.
