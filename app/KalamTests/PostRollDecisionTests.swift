@@ -407,5 +407,17 @@ final class PostRollDecisionTests: XCTestCase {
         let fullAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: fullWindowRing, sampleRate: 16_000)
         XCTAssertGreaterThanOrEqual(fullAnalysis.snrDb, 12)
         XCTAssertEqual(fullAnalysis.trailingQuietMs, 20)
+        XCTAssertGreaterThanOrEqual(fullAnalysis.trailingEnergyDropDb, 12)
+        XCTAssertLessThanOrEqual(fullAnalysis.lastWindowDb, -40)
+    }
+
+    func testAnalyzeRingAtKeyUpMeasuresFallingEnergyDropBelowPriorPeak() {
+        // Prior active speech (~ -11 dBFS) dropping cleanly into a trailing decayed window (~ -44 dBFS)
+        var decayingRing = sine(amplitude: 0.4, seconds: 0.20) // 3200 samples
+        decayingRing.append(contentsOf: sine(amplitude: 0.0085, seconds: 0.056)) // 896 samples (~ -44.4 dBFS)
+        XCTAssertEqual(decayingRing.count, 4_096)
+        let analysis = PostRollDecision.analyzeRingAtKeyUp(samples: decayingRing, sampleRate: 16_000)
+        XCTAssertGreaterThanOrEqual(analysis.trailingEnergyDropDb, 20)
+        XCTAssertLessThanOrEqual(analysis.lastWindowDb, -40)
     }
 }

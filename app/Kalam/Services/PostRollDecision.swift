@@ -175,6 +175,20 @@ enum PostRollDecision {
     struct KeyUpRingAnalysis: Equatable, Sendable {
         let snrDb: Float
         let trailingQuietMs: Int
+        let trailingEnergyDropDb: Float
+        let lastWindowDb: Float
+
+        init(
+            snrDb: Float,
+            trailingQuietMs: Int,
+            trailingEnergyDropDb: Float = 0,
+            lastWindowDb: Float = -120
+        ) {
+            self.snrDb = snrDb
+            self.trailingQuietMs = trailingQuietMs
+            self.trailingEnergyDropDb = trailingEnergyDropDb
+            self.lastWindowDb = lastWindowDb
+        }
     }
 
     struct PreKeyUpCredit: Equatable, Sendable {
@@ -184,12 +198,14 @@ enum PostRollDecision {
     }
 
     /// Single-pass analysis of the recent waveform ring at PTT key-up.
-    /// Computes room SNR (p95 - p05, exact parity with `estimatedSNR`) AND the
+    /// Computes room SNR (p95 - p05, exact parity with `estimatedSNR`), the
     /// contiguous trailing non-speech-like quiet duration (in ms) already
-    /// present before key-up. When `samples` has at least one full window and
-    /// `samples.count` is not an exact multiple of the window size, trims leading
-    /// remainder samples so windows align to the trailing edge (preventing a
-    /// partial trailing slice from reporting a full `windowMs` of quiet).
+    /// present before key-up, and the trailing energy drop from prior ring peak
+    /// to the latest window (`1F-1` optimistic key-up release detection). When
+    /// `samples` has at least one full window and `samples.count` is not an exact
+    /// multiple of the window size, trims leading remainder samples so windows
+    /// align to the trailing edge (preventing a partial trailing slice from
+    /// reporting a full `windowMs` of quiet).
     static func analyzeRingAtKeyUp(
         samples: [Float],
         sampleRate: Int,
@@ -197,7 +213,9 @@ enum PostRollDecision {
         floorMarginDb: Float = 3,
         absoluteCapDb: Float = -35
     ) -> KeyUpRingAnalysis {
-        guard !samples.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
+        guard !samples.isEmpty else {
+            return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0, trailingEnergyDropDb: 0, lastWindowDb: -120)
+        }
         let winSamples = max(1, (sampleRate * windowMs) / 1000)
         let remainder = samples.count >= winSamples ? (samples.count % winSamples) : 0
         let energiesDb: [Float]
@@ -210,7 +228,9 @@ enum PostRollDecision {
             energiesDb = SilenceTrimmer.windowedEnergiesDb(
                 samples: samples, sampleRate: sampleRate, windowMs: windowMs)
         }
-        guard !energiesDb.isEmpty else { return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0) }
+        guard !energiesDb.isEmpty else {
+            return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0, trailingEnergyDropDb: 0, lastWindowDb: -120)
+        }
         let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
         let peakDb = SilenceTrimmer.percentile(energiesDb, p: 0.95)
         let snrDb = min(60, max(0, peakDb - floorDb))
@@ -223,7 +243,15 @@ enum PostRollDecision {
                 break
             }
         }
-        return KeyUpRingAnalysis(snrDb: snrDb, trailingQuietMs: quietWindows * windowMs)
+        let lastWindowDb = energiesDb.last ?? -120
+        let priorPeakDb: Float = energiesDb.count > 1 ? (energiesDb.dropLast().max() ?? lastWindowDb) : lastWindowDb
+        let trailingEnergyDropDb = max(0, priorPeakDb - lastWindowDb)
+        return KeyUpRingAnalysis(
+            snrDb: snrDb,
+            trailingQuietMs: quietWindows * windowMs,
+            trailingEnergyDropDb: trailingEnergyDropDb,
+            lastWindowDb: lastWindowDb
+        )
     }
 
     /// Credits pre-key-up trailing silence ONLY in trusted quiet rooms

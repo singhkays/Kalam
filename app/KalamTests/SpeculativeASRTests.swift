@@ -101,6 +101,15 @@ final class SpeculativeASRTests: XCTestCase {
         var subtleSpeechAfter = base
         subtleSpeechAfter.append(contentsOf: sine(amplitude: 0.018, seconds: 0.04))
         XCTAssertFalse(SpeculativeASRPolicy.canReuse(snapshotSampleCount: snapshotCount, finalSamples: subtleSpeechAfter))
+
+        // Decaying phoneme right BEFORE snapshotCount followed by quiet suffix -> suffix-only canReuse accepts
+        var decayingEdge = [Float](repeating: 0.0005, count: 3_200) // 200 ms room floor context
+        decayingEdge.append(contentsOf: sine(amplitude: 0.4, seconds: 0.3))
+        decayingEdge.append(contentsOf: sine(amplitude: 0.018, seconds: 0.02)) // ends right at snapshotCount
+        let edgeSnapshotCount = decayingEdge.count
+        var cleanSuffix = decayingEdge
+        cleanSuffix.append(contentsOf: [Float](repeating: 0.0005, count: 640)) // 40 ms quiet post-roll
+        XCTAssertTrue(SpeculativeASRPolicy.canReuse(snapshotSampleCount: edgeSnapshotCount, finalSamples: cleanSuffix))
     }
 
     func testChunkedPauseTrackerAccumulatesAcrossFullRingAndResetsOnSpeech() {
@@ -114,51 +123,97 @@ final class SpeculativeASRTests: XCTestCase {
         XCTAssertNil(tracker.quietTailStartSample)
     }
 
-    func testShouldSealChunkRequiresSixSecondsAndFourHundredMsPause() {
+    func testShouldSealChunkRespectsWiredFourSecondAndBluetoothSixSecondThresholds() {
         let trustedQuiet = PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 240)
-        // Too short (< 6 s uncommitted)
+        // Wired too short (< 4 s uncommitted)
         XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
             committedOffset: 0,
-            capturedSamples: 80_000,
-            sustainedQuietMs: 420,
+            capturedSamples: 48_000,
+            sustainedQuietMs: 360,
             ringAnalysis: trustedQuiet,
             trustSnrDb: 12,
             isBluetooth: false,
             sealedChunkCount: 0
         ))
-        // Pause too brief (< 400 ms)
+        // Wired pause too brief (< 320 ms)
         XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
             committedOffset: 0,
-            capturedSamples: 104_000,
-            sustainedQuietMs: 320,
+            capturedSamples: 72_000,
+            sustainedQuietMs: 240,
             ringAnalysis: trustedQuiet,
             trustSnrDb: 12,
             isBluetooth: false,
             sealedChunkCount: 0
         ))
-        // Valid 6.5 s chunk at 420 ms pause → splits 100 ms before captured end.
+        // Valid wired 4.5 s chunk at 320 ms pause -> splits 100 ms before captured end.
         XCTAssertEqual(
             ChunkedASRPolicy.shouldSealChunk(
                 committedOffset: 0,
-                capturedSamples: 104_000,
-                sustainedQuietMs: 420,
+                capturedSamples: 72_000,
+                sustainedQuietMs: 320,
                 ringAnalysis: trustedQuiet,
                 trustSnrDb: 12,
                 isBluetooth: false,
                 sealedChunkCount: 0
             ),
-            102_400
+            70_400
         )
-        // Bluetooth and cap reject
+        // Bluetooth: 4.5 s rejected (< 6 s), 6.5 s with 480 ms pause rejected (< 600 ms),
+        // 6.5 s with 120 ms trailing quiet rejected (< 160 ms)
         XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
             committedOffset: 0,
-            capturedSamples: 104_000,
-            sustainedQuietMs: 420,
+            capturedSamples: 72_000,
+            sustainedQuietMs: 640,
             ringAnalysis: trustedQuiet,
             trustSnrDb: 12,
             isBluetooth: true,
             sealedChunkCount: 0
         ))
+        XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
+            committedOffset: 0,
+            capturedSamples: 104_000,
+            sustainedQuietMs: 480,
+            ringAnalysis: trustedQuiet,
+            trustSnrDb: 12,
+            isBluetooth: true,
+            sealedChunkCount: 0
+        ))
+        XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
+            committedOffset: 0,
+            capturedSamples: 104_000,
+            sustainedQuietMs: 640,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 120),
+            trustSnrDb: 12,
+            isBluetooth: true,
+            sealedChunkCount: 0
+        ))
+        // Bluetooth: 6.5 s with 600 ms pause and 160 ms trailing quiet DOES seal
+        XCTAssertEqual(
+            ChunkedASRPolicy.shouldSealChunk(
+                committedOffset: 0,
+                capturedSamples: 104_000,
+                sustainedQuietMs: 600,
+                ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 160),
+                trustSnrDb: 12,
+                isBluetooth: true,
+                sealedChunkCount: 0
+            ),
+            102_400
+        )
+        // Bluetooth tightens seal pause to 320 ms once >= 12 s uncommitted
+        XCTAssertEqual(
+            ChunkedASRPolicy.shouldSealChunk(
+                committedOffset: 0,
+                capturedSamples: 200_000,
+                sustainedQuietMs: 320,
+                ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 160),
+                trustSnrDb: 12,
+                isBluetooth: true,
+                sealedChunkCount: 0
+            ),
+            198_400
+        )
+        // Chunk cap rejects
         XCTAssertNil(ChunkedASRPolicy.shouldSealChunk(
             committedOffset: 0,
             capturedSamples: 104_000,
@@ -186,11 +241,27 @@ final class SpeculativeASRTests: XCTestCase {
             trustSnrDb: 12,
             isBluetooth: false
         ))
+        // Bluetooth requires 40 ms trailing quiet (20 ms rejected, 40 ms allowed)
         XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
             uncommittedSamples: 32_000,
             ringAnalysis: trustedPostQuiet,
             trustSnrDb: 12,
             isBluetooth: true
+        ))
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 40),
+            trustSnrDb: 12,
+            isBluetooth: true
+        ))
+        // 1F-1 falling-energy trigger allows wired post-key-up even at trailingQuietMs == 0 when drop >= 12 dB & last <= -40 dBFS
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+            uncommittedSamples: 32_000,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(
+                snrDb: 18, trailingQuietMs: 0, trailingEnergyDropDb: 14, lastWindowDb: -42
+            ),
+            trustSnrDb: 12,
+            isBluetooth: false
         ))
         XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
             uncommittedSamples: 32_000,
@@ -212,14 +283,31 @@ final class SpeculativeASRTests: XCTestCase {
         ))
     }
 
-    func testPostKeyUpDelaySatisfiedSupportsImmediateQuietAndElapsedFloor() {
+    func testPostKeyUpDelaySatisfiedSupportsImmediateQuietFallingEnergyAndBluetooth() {
         // Already >= 40 ms quiet at key-up -> launch immediately at t = 0
         XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 0, trailingQuietMs: 40))
+        // 1F-1: Falling energy (>= 12 dB drop & <= -40 dBFS) triggers at t = 5 ms
+        XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+            elapsedMs: 3, trailingQuietMs: 0, trailingEnergyDropDb: 14, lastWindowDb: -42
+        ))
+        XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+            elapsedMs: 5, trailingQuietMs: 0, trailingEnergyDropDb: 14, lastWindowDb: -42
+        ))
         // 20 ms trailing quiet waits until postKeyUpTriggerDelayMs (15 ms)
         XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 10, trailingQuietMs: 20))
         XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 15, trailingQuietMs: 20))
-        // Active trailing speech (0 ms quiet) never satisfies delay
+        // Active trailing speech (0 ms quiet, no energy drop) never satisfies delay
         XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(elapsedMs: 50, trailingQuietMs: 0))
+        // 1F-3 Bluetooth requires >= 90 ms elapsed and >= 40 ms trailing quiet
+        XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+            elapsedMs: 85, trailingQuietMs: 60, isBluetooth: true
+        ))
+        XCTAssertFalse(SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+            elapsedMs: 95, trailingQuietMs: 20, isBluetooth: true
+        ))
+        XCTAssertTrue(SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+            elapsedMs: 90, trailingQuietMs: 40, isBluetooth: true
+        ))
     }
 
     func testChunkedPolicyLowersSealPauseForLongUncommittedSpeech() {
