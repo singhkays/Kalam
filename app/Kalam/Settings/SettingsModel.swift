@@ -218,6 +218,11 @@ final class SettingsModel {
         set { store.activeModelVersion = newValue }
     }
 
+    var ultraAlternateChunking: Bool {
+        get { _ = revision; return store.ultraAlternateChunking }
+        set { store.ultraAlternateChunking = newValue }
+    }
+
     func selectActiveModel(_ v: ASRModelVersion) { guard store.installedModelVersions.contains(v) else { return }; store.activeModelVersion = v }
 
     var releaseURL: URL { _ = revision; return store.releaseURL }

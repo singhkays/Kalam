@@ -20,7 +20,7 @@ final class ASRModelSelectionTests: XCTestCase {
         var config = ModelsConfiguration.defaults
         config.asrVersion = .ultra
         try config.setModelLibraryURL(library)
-        let service = ASRService { _, _, _ in
+        let service = ASRService { _, _, _, _ in
             XCTFail("An absent Ultra model must never reach the loader")
             throw Kalam_test.ASRError.notInitialized
         }
@@ -52,7 +52,7 @@ final class ASRModelSelectionTests: XCTestCase {
         var config = ModelsConfiguration.defaults
         config.asrVersion = .ultra
         try config.setModelLibraryURL(library)
-        let service = ASRService { _, _, _ in
+        let service = ASRService { _, _, _, _ in
             XCTFail("An incomplete Ultra model must never reach the loader")
             throw Kalam_test.ASRError.notInitialized
         }
@@ -71,6 +71,40 @@ final class ASRModelSelectionTests: XCTestCase {
         XCTAssertTrue(status.isSetupIssue)
         XCTAssertTrue(ModelHub.offlineMode)
         XCTAssertEqual(try Data(contentsOf: vocabURL), original)
+    }
+
+    func testAlternateChunkingReplacesOnlyUltraManagers() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        var ultra = try makeConfiguration(.ultra, in: library)
+        var v2 = try makeConfiguration(.v2, in: library)
+        let probe = ASRConfigurationProbe()
+        let service = ASRService { _, _, version, config in
+            await probe.record(version: version, config: config)
+            return AsrManager(config: config)
+        }
+
+        try await service.initialize(using: ultra)
+        ultra.ultraAlternateChunking = true
+        try await service.initialize(using: ultra)
+        try await service.initialize(using: ultra)
+        ultra.ultraAlternateChunking = false
+        try await service.initialize(using: ultra)
+
+        try await service.initialize(using: v2)
+        v2.ultraAlternateChunking = true
+        try await service.initialize(using: v2)
+        var ctc = try makeConfiguration(.tdtCtc110m, in: library)
+        ctc.ultraAlternateChunking = true
+        try await service.initialize(using: ctc)
+
+        let entries = await probe.entries
+        XCTAssertEqual(entries.map(\.version), [.ultra, .ultra, .ultra, .v2, .tdtCtc110m])
+        XCTAssertEqual(entries.map { $0.config.dualDecodeArbitration }, [false, true, false, false, false])
+        for entry in entries {
+            XCTAssertNil(entry.config.melChunkContextOverride)
+            XCTAssertEqual(entry.config.parallelChunkConcurrency, 4)
+        }
     }
 
     private func makeEmptyLibrary() throws -> URL {
@@ -140,7 +174,7 @@ final class ASRModelSelectionTests: XCTestCase {
         let started = ExpectationFlag()
         let cancelled = ExpectationFlag()
         let service = ASRService(
-            loadModel: { _, _, _ in AsrManager() },
+            loadModel: { _, _, _, _ in AsrManager() },
             warmUpHook: { _ in
                 await started.mark()
                 while !Task.isCancelled {
@@ -190,7 +224,7 @@ private actor ExpectationFlag {
 private actor ControlledModelLoader {
     private var loads: [ASRModelVersion: CheckedContinuation<AsrManager, Error>] = [:]
 
-    func load(_ directory: URL, _ library: URL, _ version: ASRModelVersion) async throws -> AsrManager {
+    func load(_ directory: URL, _ library: URL, _ version: ASRModelVersion, _: ASRConfig) async throws -> AsrManager {
         XCTAssertEqual(directory.deletingLastPathComponent().path, library.path)
         return try await withCheckedThrowingContinuation { continuation in
             loads[version] = continuation
@@ -212,5 +246,13 @@ private actor ControlledModelLoader {
         } else {
             load?.resume(returning: AsrManager())
         }
+    }
+}
+
+private actor ASRConfigurationProbe {
+    private(set) var entries: [(version: ASRModelVersion, config: ASRConfig)] = []
+
+    func record(version: ASRModelVersion, config: ASRConfig) {
+        entries.append((version, config))
     }
 }

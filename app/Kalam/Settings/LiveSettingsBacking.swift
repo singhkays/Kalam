@@ -514,6 +514,18 @@ final class LiveSettingsBacking: SettingsBacking {
         }
     }
 
+    var ultraAlternateChunking: Bool {
+        get { loadedConfig().ultraAlternateChunking }
+        set {
+            var config = ModelsConfiguration.load(from: defaults)
+            guard config.ultraAlternateChunking != newValue else { return }
+            config.ultraAlternateChunking = newValue
+            config.save(to: defaults)
+            clearDerivedCaches()
+            NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
+        }
+    }
+
     /// The selected/download version — mapped from settings backing.
     /// In full build this would use a `@Binding` through the wizard; for the
     /// rebuilt EnginePane, this returns the current configured `asrVersion`.

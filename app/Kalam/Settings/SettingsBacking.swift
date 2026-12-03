@@ -62,6 +62,7 @@ protocol SettingsBacking: AnyObject {
     func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool
     var installedModelVersions: [ASRModelVersion] { get }
     var activeModelVersion: ASRModelVersion { get set }
+    var ultraAlternateChunking: Bool { get set }
 
     // Engine wizard (Option D Setup) — Step-2 tool-install attestation + routing primitives
     /// Persisted Step-2 attestation ("I've installed the tool"). Machine-wide:

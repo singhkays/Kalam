@@ -82,13 +82,13 @@ struct TranscriptPostProcessor: Sendable {
         self.dictionaryEngine = dictionaryEngine
     }
 
-    nonisolated func processOffMain(_ text: String) async -> Output {
-        process(text)
+    nonisolated func processOffMain(_ text: String, timings: [TranscriptTiming] = []) async -> Output {
+        process(text, timings: timings)
     }
 
-    func process(_ input: String) -> Output {
+    func process(_ input: String, timings: [TranscriptTiming] = []) -> Output {
         let rawInput = input
-        let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig)
+        let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig, timings: timings)
         // K-55 ValidationGate: raw (ASR) vs *cleanup* output only.
         // ITN/dictionary are curated and legitimately change tokens (e.g. "fifty dollars" -> "$50.20",
         // "open ai" -> "OpenAI"), so they must not be counted as divergence.

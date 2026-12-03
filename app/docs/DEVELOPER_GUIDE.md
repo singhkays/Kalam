@@ -136,8 +136,8 @@ Core files:
 
 Current ordering in code:
 
-1. `ASR -> String`
-2. `TextCleanupEngine.clean(...)`
+1. ASR returns text and optional batch token timings.
+2. `TextCleanupEngine.clean(...)` can shorten an existing correction's deletion span at a pause of at least 700 ms. The token pieces must reconstruct the ASR text, and list corrections keep their item boundaries.
 3. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection)
 4. `CustomDictionaryManager.apply(...)`
 5. paste
@@ -549,6 +549,7 @@ UserDefaults keys include:
 - `pttHotkey.key`
 - `pttHotkey.modifiers`
 - `models.asrVersion`
+- `models.ultraAlternateChunking` defaults to off. It reloads the active Ultra manager with FluidAudio's alternate chunking probes for long no-mel batch decodes. The probes can add processing time.
 - `models.modelLibraryBookmark` (security-scoped bookmark for local model library folder)
 - `internal.latency.enableStageTiming` (`Bool`, default `true`)
 - `internal.latency.startStageTiming` (`Bool`, default `true`)

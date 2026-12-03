@@ -1,4 +1,5 @@
 import XCTest
+@preconcurrency import FluidAudio
 @testable import Kalam_test
 import KalamTextEngine
 
@@ -34,6 +35,25 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(out.text, "call Sam Rivera")
         XCTAssertEqual(out.replacements, 1)
         XCTAssertFalse(out.gateRawFallback)
+    }
+
+    func testBatchTimingLimitsCorrectionBeforeITNAndDictionary() {
+        let pieces = ["▁save", "▁the", "▁report", "▁book", "▁Friday", "▁scratch", "▁that",
+                      "▁call", "▁sam", "▁at", "▁five", "▁dollars"]
+        let tokens = pieces.enumerated().map { index, piece in
+            let start = Double(index) * 0.2 + (index >= 3 ? 0.9 : 0)
+            return TokenTiming(token: piece, tokenId: index, startTime: start, endTime: start + 0.15, confidence: 1)
+        }
+        let transcript = ASRTranscript(
+            text: "save the report book Friday scratch that call sam at five dollars",
+            duration: 4, tokenTimings: tokens
+        )
+        let entry = DictionaryEntry(trigger: "sam", replacement: "Sam Rivera", caseInsensitive: false, preserveCase: false)
+        let out = makeProcessor(entries: [entry]).process(transcript.text, timings: transcript.timings)
+        XCTAssertEqual(out.text, "save the report call Sam Rivera at $5")
+        XCTAssertFalse(out.gateRawFallback)
+        XCTAssertEqual(out.stats.backtrackEdits, 1)
+        XCTAssertEqual(out.replacements, 1)
     }
 
     func testAppliesDictionaryReplacementsFromSnapshot() {

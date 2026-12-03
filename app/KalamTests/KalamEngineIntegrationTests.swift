@@ -64,12 +64,13 @@ final class KalamEngineIntegrationTests: XCTestCase {
             throw XCTSkip("Skipping audio smoke test because ASR is not configured on this machine: \(error.localizedDescription)")
         }
 
-        let rawText = try await asr.transcribe(samples: samples)
+        let transcript = try await asr.transcribe(samples: samples)
+        let rawText = transcript.text
         let processor = TranscriptPostProcessor(
             cleanupConfig: ModelsConfiguration.load().textCleanup,
             dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
         )
-        let post = processor.process(rawText)
+        let post = processor.process(rawText, timings: transcript.timings)
         XCTAssertFalse(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         XCTAssertFalse(post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
