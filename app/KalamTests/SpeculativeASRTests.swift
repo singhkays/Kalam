@@ -388,4 +388,61 @@ final class SpeculativeASRTests: XCTestCase {
         XCTAssertEqual(merged?.itnChanged, true)
         XCTAssertEqual(merged?.gateVerdict, .accept)
     }
+
+    func testBatchWindowReusePolicyTriggersAtSixteenSecondsAndAdvancesByStride() {
+        XCTAssertFalse(BatchWindowReusePolicy.shouldSchedulePreview(
+            uncommittedSamples: 240_000, lastPreviewSampleCount: nil, previewCount: 0
+        ))
+        XCTAssertTrue(BatchWindowReusePolicy.shouldSchedulePreview(
+            uncommittedSamples: 256_000, lastPreviewSampleCount: nil, previewCount: 0
+        ))
+        XCTAssertFalse(BatchWindowReusePolicy.shouldSchedulePreview(
+            uncommittedSamples: 450_000, lastPreviewSampleCount: 256_000, previewCount: 1
+        ))
+        XCTAssertTrue(BatchWindowReusePolicy.shouldSchedulePreview(
+            uncommittedSamples: 464_000, lastPreviewSampleCount: 256_000, previewCount: 1
+        ))
+        XCTAssertFalse(BatchWindowReusePolicy.shouldSchedulePreview(
+            uncommittedSamples: 800_000,
+            lastPreviewSampleCount: nil,
+            previewCount: BatchWindowReusePolicy.maxPreviewCount
+        ))
+    }
+
+    func testSilenceTrimmerWindowReuseAnchorKeepsPrefixIdenticalAndRejectsLargePeakSpike() {
+        let previewSpeech = sine(amplitude: 0.2, seconds: 16.0)
+        var longSpeech = [Float](repeating: 0, count: 16_000) // 1.0 s leading silence
+        longSpeech.append(contentsOf: previewSpeech)
+        longSpeech.append(contentsOf: sine(amplitude: 0.2, seconds: 14.0)) // 31 s total
+
+        let prefixSlice = Array(longSpeech.prefix(272_000)) // 1 s silence + 16 s speech
+        let anchor = SilenceTrimmer.computeWindowReuseAnchor(
+            samples: prefixSlice,
+            sampleRate: 16_000,
+            startSampleOffset: 0,
+            padMs: 300
+        )
+        XCTAssertNotNil(anchor)
+
+        let preparedPreview = SilenceTrimmer.prepareWithLockedAnchor(
+            samples: prefixSlice, anchor: anchor!, sampleRate: 16_000
+        )
+        let preparedFull = SilenceTrimmer.prepareWithLockedAnchor(
+            samples: longSpeech, anchor: anchor!, sampleRate: 16_000
+        )
+        XCTAssertNotNil(preparedPreview)
+        XCTAssertNotNil(preparedFull)
+        XCTAssertEqual(
+            Array(preparedFull!.samples.prefix(preparedPreview!.samples.count)),
+            preparedPreview!.samples,
+            "Prefix samples must stay bit-identical for BatchWindowReuseContext cache hits"
+        )
+
+        // A later spike (> 1.25x normalized peak) must return nil so fallback re-normalizes safely
+        var spiked = longSpeech
+        spiked[spiked.count - 500] = 0.5 // ~2.5x preview amplitude
+        XCTAssertNil(SilenceTrimmer.prepareWithLockedAnchor(
+            samples: spiked, anchor: anchor!, sampleRate: 16_000
+        ))
+    }
 }

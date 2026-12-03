@@ -158,6 +158,18 @@ final class ASRModelSelectionTests: XCTestCase {
         let wasCancelled = await cancelled.value
         XCTAssertTrue(wasCancelled, "First real transcribe must preempt an in-flight background warmup")
     }
+
+    func testWarmUpSampleCountsSupportSingleShapeAndMultifunctionLadderBuckets() {
+        XCTAssertEqual(ASRService.warmUpSampleCounts(forLadderSeconds: []), [240_000])
+        XCTAssertEqual(
+            ASRService.warmUpSampleCounts(forLadderSeconds: [15.0, 3.0, 7.0, 7.0]),
+            [46_400, 110_400, 240_000]
+        )
+        XCTAssertEqual(
+            ASRService.warmUpSampleCounts(forLadderSeconds: [3.0, 7.0]),
+            [46_400, 110_400, 240_000]
+        )
+    }
 }
 
 private actor ExpectationFlag {

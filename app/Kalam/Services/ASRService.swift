@@ -78,6 +78,8 @@ actor ASRService {
     private(set) var isSetupIssue = false
     private var lastASRError: ASRError?
     private var warmupTask: Task<Void, Never>?
+    private var encoderLadderSeconds: [Double] = []
+    var encoderLadderBucketSeconds: [Double] { encoderLadderSeconds }
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion) async throws -> AsrManager
     typealias WarmUpHook = @Sendable (AsrManager) async -> Void
@@ -131,6 +133,7 @@ actor ASRService {
         pendingLoad?.task.cancel()
         warmupTask?.cancel()
         warmupTask = nil
+        encoderLadderSeconds = []
         asrManager = nil
         currentSelection = nil
         lastInitializationErrorDescription = nil
@@ -181,9 +184,17 @@ actor ASRService {
 
             let manager = try await loadModel(modelDirectory, library, version)
             guard generation == loadGeneration else { throw CancellationError() }
+            let detectedLadder = await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
+            guard generation == loadGeneration else { throw CancellationError() }
             asrManager = manager
             currentSelection = selection
-            logger.info("ASR initialized with model=\(version.displayName, privacy: .public)")
+            encoderLadderSeconds = detectedLadder
+            if detectedLadder.isEmpty {
+                logger.info("ASR initialized with model=\(version.displayName, privacy: .public)")
+            } else {
+                let buckets = detectedLadder.map { String(format: "%.1fs", $0) }.joined(separator: ",")
+                logger.info("ASR initialized with model=\(version.displayName, privacy: .public) encoderLadderBuckets=\(buckets, privacy: .public)")
+            }
             let hook = warmUpHook
             warmupTask = Task(priority: .utility) {
                 if let hook {
@@ -359,15 +370,61 @@ actor ASRService {
         return AsrManager(config: asrConfig, models: models)
     }
 
+    /// Computes warm-up sample counts matching any multifunction `encoderLadder`
+    /// buckets present on disk (1F-2). Single-shape encoders return `[240_000]` (15 s).
+    static func warmUpSampleCounts(forLadderSeconds ladderSeconds: [Double]) -> [Int] {
+        let uniqueSorted = Array(Set(ladderSeconds.filter { $0 > 0 })).sorted()
+        guard !uniqueSorted.isEmpty else { return [240_000] }
+        var counts: [Int] = []
+        for seconds in uniqueSorted {
+            let samples = seconds >= 15.0
+                ? 240_000
+                : min(240_000, max(4_800, Int(seconds * 16_000.0) - 1_600))
+            if !counts.contains(samples) {
+                counts.append(samples)
+            }
+        }
+        if !counts.contains(240_000) {
+            counts.append(240_000)
+        }
+        return counts
+    }
+
+    static func detectEncoderLadderSeconds(from modelDirectory: URL, version: ASRModelVersion) async -> [Double] {
+        guard #available(macOS 15.0, *),
+              !version.fluidAudioVersion.hasFusedEncoder else {
+            return []
+        }
+        let encoderURL = modelDirectory.appendingPathComponent(ModelNames.ASR.encoderFile)
+        guard FileManager.default.fileExists(atPath: encoderURL.path),
+              let asset = try? MLModelAsset(url: encoderURL),
+              let names = try? await asset.functionNames else {
+            return []
+        }
+        let parsed = names.compactMap { name -> Double? in
+            guard name.hasPrefix("enc_"), name.hasSuffix("ms"),
+                  let ms = Int(name.dropFirst(4).dropLast(2)), ms > 0 else {
+                return nil
+            }
+            return Double(ms) / 1000.0
+        }
+        return Array(Set(parsed)).sorted()
+    }
+
     private func warmUpCurrentManager(generation: Int) async {
         guard loadGeneration == generation, let asrManager else { return }
 
+        let sampleCounts = Self.warmUpSampleCounts(forLadderSeconds: encoderLadderSeconds)
         do {
-            let warm = [Float](repeating: 0.0, count: 240_000)  // 15s at 16kHz to match [1, 240000] shape and min requirements
-            var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
-            _ = try await asrManager.transcribe(warm, decoderState: &decoderState)
-            guard !Task.isCancelled else { return }
-            logger.info("ASR warm-up completed")
+            let layers = await asrManager.decoderLayerCount
+            for sampleCount in sampleCounts {
+                guard !Task.isCancelled, loadGeneration == generation else { return }
+                let warm = [Float](repeating: 0.0, count: sampleCount)
+                var decoderState = TdtDecoderState.make(decoderLayers: layers)
+                _ = try await asrManager.transcribe(warm, decoderState: &decoderState)
+            }
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            logger.info("ASR warm-up completed buckets=\(sampleCounts.count, privacy: .public)")
         } catch is CancellationError {
             return
         } catch {
@@ -376,7 +433,9 @@ actor ASRService {
     }
 
     func transcribe(
-        samples: consuming [Float], using configuration: ModelsConfiguration? = nil
+        samples: consuming [Float],
+        using configuration: ModelsConfiguration? = nil,
+        reuse: BatchWindowReuseContext? = nil
     ) async throws -> String {
         var pcm = consume samples
         defer { pcm.secureZero() }
@@ -385,7 +444,7 @@ actor ASRService {
         guard currentSelection == config.asrSelection, let asrManager else {
             throw ASRError.notInitialized
         }
-        // Preempt background 15 s warmup if the user starts dictating right after launch.
+        // Preempt background warmup if the user starts dictating right after launch.
         if let pendingWarmup = warmupTask {
             pendingWarmup.cancel()
             warmupTask = nil
@@ -394,7 +453,7 @@ actor ASRService {
         try Task.checkCancellation()
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
         try Task.checkCancellation()
-        let result = try await asrManager.transcribe(pcm, decoderState: &decoderState)
+        let result = try await asrManager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)
         return result.text
     }
 }
