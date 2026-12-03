@@ -4,7 +4,7 @@ import KalamTextEngine
 /// off-main post-processing: the pure post-ASR text stages (cleanup -> ITN -> dictionary),
 /// extracted from the MainActor-inherited transcription task so they run
 /// off-main. Holds only Sendable snapshots; the caller captures them on the
-/// main actor and hops via a nonisolated static async call. Never logs
+/// main actor and hops via a nonisolated async call. Never logs
 /// transcript text (privacy invariant) — callers log counts/timings only.
 struct TranscriptPostProcessor: Sendable {
     struct Output: Sendable {
@@ -80,6 +80,10 @@ struct TranscriptPostProcessor: Sendable {
     init(cleanupConfig: TextCleanupConfiguration, dictionaryEngine: CompiledReplacementEngine) {
         self.cleanupConfig = cleanupConfig
         self.dictionaryEngine = dictionaryEngine
+    }
+
+    nonisolated func processOffMain(_ text: String) async -> Output {
+        process(text)
     }
 
     func process(_ input: String) -> Output {

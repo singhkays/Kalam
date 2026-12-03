@@ -187,33 +187,436 @@ enum SpeculativeASRTaskResult: Sendable {
     case failedOrCancelled
 }
 
-struct PendingSpeculativeASR {
-    let generation: Int
-    let startSampleOffset: Int
-    let snapshotSampleCount: Int
-    let padMs: Int
-    let task: Task<SpeculativeASRTaskResult, Never>
+@MainActor
+protocol SpeculativeASRCapture {
+    func publishedCallbackCount() -> Int
+    func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async
+    func recentRingSnapshot(expectedGeneration: Int, afterCallbackCount: Int?) -> AudioCaptureExchange.WaveformSnapshot?
+    func snapshotCapturedSamples(expectedGeneration: Int, range: Range<Int>) -> [Float]?
 }
 
-struct SealedChunkASR {
-    let generation: Int
-    let startSampleOffset: Int
-    let endSampleOffset: Int
-    let padMs: Int
-    let task: Task<SpeculativeASRTaskResult, Never>
-}
+extension AudioRecorder: SpeculativeASRCapture {}
 
-struct SpeculativeSessionState {
-    let generation: Int
-    let sealedChunks: [SealedChunkASR]
-    let committedSampleOffset: Int
-    let pendingTail: PendingSpeculativeASR?
+/// Owns speculative work for one capture generation. Key-up transfers this
+/// session to finalization, so late cleanup can only touch its own tasks.
+@MainActor
+final class SpeculativeASRSession {
+    typealias Decode = @MainActor (consuming [Float], Int, Int, TranscriptPostProcessor) async -> SpeculativeASRTaskResult
+    private typealias DecodeTask = Task<SpeculativeASRTaskResult, Never>
 
-    func cancelAll() {
-        for chunk in sealedChunks {
-            chunk.task.cancel()
+    private struct PendingTail {
+        let startSampleOffset: Int
+        let snapshotSampleCount: Int
+        let padMs: Int
+        let task: DecodeTask
+    }
+
+    private enum Phase {
+        case recording, postRoll, drained, cancelled
+    }
+
+    private let generation: Int
+    private let capture: any SpeculativeASRCapture
+    private let isReady: @MainActor () async -> Bool
+    private let decode: Decode
+    private var phase: Phase = .recording
+    private var watcher: Task<Void, Never>?
+    private var pendingTail: PendingTail?
+    private var sealedChunks: [DecodeTask] = []
+    private(set) var committedSampleOffset = 0
+
+    init(
+        generation: Int,
+        capture: any SpeculativeASRCapture,
+        isReady: @escaping @MainActor () async -> Bool,
+        decode: @escaping Decode
+    ) {
+        self.generation = generation
+        self.capture = capture
+        self.isReady = isReady
+        self.decode = decode
+    }
+
+    convenience init(generation: Int, capture: AudioRecorder, preparation: AudioPreparation, asr: ASRService) {
+        self.init(generation: generation, capture: capture, isReady: { await asr.isReady }) {
+            samples, totalSnapshotCount, padMs, postProcessor in
+            await Self.decode(
+                samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
+                postProcessor: postProcessor, preparation: preparation, asr: asr
+            )
         }
+    }
+
+    func watchRecording(
+        enabled: Bool,
+        isBluetooth: Bool,
+        padMs: Int,
+        snrConstants: PostRollDecision.ExtensionConstants,
+        isCurrent: @escaping @MainActor () -> Bool,
+        makePostProcessor: @escaping @MainActor () -> TranscriptPostProcessor
+    ) {
+        guard phase == .recording, watcher == nil, enabled else { return }
+        watcher = Task { [weak self] in
+            guard let self else { return }
+            var lastCallbacks = self.capture.publishedCallbackCount()
+            var lastAnalyzedCallbacks = lastCallbacks
+            var lastSpeculatedCount: Int?
+            var pauseTracker = ChunkedASRPolicy.PauseTracker()
+            while !Task.isCancelled,
+                  isCurrent() {
+                await self.capture.waitForNextBufferOrTimeout(
+                    afterCallbackCount: lastCallbacks,
+                    timeoutNanoseconds: 40_000_000
+                )
+                guard !Task.isCancelled,
+                      isCurrent() else { return }
+                lastCallbacks = self.capture.publishedCallbackCount()
+
+                guard var snapshot = self.capture.recentRingSnapshot(
+                    expectedGeneration: self.generation, afterCallbackCount: lastAnalyzedCallbacks
+                ) else { continue }
+                lastAnalyzedCallbacks = snapshot.callbackCount
+                let analysis = PostRollDecision.analyzeRingAtKeyUp(
+                    samples: snapshot.samples,
+                    sampleRate: 16_000,
+                    floorMarginDb: snrConstants.floorMarginDb
+                )
+                snapshot.samples.secureZero()
+
+                if let existing = self.pendingTail, analysis.trailingQuietMs == 0 {
+                    existing.task.cancel()
+                    self.pendingTail = nil
+                }
+
+                let count = snapshot.capturedSampleCount
+                let committedOffset = self.committedSampleOffset
+                let sustainedQuietMs = pauseTracker.observe(
+                    capturedSamples: count,
+                    committedOffset: committedOffset,
+                    trailingQuietMs: analysis.trailingQuietMs
+                )
+
+                // Seal sustained pauses mid-hold using the thresholds for the capture transport.
+                if let splitSample = ChunkedASRPolicy.shouldSealChunk(
+                    committedOffset: committedOffset,
+                    capturedSamples: count,
+                    sustainedQuietMs: sustainedQuietMs,
+                    ringAnalysis: analysis,
+                    trustSnrDb: snrConstants.trustSnrDb,
+                    isBluetooth: isBluetooth,
+                    sealedChunkCount: self.sealedChunks.count
+                ),
+                await self.isReady() {
+                    guard !Task.isCancelled,
+                          isCurrent() else { return }
+                    let sealedChunk: DecodeTask?
+                    if let existing = self.pendingTail,
+                       existing.startSampleOffset == committedOffset,
+                       existing.padMs == padMs,
+                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minimumChunkSamples(isBluetooth: isBluetooth) {
+                        self.pendingTail = nil
+                        sealedChunk = existing.task
+                    } else if let chunkSamples = self.capture.snapshotCapturedSamples(
+                        expectedGeneration: self.generation,
+                        range: committedOffset..<splitSample
+                    ) {
+                        self.pendingTail?.task.cancel()
+                        self.pendingTail = nil
+                        sealedChunk = self.startDecode(
+                            samples: consume chunkSamples,
+                            startSampleOffset: committedOffset,
+                            snapshotSampleCount: splitSample,
+                            padMs: padMs,
+                            postProcessor: makePostProcessor()
+                        ).task
+                    } else {
+                        sealedChunk = nil
+                    }
+                    if let sealedChunk {
+                        self.sealedChunks.append(sealedChunk)
+                        self.committedSampleOffset = splitSample
+                        lastSpeculatedCount = nil
+                        pauseTracker.reset()
+                    }
+                    continue
+                }
+
+                guard self.pendingTail == nil else { continue }
+                let uncommittedCount = count - committedOffset
+                guard SpeculativeASRPolicy.shouldTrigger(
+                    capturedSamples: uncommittedCount,
+                    lastSpeculatedSampleCount: lastSpeculatedCount.map { $0 - committedOffset },
+                    ringAnalysis: analysis,
+                    trustSnrDb: snrConstants.trustSnrDb,
+                    isBluetooth: isBluetooth
+                ),
+                await self.isReady() else {
+                    continue
+                }
+                guard !Task.isCancelled,
+                      isCurrent(),
+                      let snapshot = self.capture.snapshotCapturedSamples(
+                          expectedGeneration: self.generation,
+                          range: committedOffset..<count
+                      ) else {
+                    continue
+                }
+                lastSpeculatedCount = count
+                self.pendingTail = self.startDecode(
+                    samples: consume snapshot,
+                    startSampleOffset: committedOffset,
+                    snapshotSampleCount: count,
+                    padMs: padMs,
+                    postProcessor: makePostProcessor()
+                )
+            }
+        }
+    }
+
+    func handoff(expectedGeneration: Int) {
+        guard phase == .recording else { return }
+        guard generation == expectedGeneration else {
+            cancel()
+            return
+        }
+        phase = .postRoll
+        watcher?.cancel()
+        watcher = nil
+    }
+
+    func watchPostRoll(
+        enabled: Bool,
+        isBluetooth: Bool,
+        padMs: Int,
+        snrConstants: PostRollDecision.ExtensionConstants,
+        keyUpStartedAt: CFAbsoluteTime,
+        postProcessor: TranscriptPostProcessor,
+        isCurrent: @escaping @MainActor () -> Bool
+    ) {
+        guard phase == .postRoll, watcher == nil, enabled, pendingTail == nil else { return }
+        let committedOffset = committedSampleOffset
+        watcher = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            var lastCallbacks: Int?
+            var lastAnalyzedCallbacks: Int?
+            let minDelayMs = isBluetooth
+                ? SpeculativeASRPolicy.bluetoothPostKeyUpTriggerDelayMs
+                : SpeculativeASRPolicy.postKeyUpTriggerDelayMs
+            let minQuietMs = isBluetooth
+                ? SpeculativeASRPolicy.bluetoothPostKeyUpMinTrailingQuietMs
+                : SpeculativeASRPolicy.postKeyUpMinTrailingQuietMs
+            while !Task.isCancelled, isCurrent() {
+                if let lastCallbacks {
+                    await self.capture.waitForNextBufferOrTimeout(
+                        afterCallbackCount: lastCallbacks,
+                        timeoutNanoseconds: 15_000_000
+                    )
+                }
+                guard !Task.isCancelled, isCurrent() else { return }
+                lastCallbacks = self.capture.publishedCallbackCount()
+                guard var snapshot = self.capture.recentRingSnapshot(
+                    expectedGeneration: self.generation, afterCallbackCount: lastAnalyzedCallbacks
+                ) else { continue }
+                lastAnalyzedCallbacks = snapshot.callbackCount
+                let analysis = PostRollDecision.analyzeRingAtKeyUp(
+                    samples: snapshot.samples,
+                    sampleRate: 16_000,
+                    floorMarginDb: snrConstants.floorMarginDb
+                )
+                snapshot.samples.secureZero()
+                let count = snapshot.capturedSampleCount
+                let uncommitted = count - committedOffset
+                if uncommitted > SpeculativeASRPolicy.maxSpeculativeSamples {
+                    return
+                }
+                let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - keyUpStartedAt) * 1000.0)
+                if elapsedMs >= minDelayMs,
+                   analysis.trailingQuietMs >= minQuietMs,
+                   analysis.snrDb < snrConstants.trustSnrDb {
+                    return
+                }
+                if SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+                    elapsedMs: elapsedMs,
+                    trailingQuietMs: analysis.trailingQuietMs,
+                    trailingEnergyDropDb: analysis.trailingEnergyDropDb,
+                    lastWindowDb: analysis.lastWindowDb,
+                    isBluetooth: isBluetooth
+                ),
+                SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+                    uncommittedSamples: uncommitted,
+                    ringAnalysis: analysis,
+                    trustSnrDb: snrConstants.trustSnrDb,
+                    isBluetooth: isBluetooth
+                ),
+                await self.isReady() {
+                    guard !Task.isCancelled,
+                          isCurrent(),
+                          let snapshot = self.capture.snapshotCapturedSamples(
+                              expectedGeneration: self.generation,
+                              range: committedOffset..<count
+                          ) else {
+                        return
+                    }
+                    self.pendingTail = self.startDecode(
+                        samples: consume snapshot,
+                        startSampleOffset: committedOffset,
+                        snapshotSampleCount: count,
+                        padMs: padMs,
+                        postProcessor: postProcessor
+                    )
+                    return
+                }
+            }
+        }
+    }
+
+    func finishCapture(after stopTask: Task<CapturedPCM, Never>) async -> CapturedPCM {
+        await withTaskCancellationHandler {
+            let audio = await stopTask.value
+            if phase == .postRoll { phase = .drained }
+            let postRollWatcher = watcher
+            watcher = nil
+            postRollWatcher?.cancel()
+            await postRollWatcher?.value
+            return audio
+        } onCancel: {
+            // The recorder's stop task still owns drain and teardown.
+            Task { @MainActor in self.cancel() }
+        }
+    }
+
+    func sealedResults() async -> [SpeculativeASRTaskResult]? {
+        guard phase == .drained, !sealedChunks.isEmpty else { return nil }
+        var results: [SpeculativeASRTaskResult] = []
+        for chunk in sealedChunks {
+            let result = await awaitResult(chunk)
+            if case .failedOrCancelled = result {
+                cancel()
+                return nil
+            }
+            results.append(result)
+        }
+        return results
+    }
+
+    func tailResult(
+        finalSamples: [Float],
+        padMs: Int,
+        floorMarginDb: Float
+    ) async -> SpeculativeASRTaskResult? {
+        guard phase == .drained, let tail = pendingTail else { return nil }
+        guard tail.startSampleOffset == committedSampleOffset, tail.padMs == padMs,
+              SpeculativeASRPolicy.canReuse(
+                  snapshotSampleCount: tail.snapshotSampleCount,
+                  finalSamples: finalSamples,
+                  floorMarginDb: floorMarginDb
+              ) else {
+            tail.task.cancel()
+            pendingTail = nil
+            return nil
+        }
+        return await awaitResult(tail.task)
+    }
+
+    func cancel() {
+        phase = .cancelled
+        watcher?.cancel()
+        watcher = nil
         pendingTail?.task.cancel()
+        pendingTail = nil
+        for chunk in sealedChunks { chunk.cancel() }
+        sealedChunks.removeAll()
+        committedSampleOffset = 0
+    }
+
+    private func awaitResult(_ task: DecodeTask) async -> SpeculativeASRTaskResult {
+        let chunks = sealedChunks
+        let tail = pendingTail?.task
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            for chunk in chunks { chunk.cancel() }
+            tail?.cancel()
+        }
+        guard phase == .drained, !Task.isCancelled else { return .failedOrCancelled }
+        return result
+    }
+
+    private func startDecode(
+        samples: consuming [Float],
+        startSampleOffset: Int,
+        snapshotSampleCount: Int,
+        padMs: Int,
+        postProcessor: TranscriptPostProcessor
+    ) -> PendingTail {
+        let captured = CapturedPCM(consume samples)
+        let task = Task(priority: .userInitiated) { [decode] in
+            var input = captured.take()
+            defer { input.secureZero() }
+            guard !Task.isCancelled else { return SpeculativeASRTaskResult.failedOrCancelled }
+            var decodeInput: [Float] = []
+            swap(&decodeInput, &input)
+            return await decode(consume decodeInput, snapshotSampleCount, padMs, postProcessor)
+        }
+        return PendingTail(
+            startSampleOffset: startSampleOffset,
+            snapshotSampleCount: snapshotSampleCount,
+            padMs: padMs,
+            task: task
+        )
+    }
+
+    private static func decode(
+        samples: consuming [Float],
+        totalSnapshotCount: Int,
+        padMs: Int,
+        postProcessor: TranscriptPostProcessor,
+        preparation: AudioPreparation,
+        asr: ASRService
+    ) async -> SpeculativeASRTaskResult {
+        guard var prepared = await preparation.prepare(samples: consume samples, padMs: padMs) else {
+            return .failedOrCancelled
+        }
+        defer { prepared.samples.secureZero() }
+        guard !Task.isCancelled else { return .failedOrCancelled }
+        guard let guardDiag = prepared.quality, guardDiag.verdict else {
+            return .noSpeech(
+                originalSampleCount: prepared.originalSampleCount,
+                trimmedSampleCount: prepared.trimmedSampleCount,
+                quality: prepared.quality
+            )
+        }
+        var normalized: [Float] = []
+        swap(&normalized, &prepared.samples)
+        let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
+        let asrStart = CFAbsoluteTimeGetCurrent()
+        do {
+            let text = try await asr.transcribe(samples: consume normalized)
+            guard !Task.isCancelled else { return .failedOrCancelled }
+            let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
+            let preProcessed: TranscriptPostProcessor.Output?
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                preProcessed = await postProcessor.processOffMain(trimmed)
+            } else {
+                preProcessed = nil
+            }
+            guard !Task.isCancelled else { return .failedOrCancelled }
+            return .transcribed(SpeculativeASROutcome(
+                snapshotSampleCount: totalSnapshotCount,
+                padMs: padMs,
+                originalSampleCount: prepared.originalSampleCount,
+                trimmedSampleCount: prepared.trimmedSampleCount,
+                trimCompletedAt: prepared.trimCompletedAt,
+                quality: guardDiag,
+                asrInputMs: asrInputMs,
+                text: text,
+                asrDurationMs: asrDurationMs,
+                postProcessed: preProcessed
+            ))
+        } catch {
+            return .failedOrCancelled
+        }
     }
 }
 

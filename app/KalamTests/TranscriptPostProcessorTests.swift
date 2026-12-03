@@ -6,7 +6,7 @@ import KalamTextEngine
 /// from the MainActor-inherited transcription task into a Sendable
 /// `TranscriptPostProcessor`. These pins cover behavior parity with the old
 /// inline pipeline; the off-main hop itself is exercised by
-/// `AppDelegate.postProcessTranscript` in production.
+/// `TranscriptPostProcessor.processOffMain` in production.
 final class TranscriptPostProcessorTests: XCTestCase {
 
     private func makeProcessor(
