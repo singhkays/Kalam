@@ -23,6 +23,16 @@ enum SilenceTrimmer {
         let energiesDb: [Float]
     }
 
+    /// Prefix-locked trimming/scaling parameters computed once on the first
+    /// `> 15 s` window-reuse preview so later growing snapshots preserve
+    /// bit-identical prefix PCM for `BatchWindowReuseContext` cache hits.
+    struct WindowReuseAnchor: Sendable, Equatable {
+        let startSampleOffset: Int
+        let leadingTrimStart: Int
+        let scale: Float
+        let padMs: Int
+    }
+
     // Main entry. Defaults tuned for dense speech with very little silence.
     static func trim(
         samples: [Float],
@@ -273,6 +283,107 @@ enum SilenceTrimmer {
         return TrimmedNormalizedResult(samples: out, energiesDb: trimmedEnergiesDb)
     }
 
+    /// Computes a prefix-locked trim start and linear gain scale from an
+    /// uncommitted buffer (`>= 16 s`) so subsequent growing snapshots keep
+    /// byte-identical earlier 15 s windows for `BatchWindowReuseContext`.
+    static func computeWindowReuseAnchor(
+        samples: [Float],
+        sampleRate: Int,
+        startSampleOffset: Int,
+        padMs: Int,
+        targetDbFS: Float = -3.0,
+        windowMs: Int = 20,
+        startMarginDb: Float = 10,
+        stopMarginDb: Float = 6,
+        hangoverMs: Int = 300,
+        fallbackMinSeconds: Double = 4.0,
+        fallbackMinKeepRatio: Double = 0.8
+    ) -> WindowReuseAnchor? {
+        guard !samples.isEmpty else { return nil }
+        var maxAmplitude: Float = 0
+        vDSP_maxmgv(samples, 1, &maxAmplitude, vDSP_Length(samples.count))
+        guard maxAmplitude >= 0.00001 else { return nil }
+
+        let rawRms = windowedRms(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        let rawEnergiesDb = rawRms.map(rmsToClampedDb)
+        guard let plan = planSegments(
+            sampleCount: samples.count, sampleRate: sampleRate, maxAmplitude: maxAmplitude,
+            energiesDb: rawEnergiesDb,
+            windowMs: windowMs, padMs: padMs, startMarginDb: startMarginDb,
+            stopMarginDb: stopMarginDb, hangoverMs: hangoverMs,
+            fallbackMinSeconds: fallbackMinSeconds, fallbackMinKeepRatio: fallbackMinKeepRatio
+        ) else {
+            return nil
+        }
+
+        let leadingTrimStart = plan.fellBack ? 0 : (plan.ranges.first?.lowerBound ?? 0)
+        guard leadingTrimStart < samples.count else { return nil }
+        var prefixPeak: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(
+                base.advanced(by: leadingTrimStart),
+                1,
+                &prefixPeak,
+                vDSP_Length(samples.count - leadingTrimStart)
+            )
+        }
+        let scale = normalizationScale(forPeak: prefixPeak, targetDbFS: targetDbFS)
+        return WindowReuseAnchor(
+            startSampleOffset: startSampleOffset,
+            leadingTrimStart: leadingTrimStart,
+            scale: scale,
+            padMs: padMs
+        )
+    }
+
+    /// Prepares a growing capture using a previously locked `WindowReuseAnchor`,
+    /// preserving the exact sample values of completed earlier windows. Returns
+    /// `nil` when subsequent audio introduces a large peak (`maxAbs * scale > maxClipCeiling`)
+    /// so the caller falls back to full adaptive trimming/normalization.
+    static func prepareWithLockedAnchor(
+        samples: [Float],
+        anchor: WindowReuseAnchor,
+        sampleRate: Int,
+        windowMs: Int = 20,
+        maxClipCeiling: Float = 1.25
+    ) -> TrimmedNormalizedResult? {
+        guard anchor.leadingTrimStart >= 0, samples.count > anchor.leadingTrimStart else {
+            return nil
+        }
+        let sliceCount = samples.count - anchor.leadingTrimStart
+        var maxAbs: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(
+                base.advanced(by: anchor.leadingTrimStart),
+                1,
+                &maxAbs,
+                vDSP_Length(sliceCount)
+            )
+        }
+        let peakScaled = maxAbs * anchor.scale
+        guard maxAbs >= 0.00001, peakScaled <= maxClipCeiling else {
+            return nil
+        }
+
+        var out = Array(samples[anchor.leadingTrimStart...])
+        if anchor.scale != 1.0 {
+            out.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var s = anchor.scale
+                vDSP_vsmul(base, 1, &s, base, 1, vDSP_Length(buf.count))
+                if peakScaled > 1.0 {
+                    var lo: Float = -1.0
+                    var hi: Float = 1.0
+                    vDSP_vclip(base, 1, &lo, &hi, base, 1, vDSP_Length(buf.count))
+                }
+            }
+        }
+        let energiesDb = windowedEnergiesDb(samples: out, sampleRate: sampleRate, windowMs: windowMs)
+        return TrimmedNormalizedResult(samples: out, energiesDb: energiesDb)
+    }
+
     /// K-51: endpointing + peak normalization in ONE output pass. Semantically
     /// identical to `normalizePeak(trim(samples:))` (parity-pinned).
     static func trimAndNormalize(
@@ -301,6 +412,15 @@ enum SilenceTrimmer {
         ).samples
     }
 
+    /// Shared linear gain computation for `normalizeInPlace`, `normalizePeak`,
+    /// and `computeWindowReuseAnchor` (retains the legacy within-5% skip).
+    private static func normalizationScale(forPeak maxAbs: Float, targetDbFS: Float) -> Float {
+        guard maxAbs >= 1e-6 else { return 1.0 }
+        let targetAmp = pow(10.0, targetDbFS / 20.0)
+        let scale = targetAmp / maxAbs
+        return abs(scale - 1.0) >= 0.05 ? scale : 1.0
+    }
+
     /// In-place twin of `normalizePeak`'s math via vDSP (single traversal).
     /// Returns the applied linear scale factor (`1.0` when normalization was skipped).
     private static func normalizeInPlace(_ samples: inout [Float], targetDbFS: Float) -> Float {
@@ -309,10 +429,8 @@ enum SilenceTrimmer {
         samples.withUnsafeMutableBufferPointer { buf in
             vDSP_maxmgv(buf.baseAddress!, 1, &maxAbs, vDSP_Length(buf.count))
         }
-        guard maxAbs >= 1e-6 else { return 1.0 }
-        let targetAmp = pow(10.0, targetDbFS / 20.0)
-        let scale = targetAmp / maxAbs
-        guard abs(scale - 1.0) >= 0.05 else { return 1.0 }   // legacy within-5% skip
+        let scale = normalizationScale(forPeak: maxAbs, targetDbFS: targetDbFS)
+        guard scale != 1.0 else { return 1.0 }
         samples.withUnsafeMutableBufferPointer { buf in
             var s = scale
             vDSP_vsmul(buf.baseAddress!, 1, &s, buf.baseAddress!, 1, vDSP_Length(buf.count))

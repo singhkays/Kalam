@@ -132,6 +132,64 @@ final class SpeculativeASRSessionTests: XCTestCase {
         XCTAssertNil(tail)
     }
 
+    func testWindowReusePreviewRunsPastFifteenSecondsCancelsAtHandoffAndDropsOnCancel() async {
+        let firstReturned = expectation(description: "window reuse preview finishes at 16s")
+        let secondStarted = expectation(description: "second window reuse preview starts at 29s")
+        let previewCancelled = expectation(description: "second preview cancels at handoff")
+        let gate = Gate()
+        var previewCounts: [Int] = []
+        let capture = Capture(generation: 1, callbacks: [(256_000, 0)])
+        let session = SpeculativeASRSession(
+            generation: 1,
+            capture: capture,
+            isReady: { true },
+            runWindowReusePreview: { samples, offset, padMs, _, _ in
+                var pcm = consume samples
+                defer { pcm.secureZero() }
+                previewCounts.append(pcm.count)
+                if previewCounts.count == 1 {
+                    firstReturned.fulfill()
+                    return SilenceTrimmer.WindowReuseAnchor(
+                        startSampleOffset: offset,
+                        leadingTrimStart: 0,
+                        scale: 1.0,
+                        padMs: padMs
+                    )
+                }
+                secondStarted.fulfill()
+                return await withTaskCancellationHandler {
+                    await gate.wait()
+                    return nil
+                } onCancel: {
+                    previewCancelled.fulfill()
+                }
+            },
+            decode: { samples, _, _, _ in
+                var s = consume samples
+                defer { s.secureZero() }
+                return .noSpeech(originalSampleCount: s.count, trimmedSampleCount: 0, quality: nil)
+            }
+        )
+
+        watchRecording(session)
+        await fulfillment(of: [firstReturned], timeout: 2)
+        // Let the @MainActor preview task store `windowReuseAnchor` and clear `windowReusePreviewTask`
+        for _ in 0..<5 { await Task.yield() }
+        capture.push(464_000, quietMs: 0)
+        await fulfillment(of: [secondStarted], timeout: 2)
+        session.handoff(expectedGeneration: 1)
+        await fulfillment(of: [previewCancelled], timeout: 2)
+        gate.open()
+
+        _ = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 470_000)) })
+        XCTAssertEqual(previewCounts, [256_000, 464_000])
+        XCTAssertNotNil(session.windowReuseState(for: 300, startSampleOffset: 0))
+        XCTAssertNil(session.windowReuseState(for: 1000, startSampleOffset: 0))
+
+        session.cancel()
+        XCTAssertNil(session.windowReuseState(for: 300, startSampleOffset: 0))
+    }
+
     private var processor: TranscriptPostProcessor {
         TranscriptPostProcessor(
             cleanupConfig: .defaults,
@@ -211,6 +269,11 @@ final class SpeculativeASRSessionTests: XCTestCase {
 
         func publishedCallbackCount() -> Int { callbackCount }
 
+        func push(_ count: Int, quietMs: Int) {
+            callbacks.append((count, quietMs))
+            idle.continuation.yield()
+        }
+
         func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async {
             if !callbacks.isEmpty {
                 frame = callbacks.removeFirst()
@@ -220,6 +283,10 @@ final class SpeculativeASRSessionTests: XCTestCase {
                 onIdle = nil
                 var iterator = idle.stream.makeAsyncIterator()
                 _ = await iterator.next()
+                if !callbacks.isEmpty {
+                    frame = callbacks.removeFirst()
+                    callbackCount += 1
+                }
             }
         }
 

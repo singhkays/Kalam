@@ -157,9 +157,11 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    (`async let`) so CoreML/ANE model loading overlaps audio graph prewarm; split-frontend
    Parakeet models (`0.6b-v2` / `Ultra`) load their four CoreML submodels and vocabulary
    in parallel (`ASRService.loadSplitModelsInParallel`, falling back to `AsrModels.load`
-   when a multifunction encoder ladder or fused model is present), and an immediate first
-   `ASRService.transcribe` cancels any in-flight background 15 s warmup task (`warmupTask`)
-   so it cannot contend with the user's real utterance.
+   when a multifunction encoder ladder or fused model is present). When `Encoder.mlmodelc`
+   exposes multifunction `encoderLadder` functions (`ASRService.detectEncoderLadderSeconds`),
+   `warmUpCurrentManager` warms each ladder bucket (`3 s / 7 s / 15 s`) sequentially and
+   checks cancellation between buckets; an immediate first `ASRService.transcribe` cancels any
+   in-flight background warmup task (`warmupTask`) so it cannot contend with the user's real utterance.
 2. `prepareAudioForRecording()` reads priority-ordered microphones from a topology-cached
    `MicrophoneCandidatesCache` (invalidated on `AudioDeviceMonitor` topology changes,
    system wake, `.microphonePriorityDidChange`, and bind fallback) with zero press-time
@@ -258,7 +260,14 @@ finalization at key-up and owns recorder teardown and paste.
    using `TranscriptPostProcessor.Output.merged`. A failed sealed chunk falls
    back to whole-clip ASR. A changed cleanup configuration triggers fresh text
    processing.
-3. If key-up has no pending decode, the post-roll watcher analyzes the first
+3. For pause-free or noisy-room holds longer than 15 s where `ChunkedASRPolicy` has not
+   sealed chunks, `BatchWindowReusePolicy` triggers mid-hold sliding-window previews inside
+   `SpeculativeASRSession` using a prefix-stable `SilenceTrimmer.WindowReuseAnchor` and
+   `AudioPreparation` (`prepareWithLockedAnchor`). Completed 15 s windows are stored in a
+   session-scoped FluidAudio `BatchWindowReuseContext`, reused at stop time via
+   `ASRService.transcribe(samples:using:reuse:)`, and cleared immediately in `cancel()`
+   (with intermediate preview PCM buffers zeroed via `secureZero()`).
+4. If key-up has no pending decode, the post-roll watcher analyzes the first
    available snapshot and retries on fresh audio callbacks. On wired and built-in
    mics it can start immediately with ≥40 ms of quiet, after ≥5 ms if energy
    falls ≥12 dB from the prior peak to ≤−40 dBFS, or after ≥15 ms with ≥20 ms of
@@ -268,6 +277,12 @@ finalization at key-up and owns recorder teardown and paste.
 `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
 RMS energy once via `vDSP_svesq` and passes the normalized energy array directly to
 `SpeechQualityGuard.diagnose(energiesDb:)` inside `AudioPreparation`.
+
+**Multifunction `encoderLadder` packaging (`1F-2`).** `ASRService` detects multifunction
+`encoderLadder` functions (`encoderLadderBucketSeconds`) at model load and warms all present
+buckets (`warmUpSampleCounts(forLadderSeconds:)`). Offline model packaging to assemble a
+multifunction `0.6b-v2` `Encoder.mlmodelc` from per-bucket `3 s / 7 s / 15 s` `.mlpackage`
+exports lives in `scripts/export-parakeet-v2-encoder-ladder.py` (`coremltools >= 8.0` required).
 
 **Escape cancellation.** With the Escape preference enabled, either keyboard monitor
 can cancel a recording, finalization, or transcription. A late result from a canceled
@@ -858,4 +873,4 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
 - Grammar/cleanup unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
 - Startup logs print ITN status/version and a smoke normalization example.
-- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary: Track `1F-2` (multifunction `encoderLadder` 3s/7s/15s for `0.6b-v2`), `BatchWindowReuseContext` for pause-free and noisy-room `> 15 s` dictations (with stop/cancel zeroing audit), and optional GPU-composited `ShimmerDots` layer conversion. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)
+- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary + `BatchWindowReuseContext` (`> 15 s` holds): offline assembly of a multifunction `1F-2` `encoderLadder` (`3s/7s/15s`) `0.6b-v2` `Encoder.mlmodelc` using `scripts/export-parakeet-v2-encoder-ladder.py` (runtime detection & multi-bucket warmup are already wired in `ASRService`, awaiting `.mlpackage` bucket inputs + `coremltools >= 8.0`), and optional GPU-composited `ShimmerDots` layer conversion. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)

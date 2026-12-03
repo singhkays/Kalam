@@ -42,6 +42,7 @@ yarn-error.log*
 build_log.txt
 app/build_log.txt
 *.py
+!scripts/export-parakeet-v2-encoder-ladder.py
 
 # Local agent session artifacts (never commit)
 .grok/

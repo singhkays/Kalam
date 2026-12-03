@@ -1,4 +1,5 @@
 import Accelerate
+@preconcurrency import FluidAudio
 import Foundation
 
 /// Pure policy and payload types for 1C-2A speculative end-of-utterance ASR.
@@ -197,11 +198,41 @@ protocol SpeculativeASRCapture {
 
 extension AudioRecorder: SpeculativeASRCapture {}
 
+enum BatchWindowReusePolicy {
+    /// Minimum uncommitted 16 kHz capture before launching a `BatchWindowReuseContext`
+    /// preview (16.0 s so FluidAudio's first `0..<238_080` window is complete with `isLastChunk == false`).
+    static let firstPreviewMinUncommittedSamples = 256_000
+    /// Sample stride between successive `BatchWindowReuseContext` previews (13.0 s, matching one window stride).
+    static let nextPreviewStrideSamples = 208_000
+    /// Maximum number of mid-hold previews per continuous segment (bounded to FluidAudio's 16-entry cache).
+    static let maxPreviewCount = 12
+
+    static func shouldSchedulePreview(
+        uncommittedSamples: Int,
+        lastPreviewSampleCount: Int?,
+        previewCount: Int
+    ) -> Bool {
+        guard previewCount < maxPreviewCount,
+              uncommittedSamples >= firstPreviewMinUncommittedSamples else {
+            return false
+        }
+        guard let lastPreviewSampleCount else { return true }
+        return (uncommittedSamples - lastPreviewSampleCount) >= nextPreviewStrideSamples
+    }
+}
+
 /// Owns speculative work for one capture generation. Key-up transfers this
 /// session to finalization, so late cleanup can only touch its own tasks.
 @MainActor
 final class SpeculativeASRSession {
     typealias Decode = @MainActor (consuming [Float], Int, Int, TranscriptPostProcessor) async -> SpeculativeASRTaskResult
+    typealias WindowReusePreview = @MainActor (
+        consuming [Float],
+        Int,
+        Int,
+        SilenceTrimmer.WindowReuseAnchor?,
+        BatchWindowReuseContext
+    ) async -> SilenceTrimmer.WindowReuseAnchor?
     private typealias DecodeTask = Task<SpeculativeASRTaskResult, Never>
 
     private struct PendingTail {
@@ -219,32 +250,55 @@ final class SpeculativeASRSession {
     private let capture: any SpeculativeASRCapture
     private let isReady: @MainActor () async -> Bool
     private let decode: Decode
+    private let runWindowReusePreview: WindowReusePreview?
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
     private var pendingTail: PendingTail?
     private var sealedChunks: [DecodeTask] = []
     private(set) var committedSampleOffset = 0
+    private var windowReuseContext: BatchWindowReuseContext?
+    private var windowReuseAnchor: SilenceTrimmer.WindowReuseAnchor?
+    private var windowReusePreviewTask: Task<Void, Never>?
+    private var windowReusePreviewCount = 0
+    private var lastWindowReusePreviewSamples: Int?
 
     init(
         generation: Int,
         capture: any SpeculativeASRCapture,
         isReady: @escaping @MainActor () async -> Bool,
+        runWindowReusePreview: WindowReusePreview? = nil,
         decode: @escaping Decode
     ) {
         self.generation = generation
         self.capture = capture
         self.isReady = isReady
+        self.runWindowReusePreview = runWindowReusePreview
         self.decode = decode
     }
 
     convenience init(generation: Int, capture: AudioRecorder, preparation: AudioPreparation, asr: ASRService) {
-        self.init(generation: generation, capture: capture, isReady: { await asr.isReady }) {
-            samples, totalSnapshotCount, padMs, postProcessor in
-            await Self.decode(
-                samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
-                postProcessor: postProcessor, preparation: preparation, asr: asr
-            )
-        }
+        self.init(
+            generation: generation,
+            capture: capture,
+            isReady: { await asr.isReady },
+            runWindowReusePreview: { samples, startSampleOffset, padMs, existingAnchor, context in
+                await Self.executeWindowReusePreview(
+                    samples: consume samples,
+                    startSampleOffset: startSampleOffset,
+                    padMs: padMs,
+                    existingAnchor: existingAnchor,
+                    context: context,
+                    preparation: preparation,
+                    asr: asr
+                )
+            },
+            decode: { samples, totalSnapshotCount, padMs, postProcessor in
+                await Self.decode(
+                    samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
+                    postProcessor: postProcessor, preparation: preparation, asr: asr
+                )
+            }
+        )
     }
 
     func watchRecording(
@@ -337,12 +391,66 @@ final class SpeculativeASRSession {
                         self.committedSampleOffset = splitSample
                         lastSpeculatedCount = nil
                         pauseTracker.reset()
+                        self.windowReusePreviewTask?.cancel()
+                        self.windowReusePreviewTask = nil
+                        self.windowReuseAnchor = nil
+                        self.lastWindowReusePreviewSamples = nil
+                    }
+                    continue
+                }
+
+                let uncommittedCount = count - committedOffset
+                if uncommittedCount > SpeculativeASRPolicy.maxSpeculativeSamples {
+                    if let previewRunner = self.runWindowReusePreview,
+                       self.windowReusePreviewTask == nil,
+                       BatchWindowReusePolicy.shouldSchedulePreview(
+                           uncommittedSamples: uncommittedCount,
+                           lastPreviewSampleCount: self.lastWindowReusePreviewSamples,
+                           previewCount: self.windowReusePreviewCount
+                       ),
+                       await self.isReady() {
+                        guard !Task.isCancelled,
+                              isCurrent(),
+                              self.phase == .recording,
+                              self.committedSampleOffset == committedOffset,
+                              self.windowReusePreviewTask == nil,
+                              let snapshot = self.capture.snapshotCapturedSamples(
+                                  expectedGeneration: self.generation,
+                                  range: committedOffset..<count
+                              ) else {
+                            continue
+                        }
+                        let context = self.windowReuseContext ?? BatchWindowReuseContext(maximumEntries: 16)
+                        self.windowReuseContext = context
+                        let existingAnchor = self.windowReuseAnchor
+                        self.windowReusePreviewCount += 1
+                        self.lastWindowReusePreviewSamples = uncommittedCount
+                        let capturedPreview = CapturedPCM(consume snapshot)
+                        self.windowReusePreviewTask = Task(priority: .utility) { [weak self, capturedPreview, committedOffset, padMs, existingAnchor, context, previewRunner] in
+                            var pcm = capturedPreview.take()
+                            let anchor = await previewRunner(
+                                consume pcm,
+                                committedOffset,
+                                padMs,
+                                existingAnchor,
+                                context
+                            )
+                            pcm = []
+                            _ = pcm
+                            guard let self else { return }
+                            if let anchor,
+                               !Task.isCancelled,
+                               self.phase == .recording,
+                               self.committedSampleOffset == committedOffset {
+                                self.windowReuseAnchor = anchor
+                            }
+                            self.windowReusePreviewTask = nil
+                        }
                     }
                     continue
                 }
 
                 guard self.pendingTail == nil else { continue }
-                let uncommittedCount = count - committedOffset
                 guard SpeculativeASRPolicy.shouldTrigger(
                     capturedSamples: uncommittedCount,
                     lastSpeculatedSampleCount: lastSpeculatedCount.map { $0 - committedOffset },
@@ -382,6 +490,8 @@ final class SpeculativeASRSession {
         phase = .postRoll
         watcher?.cancel()
         watcher = nil
+        windowReusePreviewTask?.cancel()
+        windowReusePreviewTask = nil
     }
 
     func watchPostRoll(
@@ -518,10 +628,28 @@ final class SpeculativeASRSession {
         return await awaitResult(tail.task)
     }
 
+    func windowReuseState(
+        for padMs: Int,
+        startSampleOffset: Int
+    ) -> (context: BatchWindowReuseContext, anchor: SilenceTrimmer.WindowReuseAnchor)? {
+        guard phase == .drained,
+              let context = windowReuseContext,
+              let anchor = windowReuseAnchor,
+              anchor.padMs == padMs,
+              anchor.startSampleOffset == startSampleOffset else {
+            return nil
+        }
+        return (context, anchor)
+    }
+
     func cancel() {
         phase = .cancelled
         watcher?.cancel()
         watcher = nil
+        windowReusePreviewTask?.cancel()
+        windowReusePreviewTask = nil
+        windowReuseContext = nil
+        windowReuseAnchor = nil
         pendingTail?.task.cancel()
         pendingTail = nil
         for chunk in sealedChunks { chunk.cancel() }
@@ -617,6 +745,48 @@ final class SpeculativeASRSession {
         } catch {
             return .failedOrCancelled
         }
+    }
+
+    private static func executeWindowReusePreview(
+        samples: consuming [Float],
+        startSampleOffset: Int,
+        padMs: Int,
+        existingAnchor: SilenceTrimmer.WindowReuseAnchor?,
+        context: BatchWindowReuseContext,
+        preparation: AudioPreparation,
+        asr: ASRService
+    ) async -> SilenceTrimmer.WindowReuseAnchor? {
+        var input = consume samples
+        defer { input.secureZero() }
+        guard !Task.isCancelled else { return existingAnchor }
+
+        let anchor = existingAnchor ?? SilenceTrimmer.computeWindowReuseAnchor(
+            samples: input,
+            sampleRate: 16_000,
+            startSampleOffset: startSampleOffset,
+            padMs: padMs
+        )
+        guard let anchor else { return nil }
+        var prepInput: [Float] = []
+        swap(&prepInput, &input)
+        guard var prepared = await preparation.prepare(
+            samples: consume prepInput,
+            padMs: padMs,
+            windowReuseAnchor: anchor
+        ) else {
+            return anchor
+        }
+        defer { prepared.samples.secureZero() }
+        guard !Task.isCancelled,
+              prepared.usedLockedAnchor,
+              prepared.quality?.verdict == true,
+              prepared.samples.count > 240_000 else {
+            return anchor
+        }
+        var normalized: [Float] = []
+        swap(&normalized, &prepared.samples)
+        _ = try? await asr.transcribe(samples: consume normalized, reuse: context)
+        return anchor
     }
 }
 
