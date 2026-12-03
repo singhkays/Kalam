@@ -1748,6 +1748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let asrInputMs: Int
                 let asrMs: Int
                 let usedSpeculative: Bool
+                var timings: [TranscriptTiming] = []
                 var precomputedPostProcess: TranscriptPostProcessor.Output?
                 var enteredTranscribing = false
 
@@ -1828,18 +1829,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 swap(&tailNorm, &tailPrepared.samples)
                                 let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
                                 let tailAsrStart = CFAbsoluteTimeGetCurrent()
-                                let tailText = try await self.asr.transcribe(
+                                let tailTranscript = try await self.asr.transcribe(
                                     samples: consume tailNorm,
                                     reuse: tailPrepared.usedLockedAnchor ? tailReuse?.context : nil
                                 )
                                 guard !Task.isCancelled else { return }
-                                parts.append(tailText)
+                                parts.append(tailTranscript.text)
                                 totalInputMs += tailInputMs
                                 totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
                                 if canReusePreProcessed {
-                                    let trimmedTail = tailText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let trimmedTail = tailTranscript.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if !trimmedTail.isEmpty {
-                                        preProcessedParts.append(await preProcessor.processOffMain(trimmedTail))
+                                        preProcessedParts.append(await preProcessor.processOffMain(trimmedTail, timings: tailTranscript.timings))
                                     }
                                 }
                             }
@@ -1895,6 +1896,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
                         asrInputMs = outcome.asrInputMs
                         text = outcome.text
+                        timings = outcome.timings
                         asrMs = outcome.asrDurationMs
                         precomputedPostProcess = outcome.postProcessed
 
@@ -1960,10 +1962,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         var normalized: [Float] = []
                         swap(&normalized, &prepared.samples)
                         asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
-                        text = try await self.asr.transcribe(
+                        let transcript = try await self.asr.transcribe(
                             samples: consume normalized,
                             reuse: prepared.usedLockedAnchor ? fullReuse?.context : nil
                         )
+                        text = transcript.text
+                        timings = transcript.timings
                         guard !Task.isCancelled else { return }
                         let asrEnd = CFAbsoluteTimeGetCurrent()
                         asrMs = Int((asrEnd - asrStart) * 1000)
@@ -2020,7 +2024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         cleanupConfig: baseCleanupConfig,
                         dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                     )
-                    async let postResult = processor.processOffMain(trimmedText)
+                    async let postResult = processor.processOffMain(trimmedText, timings: timings)
                     prefetchedClipboard = resolvedEarlyClipboard ?? self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                         textUTF16Count: trimmedText.utf16.count,
                         targetElement: targetElement,

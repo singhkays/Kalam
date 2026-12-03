@@ -61,20 +61,32 @@ final class RealModelSmokeTests: XCTestCase {
         XCTAssertTrue(ModelHub.offlineMode)
 
         let blank = try await service.transcribe(samples: [Float](repeating: 0, count: 240_000), using: config)
-        XCTAssertTrue(blank.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertTrue(blank.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
         let short = try await service.transcribe(samples: samples, using: config)
-        XCTAssertTrue(short.localizedCaseInsensitiveContains("quick"))
-        XCTAssertTrue(short.localizedCaseInsensitiveContains("meeting"))
+        XCTAssertTrue(short.text.localizedCaseInsensitiveContains("quick"))
+        XCTAssertTrue(short.text.localizedCaseInsensitiveContains("meeting"))
+        XCTAssertFalse(short.timings.isEmpty)
 
         // Three clips separated by pauses exercise multiple 15-second model windows.
         let pause = [Float](repeating: 0, count: 48_000)
         let long = samples + pause + samples + pause + samples
         XCTAssertGreaterThan(long.count, 240_000)
-        let text = try await service.transcribe(samples: long, using: config)
-        let words = text.lowercased().split { !$0.isLetter }
-        for marker in ["fox", "meeting", "tomorrow"] {
-            XCTAssertEqual(words.filter { $0 == marker }.count, 3, "Each clip should include ‘\(marker)’")
+        for alternate in [false, true] {
+            config.ultraAlternateChunking = alternate
+            try await service.initialize(using: config)
+            let shortDecode = try await service.transcribe(samples: samples, using: config)
+            XCTAssertEqual(shortDecode.text, short.text)
+
+            let started = ContinuousClock.now
+            let transcript = try await service.transcribe(samples: long, using: config)
+            let elapsed = started.duration(to: .now)
+            let words = transcript.text.lowercased().split { !$0.isLetter }
+            for marker in ["fox", "meeting", "tomorrow"] {
+                XCTAssertEqual(words.filter { $0 == marker }.count, 3, "Alternate chunking \(alternate): missing \(marker)")
+            }
+            XCTAssertFalse(transcript.timings.isEmpty)
+            print("[Ultra smoke] alternateChunking=\(alternate) longDecode=\(elapsed) words=\(words.count)")
         }
     }
 

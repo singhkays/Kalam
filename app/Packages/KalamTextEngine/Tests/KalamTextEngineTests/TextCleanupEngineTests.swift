@@ -431,3 +431,96 @@ private let sampleCorpus: [String] = [
     "create onboarding checklist",
     "draft hiring plan"
 ]
+
+@Test(arguments: ["scratch", "ignore", "delete"])
+func correctionKeepsEarlierSpeechAcrossPause(cue: String) {
+    let timings = timedPieces(
+        ["  Save", " the", " re", "port", " um", " book", " Friday", " \(cue)", " that", " book", " Monday "],
+        pauseBefore: [5, 7]
+    )
+    let result = TextCleanupEngine().clean(
+        " Save the report um book Friday \(cue) that book Monday ",
+        configuration: config(), timings: timings
+    )
+    #expect(result.text == "Save the report book Monday")
+    #expect(result.stats.backtrackEdits == 1)
+}
+
+@Test func pauseAloneDoesNotChangeText() {
+    let text = "Save the report book Monday"
+    let timings = timedPieces(["Save", " the", " report", " book", " Monday"], pauseBefore: [3])
+    let result = TextCleanupEngine().clean(text, configuration: config(), timings: timings)
+    #expect(result.text == text)
+    #expect(result.stats.backtrackEdits == 0)
+}
+
+@Test func pauseInsideListItemPreservesWholeItemCorrection() {
+    let pieces = ["plan", " is", " one", " get", " the", " logs", " two", " check", " this",
+                  " scratch", " that", " two", " investigate", " the", " crash", " three", " ship", " the", " fix"]
+    let result = TextCleanupEngine().clean(
+        pieces.joined(), configuration: config(), timings: timedPieces(pieces, pauseBefore: [8])
+    )
+    #expect(result.text == "plan is:\n1. get the logs\n2. investigate the crash\n3. ship the fix")
+}
+
+@Test func missingAmbiguousAndInvalidTimingUseExistingCorrection() {
+    let pieces = ["save", " the", " report", " book", " Friday", " scratch", " that", " book", " Monday"]
+    let directCuePause = timedPieces(pieces, pauseBefore: [5])
+    let adjacentPieces = timedPieces(pieces, pauseBefore: [])
+    let mismatch = timedPieces(["save", " the", " report", " book", " Monday", " scratch", " that", " book", " Monday"], pauseBefore: [3])
+    var invalid = timedPieces(pieces, pauseBefore: [3])
+    invalid[3] = TranscriptTiming(piece: " book", start: .nan, end: 4)
+    var reordered = timedPieces(pieces, pauseBefore: [3])
+    reordered[4] = TranscriptTiming(piece: " Friday", start: 0.1, end: 0.2)
+
+    for timings in [[], directCuePause, adjacentPieces, mismatch, invalid, reordered] {
+        let result = TextCleanupEngine().clean(pieces.joined(), configuration: config(), timings: timings)
+        #expect(result.text == "book Monday")
+    }
+}
+
+@Test func pauseCapsPunctuatedCueAfterCommaWrappedFiller() {
+    let pieces = ["Save", " the", " report", ",", " um", ",", " book", " Friday.",
+                  " Scratch", " that.", " Book", " Monday."]
+    let result = TextCleanupEngine().clean(
+        pieces.joined(), configuration: config(), timings: timedPieces(pieces, pauseBefore: [6])
+    )
+    #expect(result.text == "Save the report Book Monday.")
+    #expect(result.stats.backtrackEdits == 1)
+}
+
+@Test func pauseInsideSplitWordDoesNotCapCorrection() {
+    let pieces = ["save", " the", " report", " book", " Fri", "day", " scratch", " that", " book", " Monday"]
+    let result = TextCleanupEngine().clean(
+        pieces.joined(), configuration: config(), timings: timedPieces(pieces, pauseBefore: [5])
+    )
+    #expect(result.text == "book Monday")
+}
+
+@Test func removedFillerAtPauseDoesNotErasePauseBoundary() {
+    let pieces = ["Save", " the", " report", " you", " know", " book", " Friday",
+                  " scratch", " that", " book", " Monday"]
+    let result = TextCleanupEngine().clean(
+        pieces.joined(), configuration: config(), timings: timedPieces(pieces, pauseBefore: [3])
+    )
+    #expect(result.text == "Save the report book Monday")
+}
+
+@Test func pauseOffsetsSurviveMultipleCorrections() {
+    let pieces = ["Save", " the", " report", " book", " Friday", " scratch", " that",
+                  " send", " the", " invoice", " call", " Taylor", " delete", " that", " call", " Sam"]
+    let result = TextCleanupEngine().clean(
+        pieces.joined(), configuration: config(), timings: timedPieces(pieces, pauseBefore: [3, 10])
+    )
+    #expect(result.text == "Save the report send the invoice call Sam")
+    #expect(result.stats.backtrackEdits == 2)
+}
+
+private func timedPieces(_ pieces: [String], pauseBefore: Set<Int>) -> [TranscriptTiming] {
+    var end = 0.0
+    return pieces.enumerated().map { index, piece in
+        let start = end + (pauseBefore.contains(index) ? 0.9 : 0.02)
+        end = start + 0.15
+        return TranscriptTiming(piece: piece, start: start, end: end)
+    }
+}

@@ -38,7 +38,9 @@ public struct TextCleanupResult: Sendable {
 public struct TextCleanupEngine: Sendable {
     public init() {}
 
-    public func clean(_ text: String, configuration: TextCleanupConfiguration) -> TextCleanupResult {
+    public func clean(
+        _ text: String, configuration: TextCleanupConfiguration, timings: [TranscriptTiming] = []
+    ) -> TextCleanupResult {
         let started = CFAbsoluteTimeGetCurrent()
         let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -48,15 +50,16 @@ public struct TextCleanupEngine: Sendable {
 
         var out = input
         var stats = TextCleanupStats()
+        var pauses = TranscriptPauses(alignedTo: input, timings: configuration.backtrack ? timings : [])
 
         if configuration.removeFillers {
-            let (updated, count) = removeFillers(in: out)
+            let (updated, count) = removeFillers(in: out, pauses: &pauses)
             out = updated
             stats.fillerRemovals = count
         }
 
         if configuration.backtrack {
-            let (updated, count) = applyBacktrack(in: out)
+            let (updated, count) = applyBacktrack(in: out, pauses: &pauses)
             out = updated
             stats.backtrackEdits = count
         }
@@ -99,7 +102,7 @@ public struct TextCleanupEngine: Sendable {
         return TextCleanupResult(text: out, stats: stats)
     }
 
-    private func removeFillers(in text: String) -> (String, Int) {
+    private func removeFillers(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
         let searchRange = NSRange(text.startIndex..<text.endIndex, in: text)
         var ranges = Self.multiWordFillerPatterns.flatMap { regex in
             regex.matches(in: text, range: searchRange).compactMap { Range($0.range, in: text) }
@@ -116,6 +119,7 @@ public struct TextCleanupEngine: Sendable {
 
         var out = ""
         var cursor = text.startIndex
+        var edits: [(range: NSRange, replacementLength: Int)] = []
         for filler in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
             let before = text[..<filler.lowerBound].lastIndex(where: { !$0.isWhitespace || $0.isNewline })
             let after = text[filler.upperBound...].firstIndex(where: { !$0.isWhitespace || $0.isNewline })
@@ -135,15 +139,21 @@ public struct TextCleanupEngine: Sendable {
             if cursor <= start {
                 out += text[cursor..<start]
                 out += " "
+                edits.append((NSRange(start..<end, in: text), 1))
+            } else if cursor < end {
+                // Adjacent fillers may share a comma.
+                edits.append((NSRange(cursor..<end, in: text), 0))
             }
-            // Adjacent fillers may share a comma.
             cursor = max(cursor, end)
+        }
+        for edit in edits.reversed() {
+            pauses.replace(edit.range, withLength: edit.replacementLength)
         }
         out += text[cursor...]
         return (out, ranges.count)
     }
 
-    private func applyBacktrack(in text: String) -> (String, Int) {
+    private func applyBacktrack(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
         var out = text
         var edits = 0
 
@@ -169,12 +179,16 @@ public struct TextCleanupEngine: Sendable {
             let delimited = match.range(at: 1).location != NSNotFound || cueRange.upperBound == out.endIndex
             let clauseStart = startOfPreviousClause(before: cueRange.lowerBound, in: out, crossTerminator: delimited)
             let listStart = listAwareBacktrackStart(before: cueRange.lowerBound, clauseStart: clauseStart, in: out)
-            var start = listStart ?? clauseStart
+            var start = listStart
+                ?? pauses.lastBoundary(in: out, after: clauseStart, before: cueRange.lowerBound)
+                ?? clauseStart
             if start != out.startIndex {
                 // Keep the separator after any retained clause or line.
                 start = out[start..<cueRange.lowerBound].drop(while: \.isWhitespace).startIndex
             }
-            out.removeSubrange(start..<end)
+            let removal = start..<end
+            pauses.removeCorrection(NSRange(removal, in: out))
+            out.removeSubrange(removal)
             edits += cueCount
         }
 
@@ -518,14 +532,6 @@ public struct TextCleanupEngine: Sendable {
             return text.index(after: boundary)
         }
         return text.startIndex
-    }
-
-    private func replacingMatches(in text: String, regex: NSRegularExpression, with template: String) -> (String, Int) {
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        let count = regex.numberOfMatches(in: text, options: [], range: nsRange)
-        guard count > 0 else { return (text, 0) }
-        let updated = regex.stringByReplacingMatches(in: text, options: [], range: nsRange, withTemplate: template)
-        return (updated, count)
     }
 
     private static func isLikelyContinuationFragment(_ item: String) -> Bool {

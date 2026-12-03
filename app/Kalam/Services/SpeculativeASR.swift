@@ -1,6 +1,7 @@
 import Accelerate
 @preconcurrency import FluidAudio
 import Foundation
+import KalamTextEngine
 
 /// Pure policy and payload types for 1C-2A speculative end-of-utterance ASR.
 ///
@@ -154,6 +155,7 @@ struct SpeculativeASROutcome: Sendable {
     let quality: SpeechQualityGuard.Diagnostics
     let asrInputMs: Int
     let text: String
+    let timings: [TranscriptTiming]
     let asrDurationMs: Int
     let postProcessed: TranscriptPostProcessor.Output?
 
@@ -167,6 +169,7 @@ struct SpeculativeASROutcome: Sendable {
         asrInputMs: Int,
         text: String,
         asrDurationMs: Int,
+        timings: [TranscriptTiming] = [],
         postProcessed: TranscriptPostProcessor.Output? = nil
     ) {
         self.snapshotSampleCount = snapshotSampleCount
@@ -178,6 +181,7 @@ struct SpeculativeASROutcome: Sendable {
         self.asrInputMs = asrInputMs
         self.text = text
         self.asrDurationMs = asrDurationMs
+        self.timings = timings
         self.postProcessed = postProcessed
     }
 }
@@ -719,13 +723,13 @@ final class SpeculativeASRSession {
         let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
         let asrStart = CFAbsoluteTimeGetCurrent()
         do {
-            let text = try await asr.transcribe(samples: consume normalized)
+            let transcript = try await asr.transcribe(samples: consume normalized)
             guard !Task.isCancelled else { return .failedOrCancelled }
             let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
             let preProcessed: TranscriptPostProcessor.Output?
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                preProcessed = await postProcessor.processOffMain(trimmed)
+                preProcessed = await postProcessor.processOffMain(trimmed, timings: transcript.timings)
             } else {
                 preProcessed = nil
             }
@@ -738,8 +742,9 @@ final class SpeculativeASRSession {
                 trimCompletedAt: prepared.trimCompletedAt,
                 quality: guardDiag,
                 asrInputMs: asrInputMs,
-                text: text,
+                text: transcript.text,
                 asrDurationMs: asrDurationMs,
+                timings: transcript.timings,
                 postProcessed: preProcessed
             ))
         } catch {

@@ -558,6 +558,25 @@ final class LiveSettingsBackingTests: XCTestCase {
 
     // MARK: - Engine wizard manifest + disk space (Option D Step 3 / S6)
 
+    func testUltraAlternateChunkingPersistsThroughSettingsModel() {
+        let backing = makeBacking()
+        let model = SettingsModel(store: backing)
+        XCTAssertFalse(model.ultraAlternateChunking)
+        backing.activeModelVersion = .ultra
+        model.ultraAlternateChunking = true
+
+        let reloaded = makeBacking()
+        XCTAssertTrue(reloaded.ultraAlternateChunking)
+        XCTAssertTrue(ModelsConfiguration.load(from: suite).asrSelection.ultraAlternateChunking)
+        reloaded.activeModelVersion = .v2
+        XCTAssertTrue(reloaded.ultraAlternateChunking)
+        XCTAssertFalse(ModelsConfiguration.load(from: suite).asrSelection.ultraAlternateChunking)
+        reloaded.activeModelVersion = .ultra
+        XCTAssertTrue(ModelsConfiguration.load(from: suite).asrSelection.ultraAlternateChunking)
+        model.ultraAlternateChunking = false
+        XCTAssertFalse(makeBacking().ultraAlternateChunking)
+    }
+
     func testModelFileManifestMatchesRequiredModelFiles() throws {
         XCTAssertFalse(makeBacking().isModelLibraryConfigured)
         XCTAssertTrue(makeBacking().modelFileManifest(for: .v2).isEmpty)

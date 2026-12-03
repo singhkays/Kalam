@@ -134,6 +134,7 @@ struct ASRModelFileEntry: Equatable, Sendable, Identifiable {
 struct ASRModelSelection: Equatable, Sendable {
     let version: ASRModelVersion
     let library: URL?
+    let ultraAlternateChunking: Bool
 }
 
 // MARK: - Models Configuration
@@ -151,8 +152,10 @@ struct ModelsConfiguration: Equatable, Sendable {
     var asrVersion: ASRModelVersion
     var modelLibraryBookmarkData: Data?
     var textCleanup: TextCleanupConfiguration
+    var ultraAlternateChunking = false
     
     private static let userDefaultsASRVersionKey = "models.asrVersion"
+    private static let userDefaultsUltraAlternateChunkingKey = "models.ultraAlternateChunking"
     private static let userDefaultsModelLibraryBookmarkKey = "models.modelLibraryBookmark"
     
     static func load(
@@ -189,13 +192,15 @@ struct ModelsConfiguration: Equatable, Sendable {
         return ModelsConfiguration(
             asrVersion: version,
             modelLibraryBookmarkData: modelLibraryBookmarkData,
-            textCleanup: TextCleanupConfiguration.load(from: defaults)
+            textCleanup: TextCleanupConfiguration.load(from: defaults),
+            ultraAlternateChunking: defaults.bool(forKey: userDefaultsUltraAlternateChunkingKey)
         )
     }
     
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
         defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
+        defaults.set(ultraAlternateChunking, forKey: Self.userDefaultsUltraAlternateChunkingKey)
         textCleanup.save(to: defaults)
     }
 
@@ -204,7 +209,11 @@ struct ModelsConfiguration: Equatable, Sendable {
     }
 
     var asrSelection: ASRModelSelection {
-        ASRModelSelection(version: asrVersion, library: modelLibraryURL?.standardizedFileURL)
+        ASRModelSelection(
+            version: asrVersion,
+            library: modelLibraryURL?.standardizedFileURL,
+            ultraAlternateChunking: asrVersion == .ultra && ultraAlternateChunking
+        )
     }
 
     /// Drops the stored security-scoped bookmark — the POINTER to the model

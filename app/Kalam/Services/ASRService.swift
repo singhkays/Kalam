@@ -2,6 +2,7 @@
 import Foundation
 @preconcurrency import FluidAudio
 import OSLog
+import KalamTextEngine
 
 enum ASRError: LocalizedError, Sendable {
     case notInitialized
@@ -51,6 +52,27 @@ struct ASRServiceStatus: Sendable {
     let recordingBlockMessage: String
 }
 
+struct ASRTranscript: Sendable {
+    let text: String
+    let timings: [TranscriptTiming]
+
+    init(text: String, duration: TimeInterval, tokenTimings: [TokenTiming]?) {
+        self.text = text
+        guard let tokenTimings, duration.isFinite, duration > 0,
+              tokenTimings.allSatisfy({ $0.startTime <= duration }) else {
+            timings = []
+            return
+        }
+        timings = tokenTimings.map {
+            TranscriptTiming(
+                piece: $0.token.replacingOccurrences(of: "▁", with: " "),
+                start: $0.startTime,
+                end: $0.endTime
+            )
+        }
+    }
+}
+
 actor ASRService {
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "ASRService")
 
@@ -81,7 +103,7 @@ actor ASRService {
     private var encoderLadderSeconds: [Double] = []
     var encoderLadderBucketSeconds: [Double] { encoderLadderSeconds }
     
-    typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion) async throws -> AsrManager
+    typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion, ASRConfig) async throws -> AsrManager
     typealias WarmUpHook = @Sendable (AsrManager) async -> Void
     private let loadModel: ModelLoader
     private let warmUpHook: WarmUpHook?
@@ -182,7 +204,7 @@ actor ASRService {
             }
             guard let library = selection.library else { throw ASRError.modelLibraryNotConfigured }
 
-            let manager = try await loadModel(modelDirectory, library, version)
+            let manager = try await loadModel(modelDirectory, library, version, Self.managerConfig(for: selection))
             guard generation == loadGeneration else { throw CancellationError() }
             let detectedLadder = await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
             guard generation == loadGeneration else { throw CancellationError() }
@@ -339,7 +361,7 @@ actor ASRService {
     }
 
     private static func loadFromDisk(
-        _ modelDirectory: URL, _ modelLibraryURL: URL, _ version: ASRModelVersion
+        _ modelDirectory: URL, _ modelLibraryURL: URL, _ version: ASRModelVersion, _ asrConfig: ASRConfig
     ) async throws -> AsrManager {
         let models: AsrModels = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
             do {
@@ -357,17 +379,20 @@ actor ASRService {
             )
         }
 
-        var asrConfig = ASRConfig.default
-        asrConfig = ASRConfig(
-            sampleRate: asrConfig.sampleRate,
-            tdtConfig: asrConfig.tdtConfig,
-            encoderHiddenSize: asrConfig.encoderHiddenSize,
-            parallelChunkConcurrency: 4,
-            streamingEnabled: asrConfig.streamingEnabled,
-            streamingThreshold: asrConfig.streamingThreshold
-        )
-
         return AsrManager(config: asrConfig, models: models)
+    }
+
+    private static func managerConfig(for selection: ASRModelSelection) -> ASRConfig {
+        let defaults = ASRConfig.default
+        return ASRConfig(
+            sampleRate: defaults.sampleRate,
+            tdtConfig: defaults.tdtConfig,
+            encoderHiddenSize: defaults.encoderHiddenSize,
+            parallelChunkConcurrency: 4,
+            streamingEnabled: defaults.streamingEnabled,
+            streamingThreshold: defaults.streamingThreshold,
+            dualDecodeArbitration: selection.ultraAlternateChunking
+        )
     }
 
     /// Computes warm-up sample counts matching any multifunction `encoderLadder`
@@ -436,7 +461,7 @@ actor ASRService {
         samples: consuming [Float],
         using configuration: ModelsConfiguration? = nil,
         reuse: BatchWindowReuseContext? = nil
-    ) async throws -> String {
+    ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
         let config = configuration ?? ModelsConfiguration.load()
@@ -454,6 +479,6 @@ actor ASRService {
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
         try Task.checkCancellation()
         let result = try await asrManager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)
-        return result.text
+        return ASRTranscript(text: result.text, duration: result.duration, tokenTimings: result.tokenTimings)
     }
 }

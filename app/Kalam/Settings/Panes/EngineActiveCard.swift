@@ -23,9 +23,33 @@ struct EngineActiveCard: View {
                     }
                 }
             }
+            if present.contains(where: { $0.version == .ultra && $0.status == .active }) {
+                ultraChunkingOption
+            }
         }
         .settingsCard(continuous: true)
         .accessibilityElement(children: .contain)
+    }
+
+    private var ultraChunkingOption: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Alternate chunking")
+                    .font(SettingsType.styleRowTitle)
+                    .compassTracking(SettingsType.trackRowTitle)
+                    .foregroundStyle(Color.kInk)
+                Text("Checks alternate chunk boundaries on long dictation. Processing can take longer.")
+                    .font(SettingsType.styleRowDetail)
+                    .foregroundStyle(Color.kInk2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            PaperToggle(isOn: $model.ultraAlternateChunking)
+                .accessibilityLabel("Alternate chunking")
+                .accessibilityHint("Checks alternate chunk boundaries on long dictation. Processing can take longer.")
+        }
+        .padding(SettingsLayout.diveRowPad)
+        .rowTopEdge(first: false)
     }
 
     private func headerStatus(for rows: [ActiveModelRow]) -> (label: String, color: Color) {
