@@ -738,6 +738,47 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertLessThan(elapsedMs, 250, "buffer arrival must wake waiter promptly without waiting full 2s timeout")
     }
 
+    func testConcurrentArrivalWaitersSurviveUntilTheSameBuffer() async {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let initialCallbacks = exchange.stats().callbacks
+        let firstRegistered = expectation(description: "first waiter registered")
+        let secondRegistered = expectation(description: "second waiter registered")
+        let firstWoke = expectation(description: "first waiter woke")
+        let secondWoke = expectation(description: "second waiter woke")
+        let timeout: UInt64 = 10_000_000_000
+
+        let first = Task {
+            await exchange.waitForNextBufferOrTimeout(
+                afterCallbackCount: initialCallbacks, timeoutNanoseconds: timeout
+            ) {
+                firstRegistered.fulfill()
+            }
+            XCTAssertGreaterThan(exchange.stats().callbacks, initialCallbacks)
+            firstWoke.fulfill()
+        }
+        defer { first.cancel() }
+        await fulfillment(of: [firstRegistered], timeout: 1)
+
+        let second = Task {
+            await exchange.waitForNextBufferOrTimeout(
+                afterCallbackCount: initialCallbacks, timeoutNanoseconds: timeout
+            ) {
+                secondRegistered.fulfill()
+            }
+            XCTAssertGreaterThan(exchange.stats().callbacks, initialCallbacks)
+            secondWoke.fulfill()
+        }
+        defer { second.cancel() }
+        await fulfillment(of: [secondRegistered], timeout: 1)
+
+        XCTAssertEqual(exchange.stats().callbacks, initialCallbacks)
+        XCTAssertEqual(exchange.pendingArrivalWaiterCountForTesting, 2)
+        XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 512)))
+        await fulfillment(of: [firstWoke, secondWoke], timeout: 1)
+        XCTAssertEqual(exchange.pendingArrivalWaiterCountForTesting, 0)
+    }
+
     @MainActor
     func testDeferredEngineStopReturnsSamplesAndRespectsStaleGeneration() {
         let recorder = AudioRecorder()

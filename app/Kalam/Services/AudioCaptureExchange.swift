@@ -98,6 +98,11 @@ final class AudioCaptureExchange: @unchecked Sendable {
             var resolved = false
         }
         private let state = OSAllocatedUnfairLock(initialState: Box())
+        let afterCallbackCount: Int
+
+        init(afterCallbackCount: Int) {
+            self.afterCallbackCount = afterCallbackCount
+        }
 
         func arm(_ continuation: CheckedContinuation<Void, Never>) {
             let alreadyResolved = state.withLock { box -> Bool in
@@ -138,19 +143,26 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     private let arrivalQueue = DispatchQueue(label: "singhkays.Kalam.audio.arrival", qos: .userInitiated)
     private let arrivalSignal: DispatchSourceUserDataAdd
-    private let arrivalWaiter = OSAllocatedUnfairLock<OneShotArrivalWaiter?>(initialState: nil)
+    private let arrivalWaiters = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: OneShotArrivalWaiter]())
 
     init() {
         let signal = DispatchSource.makeUserDataAddSource(queue: arrivalQueue)
         self.arrivalSignal = signal
         signal.setEventHandler { [weak self] in
             guard let self else { return }
-            let waiter = self.arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
-                let w = slot
-                slot = nil
-                return w
+            let callbackCount = self.lock.withLock { $0.callbackCount }
+            // Dispatch sources may coalesce notifications or deliver an older
+            // notification after a waiter has observed the latest callback.
+            let ready = self.arrivalWaiters.withLock { waiters in
+                let ready = waiters.values.filter { $0.afterCallbackCount < callbackCount }
+                for waiter in ready {
+                    waiters.removeValue(forKey: ObjectIdentifier(waiter))
+                }
+                return ready
             }
-            waiter?.resolve()
+            for waiter in ready {
+                waiter.resolve()
+            }
         }
         signal.resume()
     }
@@ -547,39 +559,48 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     /// Suspends until a new audio buffer increments `callbackCount` past
     /// `afterCallbackCount`, `timeoutNanoseconds` elapses, or the task is
-    /// canceled. Safe against lost wakeups and double-resumes.
-    func waitForNextBufferOrTimeout(afterCallbackCount: Int, timeoutNanoseconds: UInt64) async {
+    /// canceled. Each consumer is registered independently so the post-roll
+    /// recorder and speculative watcher can await the same buffer.
+    func waitForNextBufferOrTimeout(
+        afterCallbackCount: Int,
+        timeoutNanoseconds: UInt64,
+        onRegistered: (@Sendable () -> Void)? = nil
+    ) async {
         guard !Task.isCancelled else { return }
         if stats().callbacks > afterCallbackCount { return }
-        let waiter = OneShotArrivalWaiter()
+        let waiter = OneShotArrivalWaiter(afterCallbackCount: afterCallbackCount)
+        let id = ObjectIdentifier(waiter)
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                let previous = arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
-                    let old = slot
-                    slot = waiter
-                    return old
-                }
-                previous?.resolve()
+                arrivalWaiters.withLock { $0[id] = waiter }
                 waiter.arm(continuation)
-                // Re-check after registering to eliminate lost-wakeup race.
+                // A buffer or cancellation may have arrived before registration.
                 if Task.isCancelled || stats().callbacks > afterCallbackCount {
-                    arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+                    removeArrivalWaiter(id)
                     waiter.resolve()
                     return
                 }
                 let timeoutTask = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: timeoutNanoseconds)
                     guard !Task.isCancelled else { return }
-                    self?.arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+                    self?.removeArrivalWaiter(id)
                     waiter.resolve()
                 }
                 waiter.attachTimeout(timeoutTask)
+                onRegistered?()
             }
         } onCancel: {
-            arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+            removeArrivalWaiter(id)
             waiter.resolve()
         }
-        arrivalWaiter.withLock { if $0 === waiter { $0 = nil } }
+    }
+
+    private func removeArrivalWaiter(_ id: ObjectIdentifier) {
+        _ = arrivalWaiters.withLock { $0.removeValue(forKey: id) }
+    }
+
+    var pendingArrivalWaiterCountForTesting: Int {
+        arrivalWaiters.withLock { $0.count }
     }
 
     /// Drain residual converter frames at stream end (~10–30 ms of audio).
@@ -868,12 +889,14 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     deinit {
         arrivalSignal.cancel()
-        let waiter = arrivalWaiter.withLock { slot -> OneShotArrivalWaiter? in
-            let w = slot
-            slot = nil
-            return w
+        let waiters = arrivalWaiters.withLock { pending in
+            let snapshot = pending
+            pending.removeAll()
+            return snapshot
         }
-        waiter?.resolve()
+        for waiter in waiters.values {
+            waiter.resolve()
+        }
         withCaptureBoundary { state in
             state.sampleBuffer.secureZero()
             Self.zeroPCMBuffer(state.scratchInputBuffer)
