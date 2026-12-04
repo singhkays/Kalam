@@ -1406,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             makePostProcessor: {
                 TranscriptPostProcessor(
-                    cleanupConfig: ModelsConfiguration.load().textCleanup,
+                    cleanupConfig: TextCleanupConfiguration.load(from: .standard),
                     dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                 )
             }
@@ -1693,14 +1693,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
             let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
             let snrConstantsForStop = LatencyTuningOptions.snrConstants(from: defaults)
-            let preBaseCleanupConfig = ModelsConfiguration.load().textCleanup
+            let preBaseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
             let preProcessor = TranscriptPostProcessor(
                 cleanupConfig: preBaseCleanupConfig,
                 dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
-            )
-            let earlyNonAXClipboard = self.paster.prefetchClipboardSnapshotForNonAX(
-                targetElement: targetElement,
-                destinationPID: destination?.pid
             )
             speculativeSession?.watchPostRoll(
                 enabled: LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults),
@@ -1902,7 +1898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                     stageMark("trim")
                     let mergedPreProcessed: TranscriptPostProcessor.Output? =
-                        (canReusePreProcessed && ModelsConfiguration.load().textCleanup == preBaseCleanupConfig)
+                        (canReusePreProcessed && TextCleanupConfiguration.load(from: .standard) == preBaseCleanupConfig)
                         ? TranscriptPostProcessor.Output.merged(preProcessedParts)
                         : nil
                     chunkedOutcome = (
@@ -2057,28 +2053,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // feature) — rejects fall back silently, every time.
                 let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
                 let post: TranscriptPostProcessor.Output
-                let resolvedEarlyClipboard: PasteService.PrefetchedClipboardSnapshot? = {
-                    guard let earlyNonAXClipboard,
-                          earlyNonAXClipboard.changeCount == NSPasteboard.general.changeCount else {
-                        return nil
-                    }
-                    return earlyNonAXClipboard
-                }()
                 if let precomputedPostProcess {
                     post = precomputedPostProcess
-                    prefetchedClipboard = resolvedEarlyClipboard ?? self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                         textUTF16Count: trimmedText.utf16.count,
                         targetElement: targetElement,
                         destinationPID: destination?.pid
                     )
                 } else {
-                    let baseCleanupConfig = ModelsConfiguration.load().textCleanup
+                    let baseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
                     let processor = TranscriptPostProcessor(
                         cleanupConfig: baseCleanupConfig,
                         dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
                     )
                     async let postResult = processor.processOffMain(trimmedText, timings: timings)
-                    prefetchedClipboard = resolvedEarlyClipboard ?? self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                         textUTF16Count: trimmedText.utf16.count,
                         targetElement: targetElement,
                         destinationPID: destination?.pid

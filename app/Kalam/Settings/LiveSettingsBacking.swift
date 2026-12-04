@@ -262,7 +262,7 @@ final class LiveSettingsBacking: SettingsBacking {
     // MARK: - Cleanup (maps onto ModelsConfiguration.textCleanup)
 
     private var cleanup: TextCleanupConfiguration {
-        ModelsConfiguration.load(from: defaults).textCleanup
+        TextCleanupConfiguration.load(from: defaults)
     }
 
     var cleanupEnabled: Bool {
@@ -310,8 +310,8 @@ final class LiveSettingsBacking: SettingsBacking {
     }
 
     private func saveCleanup(_ mutate: (inout TextCleanupConfiguration) -> Void) {
-        var config = ModelsConfiguration.load(from: defaults)
-        mutate(&config.textCleanup)
+        var config = TextCleanupConfiguration.load(from: defaults)
+        mutate(&config)
         config.save(to: defaults)
         NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         ping()
