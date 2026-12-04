@@ -67,7 +67,7 @@ final class KalamEngineIntegrationTests: XCTestCase {
         let transcript = try await asr.transcribe(samples: samples)
         let rawText = transcript.text
         let processor = TranscriptPostProcessor(
-            cleanupConfig: ModelsConfiguration.load().textCleanup,
+            cleanupConfig: TextCleanupConfiguration.load(from: .standard),
             dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
         )
         let post = processor.process(rawText, timings: transcript.timings)

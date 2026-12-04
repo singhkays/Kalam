@@ -891,6 +891,42 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(globalCalls, 1)
     }
 
+    func testShortUnicodeReadsPromisedClipboardOnlyOnFallback() async throws {
+        final class Provider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString("original", forType: type)
+            }
+        }
+        for succeeds in [true, false] {
+            var strategies = makeFailingUnicodeStrategies()
+            let board = strategies.pasteboard
+            let provider = Provider()
+            let item = NSPasteboardItem()
+            item.setDataProvider(provider, forTypes: [.string])
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+            defer { board.clearContents() }
+            strategies.frontmostBundleID = { nil }
+            strategies.postUnicodeText = { _ in succeeds }
+            strategies.postCmdV = { _ in
+                XCTAssertFalse(succeeds)
+                XCTAssertEqual(board.string(forType: .string), "short")
+                return true
+            }
+            strategies.restoreDelay = 0
+            let service = PasteService(strategies: strategies)
+            let snapshot = service.prefetchClipboardSnapshotIfLikelyCmdV(
+                textUTF16Count: 5, targetElement: nil, destinationPID: nil
+            )
+            XCTAssertNil(snapshot)
+            try await service.paste("short", preferPid: nil, pidPostingEnabled: false, prefetchedClipboard: snapshot)
+            XCTAssertEqual(provider.reads, succeeds ? 0 : 1)
+            XCTAssertEqual(board.string(forType: .string), "original")
+        }
+    }
+
     func testPrefetchedClipboardSnapshotReusedWhenUnchangedAndDiscardedWhenStale() async throws {
         var strategies = makeFailingUnicodeStrategies()
         let pasteboard = strategies.pasteboard

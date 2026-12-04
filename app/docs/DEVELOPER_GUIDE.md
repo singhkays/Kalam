@@ -291,12 +291,11 @@ committed, Escape stops automatic delivery and presents the held transcript for 
 recorded destination. Escape always abandons a pending microphone start.
 
 **Destination-safe delivery.** At key-up, the session retains the app captured when
-recording began and its AX element when available. On non-AX or force-paste targets,
-`PasteService.prefetchClipboardSnapshotForNonAX` can snapshot the pasteboard early on
-`@MainActor` at stop start (overlapping both post-roll/ASR and post-processing), and
-`PasteService.prefetchClipboardSnapshotIfLikelyCmdV` provides the >200 UTF-16-unit
-fallback snapshot concurrently with `postProcessTranscript` (reused only if `changeCount`
-is still unchanged at write time). On the `.frontmost` route, Tier-1 AX insertion runs
+recording began and its AX element when available. Once recognition finishes,
+Kalam prefetches a clipboard snapshot for non-AX or force-paste targets only when
+the trimmed transcript exceeds 200 UTF-16 units. This can overlap post-processing.
+Cmd+V snapshots on demand if prefetch was skipped or the clipboard changed.
+Successful short Unicode insertion needs no snapshot. On the `.frontmost` route, Tier-1 AX insertion runs
 immediately with zero settle sleep, and if falling back to CGEvent Unicode or Cmd+V,
 `PasteService.frontmostSettleDelayMs` and `waitForKeyEventSettle` inspect live HID
 modifier flags (`CGEventSource.flagsState(.hidSystemState)`) so clean modifiers cap the
