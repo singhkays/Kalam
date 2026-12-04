@@ -13,6 +13,28 @@ final class PasteServiceTier1Tests: XCTestCase {
         NSPasteboard(name: NSPasteboard.Name("Tier1Tests.\(UUID().uuidString)"))
     }
 
+    func testUnreadableInitialValueStopsAfterSuccessfulWrite() async throws {
+        let board = isolatedPasteboard()
+        let originalChangeCount = board.changeCount
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+        var reads = 0
+        var writes = 0
+        strategies.getElementValue = { _ in
+            reads += 1
+            return reads == 1 ? nil : "updated"
+        }
+        strategies.axSetSelectedText = { _, _ in writes += 1; return .success }
+        strategies.sleepMilliseconds = { _ in XCTFail("Cannot verify without the original value") }
+
+        do {
+            try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
+            XCTFail("Delivery must remain unconfirmed")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(board.changeCount, originalChangeCount)
+    }
+
     func testSuccessfulSetWithUnchangedPrefilledValueDoesNotFallThrough() async throws {
         let pasteboard = isolatedPasteboard()
         pasteboard.clearContents()

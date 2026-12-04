@@ -652,6 +652,8 @@ final class PasteService {
         default:
             throw PasteServiceError.deliveryUnconfirmed
         }
+        // Without a baseline, even an exact match cannot prove this write changed the field.
+        guard let before else { throw PasteServiceError.deliveryUnconfirmed }
         for delayMs in Self.verifyBackoffDelaysMs {
             if delayMs > 0 {
                 do {
@@ -665,7 +667,7 @@ final class PasteService {
             }
             if let after = strategies.getElementValue(element), after != before {
                 if let expected, after == expected { return true }
-                if expected == nil, before != nil, after == text { return true }
+                if expected == nil, after == text { return true }
             }
         }
         throw PasteServiceError.deliveryUnconfirmed
