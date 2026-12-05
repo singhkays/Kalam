@@ -317,10 +317,18 @@ The optional PID-posted Cmd+V path can fall back to a global post after a refusa
 Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
 **AX verification and recovery.** Kalam sets `kAXSelectedTextAttribute` and compares the
-document readback to the expected edit when the selection range is available (probing
-immediately, then with escalating backoff up to a 120 ms total budget). A
-definitive refusal can fall through to the next insertion method. A successful write
-with uncertain readback, including cancellation during verification, stops automatic
+full document readback to the expected edit when the UTF-16 selection range is
+available. It compares the original prefix, inserted text, and original suffix
+directly when their UTF-8 bytes match and uses Swift's canonical string comparison
+otherwise. NSString-backed values use bulk UTF-8 conversion before verification.
+Counts, selection, and a local range cannot detect an edit elsewhere in
+the document. With no usable selection, confirmation requires the whole value to
+have changed to the transcript. Readback starts immediately and uses escalating
+backoff up to a 120 ms total sleep budget. If the original value is unreadable,
+a successful write is immediately unconfirmed.
+
+A definitive refusal can fall through to the next insertion method. An ambiguous AX
+write or uncertain readback, including cancellation during verification, stops automatic
 delivery. The held transcript prompts the user to check the original editor before
 retrying. An explicit retry stays bound to the recorded app and retains the transcript
 if the app has quit or delivery fails. A secure text-field subrole or either global

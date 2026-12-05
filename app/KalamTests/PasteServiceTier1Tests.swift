@@ -23,6 +23,7 @@ final class PasteServiceTier1Tests: XCTestCase {
             reads += 1
             return reads == 1 ? nil : "updated"
         }
+        strategies.getSelection = { _ in XCTFail("Selection cannot verify an unreadable original"); return nil }
         strategies.axSetSelectedText = { _, _ in writes += 1; return .success }
         strategies.sleepMilliseconds = { _ in XCTFail("Cannot verify without the original value") }
 
@@ -74,6 +75,98 @@ final class PasteServiceTier1Tests: XCTestCase {
         try await PasteService(strategies: strategies).paste("dictation", preferPid: 42, pidPostingEnabled: false)
         XCTAssertEqual(document, "Before dictation after")
         XCTAssertEqual(setCalls, 1)
+    }
+
+    func testAXVerificationChecksEntireDocumentDuringConcurrentEdits() async throws {
+        for changesPrefix in [true, false] {
+            let element = AXUIElementCreateSystemWide()
+            let board = isolatedPasteboard()
+            let originalChangeCount = board.changeCount
+            var strategies = axStrategies(element: element, pasteboard: board)
+            let prefix = "a" + String(repeating: "α", count: 10_000)
+            let suffix = String(repeating: "β", count: 10_000) + "z"
+            let before = prefix + "🚀" + suffix
+            let text = "🪐"
+            let after = changesPrefix
+                ? "b" + prefix.dropFirst() + text + suffix
+                : prefix + text + suffix.dropLast() + "y"
+            var writes = 0
+            var reads = 0
+            var backoff: [Int] = []
+            strategies.getElementValue = { _ in
+                reads += 1
+                return writes == 0 ? before : after
+            }
+            strategies.getSelection = { _ in NSRange(location: prefix.utf16.count, length: 2) }
+            strategies.axSetSelectedText = { _, _ in writes += 1; return .success }
+            strategies.sleepMilliseconds = { backoff.append($0) }
+
+            do {
+                try await PasteService(strategies: strategies).paste(text, preferPid: 42, pidPostingEnabled: false)
+                XCTFail("An edit outside the selection leaves delivery unconfirmed")
+            } catch PasteServiceError.deliveryUnconfirmed {}
+            XCTAssertEqual(writes, 1)
+            XCTAssertEqual(reads, 1 + PasteService.verifyBackoffDelaysMs.count)
+            XCTAssertEqual(backoff, Array(PasteService.verifyBackoffDelaysMs.dropFirst()))
+            XCTAssertEqual(board.changeCount, originalChangeCount)
+        }
+    }
+
+    func testAXVerificationUsesUTF16SelectionAndAcceptsCanonicalReadback() async throws {
+        let prefix = "🚀، Καλημέρα "
+        let before = prefix + "🤖" + " suffix"
+        for after in [prefix + "é suffix", prefix + "e\u{301} suffix"] {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var document = before
+            strategies.getElementValue = { _ in document }
+            strategies.getSelection = { _ in NSRange(location: prefix.utf16.count, length: 2) }
+            strategies.axSetSelectedText = { _, _ in document = after; return .success }
+            strategies.sleepMilliseconds = { _ in XCTFail("Expected immediate verification") }
+
+            try await PasteService(strategies: strategies).paste("é", preferPid: 42, pidPostingEnabled: false)
+        }
+    }
+
+    func testAXVerificationWithUnavailableSelectionRequiresWholeValueMatch() async throws {
+        let element = AXUIElementCreateSystemWide()
+        let board = isolatedPasteboard()
+        let originalChangeCount = board.changeCount
+        var strategies = axStrategies(element: element, pasteboard: board)
+        var writes = 0
+        strategies.getElementValue = { _ in writes == 0 ? "original" : "prefix dictation suffix" }
+        strategies.axSetSelectedText = { _, _ in writes += 1; return .success }
+        strategies.sleepMilliseconds = { _ in }
+
+        do {
+            try await PasteService(strategies: strategies).paste("dictation", preferPid: 42, pidPostingEnabled: false)
+            XCTFail("A substring cannot confirm delivery without a selection")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(board.changeCount, originalChangeCount)
+    }
+
+    func testAXMessagingFailureAfterPossibleWriteSuppressesFallback() async throws {
+        let element = AXUIElementCreateSystemWide()
+        let board = isolatedPasteboard()
+        let originalChangeCount = board.changeCount
+        var strategies = axStrategies(element: element, pasteboard: board)
+        var writes = 0
+        var reads = 0
+        strategies.getElementValue = { _ in
+            reads += 1
+            return writes == 0 ? "original" : "dictation"
+        }
+        strategies.axSetSelectedText = { _, _ in writes += 1; return .cannotComplete }
+        strategies.sleepMilliseconds = { _ in XCTFail("An ambiguous AX error exits immediately") }
+
+        do {
+            try await PasteService(strategies: strategies).paste("dictation", preferPid: 42, pidPostingEnabled: false)
+            XCTFail("An ambiguous write leaves delivery unconfirmed")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(board.changeCount, originalChangeCount)
     }
 
     func testCancellationAfterSuccessfulAXWriteSuppressesFallback() async throws {

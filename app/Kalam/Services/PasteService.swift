@@ -637,12 +637,7 @@ final class PasteService {
         let overrideMs = UserDefaults.standard.integer(forKey: "internal.paste.setVerifyTimeoutOverrideMs")
         if overrideMs > 0 { strategies.setMessagingTimeout(element, Float(overrideMs) / 1000) }
         let before = strategies.getElementValue(element)
-        let selected = strategies.getSelection(element)
-        let expected: String? = if let before, let selected, let range = Range(selected, in: before) {
-            before.replacingCharacters(in: range, with: text)
-        } else {
-            nil
-        }
+        let selected = before.flatMap { _ in strategies.getSelection(element) }
         try validate()
         switch strategies.axSetSelectedText(element, text) {
         case .success:
@@ -653,7 +648,12 @@ final class PasteService {
             throw PasteServiceError.deliveryUnconfirmed
         }
         // Without a baseline, even an exact match cannot prove this write changed the field.
-        guard let before else { throw PasteServiceError.deliveryUnconfirmed }
+        guard !Task.isCancelled, var before else { throw PasteServiceError.deliveryUnconfirmed }
+        // AX can bridge NSString-backed values. Convert before resolving the UTF-16
+        // selection so index traversal and byte comparison use native storage.
+        if selected != nil { Self.makeAXValueContiguous(&before) }
+        let range = selected.flatMap { Range($0, in: before) }
+        var expected: String?
         for delayMs in Self.verifyBackoffDelaysMs {
             if delayMs > 0 {
                 do {
@@ -665,12 +665,55 @@ final class PasteService {
             if Task.isCancelled {
                 throw PasteServiceError.deliveryUnconfirmed
             }
-            if let after = strategies.getElementValue(element), after != before {
-                if let expected, after == expected { return true }
-                if expected == nil, after == text { return true }
+            if var after = strategies.getElementValue(element) {
+                if range != nil { Self.makeAXValueContiguous(&after) }
+                guard after != before else { continue }
+                if let range {
+                    if Self.matchesEditBytes(before: before, range: range, text: text, after: after) { return true }
+                    // Swift equality also accepts canonically equivalent Unicode. Compare
+                    // the complete expected String for a non-byte-identical readback.
+                    if expected == nil { expected = before.replacingCharacters(in: range, with: text) }
+                    if after == expected { return true }
+                } else if after == text {
+                    return true
+                }
             }
         }
         throw PasteServiceError.deliveryUnconfirmed
+    }
+
+    private static func makeAXValueContiguous(_ value: inout String) {
+        guard !value.isContiguousUTF8 else { return }
+        // NSString can encode in bulk. Swift's foreign-string traversal can read
+        // each code unit individually on large AppKit text storage.
+        if let data = (value as NSString).data(using: String.Encoding.utf8.rawValue) {
+            value = String(decoding: data, as: UTF8.self)
+        } else {
+            value.makeContiguousUTF8()
+        }
+    }
+
+    /// Verify the entire readback as three byte spans without allocating the expected document.
+    /// AX range/count/selection metadata alone cannot rule out an edit outside the insertion.
+    private static func matchesEditBytes(before: String, range: Range<String.Index>, text: String, after: String) -> Bool {
+        let start = before.utf8.distance(from: before.utf8.startIndex, to: range.lowerBound)
+        let end = before.utf8.distance(from: before.utf8.startIndex, to: range.upperBound)
+        return before.utf8.withContiguousStorageIfAvailable { originalBytes in
+            text.utf8.withContiguousStorageIfAvailable { insertedBytes in
+                after.utf8.withContiguousStorageIfAvailable { resultBytes in
+                    let suffixCount = originalBytes.count - end
+                    guard resultBytes.count - insertedBytes.count == start + suffixCount else { return false }
+
+                    func matches(_ bytes: UnsafeBufferPointer<UInt8>, from source: Int, at target: Int, count: Int) -> Bool {
+                        count == 0 || memcmp(bytes.baseAddress! + source, resultBytes.baseAddress! + target, count) == 0
+                    }
+
+                    return matches(originalBytes, from: 0, at: 0, count: start)
+                        && matches(insertedBytes, from: 0, at: start, count: insertedBytes.count)
+                        && matches(originalBytes, from: end, at: start + insertedBytes.count, count: suffixCount)
+                } ?? false
+            } ?? false
+        } ?? false
     }
 
     /// K-50 experiment: when `pid` is non-nil, post the Cmd+V chord directly to that PID
