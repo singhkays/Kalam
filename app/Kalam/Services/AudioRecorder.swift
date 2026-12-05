@@ -757,8 +757,22 @@ final class AudioRecorder: @unchecked Sendable {
 
     private static func countNonZeroSamples(_ samples: [Float]) -> Int {
         samples.withUnsafeBufferPointer { buffer in
-            var count = 0
-            for sample in buffer where abs(sample) > 0.0001 {
+            guard let base = buffer.baseAddress else { return 0 }
+
+            let threshold: Float = 0.0001
+            let thresholds = SIMD4<Float>(repeating: threshold)
+            let vectorEnd = buffer.count - buffer.count % 4
+            var counts = SIMD4<UInt64>.zero
+            for offset in stride(from: 0, to: vectorEnd, by: 4) {
+                let lanes = UnsafeRawPointer(base + offset).loadUnaligned(as: SIMD4<Float>.self)
+                // Ordered comparisons preserve abs(sample) > threshold for NaNs and threshold ties.
+                let mask = (lanes .> thresholds) .| (lanes .< -thresholds)
+                let increments = SIMD4<UInt32>.zero.replacing(with: 1, where: mask)
+                counts &+= SIMD4<UInt64>(truncatingIfNeeded: increments)
+            }
+
+            var count = Int(counts.wrappedSum())
+            for offset in vectorEnd..<buffer.count where abs(buffer[offset]) > threshold {
                 count += 1
             }
             return count
@@ -804,6 +818,7 @@ final class AudioRecorder: @unchecked Sendable {
         let (callbacks, dropped) = exchange.stats()
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Stopped collecting samples=\(out.count, privacy: .public) durationMs=\(durationMs, privacy: .public) callbacks=\(callbacks, privacy: .public) dropped=\(dropped, privacy: .public)") }
 
+        // Count the final PCM, including both drains, without adding work to the render callback.
         let nonZeroCount = Self.countNonZeroSamples(out)
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio sample summary nonZeroSamples=\(nonZeroCount, privacy: .public) totalSamples=\(out.count, privacy: .public)") }
         setLastCaptureStats(CaptureStats(

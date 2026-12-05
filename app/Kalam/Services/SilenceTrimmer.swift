@@ -464,14 +464,16 @@ enum SilenceTrimmer {
         return max(-60.0, min(0.0, db))
     }
 
-    private static func windowedRms(samples: [Float], sampleRate: Int, windowMs: Int = 20) -> [Float] {
+    private static func windowedRms(
+        samples: [Float], sampleRate: Int, windowMs: Int = 20, droppingLeadingSamples: Int = 0
+    ) -> [Float] {
         let winSamples = max(1, (sampleRate * windowMs) / 1000)
         var rmsValues: [Float] = []
-        rmsValues.reserveCapacity(samples.count / winSamples + 1)
+        rmsValues.reserveCapacity((samples.count - droppingLeadingSamples) / winSamples + 1)
 
         samples.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
-            var i = 0
+            var i = droppingLeadingSamples
             while i < buffer.count {
                 let end = min(i + winSamples, buffer.count)
                 let countInt = end - i
@@ -487,14 +489,22 @@ enum SilenceTrimmer {
 
     /// Per-window RMS energy in clamped dB ([-60, 0]). Extracted verbatim
     /// from `trim` so the speech-quality guard and the endpointer agree.
-    static func windowedEnergiesDb(samples: [Float], sampleRate: Int, windowMs: Int = 20) -> [Float] {
-        windowedRms(samples: samples, sampleRate: sampleRate, windowMs: windowMs).map(rmsToClampedDb)
+    static func windowedEnergiesDb(
+        samples: [Float], sampleRate: Int, windowMs: Int = 20, droppingLeadingSamples: Int = 0
+    ) -> [Float] {
+        windowedRms(
+            samples: samples, sampleRate: sampleRate, windowMs: windowMs,
+            droppingLeadingSamples: droppingLeadingSamples
+        ).map(rmsToClampedDb)
     }
 
     static func percentile(_ xs: [Float], p: Float) -> Float {
-        if xs.isEmpty { return -120.0 }
+        percentile(inSorted: xs.sorted(), p: p)
+    }
+
+    static func percentile(inSorted sorted: [Float], p: Float) -> Float {
+        if sorted.isEmpty { return -120.0 }
         let pClamped = max(0.0, min(1.0, p))
-        let sorted = xs.sorted()
         let idx = Int(round(pClamped * Float(sorted.count - 1)))
         return sorted[idx]
     }
