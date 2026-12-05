@@ -170,34 +170,32 @@ final class SpeculativeASRSessionTests: XCTestCase {
         XCTAssertNil(tail)
     }
 
-    func testWindowReusePreviewRunsPastFifteenSecondsCancelsAtHandoffAndDropsOnCancel() async {
+    func testWindowReuseFollowsCommittedChunkAndCancelsWithoutDelayingFinalization() async {
         let firstReturned = expectation(description: "window reuse preview finishes at 16s")
         let secondStarted = expectation(description: "second window reuse preview starts at 29s")
         let previewCancelled = expectation(description: "second preview cancels at handoff")
         let gate = Gate()
         var previewCounts: [Int] = []
-        let capture = Capture(generation: 1, callbacks: [(256_000, 0)])
+        let committed = 192_960
+        let capture = Capture(generation: 1, callbacks: [(192_000, 100), (194_560, 180), (committed + 256_003, 0)])
+        capture.makeSnapshot = { range in
+            // 160 ms high / 40 ms low. The shared endpointer keeps the full
+            // segment and the quality guard sees a sustained run above floor.
+            range.map { $0 % 3200 < 2560 ? 0.2 : 0.01 }
+        }
         let session = SpeculativeASRSession(
             generation: 1,
             capture: capture,
             isReady: { true },
-            runWindowReusePreview: { samples, offset, padMs, _, _ in
-                var pcm = consume samples
-                defer { pcm.secureZero() }
-                previewCounts.append(pcm.count)
+            runWindowReusePreview: { samples, _ in
+                previewCounts.append(samples.count)
                 if previewCounts.count == 1 {
                     firstReturned.fulfill()
-                    return SilenceTrimmer.WindowReuseAnchor(
-                        startSampleOffset: offset,
-                        leadingTrimStart: 0,
-                        scale: 1.0,
-                        padMs: padMs
-                    )
+                    return
                 }
                 secondStarted.fulfill()
-                return await withTaskCancellationHandler {
+                await withTaskCancellationHandler {
                     await gate.wait()
-                    return nil
                 } onCancel: {
                     previewCancelled.fulfill()
                 }
@@ -209,23 +207,33 @@ final class SpeculativeASRSessionTests: XCTestCase {
             }
         )
 
+        defer {
+            session.cancel()
+            gate.open()
+        }
         watchRecording(session)
         await fulfillment(of: [firstReturned], timeout: 2)
-        // Let the @MainActor preview task store `windowReuseAnchor` and clear `windowReusePreviewTask`
-        for _ in 0..<5 { await Task.yield() }
-        capture.push(464_000, quietMs: 0)
+        await session.windowReusePreviewTask?.value
+        capture.push(committed + 464_010, quietMs: 0)
         await fulfillment(of: [secondStarted], timeout: 2)
         session.handoff(expectedGeneration: 1)
         await fulfillment(of: [previewCancelled], timeout: 2)
-        gate.open()
-
-        _ = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 470_000)) })
-        XCTAssertEqual(previewCounts, [256_000, 464_000])
-        XCTAssertNotNil(session.windowReuseState(for: 300, startSampleOffset: 0))
-        XCTAssertNil(session.windowReuseState(for: 1000, startSampleOffset: 0))
+        // Finalization must be able to drain while FluidAudio is still unwinding.
+        let stopped = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: committed + 470_000)) })
+        var finalSamples = stopped.take()
+        XCTAssertEqual(finalSamples.count, committed + 470_000)
+        finalSamples.secureZero()
+        XCTAssertEqual(previewCounts, [256_003, 464_010])
+        XCTAssertEqual(session.committedSampleOffset, committed)
+        XCTAssertEqual(capture.requestedRanges, [
+            0..<192_000, committed..<(committed + 256_003), (committed + 256_000)..<(committed + 464_010)
+        ])
+        XCTAssertNotNil(session.windowReuseContext(for: 300, startSampleOffset: committed))
+        XCTAssertNil(session.windowReuseContext(for: 1000, startSampleOffset: committed))
+        XCTAssertNil(session.windowReuseContext(for: 300, startSampleOffset: 0))
 
         session.cancel()
-        XCTAssertNil(session.windowReuseState(for: 300, startSampleOffset: 0))
+        XCTAssertNil(session.windowReuseContext(for: 300, startSampleOffset: committed))
     }
 
     private var processor: TranscriptPostProcessor {
@@ -298,6 +306,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         private let idle = AsyncStream<Void>.makeStream()
         private(set) var requestedRanges: [Range<Int>] = []
         var onIdle: (() -> Void)?
+        var makeSnapshot: ((Range<Int>) -> [Float])?
 
         init(generation: Int, initial: (Int, Int)? = nil, callbacks: [(Int, Int)] = []) {
             self.generation = generation
@@ -342,7 +351,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         func snapshotCapturedSamples(expectedGeneration: Int, range: Range<Int>) -> [Float]? {
             guard expectedGeneration == generation, let frame, range.upperBound <= frame.count else { return nil }
             requestedRanges.append(range)
-            return Array(repeating: 0, count: range.count)
+            return makeSnapshot?(range) ?? Array(repeating: 0, count: range.count)
         }
     }
 }

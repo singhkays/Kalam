@@ -1863,11 +1863,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     if !tailHandled && samples.count > session.committedSampleOffset {
                         let tailSlice = Array(samples[session.committedSampleOffset...])
-                        let tailReuse = session.windowReuseState(for: padMs, startSampleOffset: session.committedSampleOffset)
+                        let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: session.committedSampleOffset)
                         if var tailPrepared = await self.audioPreparation.prepare(
                             samples: consume tailSlice,
-                            padMs: padMs,
-                            windowReuseAnchor: tailReuse?.anchor
+                            padMs: padMs
                         ) {
                             defer { tailPrepared.samples.secureZero() }
                             guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
@@ -1880,7 +1879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 let tailAsrStart = CFAbsoluteTimeGetCurrent()
                                 let tailTranscript = try await self.asr.transcribe(
                                     samples: consume tailNorm,
-                                    reuse: tailPrepared.usedLockedAnchor ? tailReuse?.context : nil
+                                    reuse: tailReuse
                                 )
                                 guard !Task.isCancelled else { return }
                                 parts.append(tailTranscript.text)
@@ -1971,11 +1970,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         usedSpeculative = false
                         var preparationInput: [Float] = []
                         swap(&preparationInput, &samples)
-                        let fullReuse = speculativeSession?.windowReuseState(for: padMs, startSampleOffset: 0)
+                        let fullReuse = speculativeSession?.windowReuseContext(for: padMs, startSampleOffset: 0)
                         guard var prepared = await self.audioPreparation.prepare(
                             samples: consume preparationInput,
-                            padMs: padMs,
-                            windowReuseAnchor: fullReuse?.anchor
+                            padMs: padMs
                         ) else { return }
                         defer { prepared.samples.secureZero() }
                         guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
@@ -2013,7 +2011,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                         let transcript = try await self.asr.transcribe(
                             samples: consume normalized,
-                            reuse: prepared.usedLockedAnchor ? fullReuse?.context : nil
+                            reuse: fullReuse
                         )
                         text = transcript.text
                         timings = transcript.timings

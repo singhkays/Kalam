@@ -464,6 +464,20 @@ actor ASRService {
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
+        return try await recognize(pcm, using: configuration, reuse: reuse)
+    }
+
+    /// The preview preparation actor owns and wipes this PCM. Borrowing the
+    /// array keeps the prepared prefix available after FluidAudio returns.
+    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext) async {
+        _ = try? await recognize(samples, using: nil, reuse: context)
+    }
+
+    private func recognize(
+        _ pcm: [Float],
+        using configuration: ModelsConfiguration?,
+        reuse: BatchWindowReuseContext?
+    ) async throws -> ASRTranscript {
         // A cancelled decode can reach this actor after a newer request has
         // selected a model. It must leave the active model and warmup alone.
         try Task.checkCancellation()

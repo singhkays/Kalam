@@ -8,37 +8,21 @@ actor AudioPreparation {
         let trimmedSampleCount: Int
         let trimCompletedAt: CFAbsoluteTime
         let quality: SpeechQualityGuard.Diagnostics?
-        let usedLockedAnchor: Bool
         var samples: [Float]
     }
 
     func prepare(
         samples: consuming [Float],
-        padMs: Int,
-        windowReuseAnchor: SilenceTrimmer.WindowReuseAnchor? = nil
+        padMs: Int
     ) -> Result? {
         var input = consume samples
         defer { input.secureZero() }
         guard !Task.isCancelled else { return nil }
 
         let originalSampleCount = input.count
-        var usedLockedAnchor = false
-        var trimmedResult: SilenceTrimmer.TrimmedNormalizedResult
-        if let anchor = windowReuseAnchor,
-           let anchored = SilenceTrimmer.prepareWithLockedAnchor(
-               samples: input,
-               anchor: anchor,
-               sampleRate: 16_000
-           ) {
-            trimmedResult = anchored
-            usedLockedAnchor = true
-        } else {
-            trimmedResult = SilenceTrimmer.trimAndNormalizeWithEnergies(
-                samples: input,
-                sampleRate: 16_000,
-                padMs: padMs
-            )
-        }
+        var trimmedResult = SilenceTrimmer.trimAndNormalizeWithEnergies(
+            samples: input, sampleRate: 16_000, padMs: padMs
+        )
         defer { trimmedResult.samples.secureZero() }
         input.secureZero()
         input.removeAll(keepingCapacity: false)
@@ -65,7 +49,6 @@ actor AudioPreparation {
             trimmedSampleCount: trimmedSampleCount,
             trimCompletedAt: trimCompletedAt,
             quality: quality,
-            usedLockedAnchor: usedLockedAnchor,
             samples: consume accepted
         )
     }
