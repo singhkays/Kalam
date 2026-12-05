@@ -191,6 +191,7 @@ final class DictationStateMachineTests: XCTestCase {
             .keyUp(session: b),
             .captureEnded(session: b, result: .delivered),
             .asrStarted(session: b),
+            .inputInvalidated(session: b),
             .asrFinished(session: b, result: .text),
             .insertSucceeded(session: b, outcome: .pasted),
             .insertFailed(session: b),
@@ -201,6 +202,21 @@ final class DictationStateMachineTests: XCTestCase {
                              "stale event \(event) against \(state) must be dropped BY POLICY")
             }
         }
+    }
+
+    func testInputInvalidationDiscardsUncommittedAudio() {
+        for state: DictationState in [
+            .recording(session: a, locked: true),
+            .finalizing(session: a),
+            .transcribing(session: a),
+        ] {
+            let transition = DictationStateMachine.transition(state, .inputInvalidated(session: a))
+            XCTAssertEqual(transition?.next, .cancelled(session: a, reason: .abandoned))
+            XCTAssertEqual(transition?.effects, [.cancelWork(sessions: [a]), .discardAudio(session: a)])
+        }
+        let committed = DictationStateMachine.transition(.inserting(session: a), .inputInvalidated(session: a))
+        XCTAssertEqual(committed?.next, .done(session: a, outcome: .held))
+        XCTAssertEqual(committed?.effects, [.preserveTranscript(session: a, notice: .now), .cancelWork(sessions: [a])])
     }
 
     func testTerminalsAreRestingStates() {

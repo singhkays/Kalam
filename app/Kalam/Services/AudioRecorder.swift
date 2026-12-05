@@ -30,6 +30,13 @@ final class CapturedPCM {
         return result
     }
 
+    var count: Int { samples.count }
+
+    func discard() {
+        samples.secureZero()
+        samples.removeAll()
+    }
+
     deinit { samples.secureZero() }
 }
 
@@ -551,11 +558,11 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
-    private func startCollecting() throws {
+    private func startCollecting(maxSamples: Int?) throws {
         // microphone recovery after sleep or device change: reset capture state BEFORE touching the engine — the old
         // order (reset at the end) left stale state when engine.start()
         // failed, and the failure was silently swallowed.
-        exchange.resetForNewSession()
+        exchange.resetForNewSession(maxSamples: maxSamples)
         timingMarks.beginSession()
 
         // Prefer AVAudioSinkNode over installTap to receive true HAL render slices
@@ -668,6 +675,7 @@ final class AudioRecorder: @unchecked Sendable {
     @MainActor
     func startCollectingBounded(
         deadline: ContinuousClock.Instant,
+        maxSamples: Int? = nil,
         operations: StartOperations? = nil,
         commit: () -> Bool
     ) async -> AudioStartPolicy.Outcome {
@@ -680,7 +688,7 @@ final class AudioRecorder: @unchecked Sendable {
                 guard Self.defaultInputDeviceLooksAlive() else {
                     throw AudioRecorderError.invalidInputFormat
                 }
-                try startCollecting()
+                try startCollecting(maxSamples: maxSamples)
             },
             discard: { [self] in discardUncommittedStart() },
             scheduleDeadline: { fire in
@@ -1022,8 +1030,12 @@ final class AudioRecorder: @unchecked Sendable {
     /// (the test host has no microphone input device, so AVAudioEngine input
     /// graph construction asserts — the app's onboarding guarantees one in
     /// production). Mirrors the state portion of `startCollecting()`.
-    func beginCollectingForTesting() {
-        exchange.resetForNewSession()
+    func beginCollectingForTesting(maxSamples: Int? = nil) {
+        exchange.resetForNewSession(maxSamples: maxSamples)
+    }
+
+    func discardBufferedCapture() {
+        exchange.discardCapture(expectedGeneration: captureGeneration)
     }
     
     /// Render-thread entry point (installTap callback). Never blocks — the

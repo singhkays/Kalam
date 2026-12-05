@@ -1,3 +1,5 @@
+import AppKit
+import AVFoundation
 import Foundation
 @preconcurrency import FluidAudio
 import XCTest
@@ -28,6 +30,162 @@ final class ASRModelSelectionTests: XCTestCase {
         XCTAssertEqual(modelVersion, .v2)
         XCTAssertTrue(status.isReady)
         XCTAssertFalse(status.isSetupIssue)
+    }
+
+    func testSelectedModelCanRecordWhileItsExistingLoadIsSuspended() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.v2, in: library)
+        let other = try makeConfiguration(.ultra, in: library)
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+        let initialization = Task { try await service.initialize(using: config) }
+        try await loader.waitForStart(.v2)
+
+        let availability = await service.recordingAvailability(for: config.asrSelection)
+        if case .loading = availability {} else {
+            XCTFail("The selected model should admit recording during its existing load")
+        }
+        let otherAvailability = await service.recordingAvailability(for: other.asrSelection)
+        XCTAssertEqual(otherAvailability, .blocked)
+
+        await loader.finish(.v2, fails: false)
+        try await initialization.value
+        let readyAvailability = await service.recordingAvailability(for: config.asrSelection)
+        XCTAssertEqual(readyAvailability, .ready)
+    }
+
+    func testRerecordingDiscardsTheOlderClipAndWaitsForTheSameLoad() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.v2, in: library)
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+        let initialization = Task { try await service.initialize(using: config) }
+        try await loader.waitForStart(.v2)
+        guard case .loading(let load) = await service.recordingAvailability(for: config.asrSelection) else {
+            await loader.finish(.v2, fails: true)
+            return XCTFail("Expected an in-flight load")
+        }
+
+        let delegate = AppDelegate(asr: service, selectedASRModel: { config.asrSelection })
+        let (oldSession, oldWork) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        XCTAssertEqual(delegate.overlayMessageForTesting, "Preparing model…")
+        await waitForRecordingWaiter(on: service)
+        XCTAssertEqual(delegate.dictationStateForTesting, .finalizing(session: oldSession))
+        let firstPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        XCTAssertEqual(firstPCM.count, 16_000)
+
+        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        XCTAssertNotEqual(session, oldSession)
+        XCTAssertEqual(firstPCM.count, 0)
+        await oldWork?.value
+        await waitForRecordingWaiter(on: service)
+        let secondPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        XCTAssertEqual(secondPCM.count, 16_000)
+        XCTAssertEqual(delegate.dictationStateForTesting, .finalizing(session: session))
+
+        await loader.finish(.v2, fails: true)
+        _ = await initialization.result
+        await work?.value
+        XCTAssertEqual(delegate.dictationStateForTesting, .cancelled(session: session, reason: .abandoned))
+        XCTAssertEqual(delegate.overlayMessageForTesting, "Model initialization failed")
+        XCTAssertEqual(secondPCM.count, 0)
+        XCTAssertNil(delegate.earlyPCMForTesting)
+        XCTAssertNil(delegate.heldTranscriptForTesting)
+        let starts = await loader.startCount
+        XCTAssertEqual(starts, 1)
+    }
+
+    func testEscapeReleasesPendingAudioBeforeTheLoadFinishes() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.v2, in: library)
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+        let initialization = Task { try await service.initialize(using: config) }
+        try await loader.waitForStart(.v2)
+        guard case .loading(let load) = await service.recordingAvailability(for: config.asrSelection) else {
+            await loader.finish(.v2, fails: true)
+            return XCTFail("Expected an in-flight load")
+        }
+
+        let delegate = AppDelegate(asr: service, selectedASRModel: { config.asrSelection })
+        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        await waitForRecordingWaiter(on: service)
+        let pendingPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        XCTAssertEqual(pendingPCM.count, 16_000)
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 53
+        ))
+        let suite = "KalamEarlyEscape-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: GeneralSettingsKeys.escapeCancelsRecording)
+        delegate.handleEscapeEvent(event, defaults: defaults)
+        XCTAssertEqual(pendingPCM.count, 0, "Escape must wipe PCM synchronously")
+        XCTAssertNil(delegate.earlyPCMForTesting)
+        XCTAssertEqual(delegate.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
+
+        // Teardown must finish with the loader deliberately still suspended.
+        await waitForRecordingWaiter(on: service, count: 0)
+        let availability = await service.recordingAvailability(for: config.asrSelection)
+        XCTAssertEqual(availability, .loading(load))
+        await loader.finish(.v2, fails: false)
+        try await initialization.value
+        await work?.value
+        XCTAssertNil(delegate.heldTranscriptForTesting)
+    }
+
+    func testRecordingWaitTimesOutWithoutStartingAnotherLoad() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.v2, in: library)
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+        let initialization = Task { try await service.initialize(using: config) }
+        try await loader.waitForStart(.v2)
+        guard case .loading(let load) = await service.recordingAvailability(for: config.asrSelection) else {
+            await loader.finish(.v2, fails: true)
+            return XCTFail("Expected an in-flight load")
+        }
+
+        let result = await service.waitForRecordingLoad(load, timeout: .milliseconds(10))
+        XCTAssertEqual(result, .timedOut)
+        let count = await service.recordingWaiterCountForTesting
+        XCTAssertEqual(count, 0)
+        let availability = await service.recordingAvailability(for: config.asrSelection)
+        XCTAssertEqual(availability, .loading(load))
+
+        await loader.finish(.v2, fails: false)
+        try await initialization.value
+        let starts = await loader.startCount
+        XCTAssertEqual(starts, 1)
+    }
+
+    private func makeAudioBuffer() throws -> AVAudioPCMBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false
+        ))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+        buffer.frameLength = buffer.frameCapacity
+        let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<Int(buffer.frameLength) {
+            channel[index] = 0.2 * sin(Float(index) * 0.08)
+        }
+        return buffer
+    }
+
+    private func waitForRecordingWaiter(on service: ASRService, count: Int = 1) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await service.recordingWaiterCountForTesting != count {
+            guard .now < deadline else {
+                return XCTFail("Expected \(count) active recording waiters")
+            }
+            await Task.yield()
+        }
     }
 
     func testOlderSuccessCannotReplaceNewerSelection() async throws {
@@ -149,8 +307,16 @@ final class ASRModelSelectionTests: XCTestCase {
         let service = ASRService(loadModel: loader.load)
         let first = Task { try await service.initialize(using: old) }
         try await loader.waitForStart(.v2)
+        guard case .loading(let oldLoad) = await service.recordingAvailability(for: old.asrSelection) else {
+            await loader.finish(.v2, fails: fails)
+            return XCTFail("Expected an in-flight load")
+        }
+        let waiting = Task { await service.waitForRecordingLoad(oldLoad) }
+        await waitForRecordingWaiter(on: service)
         let second = Task { try await service.initialize(using: new) }
         try await loader.waitForStart(.ultra)
+        let recordingResult = await waiting.value
+        XCTAssertEqual(recordingResult, .superseded)
         await loader.finish(.ultra, fails: false)
         try await second.value
         await loader.finish(.v2, fails: fails)
@@ -160,6 +326,14 @@ final class ASRModelSelectionTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
+        do {
+            _ = try await service.transcribe(samples: [0], recordingLoad: oldLoad)
+            XCTFail("The old dictation must never use the replacement model")
+        } catch Kalam_test.ASRError.notInitialized {
+            // The recording is bound to the original generation.
+        }
+        let starts = await loader.startCount
+        XCTAssertEqual(starts, 2)
         let status = await service.status
         let model = await service.currentModelVersion
         XCTAssertTrue(status.isReady)
@@ -247,10 +421,12 @@ private actor ExpectationFlag {
 }
 
 private actor ControlledModelLoader {
+    private(set) var startCount = 0
     private var loads: [ASRModelVersion: CheckedContinuation<AsrManager, Error>] = [:]
 
     func load(_ directory: URL, _ library: URL, _ version: ASRModelVersion, _: ASRConfig) async throws -> AsrManager {
         XCTAssertEqual(directory.deletingLastPathComponent().path, library.path)
+        startCount += 1
         return try await withCheckedThrowingContinuation { continuation in
             loads[version] = continuation
         }

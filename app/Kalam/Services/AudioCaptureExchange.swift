@@ -34,6 +34,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         var sessionGeneration = 0
         var callbackCount = 0
         var sampleBuffer: [Float] = []
+        var remainingCaptureSamples: Int?
         var recentWaveformSamples = [Float](repeating: 0, count: AudioCaptureExchange.waveformCapacity)
         var waveformEnd = 0
         var waveformCount = 0
@@ -221,7 +222,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
             processDeferred(into: &state)
             if Self.isDirectTargetFormat(format) {
                 if let existing = state.converter, existing.inputFormat != format {
-                    drain(existing, into: &state.sampleBuffer)
+                    drain(existing, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
                     state.converter = nil
                     state.converterInputSampleRate = 0
                     state.converterInputChannelCount = 0
@@ -344,7 +345,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     /// Deferred buffers are session-scoped: a new session must never inherit
     /// the previous one's queued audio.
-    func resetForNewSession() {
+    func resetForNewSession(maxSamples: Int? = nil) {
         withCaptureBoundary { state in
             _ = takeDeferred()
             state.sessionGeneration += 1
@@ -352,9 +353,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             state.callbackCount = 0
             state.sampleBuffer.secureZero()
             state.sampleBuffer.removeAll(keepingCapacity: true)
-            if state.sampleBuffer.capacity < 16_000 * 15 {
-                state.sampleBuffer.reserveCapacity(16_000 * 15)
-            }
+            state.remainingCaptureSamples = maxSamples
+            state.sampleBuffer.reserveCapacity(maxSamples ?? 16_000 * 15)
             Self.zeroPCMBuffer(state.scratchInputBuffer)
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
             state.converter?.reset()
@@ -609,12 +609,12 @@ final class AudioCaptureExchange: @unchecked Sendable {
         lock.withLock { state in
             guard expectedGeneration == nil || state.sessionGeneration == expectedGeneration else { return [] }
             var leftovers: [Float] = []
-            drain(state.converter, into: &leftovers)
+            drain(state.converter, into: &leftovers, remaining: &state.remainingCaptureSamples)
             return leftovers
         }
     }
 
-    private func drain(_ converter: AVAudioConverter?, into samples: inout [Float]) {
+    private func drain(_ converter: AVAudioConverter?, into samples: inout [Float], remaining: inout Int?) {
         guard let converter,
               let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 2048) else { return }
         defer { converter.reset() }
@@ -627,7 +627,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
             }
             let frames = Int(out.frameLength)
             if frames > 0, let channel = out.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: frames))
+                Self.appendCapture(UnsafeBufferPointer(start: channel, count: frames), to: &samples, remaining: &remaining)
                 memset(channel, 0, frames * MemoryLayout<Float>.stride)
             }
             if status != .haveData || frames == 0 { break }
@@ -663,7 +663,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     private func append(_ samples: UnsafeBufferPointer<Float>, into state: inout State) {
-        state.sampleBuffer.append(contentsOf: samples)
+        Self.appendCapture(samples, to: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
         // The final deferred drain still contributes to ASR input after stop.
         // It must not repopulate the waveform ring.
         guard state.collecting, !samples.isEmpty else { return }
@@ -675,6 +675,18 @@ final class AudioCaptureExchange: @unchecked Sendable {
         state.recentWaveformSamples.replaceSubrange(0..<(recent.count - firstCount), with: recent.dropFirst(firstCount))
         state.waveformEnd = (state.waveformEnd + recent.count) % recentWaveformCapacity
         state.waveformCount = min(state.waveformCount + recent.count, recentWaveformCapacity)
+    }
+
+    private static func appendCapture(
+        _ samples: UnsafeBufferPointer<Float>, to buffer: inout [Float], remaining: inout Int?
+    ) {
+        if let available = remaining {
+            let count = min(samples.count, available)
+            buffer.append(contentsOf: samples.prefix(count))
+            remaining = available - count
+        } else {
+            buffer.append(contentsOf: samples)
+        }
     }
 
     private static func isDirectTargetFormat(_ format: AVAudioFormat) -> Bool {
@@ -737,7 +749,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
         if Self.isDirectTargetFormat(inputFormat), let channel = buffer.floatChannelData?[0] {
             if let existing = state.converter, existing.inputFormat != inputFormat {
-                drain(existing, into: &state.sampleBuffer)
+                drain(existing, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
                 state.converter = nil
                 state.converterInputSampleRate = 0
                 state.converterInputChannelCount = 0
@@ -747,7 +759,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
 
         if state.converter?.inputFormat != inputFormat {
-            drain(state.converter, into: &state.sampleBuffer)
+            drain(state.converter, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
             state.converter = AVAudioConverter(from: inputFormat, to: targetFormat)
             state.converterInputSampleRate = inputFormat.sampleRate
             state.converterInputChannelCount = inputFormat.channelCount

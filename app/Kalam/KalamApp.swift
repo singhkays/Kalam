@@ -205,7 +205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var setupMenuItem: NSMenuItem!
-    private let asr = ASRService()
+    private let asr: ASRService
+    private let selectedASRModel: () -> ASRModelSelection
     private let audio = AudioRecorder()
     private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
@@ -219,6 +220,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var heldTranscript: PasteService.HeldTranscript?
     private var heldDeliveryTask: Task<Void, Never>?
     private var recordingSpeculation: SpeculativeASRSession?
+
+    private struct EarlyRecording {
+        static let maxSeconds = 30
+        static let maxSamples = maxSeconds * 16_000
+        let session: SessionID
+        let load: ASRService.RecordingLoad
+        var bufferedPCM: CapturedPCM?
+    }
+    private var earlyRecording: EarlyRecording?
 
     // K-52: pure lifecycle decision state (DictationStateMachine). Mutated
     // only through dispatchLifecycle, which realizes the machine's ordered
@@ -306,6 +316,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let recordingChime = NSSound(named: NSSound.Name("Breeze"))
     private var recordingChimePlayer: AVAudioPlayer?
     private let recordingChimeVolume: Float = 0.15
+
+    override convenience init() {
+        self.init(asr: ASRService(), selectedASRModel: { ModelsConfiguration.load().asrSelection })
+    }
+
+    init(asr: ASRService, selectedASRModel: @escaping () -> ASRModelSelection) {
+        self.asr = asr
+        self.selectedASRModel = selectedASRModel
+        super.init()
+    }
 
     /// One-time sweep of defaults keys left by removed features (K-55
     /// auto-degrade, K-57 retention, K-58 fn advisor — all cut 2026-10-02).
@@ -442,8 +462,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // itself updates synchronously via store ping and never waits
                 // on this path.
                 self.invalidateOnboardingSnapshot()
-                if self.requestedASRSelection != ModelsConfiguration.load().asrSelection {
+                let selected = self.selectedASRModel()
+                if self.requestedASRSelection != selected {
                     self.isASRReady = false
+                    self.cancelPendingStartIfActive(reason: "modelChanged")
+                }
+                if let early = self.earlyRecording, early.load.selection != selected {
+                    self.abandonEarlyRecording(message: "Model changed. Try again.")
                 }
                 self.modelsConfigCoalesceTask?.cancel()
                 let run = Task { @MainActor [weak self] in
@@ -558,6 +583,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelPendingStartIfActive(reason: "terminate")
         stopRecordingDucking()
         transcriptionWork?.task.cancel()
+        if let early = earlyRecording {
+            clearEarlyRecording(session: early.session)
+            recordingStopTask?.cancel()
+            audio.discardBufferedCapture()
+        }
         cancelMicStallWatchdog()
         notificationObservers.forEach(NotificationCenter.default.removeObserver)
         notificationObservers.removeAll()
@@ -624,7 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 readyMaxAge: Self.onboardingSnapshotReadyMaxAge,
                 incompleteMaxAge: Self.onboardingSnapshotMaxAge
             )
-            let fastPermissionsValid = !cached.canStartDictating || (
+            let fastPermissionsValid = cached.hasIncompleteRequirements || (
                 AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
                 AccessibilityHelper.isTrusted
             )
@@ -1041,6 +1071,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isASRReady = status.isReady
         isASRSetupIssue = status.isSetupIssue
         asrRecordingBlockMessage = status.recordingBlockMessage
+        if !status.isReady, isRecording, earlyRecording?.load.selection == selection {
+            abandonEarlyRecording(message: status.recordingBlockMessage)
+        }
     }
 
     private func refreshAudioInputAfterDeviceChange() {
@@ -1058,6 +1091,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             streamIsLive: audio.captureEngineIsRunning && audioMonitor?.recordingDeviceIsAlive != false
         )
         switch action {
+        case .finishCapture where earlyRecording != nil, .finishDrain where earlyRecording != nil:
+            abandonEarlyRecording(message: "Microphone disconnected", action: .openMicrophoneSettings)
         case .rebuildGraph:
             refreshDeferredInputWhenIdle()
         case .abandonPendingStart:
@@ -1107,6 +1142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A bounded start in flight across sleep cannot be trusted to commit:
         // abandon it (self-cleans) so the first post-wake press starts fresh.
         cancelPendingStartIfActive(reason: "wake")
+        if let early = earlyRecording {
+            clearEarlyRecording(session: early.session)
+            recordingStopTask?.cancel()
+        }
         cancelSpeculativeASR()
         stopRecordingDucking()
         let wasLifecycleActive = lifecycle.isActive
@@ -1163,6 +1202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for event in events {
             switch event {
             case .start(let triggerMode):
+                if !isRecording { abandonEarlyRecording() }
                 pttDownTime = now
                 var probe = RecordingStartLatencyProbe()
                 probe.markWithTime(.hotkeyReceived, now)
@@ -1279,15 +1319,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.showError("Microphone not ready", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             return false
         }
-        guard isASRReady else {
-            logger.warning("PTT ignored because ASR is not ready; setupIssue=\(self.isASRSetupIssue, privacy: .public)")
-            if isASRSetupIssue {
-                showOnboardingWindow(mode: .repair)
-                overlay.showError(asrRecordingBlockMessage, action: nil, autoHideAfter: 4.0)
-            } else {
-                overlay.showInfoAndAutoHide(asrRecordingBlockMessage)
+        let recordingLoad: ASRService.RecordingLoad?
+        let selectionToValidate: ASRModelSelection?
+        if isASRReady {
+            recordingLoad = nil
+            selectionToValidate = nil
+        } else {
+            let selection = selectedASRModel()
+            let availability = await asr.recordingAvailability(for: selection)
+            guard pendingStartGeneration == pendingGeneration, !Task.isCancelled else { return false }
+            selectionToValidate = selection
+            switch availability {
+            case .ready:
+                recordingLoad = nil
+            case .loading(let load):
+                recordingLoad = load
+            case .blocked:
+                logger.warning("PTT ignored because the selected ASR model is unavailable")
+                if requestedASRSelection == selection, isASRSetupIssue {
+                    showOnboardingWindow(mode: .repair)
+                    overlay.showError(asrRecordingBlockMessage, action: nil, autoHideAfter: 4.0)
+                } else {
+                    overlay.showInfoAndAutoHide("Preparing model…")
+                }
+                return false
             }
-            return false
         }
         startLatencyProbe?.mark(.guardsCompleted)
 
@@ -1323,8 +1379,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
-        let startOutcome = await audio.startCollectingBounded(deadline: deadline) {
-            pendingStartGeneration == pendingGeneration && pttState.commitPending()
+        let startOutcome = await audio.startCollectingBounded(
+            deadline: deadline, maxSamples: recordingLoad == nil ? nil : EarlyRecording.maxSamples
+        ) {
+            pendingStartGeneration == pendingGeneration &&
+                (selectionToValidate.map { $0 == selectedASRModel() } ?? true) && pttState.commitPending()
         }
         guard startOutcome == .started else {
             if startOutcome != .superseded, pendingStartGeneration == pendingGeneration {
@@ -1336,6 +1395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startLatencyProbe?.mark(.engineStarted)
         recordingSessions.beginNewRecording()
         let sessionID = recordingSessions.currentSessionID!
+        earlyRecording = recordingLoad.map { EarlyRecording(session: sessionID, load: $0) }
         let triggerMode = pttState.recordingTriggerMode ?? .hold
         audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
         // Present "recording" only once audio is actually flowing. The capsule is
@@ -1390,12 +1450,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startMicStallWatchdog(isHoldMode: triggerMode == .hold)
         let isBluetoothStart = self.audio.lastSessionTiming.transportTag == "bluetooth"
         cancelSpeculativeASR()
-        let speculation = SpeculativeASRSession(
-            generation: audio.captureGeneration, capture: audio, preparation: audioPreparation, asr: asr
-        )
-        recordingSpeculation = speculation
+        if recordingLoad == nil {
+            recordingSpeculation = SpeculativeASRSession(
+                generation: audio.captureGeneration, capture: audio, preparation: audioPreparation, asr: asr
+            )
+        }
         let speculationDefaults = UserDefaults.standard
-        speculation.watchRecording(
+        recordingSpeculation?.watchRecording(
             enabled: LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: speculationDefaults),
             isBluetooth: isBluetoothStart,
             padMs: isBluetoothStart ? 1000 : 300,
@@ -1500,14 +1561,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingSpeculation = nil
     }
 
+    private func clearEarlyRecording(session: SessionID) {
+        guard earlyRecording?.session == session else { return }
+        earlyRecording?.bufferedPCM?.discard()
+        earlyRecording = nil
+    }
+
+    private func abandonEarlyRecording(message: String? = nil, action: DictationOverlayController.OverlayAction? = nil) {
+        guard let early = earlyRecording else { return }
+        let wasRecording = isRecording
+        let hasCommittedText = lifecycle.phase == .inserting
+        guard dispatchLifecycle(.inputInvalidated(session: early.session), context: "early-recording-invalidated") else { return }
+        dictationDestination = nil
+        dictationTargetElement = nil
+        if wasRecording {
+            pttState.recordingDidStop()
+            cancelMicStallWatchdog()
+            stopRecordingDucking()
+            discardRecordingAudio()
+        } else {
+            recordingStopTask?.cancel()
+        }
+        if hasCommittedText { return }
+        if let message {
+            overlay.showError(message, action: action, autoHideAfter: 4.0)
+        } else if let heldTranscript {
+            showHeldTranscript(heldTranscript)
+        } else {
+            overlay.hide()
+        }
+    }
+
+    private func awaitEarlyModel(_ load: ASRService.RecordingLoad, session: SessionID, pcm: CapturedPCM, showsModelPreparation: Bool) async -> Bool {
+        guard earlyRecording?.session == session else { return false }
+        earlyRecording?.bufferedPCM = pcm
+        let result = await asr.waitForRecordingLoad(load)
+        guard !Task.isCancelled, earlyRecording?.session == session else { return false }
+        guard selectedASRModel() == load.selection else {
+            abandonEarlyRecording(message: "Model changed. Try again.")
+            return false
+        }
+        switch result {
+        case .ready:
+            earlyRecording?.bufferedPCM = nil
+            if showsModelPreparation { overlay.showTranscribing() }
+            return true
+        case .failed:
+            abandonEarlyRecording(message: "Model initialization failed")
+        case .timedOut:
+            abandonEarlyRecording(message: "Model load timed out")
+        case .superseded, .cancelled:
+            abandonEarlyRecording()
+        }
+        return false
+    }
+
     /// Mid-hold stall watchdog (Bluetooth-dropout hardening). Polls the tap
     /// callback count after a start grace; on stall it replaces the recording
     /// pill with a mic error (with a mic-settings action) so the user can
     /// release and retry instead of dictating into a dead mic. On recovery it
     /// re-shows the recording pill (timer restarts — cosmetic, documented).
-    /// Warn-only: capture, transcription, and paste behavior are unchanged.
+    /// Early recordings also end at their capture deadline.
     private func startMicStallWatchdog(isHoldMode: Bool) {
         cancelMicStallWatchdog()
+        let earlyCaptureDeadline = earlyRecording.map { _ in ContinuousClock.now + .seconds(EarlyRecording.maxSeconds) }
         micStallWatchdogTask = Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: UInt64(MicStallMonitor.graceMs) * 1_000_000)
@@ -1516,6 +1633,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             while !Task.isCancelled, self.isRecording {
                 try? await Task.sleep(nanoseconds: UInt64(MicStallMonitor.pollIntervalMs) * 1_000_000)
                 guard !Task.isCancelled, self.isRecording else { return }
+                if let earlyCaptureDeadline, .now >= earlyCaptureDeadline {
+                    self.abandonEarlyRecording(message: "Recording limit reached")
+                    return
+                }
                 switch monitor.observe(count: self.audio.publishedCallbackCount()) {
                 case .ok:
                     break
@@ -1601,8 +1722,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if !interruptedByDeviceChange { playRecordingChime() }
 
-        overlay.showTranscribing()
-        
+        let recordingLoad = earlyRecording?.load
+        let showsModelPreparation = recordingLoad != nil && !isASRReady
+        if showsModelPreparation {
+            overlay.showPreparingModel()
+        } else {
+            overlay.showTranscribing()
+        }
+
         // Capture PTT times on MainActor before detaching
         let pttDown = self.pttDownTime
         let pttUp = self.pttUpTime
@@ -1673,6 +1800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer { speculativeSession?.cancel() }
             guard let self else { return }
             defer {
+                self.clearEarlyRecording(session: stopSessionID)
                 if self.transcriptionWork?.session == stopSessionID { self.transcriptionWork = nil }
             }
             guard !Task.isCancelled else { return }
@@ -1713,13 +1841,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 captured = await stopTask.value
             }
-            var samples = captured.take()
-            defer { samples.secureZero() }
+            defer { captured.discard() }
             let interruptedDuringDrain = self.interruptedDrainGeneration == audioGeneration
             if interruptedDuringDrain { self.interruptedDrainGeneration = nil }
             let captureWasInterrupted = interruptedByDeviceChange || interruptedDuringDrain
             let cancelled = Task.isCancelled
-            guard !samples.isEmpty else {
+            guard captured.count > 0 else {
                 Self.finishEmptyStop(
                     session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
                     cancelled: cancelled, interrupted: captureWasInterrupted,
@@ -1730,6 +1857,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             guard !cancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+            if recordingLoad != nil {
+                if captureWasInterrupted {
+                    self.abandonEarlyRecording(message: "Microphone disconnected", action: .openMicrophoneSettings)
+                    return
+                }
+                if captured.count >= EarlyRecording.maxSamples {
+                    self.abandonEarlyRecording(message: "Recording limit reached")
+                    return
+                }
+            }
             let afterStop = CFAbsoluteTimeGetCurrent()
             let keyDownToUp = pttUp - pttDown
             let upToSamples = afterStop - keyUpToStopStart
@@ -1782,6 +1919,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             
+            if let recordingLoad {
+                guard await self.awaitEarlyModel(
+                    recordingLoad, session: stopSessionID, pcm: captured, showsModelPreparation: showsModelPreparation
+                ) else { return }
+                stageMark("model-ready")
+            }
+            var samples = captured.take()
+            defer { samples.secureZero() }
+
             // Trim with hysteresis/hangover/padding + conservative fallback
             // K-51: fused endpointing + peak normalization (one pass).
             // Bluetooth SCO ramps: the first ~0.5-1s arrives attenuated
@@ -2011,13 +2157,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                         let transcript = try await self.asr.transcribe(
                             samples: consume normalized,
-                            reuse: fullReuse
+                            reuse: fullReuse,
+                            recordingLoad: recordingLoad
                         )
                         text = transcript.text
                         timings = transcript.timings
                         guard !Task.isCancelled else { return }
                         let asrEnd = CFAbsoluteTimeGetCurrent()
                         asrMs = Int((asrEnd - asrStart) * 1000)
+                    }
+                }
+                if let recordingLoad {
+                    guard !Task.isCancelled, self.earlyRecording?.session == stopSessionID else { return }
+                    guard self.selectedASRModel() == recordingLoad.selection else {
+                        self.abandonEarlyRecording(message: "Model changed. Try again.")
+                        return
                     }
                 }
                 let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2115,6 +2269,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 try Task.checkCancellation()
                 guard self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                if let recordingLoad, self.selectedASRModel() != recordingLoad.selection {
+                    self.abandonEarlyRecording(message: "Model changed. Try again.")
+                    return
+                }
                 stageMark("paste-wait")
 
                 do {
@@ -2334,10 +2492,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let work = transcriptionWork, sessions.contains(work.session) {
                     work.task.cancel()
                 }
-            case .discardAudio:
-                // Buffers are session-scoped inside the recorder and never
-                // persisted; nothing is retained across sessions to wipe.
-                break
+            case .discardAudio(let session):
+                clearEarlyRecording(session: session)
             }
         }
 
@@ -2489,6 +2645,27 @@ extension AppDelegate {
         }
         return session
     }
+
+    /// Synthetic capture drives the production release and transcription path.
+    func releaseEarlyRecordingForTesting(
+        load: ASRService.RecordingLoad, buffer: AVAudioPCMBuffer, destination: PasteService.Destination? = nil
+    ) -> (SessionID, Task<Void, Never>?) {
+        abandonEarlyRecording()
+        let session = beginDictationForTesting(phase: .recording(locked: false))
+        earlyRecording = EarlyRecording(session: session, load: load)
+        dictationDestination = destination
+        pttState.beginPending(.hold)
+        _ = pttState.commitPending()
+        audio.beginCollectingForTesting(maxSamples: EarlyRecording.maxSamples)
+        audio.process(buffer: buffer)
+        pttUpTime = CFAbsoluteTimeGetCurrent()
+        pttDownTime = pttUpTime - Double(buffer.frameLength) / buffer.format.sampleRate
+        stopRecordingAndTranscribe()
+        return (session, transcriptionWork?.task)
+    }
+
+    var overlayMessageForTesting: String { overlay.presentationStateForTesting.presentation.message }
+    var earlyPCMForTesting: CapturedPCM? { earlyRecording?.bufferedPCM }
 
     func setPendingStartForTesting(_ task: Task<Void, Never>) {
         pttState.beginPending(.hold)

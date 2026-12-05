@@ -47,6 +47,12 @@ public enum DictationStateMachine {
         if let named = event.session, named != state.session { return nil }
 
         switch (state, event) {
+        case (.recording(let s, _), .inputInvalidated),
+             (.finalizing(let s), .inputInvalidated),
+             (.transcribing(let s), .inputInvalidated):
+            return DictationTransition(next: .cancelled(session: s, reason: .abandoned),
+                                       effects: [.cancelWork(sessions: [s]), .discardAudio(session: s)])
+
         // — warming: engine starting, no capture credited yet —
         case (.warming(let s), .captureStarted(_, let locked)):
             return DictationTransition(next: .recording(session: s, locked: locked))
@@ -74,7 +80,7 @@ public enum DictationStateMachine {
         case (.finalizing(let s), .captureEnded(_, .failed)):
             return DictationTransition(next: .failed(session: s, reason: .capture))
         case (.finalizing(let s), .escPressed):
-            // No transcript can exist yet (audio not fetched): cancel + drop
+            // No transcript can exist yet (audio is still being finalized): cancel + drop
             // the in-flight bytes. Cancelled dictations leave NO trace.
             return DictationTransition(next: .cancelled(session: s, reason: .userEsc),
                                        effects: [.cancelWork(sessions: [s]), .discardAudio(session: s)])
@@ -105,8 +111,8 @@ public enum DictationStateMachine {
             // no extra chip notice.
             return DictationTransition(next: .done(session: s, outcome: .held),
                                        effects: [.preserveTranscript(session: s, notice: .never)])
-        case (.inserting(let s), .escPressed):
-            // Text delivered: surface the hold, then cancel downstream side
+        case (.inserting(let s), .escPressed), (.inserting(let s), .inputInvalidated):
+            // Text committed: surface the hold, then cancel downstream side
             // effects (the in-flight paste leg).
             return DictationTransition(next: .done(session: s, outcome: .held),
                                        effects: [.preserveTranscript(session: s, notice: .now),
@@ -289,6 +295,7 @@ public enum DictationEvent: Equatable {
     /// Environment observation with no session of its own: applies to
     /// whatever is live, dropped at rest.
     case escPressed
+    case inputInvalidated(session: SessionID)
     /// Alias of `keyDown` for system-initiated restarts (same interrupt
     /// semantics); kept as distinct vocabulary per the K-52 interface.
     case newSessionRequested(session: SessionID)
@@ -310,6 +317,7 @@ public enum DictationEvent: Equatable {
              .captureEnded(let s, _),
              .asrStarted(let s),
              .asrFinished(let s, _),
+             .inputInvalidated(let s),
              .newSessionRequested(let s),
              .insertFailed(let s),
              .insertSucceeded(let s, _):
@@ -391,6 +399,7 @@ extension DictationEvent: CustomStringConvertible {
             }
             return "asrFinished(\(s.logTag), \(shape))"
         case .escPressed: return "escPressed"
+        case .inputInvalidated(let s): return "inputInvalidated(\(s.logTag))"
         case .newSessionRequested(let s): return "newSessionRequested(\(s.logTag))"
         case .targetChanged: return "targetChanged"
         case .insertFailed(let s): return "insertFailed(\(s.logTag))"
