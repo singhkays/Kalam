@@ -252,6 +252,9 @@ finalization at key-up and owns recorder teardown and paste.
    and starts preparation, ASR, and text processing. Finalization can reuse the
    result if the audio after the snapshot stays quiet. The reuse check estimates
    the room floor using 4,096 samples of context before the snapshot boundary.
+   During recording, a peak above the reuse ceiling in the post-snapshot ring
+   invalidates the pending tail even when the callback ends quietly. A later
+   tail can start as soon as it meets the usual trigger criteria.
 2. `ChunkedASRPolicy` seals chunks on wired and built-in mics after ≥4 s of
    uncommitted audio and a ≥320 ms pause, tightening to ≥160 ms at ≥12 s. On
    Bluetooth/HFP it requires ≥6 s of uncommitted audio, a ≥600 ms pause, and

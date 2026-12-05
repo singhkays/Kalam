@@ -5,6 +5,31 @@ import XCTest
 
 @MainActor
 final class ASRModelSelectionTests: XCTestCase {
+    func testAlreadyCancelledTranscriptionDoesNotReplaceReadyModel() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let ready = try makeConfiguration(.v2, in: library)
+        let service = ASRService(loadModel: { _, _, _, config in
+            AsrManager(config: config)
+        }, warmUpHook: { _ in })
+        try await service.initialize(using: ready)
+
+        let decode = Task {
+            // Set the flag before entering ASRService, independent of executor timing.
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await service.transcribe(samples: [0], using: .defaults)
+        }
+        guard case .failure(let error) = await decode.result else {
+            return XCTFail("Expected the already-cancelled decode to fail")
+        }
+        XCTAssertTrue(error is CancellationError)
+        let modelVersion = await service.currentModelVersion
+        let status = await service.status
+        XCTAssertEqual(modelVersion, .v2)
+        XCTAssertTrue(status.isReady)
+        XCTAssertFalse(status.isSetupIssue)
+    }
+
     func testOlderSuccessCannotReplaceNewerSelection() async throws {
         try await verifySupersededLoad(fails: false)
     }
