@@ -23,16 +23,6 @@ enum SilenceTrimmer {
         let energiesDb: [Float]
     }
 
-    /// Prefix-locked trimming/scaling parameters computed once on the first
-    /// `> 15 s` window-reuse preview so later growing snapshots preserve
-    /// bit-identical prefix PCM for `BatchWindowReuseContext` cache hits.
-    struct WindowReuseAnchor: Sendable, Equatable {
-        let startSampleOffset: Int
-        let leadingTrimStart: Int
-        let scale: Float
-        let padMs: Int
-    }
-
     // Main entry. Defaults tuned for dense speech with very little silence.
     static func trim(
         samples: [Float],
@@ -283,107 +273,6 @@ enum SilenceTrimmer {
         return TrimmedNormalizedResult(samples: out, energiesDb: trimmedEnergiesDb)
     }
 
-    /// Computes a prefix-locked trim start and linear gain scale from an
-    /// uncommitted buffer (`>= 16 s`) so subsequent growing snapshots keep
-    /// byte-identical earlier 15 s windows for `BatchWindowReuseContext`.
-    static func computeWindowReuseAnchor(
-        samples: [Float],
-        sampleRate: Int,
-        startSampleOffset: Int,
-        padMs: Int,
-        targetDbFS: Float = -3.0,
-        windowMs: Int = 20,
-        startMarginDb: Float = 10,
-        stopMarginDb: Float = 6,
-        hangoverMs: Int = 300,
-        fallbackMinSeconds: Double = 4.0,
-        fallbackMinKeepRatio: Double = 0.8
-    ) -> WindowReuseAnchor? {
-        guard !samples.isEmpty else { return nil }
-        var maxAmplitude: Float = 0
-        vDSP_maxmgv(samples, 1, &maxAmplitude, vDSP_Length(samples.count))
-        guard maxAmplitude >= 0.00001 else { return nil }
-
-        let rawRms = windowedRms(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        let rawEnergiesDb = rawRms.map(rmsToClampedDb)
-        guard let plan = planSegments(
-            sampleCount: samples.count, sampleRate: sampleRate, maxAmplitude: maxAmplitude,
-            energiesDb: rawEnergiesDb,
-            windowMs: windowMs, padMs: padMs, startMarginDb: startMarginDb,
-            stopMarginDb: stopMarginDb, hangoverMs: hangoverMs,
-            fallbackMinSeconds: fallbackMinSeconds, fallbackMinKeepRatio: fallbackMinKeepRatio
-        ) else {
-            return nil
-        }
-
-        let leadingTrimStart = plan.fellBack ? 0 : (plan.ranges.first?.lowerBound ?? 0)
-        guard leadingTrimStart < samples.count else { return nil }
-        var prefixPeak: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(
-                base.advanced(by: leadingTrimStart),
-                1,
-                &prefixPeak,
-                vDSP_Length(samples.count - leadingTrimStart)
-            )
-        }
-        let scale = normalizationScale(forPeak: prefixPeak, targetDbFS: targetDbFS)
-        return WindowReuseAnchor(
-            startSampleOffset: startSampleOffset,
-            leadingTrimStart: leadingTrimStart,
-            scale: scale,
-            padMs: padMs
-        )
-    }
-
-    /// Prepares a growing capture using a previously locked `WindowReuseAnchor`,
-    /// preserving the exact sample values of completed earlier windows. Returns
-    /// `nil` when subsequent audio introduces a large peak (`maxAbs * scale > maxClipCeiling`)
-    /// so the caller falls back to full adaptive trimming/normalization.
-    static func prepareWithLockedAnchor(
-        samples: [Float],
-        anchor: WindowReuseAnchor,
-        sampleRate: Int,
-        windowMs: Int = 20,
-        maxClipCeiling: Float = 1.25
-    ) -> TrimmedNormalizedResult? {
-        guard anchor.leadingTrimStart >= 0, samples.count > anchor.leadingTrimStart else {
-            return nil
-        }
-        let sliceCount = samples.count - anchor.leadingTrimStart
-        var maxAbs: Float = 0
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(
-                base.advanced(by: anchor.leadingTrimStart),
-                1,
-                &maxAbs,
-                vDSP_Length(sliceCount)
-            )
-        }
-        let peakScaled = maxAbs * anchor.scale
-        guard maxAbs >= 0.00001, peakScaled <= maxClipCeiling else {
-            return nil
-        }
-
-        var out = Array(samples[anchor.leadingTrimStart...])
-        if anchor.scale != 1.0 {
-            out.withUnsafeMutableBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                var s = anchor.scale
-                vDSP_vsmul(base, 1, &s, base, 1, vDSP_Length(buf.count))
-                if peakScaled > 1.0 {
-                    var lo: Float = -1.0
-                    var hi: Float = 1.0
-                    vDSP_vclip(base, 1, &lo, &hi, base, 1, vDSP_Length(buf.count))
-                }
-            }
-        }
-        let energiesDb = windowedEnergiesDb(samples: out, sampleRate: sampleRate, windowMs: windowMs)
-        return TrimmedNormalizedResult(samples: out, energiesDb: energiesDb)
-    }
-
     /// K-51: endpointing + peak normalization in ONE output pass. Semantically
     /// identical to `normalizePeak(trim(samples:))` (parity-pinned).
     static func trimAndNormalize(
@@ -412,8 +301,7 @@ enum SilenceTrimmer {
         ).samples
     }
 
-    /// Shared linear gain computation for `normalizeInPlace`, `normalizePeak`,
-    /// and `computeWindowReuseAnchor` (retains the legacy within-5% skip).
+    /// Shared linear gain computation (retains the legacy within-5% skip).
     private static func normalizationScale(forPeak maxAbs: Float, targetDbFS: Float) -> Float {
         guard maxAbs >= 1e-6 else { return 1.0 }
         let targetAmp = pow(10.0, targetDbFS / 20.0)
@@ -431,14 +319,18 @@ enum SilenceTrimmer {
         }
         let scale = normalizationScale(forPeak: maxAbs, targetDbFS: targetDbFS)
         guard scale != 1.0 else { return 1.0 }
-        samples.withUnsafeMutableBufferPointer { buf in
-            var s = scale
-            vDSP_vsmul(buf.baseAddress!, 1, &s, buf.baseAddress!, 1, vDSP_Length(buf.count))
-            var lo: Float = -1.0
-            var hi: Float = 1.0
-            vDSP_vclip(buf.baseAddress!, 1, &lo, &hi, buf.baseAddress!, 1, vDSP_Length(buf.count))
-        }
+        samples.withUnsafeMutableBufferPointer { applyNormalization($0, scale: scale) }
         return scale
+    }
+
+    private static func applyNormalization(_ buffer: UnsafeMutableBufferPointer<Float>, scale: Float) {
+        guard scale != 1, let base = buffer.baseAddress, !buffer.isEmpty else { return }
+        let count = vDSP_Length(buffer.count)
+        var gain = scale
+        vDSP_vsmul(base, 1, &gain, base, 1, count)
+        var lo: Float = -1
+        var hi: Float = 1
+        vDSP_vclip(base, 1, &lo, &hi, base, 1, count)
     }
 
     // Peak normalize to target dBFS (default -3 dBFS), clamped to [-1, 1].
@@ -476,15 +368,17 @@ enum SilenceTrimmer {
             var i = droppingLeadingSamples
             while i < buffer.count {
                 let end = min(i + winSamples, buffer.count)
-                let countInt = end - i
-                var sum: Float = 0
-                vDSP_svesq(base.advanced(by: i), 1, &sum, vDSP_Length(countInt))
-                let meanSquare = sum / Float(countInt)
-                rmsValues.append(sqrt(meanSquare))
+                rmsValues.append(rms(base.advanced(by: i), count: end - i))
                 i = end
             }
         }
         return rmsValues
+    }
+
+    private static func rms(_ base: UnsafePointer<Float>, count: Int) -> Float {
+        var sum: Float = 0
+        vDSP_svesq(base, 1, &sum, vDSP_Length(count))
+        return sqrt(sum / Float(count))
     }
 
     /// Per-window RMS energy in clamped dB ([-60, 0]). Extracted verbatim
@@ -507,5 +401,224 @@ enum SilenceTrimmer {
         let pClamped = max(0.0, min(1.0, p))
         let idx = Int(round(pClamped * Float(sorted.count - 1)))
         return sorted[idx]
+    }
+}
+
+extension SilenceTrimmer {
+    /// The sample positions and gain of a preview are derived from the same adaptive
+    /// recipe as final preparation. Only statistics for complete 20 ms windows are
+    /// durable. The next snapshot rereads any partial window (at most 319 samples).
+    actor WindowReusePreparation {
+        static let windowSamples = 320
+
+        struct Work: Sendable {
+            let reusedSamples: Int
+            let normalizedSamples: Int
+            let retainedCapacity: Int
+            let submitted: Bool
+        }
+
+        private struct Window {
+            let rms: Float
+            let db: Float
+            let peak: Float
+        }
+
+        private struct Layout {
+            let ranges: [Range<Int>]
+            let scale: Float
+            let accepted: Bool
+        }
+
+        private let padMs: Int
+        private var windows: [Window] = []
+        private var sampleCount = 0
+        private var prepared: [Float] = []
+        private var previousLayout: Layout?
+        private var running = false
+        private var stopped = false
+
+        init(padMs: Int) {
+            self.padMs = padMs
+        }
+
+        deinit { prepared.secureZero() }
+
+        nonisolated static func nextSnapshotStart(after sampleCount: Int) -> Int {
+            sampleCount - sampleCount % windowSamples
+        }
+
+        /// Retains one prepared allocation. FluidAudio borrows it for the duration
+        /// of the call. The caller cancels and drops this actor at handoff, so final
+        /// preparation can run on its own actor without waiting for the preview.
+        func preview(
+            samples: consuming [Float],
+            from start: Int,
+            snapshotEarlier: @MainActor @Sendable (Range<Int>) -> [Float]?,
+            decode: @Sendable ([Float]) async -> Void
+        ) async -> Work? {
+            var delta = consume samples
+            defer { delta.secureZero() }
+            guard !stopped, !running, !Task.isCancelled,
+                  start == Self.nextSnapshotStart(after: sampleCount),
+                  start + delta.count > sampleCount else { return nil }
+            running = true
+            defer {
+                running = false
+                if stopped || Task.isCancelled { discardPrepared() }
+            }
+
+            appendStatistics(delta, from: start)
+            let layout = adaptiveLayout()
+            guard layout.accepted else {
+                discardPrepared()
+                return nil
+            }
+
+            let reused = reusablePrefix(in: layout)
+            let additions = Self.suffix(of: layout.ranges, dropping: reused)
+            var earlier: [Float] = []
+            defer { earlier.secureZero() }
+            let earliestMissing = additions.first?.lowerBound ?? start
+            if let last = additions.last, earliestMissing < start {
+                // A changed floor, trimming decision or gain can expose old PCM.
+                // The capture owns that PCM. Fetch only the span needed for repair.
+                let range = earliestMissing..<min(start, last.upperBound)
+                guard !Task.isCancelled,
+                      let snapshot = await snapshotEarlier(range) else { return nil }
+                earlier = consume snapshot
+                guard earlier.count == range.count else { return nil }
+            }
+            guard !stopped, !Task.isCancelled else { return nil }
+
+            let addedCount = additions.reduce(0) { $0 + $1.count }
+            keepPreparedPrefix(reused, capacityFor: reused + addedCount)
+            for range in additions {
+                if range.lowerBound < start {
+                    let lower = range.lowerBound - earliestMissing
+                    let upper = min(start, range.upperBound) - earliestMissing
+                    prepared.append(contentsOf: earlier[lower..<upper])
+                }
+                if range.upperBound > start {
+                    prepared.append(contentsOf: delta[(max(start, range.lowerBound) - start)..<(range.upperBound - start)])
+                }
+            }
+            prepared.withUnsafeMutableBufferPointer {
+                SilenceTrimmer.applyNormalization(
+                    UnsafeMutableBufferPointer(rebasing: $0[reused...]), scale: layout.scale
+                )
+            }
+            previousLayout = layout
+            earlier.secureZero()
+            earlier.removeAll()
+            delta.secureZero()
+            delta.removeAll()
+            let submitted = !Task.isCancelled && prepared.count > 240_000
+            if submitted { await decode(prepared) }
+            return Work(
+                reusedSamples: reused, normalizedSamples: addedCount,
+                retainedCapacity: prepared.capacity, submitted: submitted
+            )
+        }
+
+        func stop() {
+            stopped = true
+            // A suspended decode still borrows the array. Its defer wipes it.
+            if !running { discardPrepared() }
+        }
+
+        private func appendStatistics(_ delta: [Float], from start: Int) {
+            let complete = start / Self.windowSamples
+            windows.removeLast(windows.count - complete)
+            delta.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                for index in stride(from: 0, to: buffer.count, by: Self.windowSamples) {
+                    let count = min(Self.windowSamples, buffer.count - index)
+                    let first = base.advanced(by: index)
+                    let rms = SilenceTrimmer.rms(first, count: count)
+                    var peak: Float = 0
+                    vDSP_maxmgv(first, 1, &peak, vDSP_Length(count))
+                    windows.append(Window(rms: rms, db: rmsToClampedDb(rms), peak: peak))
+                }
+            }
+            sampleCount = start + delta.count
+        }
+
+        private func adaptiveLayout() -> Layout {
+            let empty = Layout(ranges: [], scale: 1, accepted: false)
+            guard windows.allSatisfy({ $0.rms.isFinite && $0.peak.isFinite }),
+                  let peak = windows.map(\.peak).max(), peak >= 0.00001,
+                  let plan = SilenceTrimmer.planSegments(
+                      sampleCount: sampleCount, sampleRate: 16_000, maxAmplitude: peak,
+                      energiesDb: windows.map(\.db), windowMs: 20, padMs: padMs,
+                      startMarginDb: 10, stopMarginDb: 6, hangoverMs: 300,
+                      fallbackMinSeconds: 4, fallbackMinKeepRatio: 0.8
+                  ) else { return empty }
+
+            let ranges = plan.fellBack ? [0..<sampleCount] : plan.ranges
+            let keptWindows = plan.fellBack ? [0...(windows.count - 1)] : plan.windowRanges
+            var keptPeak: Float = 0
+            for range in keptWindows {
+                for index in range {
+                    keptPeak = max(keptPeak, windows[index].peak)
+                }
+            }
+            let scale = normalizationScale(forPeak: keptPeak, targetDbFS: -3)
+            let energies = keptWindows.flatMap { range in
+                windows[range].map { scale == 1 ? $0.db : rmsToClampedDb($0.rms * scale) }
+            }
+            return Layout(
+                ranges: ranges, scale: scale, accepted: SpeechQualityGuard.diagnose(energiesDb: energies).verdict
+            )
+        }
+
+        private func reusablePrefix(in layout: Layout) -> Int {
+            guard let previousLayout, previousLayout.scale == layout.scale else { return 0 }
+            var count = 0
+            for (old, new) in zip(previousLayout.ranges, layout.ranges) {
+                guard old.lowerBound == new.lowerBound else { break }
+                count += min(old.count, new.count)
+                if old.upperBound != new.upperBound { break }
+            }
+            return count
+        }
+
+        private static func suffix(of ranges: [Range<Int>], dropping count: Int) -> [Range<Int>] {
+            var remaining = count
+            return ranges.compactMap { range in
+                if remaining >= range.count {
+                    remaining -= range.count
+                    return nil
+                }
+                let start = range.lowerBound + remaining
+                remaining = 0
+                return start..<range.upperBound
+            }
+        }
+
+        private func keepPreparedPrefix(_ count: Int, capacityFor total: Int) {
+            if total > prepared.capacity {
+                var grown: [Float] = []
+                grown.reserveCapacity(max(total, prepared.capacity * 2))
+                grown.append(contentsOf: prepared.prefix(count))
+                prepared.secureZero()
+                swap(&grown, &prepared)
+                return
+            }
+            guard count < prepared.count else { return }
+            prepared.withUnsafeMutableBufferPointer { buffer in
+                memset(
+                    buffer.baseAddress!.advanced(by: count), 0,
+                    (buffer.count - count) * MemoryLayout<Float>.stride
+                )
+            }
+            prepared.removeLast(prepared.count - count)
+        }
+
+        private func discardPrepared() {
+            prepared.secureZero()
+            prepared.removeAll()
+            previousLayout = nil
+        }
     }
 }

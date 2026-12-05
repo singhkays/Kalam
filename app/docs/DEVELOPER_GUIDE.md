@@ -263,13 +263,19 @@ finalization at key-up and owns recorder teardown and paste.
    using `TranscriptPostProcessor.Output.merged`. A failed sealed chunk falls
    back to whole-clip ASR. A changed cleanup configuration triggers fresh text
    processing.
-3. For pause-free or noisy-room holds longer than 15 s where `ChunkedASRPolicy` has not
-   sealed chunks, `BatchWindowReusePolicy` triggers mid-hold sliding-window previews inside
-   `SpeculativeASRSession` using a prefix-stable `SilenceTrimmer.WindowReuseAnchor` and
-   `AudioPreparation` (`prepareWithLockedAnchor`). Completed 15 s windows are stored in a
-   session-scoped FluidAudio `BatchWindowReuseContext`, reused at stop time via
-   `ASRService.transcribe(samples:using:reuse:)`, and cleared immediately in `cancel()`
-   (with intermediate preview PCM buffers zeroed via `secureZero()`).
+3. `BatchWindowReusePolicy` schedules previews at 16 seconds of uncommitted
+   audio and then after each additional 13 seconds. The preview actor
+   snapshots new PCM plus any incomplete 20 ms analysis window and retains RMS,
+   peak and prepared PCM from earlier previews. It recomputes the adaptive
+   trim and gain from the combined statistics, retaining the byte-identical
+   prepared prefix and reading older raw samples only when the new plan needs
+   them. The speech gate uses the same energies as full preparation.
+   FluidAudio receives contiguous prepared PCM and caches only exact decoded
+   windows through `BatchWindowReuseContext`. Key-up cancels the preview without
+   waiting for it and prepares final PCM adaptively. The context is eligible
+   only for the matching uncommitted segment and padding. Sealing a chunk
+   discards its preview state. Kalam wipes its preview PCM on replacement or
+   cancellation, after any in-flight decode releases it.
 4. If key-up has no pending decode, the post-roll watcher analyzes the first
    available snapshot and retries on fresh audio callbacks. On wired and built-in
    mics it can start immediately with ≥40 ms of quiet, after ≥5 ms if energy
