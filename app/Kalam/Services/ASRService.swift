@@ -464,8 +464,12 @@ actor ASRService {
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
+        // A cancelled decode can reach this actor after a newer request has
+        // selected a model. It must leave the active model and warmup alone.
+        try Task.checkCancellation()
         let config = configuration ?? ModelsConfiguration.load()
         try await initialize(using: config)
+        try Task.checkCancellation()
         guard currentSelection == config.asrSelection, let asrManager else {
             throw ASRError.notInitialized
         }
@@ -475,7 +479,6 @@ actor ASRService {
             warmupTask = nil
         }
         // Parakeet TDT expects 16kHz mono Float32
-        try Task.checkCancellation()
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
         try Task.checkCancellation()
         let result = try await asrManager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)

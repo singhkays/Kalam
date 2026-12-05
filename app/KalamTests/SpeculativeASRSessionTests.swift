@@ -4,6 +4,44 @@ import KalamTextEngine
 
 @MainActor
 final class SpeculativeASRSessionTests: XCTestCase {
+    func testResumedSpeechFollowedByQuietInOneCallbackReplacesTail() async {
+        let capture = Capture(generation: 1, callbacks: [(12_000, 100)])
+        let oldDecode = Gate()
+        let started = expectation(description: "original tail enters the decoder")
+        let analyzed = expectation(description: "watcher analyzes the callback with resumed speech")
+        let session = SpeculativeASRSession(generation: 1, capture: capture, isReady: { true }) {
+            samples, count, _, _ in
+            var samples = consume samples
+            defer { samples.secureZero() }
+            if count == 12_000 {
+                started.fulfill()
+                await oldDecode.wait()
+                XCTAssertTrue(Task.isCancelled)
+                return .failedOrCancelled
+            }
+            return .noSpeech(originalSampleCount: samples.count, trimmedSampleCount: 0, quality: nil)
+        }
+        defer {
+            session.cancel()
+            oldDecode.open()
+        }
+
+        watchRecording(session)
+        await fulfillment(of: [started], timeout: 2)
+        // The next 120 ms includes 40 ms above the final suffix peak limit
+        // followed by 80 ms of quiet. The latest window alone is quiet.
+        capture.onIdle = { analyzed.fulfill() }
+        capture.push(13_920, quietMs: 80)
+        await fulfillment(of: [analyzed], timeout: 2)
+        XCTAssertEqual(capture.requestedRanges, [0..<12_000, 0..<13_920])
+        session.handoff(expectedGeneration: 1)
+        oldDecode.open()
+        var final = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 13_920)) }).take()
+        defer { final.secureZero() }
+        let reusable = await session.tailResult(finalSamples: final, padMs: 300, floorMarginDb: 3)
+        assertNoSpeech(reusable, sampleCount: 13_920)
+    }
+
     func testKeyUpKeepsPromotedChunkAndPendingTail() async {
         let exhausted = expectation(description: "recording watcher consumes all callbacks")
         let capture = Capture(generation: 1, callbacks: [

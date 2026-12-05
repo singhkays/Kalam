@@ -112,13 +112,7 @@ enum SpeculativeASRPolicy {
         if finalSamples.count == snapshotSampleCount {
             return true
         }
-        let suffixCount = finalSamples.count - snapshotSampleCount
-        var suffixPeak: Float = 0
-        finalSamples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxmgv(base.advanced(by: snapshotSampleCount), 1, &suffixPeak, vDSP_Length(suffixCount))
-        }
-        if suffixPeak > suffixPeakQuietCeiling {
+        if suffixExceedsQuietPeak(sampleCount: finalSamples.count - snapshotSampleCount, in: finalSamples) {
             return false
         }
         let contextStart = max(0, snapshotSampleCount - 4_096)
@@ -143,6 +137,17 @@ enum SpeculativeASRPolicy {
             return false
         }
         return true
+    }
+
+    fileprivate static func suffixExceedsQuietPeak(sampleCount: Int, in samples: [Float]) -> Bool {
+        let count = min(sampleCount, samples.count)
+        guard count > 0 else { return false }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            vDSP_maxmgv(base.advanced(by: buffer.count - count), 1, &peak, vDSP_Length(count))
+        }
+        return peak > suffixPeakQuietCeiling
     }
 }
 
@@ -339,12 +344,17 @@ final class SpeculativeASRSession {
                     sampleRate: 16_000,
                     floorMarginDb: snrConstants.floorMarginDb
                 )
-                snapshot.samples.secureZero()
-
-                if let existing = self.pendingTail, analysis.trailingQuietMs == 0 {
+                // One callback can contain both resumed speech and a new quiet
+                // tail. Inspect only ring PCM captured after the decode snapshot.
+                if let existing = self.pendingTail,
+                   analysis.trailingQuietMs == 0 || SpeculativeASRPolicy.suffixExceedsQuietPeak(
+                       sampleCount: snapshot.capturedSampleCount - existing.snapshotSampleCount,
+                       in: snapshot.samples
+                   ) {
                     existing.task.cancel()
                     self.pendingTail = nil
                 }
+                snapshot.samples.secureZero()
 
                 let count = snapshot.capturedSampleCount
                 let committedOffset = self.committedSampleOffset
