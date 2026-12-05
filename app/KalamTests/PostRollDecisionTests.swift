@@ -97,6 +97,21 @@ final class PostRollDecisionTests: XCTestCase {
         XCTAssertGreaterThan(snr, 12, "speech over quiet floor should be trusted SNR")
     }
 
+    func testKeyUpRingMatchesExplicitTrailingAlignment() {
+        let window = 320
+        let amplitudes: [Float] = [
+            0.002, 0.013, 0.05, 0.002, 0.02, 0.10, 0.015, 0.02, 0.2, 0.004, 0.0025, 0.002,
+        ]
+        let aligned = amplitudes.flatMap { [Float](repeating: $0, count: window) }
+        let expected = PostRollDecision.analyzeRingAtKeyUp(samples: aligned, sampleRate: 16_000)
+        XCTAssertEqual(expected.trailingQuietMs, 40)
+        XCTAssertEqual(expected.snrDb, PostRollDecision.estimatedSNR(samples: aligned, sampleRate: 16_000))
+        for remainder in [1, 3, 17, 256, window - 1] {
+            let unaligned = [Float](repeating: 0.9, count: remainder) + aligned
+            XCTAssertEqual(PostRollDecision.analyzeRingAtKeyUp(samples: unaligned, sampleRate: 16_000), expected)
+        }
+    }
+
     func testEffectiveMax_LowSNR_ExtendsToAbsoluteCap() {
         let config = makeSnrAwareConfig(minMs: 60, maxMs: 150, segmentMs: 800)
         XCTAssertEqual(PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: 800, snrDb: 5), 1500)

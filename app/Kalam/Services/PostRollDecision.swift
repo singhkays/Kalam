@@ -82,10 +82,10 @@ enum PostRollDecision {
         windowMs: Int = 20
     ) -> Float {
         guard !samples.isEmpty else { return 0 }
-        let energies = SilenceTrimmer.windowedEnergiesDb(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        guard !energies.isEmpty else { return 0 }
-        let floor = SilenceTrimmer.percentile(energies, p: 0.05)
-        let peak = SilenceTrimmer.percentile(energies, p: 0.95)
+        var energies = SilenceTrimmer.windowedEnergiesDb(samples: samples, sampleRate: sampleRate, windowMs: windowMs)
+        energies.sort()
+        let floor = SilenceTrimmer.percentile(inSorted: energies, p: 0.05)
+        let peak = SilenceTrimmer.percentile(inSorted: energies, p: 0.95)
         let snr = peak - floor
         return min(60, max(0, snr))
     }
@@ -218,21 +218,13 @@ enum PostRollDecision {
         }
         let winSamples = max(1, (sampleRate * windowMs) / 1000)
         let remainder = samples.count >= winSamples ? (samples.count % winSamples) : 0
-        let energiesDb: [Float]
-        if remainder > 0 {
-            var aligned = Array(samples.dropFirst(remainder))
-            defer { aligned.secureZero() }
-            energiesDb = SilenceTrimmer.windowedEnergiesDb(
-                samples: aligned, sampleRate: sampleRate, windowMs: windowMs)
-        } else {
-            energiesDb = SilenceTrimmer.windowedEnergiesDb(
-                samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        }
-        guard !energiesDb.isEmpty else {
-            return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0, trailingEnergyDropDb: 0, lastWindowDb: -120)
-        }
-        let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
-        let peakDb = SilenceTrimmer.percentile(energiesDb, p: 0.95)
+        let energiesDb = SilenceTrimmer.windowedEnergiesDb(
+            samples: samples, sampleRate: sampleRate, windowMs: windowMs,
+            droppingLeadingSamples: remainder
+        )
+        let sorted = energiesDb.sorted()
+        let floorDb = SilenceTrimmer.percentile(inSorted: sorted, p: 0.05)
+        let peakDb = SilenceTrimmer.percentile(inSorted: sorted, p: 0.95)
         let snrDb = min(60, max(0, peakDb - floorDb))
         let quietThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
         var quietWindows = 0

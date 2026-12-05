@@ -56,6 +56,44 @@ final class AudioCaptureExchangeTests: XCTestCase {
             stats: recorder.lastCaptureStats, holdMs: 5000).reason, .shortfall)
     }
 
+    @MainActor
+    func testFinishedCaptureCountsBothSignsAndExcludesThresholdTies() {
+        let recorder = AudioRecorder()
+        let threshold: Float = 0.0001
+        let values: [Float] = [
+            0, -0.0, threshold, -threshold, threshold.nextDown, -threshold.nextDown,
+            .infinity, -.infinity, .nan, -Float.nan, threshold.nextUp, -threshold.nextUp, -0.1,
+        ]
+        for count in 10...values.count {
+            recorder.beginCollectingForTesting()
+            let buffer = makeSyntheticBuffer(sampleRate: 16_000, frames: AVAudioFrameCount(count))
+            let channel = buffer.floatChannelData![0]
+            for index in 0..<count { channel[index] = values[index] }
+            XCTAssertTrue(recorder.process(buffer: buffer))
+            var samples = recorder.finishStop(expectedGeneration: recorder.captureGeneration)
+            defer { samples.secureZero() }
+            XCTAssertEqual(samples.count, count)
+            XCTAssertEqual(recorder.lastCaptureStats.sampleCount, count)
+            XCTAssertEqual(recorder.lastCaptureStats.nonZeroCount, count - 8)
+        }
+    }
+
+    @MainActor
+    func testFinishedCaptureCountsResamplerTail() {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 48_000, frames: 4_800)))
+        let beforeDrain = recorder.capturedSampleCount(expectedGeneration: generation)
+        var samples = recorder.finishStop(expectedGeneration: generation)
+        defer { samples.secureZero() }
+        let tail = samples.dropFirst(beforeDrain)
+        XCTAssertTrue(tail.contains { abs($0) > 0.0001 })
+        XCTAssertEqual(recorder.lastCaptureStats.sampleCount, samples.count)
+        let scalarCount = samples.reduce(0) { $0 + (abs($1) > 0.0001 ? 1 : 0) }
+        XCTAssertEqual(recorder.lastCaptureStats.nonZeroCount, scalarCount)
+    }
+
     func testStopUnderProducerLoadPreservesPreloadedCapture() async {
         let recorder = AudioRecorder()
         // Activate capture state without the audio engine: the test host has no
