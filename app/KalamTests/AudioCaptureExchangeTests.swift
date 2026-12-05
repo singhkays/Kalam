@@ -57,6 +57,24 @@ final class AudioCaptureExchangeTests: XCTestCase {
     }
 
     @MainActor
+    func testBoundedCaptureIncludesTheResamplerAndResetsForTheNextRecording() {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting(maxSamples: 1_000)
+        XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 48_000, frames: 4_800)))
+
+        var bounded = recorder.finishStop(expectedGeneration: recorder.captureGeneration)
+        defer { bounded.secureZero() }
+        XCTAssertEqual(bounded.count, 1_000)
+        XCTAssertEqual(recorder.lastCaptureStats.sampleCount, 1_000)
+
+        recorder.beginCollectingForTesting()
+        XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 16_000, frames: 2_000)))
+        var next = recorder.finishStop(expectedGeneration: recorder.captureGeneration)
+        defer { next.secureZero() }
+        XCTAssertEqual(next.count, 2_000)
+    }
+
+    @MainActor
     func testFinishedCaptureCountsBothSignsAndExcludesThresholdTies() {
         let recorder = AudioRecorder()
         let threshold: Float = 0.0001

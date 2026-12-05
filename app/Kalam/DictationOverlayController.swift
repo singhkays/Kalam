@@ -33,6 +33,7 @@ final class DictationOverlayController {
         case recordingHold
         case recordingToggle
         case transcribing
+        case preparingModel
         case info(message: String)
         case error(message: String, action: OverlayAction?)
     }
@@ -125,6 +126,10 @@ final class DictationOverlayController {
         recordingStartTime = CFAbsoluteTimeGetCurrent()
         let state: OverlayState = isHoldMode ? .recordingHold : .recordingToggle
         transition(to: state, autoHideAfter: nil, targetAppName: targetName, targetAppIcon: targetIcon)
+    }
+
+    func showPreparingModel() {
+        transition(to: .preparingModel, autoHideAfter: nil)
     }
 
     func showTranscribing() {
@@ -308,7 +313,7 @@ final class DictationOverlayController {
         switch state {
         case .recordingHold, .recordingToggle: return .listening
         case .transcribing: return .transcribing
-        case .info, .error: return nil
+        case .preparingModel, .info, .error: return nil
         }
     }
 
@@ -343,6 +348,8 @@ final class DictationOverlayController {
             )
         case .transcribing:
             return .init(message: "Transcribing…", canonicalState: canonical)
+        case .preparingModel:
+            return .init(message: "Preparing model…", canonicalState: canonical)
         case .info(let message):
             return .init(message: message, canonicalState: canonical)
         case .error(let message, let action):

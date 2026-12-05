@@ -127,6 +127,7 @@ Core files:
 4. Recording stops:
    - Adaptive post-roll
    - Capture-health gate (`CaptureHealthGuard`: refuses to paste when the mic delivered far less audio than the hold implies, or near-total digital silence — Bluetooth-dropout hardening; mic-settings error instead of a wrong transcript)
+   - If capture started during model initialization, wait for the same load and show “Preparing model…” until it is ready
    - Silence trimming + peak normalization
    - ASR transcription
    - Text cleanup
@@ -199,6 +200,16 @@ The manifest checks the selected model directory inside the bookmarked library.
 A partial install lists the files missing from that directory. Identical load
 requests share an in-flight load. A newer selection owns readiness and errors,
 so a superseded load cannot replace the active model or clear its status.
+
+Once microphone, accessibility, shortcut, and model setup are ready, the hotkey
+can start capture while the selected model initializes. The recording indicator
+and paste-destination capture follow the regular path. An early recording is
+limited to 30 seconds of 16 kHz mono PCM, and release can wait up to 15 seconds
+for the shared load. A recording that reaches the limit is discarded instead
+of producing a partial transcript. Escape (when enabled), model changes, an
+interrupted capture, system wake, and a new dictation discard untranscribed early
+audio. Load failure and timeout also wipe the buffered audio. The shared model
+load continues when a dictation is canceled or times out.
 
 ## Stop-to-Paste Latency
 

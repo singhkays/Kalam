@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @preconcurrency import FluidAudio
 @testable import Kalam_test
@@ -46,6 +47,65 @@ final class RealModelSmokeTests: XCTestCase {
 
     func testParakeetV2Smoke() async throws {
         try await runSmoke(for: .v2)
+    }
+
+    @MainActor
+    func testReleasedEarlyDictationTranscribesOnceForItsRecordedDestination() async throws {
+        _ = try Self.fixtureSamples(for: .v2)
+        let fixture = try XCTUnwrap(Self.fixtureURL())
+        let file = try AVAudioFile(forReading: fixture, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(
+            pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)
+        ))
+        try file.read(into: buffer)
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .v2
+        try config.setModelLibraryURL(Self.modelLibrary.resolvingSymlinksInPath())
+        let selection = config.asrSelection
+        let (entered, publishEntered) = AsyncStream.makeStream(of: Void.self)
+        let (resumeLoad, publishResume) = AsyncStream.makeStream(of: Void.self)
+        let service = ASRService(loadModel: { directory, _, version, managerConfig in
+            publishEntered.yield(())
+            publishEntered.finish()
+            for await _ in resumeLoad { break }
+            let models = try await AsrModels.load(from: directory, version: version.fluidAudioVersion)
+            return AsrManager(config: managerConfig, models: models)
+        }, warmUpHook: { _ in })
+        let initialization = Task {
+            defer { publishEntered.finish() }
+            try await service.initialize(using: config)
+        }
+        defer { publishResume.finish() }
+        var loaderStarted = entered.makeAsyncIterator()
+        _ = await loaderStarted.next()
+        guard case .loading(let load) = await service.recordingAvailability(for: selection) else {
+            return XCTFail("Expected an in-flight load")
+        }
+
+        let delegate = AppDelegate(asr: service, selectedASRModel: { selection })
+        let destination = PasteService.Destination(pid: -1, name: "Recorded Editor", isAlive: { false })
+        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: buffer, destination: destination)
+        XCTAssertEqual(delegate.overlayMessageForTesting, "Preparing model…")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await service.recordingWaiterCountForTesting == 0 {
+            guard .now < deadline else { return XCTFail("Released audio never reached the pending model") }
+            await Task.yield()
+        }
+
+        publishResume.yield(())
+        publishResume.finish()
+        try await initialization.value
+        await work?.value
+
+        XCTAssertEqual(delegate.dictationStateForTesting, .done(session: session, outcome: .held))
+        let held = try XCTUnwrap(delegate.heldTranscriptForTesting)
+        XCTAssertEqual(held.session, session)
+        XCTAssertEqual(held.destination?.pid, destination.pid)
+        XCTAssertEqual(held.destination?.name, destination.name)
+        let words = held.text.lowercased().split { !$0.isLetter }
+        XCTAssertEqual(words.filter { $0 == "meeting" }.count, 1)
+        XCTAssertNil(delegate.earlyPCMForTesting)
     }
 
     func testParakeetUltraRecoversAfterSilenceAndTranscribesAcrossPauses() async throws {
