@@ -6,6 +6,7 @@ import OSLog
 enum PasteServiceError: LocalizedError {
     case accessibilityNotTrusted
     case pasteExecutionFailed(reason: String)
+    case clipboardSnapshotUnsafe(PasteService.ClipboardSnapshotFailure)
     case secureField
     case secureInputActive
     case pidMismatch
@@ -19,6 +20,13 @@ enum PasteServiceError: LocalizedError {
             return "Accessibility permission is required to insert text."
         case .pasteExecutionFailed(let reason):
             return "Failed to insert text via Accessibility: \(reason)"
+        case .clipboardSnapshotUnsafe(let failure):
+            switch failure {
+            case .byteLimitExceeded:
+                return "Clipboard content exceeds the safe backup size limit."
+            case .unreadablePasteboardItems, .emptyItemTypes, .promisedRepresentation, .missingRepresentationData:
+                return "Clipboard content could not be safely backed up."
+            }
         case .secureField:
             return "Refused to paste into secure field."
         case .secureInputActive:
@@ -37,7 +45,8 @@ enum PasteServiceError: LocalizedError {
 
 @MainActor
 final class PasteService {
-    private static let logger = Logger(subsystem: "singhkays.Kalam", category: "PasteService")
+    nonisolated private static let logger = Logger(subsystem: "singhkays.Kalam", category: "PasteService")
+    nonisolated static let defaultMaxSnapshotBytes = 25 * 1024 * 1024
     static let verifyBackoffDelaysMs: [Int] = [0, 8, 20, 40, 52]
     static let hotkeyModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
     static let minCleanModifierSettleMs = 12
@@ -59,6 +68,8 @@ final class PasteService {
         /// automatic fallback to the global post.
         var postCmdVToPid: (pid_t, CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $1, toPid: $0) }
         var pasteboard: NSPasteboard = .general
+        var maxClipboardSnapshotBytes: Int = PasteService.defaultMaxSnapshotBytes
+        var writePasteboardObjects: (NSPasteboard, [NSPasteboardItem]) -> Bool = { $0.writeObjects($1) }
         /// Grace delay before restoring the user's clipboard after a Cmd+V
         /// paste, giving the target app time to read the pasteboard. Only the
         /// Cmd+V path uses this; AX/failure paths restore immediately (pasteboard exposure minimization).
@@ -104,33 +115,142 @@ final class PasteService {
         self.strategies = strategies
     }
 
-    struct PasteboardSnapshot {
+    enum ClipboardSnapshotFailure: Error, Equatable {
+        case unreadablePasteboardItems
+        case emptyItemTypes
+        case promisedRepresentation
+        case missingRepresentationData
+        case byteLimitExceeded(limitBytes: Int, observedBytes: Int)
+    }
+
+    struct PasteboardSnapshot: Equatable {
+        private static let promisedFilePasteboardTypes: Set<String> = {
+            var types: Set<String> = [
+                "com.apple.pasteboard.promised-file-url",
+                "com.apple.pasteboard.promised-file-content-type",
+                "com.apple.NSFilePromiseItemMetaData",
+                "com.apple.cocoa.pasteboard.promised-file-url",
+                "Apple files promise pasteboard type"
+            ]
+            for type in NSFilePromiseReceiver.readableDraggedTypes {
+                types.insert(type)
+            }
+            return types
+        }()
+
+        static func isPromisedRepresentationType(_ type: NSPasteboard.PasteboardType) -> Bool {
+            let raw = type.rawValue
+            return promisedFilePasteboardTypes.contains(raw) || raw.hasPrefix("com.apple.pasteboard.promised-")
+        }
+
         let items: [[String: Data]]
+        let totalBytes: Int
+        let isComplete: Bool
+
+        private init(items: [[String: Data]], totalBytes: Int, isComplete: Bool) {
+            self.items = items
+            self.totalBytes = totalBytes
+            self.isComplete = isComplete
+        }
 
         init(pasteboard: NSPasteboard) {
+            switch Self.capture(from: pasteboard, maxBytes: PasteService.defaultMaxSnapshotBytes) {
+            case .success(let snapshot):
+                self = snapshot
+            case .failure:
+                self.items = []
+                self.totalBytes = 0
+                self.isComplete = false
+            }
+        }
+
+        static func capture(
+            from pasteboard: NSPasteboard,
+            maxBytes: Int = PasteService.defaultMaxSnapshotBytes
+        ) -> Result<PasteboardSnapshot, ClipboardSnapshotFailure> {
+            let items = pasteboard.pasteboardItems ?? []
+            if items.isEmpty {
+                if !(pasteboard.types ?? []).isEmpty {
+                    return .failure(.unreadablePasteboardItems)
+                }
+                return .success(PasteboardSnapshot(items: [], totalBytes: 0, isComplete: true))
+            }
+
+            // Pre-scan item metadata so file promises and empty items abort before reading any blob data.
+            for item in items {
+                let types = item.types
+                if types.isEmpty {
+                    return .failure(.emptyItemTypes)
+                }
+                if types.contains(where: Self.isPromisedRepresentationType) {
+                    return .failure(.promisedRepresentation)
+                }
+            }
+
+            guard maxBytes >= 0 else {
+                return .failure(.byteLimitExceeded(limitBytes: maxBytes, observedBytes: 0))
+            }
+
             var saved: [[String: Data]] = []
-            for item in pasteboard.pasteboardItems ?? [] {
+            saved.reserveCapacity(items.count)
+            var totalBytes = 0
+
+            for item in items {
                 var itemDict: [String: Data] = [:]
-                for type in item.types {
-                    if let data = item.data(forType: type) {
-                        itemDict[type.rawValue] = data
+                let types = item.types
+                itemDict.reserveCapacity(types.count)
+                for type in types {
+                    guard let data = item.data(forType: type) else {
+                        return .failure(.missingRepresentationData)
                     }
+                    let count = data.count
+                    if count > maxBytes || totalBytes > maxBytes - count {
+                        return .failure(.byteLimitExceeded(limitBytes: maxBytes, observedBytes: totalBytes &+ count))
+                    }
+                    totalBytes += count
+                    itemDict[type.rawValue] = data
+                }
+                guard !itemDict.isEmpty else {
+                    return .failure(.emptyItemTypes)
                 }
                 saved.append(itemDict)
             }
-            self.items = saved
+
+            return .success(PasteboardSnapshot(items: saved, totalBytes: totalBytes, isComplete: true))
         }
 
-        func restore(to pasteboard: NSPasteboard) {
-            pasteboard.clearContents()
-            let objects = items.map { itemDict in
+        @discardableResult
+        func restore(
+            to pasteboard: NSPasteboard,
+            writeObjects: (NSPasteboard, [NSPasteboardItem]) -> Bool = { $0.writeObjects($1) }
+        ) -> Bool {
+            guard isComplete else {
+                PasteService.logger.warning("Refused to restore incomplete clipboard snapshot")
+                return false
+            }
+            var objects: [NSPasteboardItem] = []
+            objects.reserveCapacity(items.count)
+            for itemDict in items {
+                guard !itemDict.isEmpty else {
+                    PasteService.logger.warning("Refused to restore clipboard snapshot with empty item")
+                    return false
+                }
                 let item = NSPasteboardItem()
                 for (type, data) in itemDict {
-                    item.setData(data, forType: NSPasteboard.PasteboardType(rawValue: type))
+                    guard item.setData(data, forType: NSPasteboard.PasteboardType(rawValue: type)) else {
+                        PasteService.logger.warning("Failed to populate pasteboard item during clipboard restore")
+                        return false
+                    }
                 }
-                return item
+                objects.append(item)
             }
-            if !objects.isEmpty { pasteboard.writeObjects(objects) }
+            pasteboard.clearContents()
+            guard !objects.isEmpty else { return true }
+            let wrote = writeObjects(pasteboard, objects)
+            if !wrote {
+                PasteService.logger.warning("Pasteboard writeObjects failed during clipboard restore itemCount=\(objects.count, privacy: .public)")
+            }
+            return wrote
         }
     }
 
@@ -163,10 +283,67 @@ final class PasteService {
 
     @MainActor
     struct HeldTranscript {
+        enum HoldReason: Equatable {
+            case deliveryUnconfirmed
+            case clipboardIncomplete
+            case clipboardTooLarge
+
+            init?(error: Error) {
+                switch error {
+                case PasteServiceError.deliveryUnconfirmed:
+                    self = .deliveryUnconfirmed
+                case PasteServiceError.clipboardSnapshotUnsafe(let failure):
+                    switch failure {
+                    case .byteLimitExceeded:
+                        self = .clipboardTooLarge
+                    case .unreadablePasteboardItems, .emptyItemTypes, .promisedRepresentation, .missingRepresentationData:
+                        self = .clipboardIncomplete
+                    }
+                default:
+                    return nil
+                }
+            }
+
+            var logName: String {
+                switch self {
+                case .deliveryUnconfirmed:
+                    return "deliveryUnconfirmed"
+                case .clipboardIncomplete:
+                    return "clipboardIncomplete"
+                case .clipboardTooLarge:
+                    return "clipboardTooLarge"
+                }
+            }
+        }
+
         let session: SessionID
         let text: String
         let destination: Destination?
-        var deliveryUnconfirmed = false
+        var holdReason: HoldReason?
+
+        var deliveryUnconfirmed: Bool {
+            get { holdReason == .deliveryUnconfirmed }
+            set {
+                if newValue {
+                    holdReason = .deliveryUnconfirmed
+                } else if holdReason == .deliveryUnconfirmed {
+                    holdReason = nil
+                }
+            }
+        }
+
+        init(
+            session: SessionID,
+            text: String,
+            destination: Destination?,
+            deliveryUnconfirmed: Bool = false,
+            holdReason: HoldReason? = nil
+        ) {
+            self.session = session
+            self.text = text
+            self.destination = destination
+            self.holdReason = holdReason ?? (deliveryUnconfirmed ? .deliveryUnconfirmed : nil)
+        }
 
         func deliver(
             using service: PasteService,
@@ -205,7 +382,31 @@ final class PasteService {
 
     struct PrefetchedClipboardSnapshot {
         let changeCount: Int
-        let snapshot: PasteboardSnapshot
+        let result: Result<PasteboardSnapshot, ClipboardSnapshotFailure>
+    }
+
+    func capturePasteboardSnapshot(
+        from pasteboard: NSPasteboard? = nil
+    ) -> Result<PasteboardSnapshot, ClipboardSnapshotFailure> {
+        PasteboardSnapshot.capture(
+            from: pasteboard ?? strategies.pasteboard,
+            maxBytes: strategies.maxClipboardSnapshotBytes
+        )
+    }
+
+    private func logSnapshotFailure(_ failure: ClipboardSnapshotFailure) {
+        switch failure {
+        case .unreadablePasteboardItems:
+            Self.logger.warning("Clipboard snapshot aborted: unreadable pasteboard items")
+        case .emptyItemTypes:
+            Self.logger.warning("Clipboard snapshot aborted: pasteboard item has no types")
+        case .promisedRepresentation:
+            Self.logger.warning("Clipboard snapshot aborted: promised representation cannot be safely restored")
+        case .missingRepresentationData:
+            Self.logger.warning("Clipboard snapshot aborted: representation data returned nil")
+        case .byteLimitExceeded(let limitBytes, let observedBytes):
+            Self.logger.warning("Clipboard snapshot aborted: size limit exceeded limitBytes=\(limitBytes, privacy: .public) observedBytes=\(observedBytes, privacy: .public)")
+        }
     }
 
     func prefetchClipboardSnapshotForNonAX(
@@ -220,9 +421,9 @@ final class PasteService {
         }
         let pasteboard = strategies.pasteboard
         let before = pasteboard.changeCount
-        let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        let result = capturePasteboardSnapshot(from: pasteboard)
         guard pasteboard.changeCount == before else { return nil }
-        return PrefetchedClipboardSnapshot(changeCount: before, snapshot: snapshot)
+        return PrefetchedClipboardSnapshot(changeCount: before, result: result)
     }
 
     func prefetchClipboardSnapshotIfLikelyCmdV(
@@ -372,14 +573,22 @@ final class PasteService {
         }
         let pasteboard = strategies.pasteboard
         let snapshotChangeCount = pasteboard.changeCount
-        let snapshot: PasteboardSnapshot
+        let snapshotResult: Result<PasteboardSnapshot, ClipboardSnapshotFailure>
         if let prefetchedClipboard, prefetchedClipboard.changeCount == snapshotChangeCount {
-            snapshot = prefetchedClipboard.snapshot
+            snapshotResult = prefetchedClipboard.result
         } else {
-            snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+            snapshotResult = capturePasteboardSnapshot(from: pasteboard)
         }
         guard pasteboard.changeCount == snapshotChangeCount else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before the write.")
+        }
+        let snapshot: PasteboardSnapshot
+        switch snapshotResult {
+        case .success(let captured):
+            snapshot = captured
+        case .failure(let failure):
+            logSnapshotFailure(failure)
+            throw PasteServiceError.clipboardSnapshotUnsafe(failure)
         }
         try Task.checkCancellation()
         let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: text)
@@ -621,8 +830,12 @@ final class PasteService {
                 }
                 return
             }
-            snapshot.restore(to: pasteboard)
-            if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restored after paste") }
+            let restored = snapshot.restore(to: pasteboard, writeObjects: strategies.writePasteboardObjects)
+            if restored {
+                if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restored after paste") }
+            } else {
+                Self.logger.warning("Clipboard restore did not complete cleanly")
+            }
             completion()
         }
 

@@ -132,6 +132,100 @@ final class DictationSessionRecoveryTests: XCTestCase {
         XCTAssertEqual(runtime.overlayMessageForTesting, "Check Recorded Editor for the transcript before retrying.")
     }
 
+    func testIncompleteClipboardHoldsTranscriptWithoutClobberingAndAllowsRetry() async throws {
+        final class NilRTFProvider: NSObject, NSPasteboardItemDataProvider {
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {}
+        }
+
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("KalamRecoveryTests.\(UUID().uuidString)"))
+        let item = NSPasteboardItem()
+        item.setString("important-keep", forType: .string)
+        item.setDataProvider(NilRTFProvider(), forTypes: [.rtf])
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        defer { pasteboard.clearContents() }
+        let beforeChangeCount = pasteboard.changeCount
+
+        var cmdVPayload: [String?] = []
+        let destination = PasteService.Destination(pid: 42, name: "Recorded Editor", isAlive: { true })
+        var strategies = PasteService.PasteStrategies()
+        strategies.pasteboard = pasteboard
+        strategies.restoreDelay = 0
+        strategies.frontmostPID = { destination.pid }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in cmdVPayload.append(pasteboard.string(forType: .string)); return true }
+
+        let runtime = DictationRuntime(paster: PasteService(strategies: strategies))
+        let session = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("Transcript to recover", session: session, destination: destination))
+
+        await runtime.deliverTranscriptForTesting("Transcript to recover", session: session, destination: destination)
+
+        XCTAssertTrue(cmdVPayload.isEmpty)
+        XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        XCTAssertEqual(pasteboard.string(forType: .string), "important-keep")
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .held))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "Transcript to recover")
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.holdReason, .clipboardIncomplete)
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Clipboard item couldn't be saved. Paste into Recorded Editor?")
+
+        // Once the user replaces the clipboard with safe content, retry succeeds and restores it.
+        pasteboard.clearContents()
+        pasteboard.setString("safe-clipboard", forType: .string)
+        runtime.pasteHeldTranscript()
+        let retry = try XCTUnwrap(runtime.heldDeliveryForTesting)
+        await retry.value
+
+        XCTAssertEqual(cmdVPayload, ["Transcript to recover"])
+        XCTAssertEqual(pasteboard.string(forType: .string), "safe-clipboard")
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+    }
+
+    func testOversizedClipboardHoldsTranscriptWithSizeReasonWithoutClobbering() async throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("KalamRecoveryTests.\(UUID().uuidString)"))
+        let largeClipboard = String(repeating: "L", count: 128)
+        pasteboard.clearContents()
+        pasteboard.setString(largeClipboard, forType: .string)
+        defer { pasteboard.clearContents() }
+        let beforeChangeCount = pasteboard.changeCount
+
+        var cmdVPosts = 0
+        let destination = PasteService.Destination(pid: 42, name: "Recorded Editor", isAlive: { true })
+        var strategies = PasteService.PasteStrategies()
+        strategies.pasteboard = pasteboard
+        strategies.maxClipboardSnapshotBytes = 64
+        strategies.restoreDelay = 0
+        strategies.frontmostPID = { destination.pid }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+
+        let runtime = DictationRuntime(paster: PasteService(strategies: strategies))
+        let session = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("Transcript too big clip", session: session, destination: destination))
+
+        await runtime.deliverTranscriptForTesting("Transcript too big clip", session: session, destination: destination)
+
+        XCTAssertEqual(cmdVPosts, 0)
+        XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        XCTAssertEqual(pasteboard.string(forType: .string), largeClipboard)
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .held))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "Transcript too big clip")
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.holdReason, .clipboardTooLarge)
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Clipboard is too large to save. Paste into Recorded Editor?")
+    }
+
     private final class SuspendedMicrophoneCheck: DictationRuntimeUI {
         let (checks, suspensions) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
 
