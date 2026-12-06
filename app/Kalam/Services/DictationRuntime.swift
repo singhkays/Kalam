@@ -276,7 +276,7 @@ final class DictationRuntime {
     private var requestedASRSelection: ASRModelSelection?
     private let ptt = PTTStateMachine()
     private var pttState = PTTStateMachine.State()
-    
+
     private var audioMonitor: AudioDeviceMonitor?
     private var inputRefreshPending = false
     private var microphoneCandidatesCache = MicrophoneCandidatesCache()
