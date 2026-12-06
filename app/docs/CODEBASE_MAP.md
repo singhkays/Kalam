@@ -31,9 +31,9 @@ frontmost app. Everything local; the sandbox has no network-client entitlement.
 ## Request lifecycle (dictation)
 
 ```
-HotkeyListener ──► PTTStateMachine ──► AppDelegate.apply(event)
+HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine)
                                             │
-                              startRecording / stopRecordingAndTranscribe
+                              bounded start / independent capture drain
                                             │
         AudioRecorder (AVAudioEngine tap)   │
           └► AudioCaptureExchange  ◄────────┘   render thread never blocks (render-thread audio lock fix)
@@ -43,7 +43,7 @@ HotkeyListener ──► PTTStateMachine ──► AppDelegate.apply(event)
                                             │
                      ASRService.transcribe(samples)      [actor]
                                             │
-                     RecordingSessionTracker.isCurrent(generation)?  (stale-recording paste guard staleness)
+                     DictationStateMachine applies session identity and recovery rules
                                             │
                      TranscriptPostProcessor.process     [Sendable, off-main] (off-main post-processing)
                        ├─ TextCleanupEngine.clean        [KalamTextEngine]
@@ -65,8 +65,8 @@ Supporting cast:
   engine graph after sleep/dock events (microphone recovery after sleep or device change).
 - `SystemAudioDucker` — manual CoreAudio volume ducking while recording,
   runtime-verified under sandbox.
-- `RecordingSessionTracker` — generation counter so a stale transcription task
-  never pastes (stale-recording paste guard).
+- `DictationRuntime` — keeps start, capture, recognition, and delivery bound to
+  the same session even when an older drain or recognizer is still finishing.
 
 ## app/Kalam — file-by-file
 
@@ -74,7 +74,8 @@ Supporting cast:
 
 | File | ~LOC | Responsibility |
 |---|---|---|
-| `KalamApp.swift` | 2310 | `@main` + `AppDelegate`. Pure orchestration since god-file extraction: applies PTTStateMachine events, owns recording lifecycle (`startRecording` :1243, `stopRecordingAndTranscribe` :1497), hosts the settings window (`openSettingsWindow` :624), onboarding windows, chime, latency-tuning defaults. The `Settings {}` scene is deliberately inert (settings redesign comment at :29). |
+| `KalamApp.swift` | 695 | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
+| `Services/DictationRuntime.swift` | 1980 | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, and held-transcript recovery. |
 | `DictationOverlayController.swift` | 620 | Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction` (incl. `pasteHeldTranscript` support for record-time paste target capture). Rendering lives in the `Indicator*` files below — the AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |
 | `IndicatorSurfaces.swift` | 353 | SwiftUI indicator surfaces: `IndicatorStadium` chrome, `IndicatorRing` (green conic ring + glow), `ShimmerDots`/`BreathingDot`, `IndicatorLevelGlyph`, `IndicatorAppIcon`, `IndicatorDeckSurface`/`IndicatorPillSurface`, and the `IndicatorCapsuleRootView` window root. |
 | `IndicatorTokens.swift` | 82 | Every indicator dimension/alpha/font constant. Single source for surfaces so the deck and pill cannot drift. |
@@ -83,14 +84,13 @@ Supporting cast:
 | `IndicatorStyle.swift` | 34 | Persisted style enum (`machined`/`whisper`) + `migrating(fromStored:)` (unknown/absent → machined). The at-the-caret chip was rejected and removed 2026-09-12. |
 | `IndicatorWaveformMath.swift` | 200 | Framework-free metering: window RMS → dBFS, absolute floor + slow-adaptive ceiling (`adaptedCeiling`), deck envelope, 3-bar glyph levels. Headless-testable; do not retune constants without updating `IndicatorWaveformMathTests`. |
 | `IndicatorPresentationState.swift` | 73 | The single published state pushed once per transition (revision-bumped, timer ticks excluded) — the indicator's only state source. |
-| `RecordingSessionTracker.swift` | 41 | Monotonic session generations; stale-task paste guard (stale-recording paste guard). |
 
 ### Services (`app/Kalam/Services/`)
 
 | File | ~LOC | Responsibility |
 |---|---|---|
 | `PTTStateMachine.swift` | 246 | Pure hold/toggle/doubleTap/holdOrToggle decision logic. Emits `.start(TriggerMode)` / `.stop` / `.suppressNextKeyUp`; `State` mutators are compile-checked outcome syncs. A start is latched **pending** at the `.start` event (`beginPending`/`commitPending`/`rollbackPending`) so the bounded ~170-450 ms engine start can't be mistaken for an idle machine (`f97e025`). 23 unit pins in KalamTests. |
-| `DictationStateMachine.swift` | 438 | Pure dictation-lifecycle decision layer (`idle → warming → recording → finalizing → transcribing → inserting` + terminal rests). Owns decision state only, emits effects `KalamApp` applies; stale/superseded sessions drop by policy, Esc legal in every active state. Headless-testable. |
+| `DictationStateMachine.swift` | 438 | Pure dictation-lifecycle decision layer (`idle → warming → recording → finalizing → transcribing → inserting` + terminal rests). Owns decision state only, emits effects `DictationRuntime` applies; stale/superseded sessions drop by policy, Esc legal in every active state. Headless-testable. |
 | `HotkeyListener.swift` | 286 | HotKey package global hotkey + modifier-only side-key monitoring → PTT callbacks. |
 | `AudioRecorder.swift` | 944 | AVAudioEngine capture, tap callback, 16 kHz mono resample, `secureZero()` buffers, `AudioRecorderError`. Houses `MicStallMonitor` (mid-hold stall watchdog) and `AudioPrepareDecision` (launch-prepared graph early-return). |
 | `AudioCaptureExchange.swift` | 340 | render-thread audio lock fix seam between render thread and consumers. `publish()` uses a try-lock; contention drops counted (`dropped=`), render thread never blocks. Session-generation guards stop stale teardown. |

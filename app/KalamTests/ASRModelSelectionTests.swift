@@ -69,14 +69,14 @@ final class ASRModelSelectionTests: XCTestCase {
         }
 
         let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
-        let (oldSession, oldWork) = runtime.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        let (oldSession, oldWork) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
         await waitForRecordingWaiter(on: service)
         XCTAssertEqual(runtime.dictationStateForTesting, .finalizing(session: oldSession))
         let firstPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(firstPCM.count, 16_000)
 
-        let (session, work) = runtime.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         XCTAssertNotEqual(session, oldSession)
         XCTAssertEqual(firstPCM.count, 0)
         await oldWork?.value
@@ -111,7 +111,7 @@ final class ASRModelSelectionTests: XCTestCase {
         }
 
         let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
-        let (session, work) = runtime.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         await waitForRecordingWaiter(on: service)
         let pendingPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(pendingPCM.count, 16_000)

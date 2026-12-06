@@ -52,13 +52,11 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
 Core files:
 
 - `KalamApp.swift`
-  - App entry point and `AppDelegate` (pure orchestration since god-file extraction)
-  - Hotkey event handling and PTT state transitions
-  - Recording orchestration (delegates to `Services/AudioRecorder.swift` + `Services/SilenceTrimmer.swift`)
-  - ASR service integration
-  - Paste service
-  - System audio ducking (delegates to `Services/SystemAudioDucker.swift`)
-  - Dictionary engine/persistence
+  - App entry point, system event registration, Settings and onboarding windows
+  - Forwards shortcut, Escape, model change, audio topology, and wake events to the dictation runtime
+- `Services/DictationRuntime.swift`
+  - Applies the PTT and dictation state machines on the main actor
+  - Owns capture, finalization, destination-bound delivery, held transcripts, and session recovery
 - `DictationOverlayController.swift`
   - Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry, and style-gated 30 Hz waveform/glyph ingestion). Content is SwiftUI — see the `Indicator*` files below.
 - `IndicatorSurfaces.swift` / `IndicatorTokens.swift` / `IndicatorWaveformView.swift`
@@ -81,8 +79,6 @@ Core files:
   - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots, off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
 - `Services/AudioDeviceMonitor.swift`
   - CoreAudio input listeners defer graph rebuilds during recording and finish captured audio if the active input stops
-- `RecordingSessionTracker.swift`
-  - stale-recording paste guard: monotonic recording generations; a stale transcription task never pastes
 - `Services/SystemAudioDucker.swift`
   - CoreAudio virtual-main-volume ducking restores the original output only while it still has Kalam’s muted volume
 - `Services/HotkeyListener.swift` / `Services/CarbonHotkeyRegistrar.swift`
@@ -211,20 +207,41 @@ interrupted capture, system wake, and a new dictation discard untranscribed earl
 audio. Load failure and timeout also wipe the buffered audio. The shared model
 load continues when a dictation is canceled or times out.
 
+## Dictation session ownership
+
+A hotkey press creates a session and latches the PTT machine into pending start.
+The start task can promote that session once bounded microphone start succeeds.
+A failed or abandoned start leaves the preceding dictation's lifecycle and
+destination intact. The session carries the captured app and AX element, start
+timing, processing settings access, model load ticket when needed, and its work
+handles. Cleanup and dictionary snapshots are taken at the processing stages
+that use them.
+
+The state machine is the authority for automatic delivery. Its effects can
+cancel old work, discard audio, or let an older recognizer finish for explicit
+held delivery. The older work retains its own destination. A stopped session
+relinquishes the microphone only after its generation-pinned drain finishes.
+A rapid start shortens that drain's wait and awaits teardown before acquiring
+the microphone. The drain captures timing and audio-health metadata before the
+recorder can be reused. Finalization consumes the PCM once and wipes it on exit.
+Cancellation during model preparation also wipes any buffered PCM immediately.
+
+A held transcript can outlive the recording that produced it. The runtime
+shows its action when the current dictation settles. Retry uses the original
+app identity and keeps the held text if that app is unavailable or delivery
+fails. An unconfirmed write requires the user to check the editor before retrying.
+
 ## Stop-to-Paste Latency
 
-Three levers cut the key-up-to-paste path; the pipeline order above is untouched.
+Three levers cut the time from key-up to paste.
 
-**Energy-polled stop.** After PTT key-up, `stopTask` no longer sleeps the full post-roll:
-`PostRollDecision` polls the trailing buffer's energy while `postRollForSegment` stays as
-the floor and a hard ceiling of +150 ms (`AppDelegate.postRollEarlyExitExtraMaxMs`) bounds
-the worst case to the old behavior plus that allowance. Between them, the stop finishes
-after 3 consecutive silent polls of 20 ms analysis windows, under an absolute −35 dBFS cap
-so a uniformly loud tail can never self-classify as silent. The generation contract is
-unchanged — pin before the first suspension and finish via `finishStop(expectedGeneration:)`
-— Escape during an active recording tears down capture immediately. Escape during
-post-roll interrupts the wait and leaves the existing stop task responsible for
-draining and stopping the engine.
+**Energy-polled stop.** After key-up, `PostRollDecision` can end post-roll
+after three consecutive silent polls. The fixed path has a 60 ms minimum and
+a ceiling clamped to the configured segment bounds. The stop task pins the
+capture generation before suspension and drains via
+`finishStop(expectedGeneration:)`. Escape during active recording tears down
+capture immediately. During post-roll it interrupts the wait and leaves the
+existing stop task responsible for draining and stopping the engine.
 
 **SNR-aware carry-over (K-54 / Track 1E).** When `internal.latency.snrAwareEnabled` (default ON)
 the ceiling and quiet gate extend per estimated room SNR and segment duration
@@ -257,8 +274,8 @@ The whole-buffer snapshot copies into independent storage while holding the exch
 lock. The caller can retain and wipe its copy while the render callback appends.
 With `internal.latency.speculativeAsrEnabled` (default `true`) enabled,
 `SpeculativeASRSession` owns the recording and post-roll watchers, pending decode,
-and sealed chunks for one capture generation. AppDelegate hands the session to
-finalization at key-up and owns recorder teardown and paste.
+and sealed chunks for one capture generation. The dictation runtime hands
+speculation to the same session’s finalization at key-up.
 
 1. During trusted non-Bluetooth recording, the watcher snapshots the buffer after
    ≥80 ms of quiet (`triggerTrailingQuietMs`, with 0.5–15 s of uncommitted audio)

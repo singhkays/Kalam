@@ -67,14 +67,12 @@ final class EmptyRecordingStopTests: XCTestCase {
             case recording, transcribing, info(String), microphoneError(String, TimeInterval?)
         }
 
-        var sessions = RecordingSessionTracker()
         var state: DictationState = .idle
         var feedback: Feedback?
         var effects: [DictationEffect] = []
 
         mutating func beginRecording() -> SessionID {
-            sessions.beginNewRecording()
-            let id = sessions.currentSessionID!
+            let id = SessionID()
             dispatch(.keyDown(session: id))
             dispatch(.captureStarted(session: id, locked: false))
             feedback = .recording
@@ -97,7 +95,7 @@ final class EmptyRecordingStopTests: XCTestCase {
         @MainActor
         mutating func finishEmpty(_ session: SessionID, cancelled: Bool = false, interrupted: Bool = false) {
             DictationRuntime.finishEmptyStop(
-                session: session, currentSession: sessions.currentSessionID,
+                session: session, currentSession: state.session,
                 cancelled: cancelled, interrupted: interrupted,
                 dispatch: { event, _ in dispatch(event) },
                 showInfo: { feedback = .info($0) },

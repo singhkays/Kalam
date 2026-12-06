@@ -85,9 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
         NSApp.setActivationPolicy(generalSettings.showInDock ? .regular : .accessory)
         dictation.ui = self
         dictation.prepareForLaunch()
-        
-        // Register user defaults for ducking + Task-3 SNR tuning (retune path:
-        // `defaults write singhkays.Kalam internal.latency.snr* …` then restart)
+
         UserDefaults.standard.register(defaults: [
             "duckEnabled": true,
             GeneralSettingsKeys.launchAtLogin: GeneralSettingsConfiguration.defaults.launchAtLogin,
@@ -145,8 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
 
         hotkeyRegistration.onPTTChanged = { [weak self] isDown in
             guard let self, let mode = self.hotkeyRegistration.activeConfiguration?.activationMode else { return }
+            let receivedAt = CFAbsoluteTimeGetCurrent()
             if isDown { self.onboardingController?.microphoneCheck.stop() }
-            self.dictation.handleHotkeyEvent(isDown: isDown, configuredMode: mode)
+            self.dictation.handleHotkeyEvent(isDown: isDown, configuredMode: mode, receivedAt: receivedAt)
         }
         hotkeyRegistration.start()
         hotkeyRegistration.onChange = { [weak self] configurationChanged in
@@ -665,7 +664,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
         await dictation.prepareRuntimeIfPossible()
         refreshOnboardingState(reopenIfNeeded: false)
     }
-
 
     private func handleAudioDeviceChange(wake: Bool) {
         onboardingController?.microphoneCheck.stop()

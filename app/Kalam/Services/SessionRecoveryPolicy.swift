@@ -3,7 +3,7 @@ import Foundation
 /// Pure recovery rules for sessions where every live session dies without
 /// reaching a terminal presentation.
 ///
-/// Headless-testable by design — the AppDelegate applies them, but the
+/// Headless-testable by design — `DictationRuntime` applies them, but the
 /// *decisions* live here so the matrix stays pinned without a mic.
 enum SessionRecoveryPolicy {
 
@@ -11,7 +11,7 @@ enum SessionRecoveryPolicy {
 
     /// A superseded stop returns early without touching the overlay, on the
     /// theory that "the newer session owns the indicator from here"
-    /// (`KalamApp.stopRecordingAndTranscribe`). When the newer session *also*
+    /// (`DictationRuntime.stopRecordingAndTranscribe`). When the newer session *also*
     /// dies — wedged HAL, zero callbacks, another supersede — nobody ever
     /// pushes a terminal presentation and the capsule strands on
     /// `transcribing` until relaunch. This is the backstop.

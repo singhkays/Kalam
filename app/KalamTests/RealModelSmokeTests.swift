@@ -85,7 +85,7 @@ final class RealModelSmokeTests: XCTestCase {
 
         let runtime = DictationRuntime(asr: service, selectedASRModel: { selection })
         let destination = PasteService.Destination(pid: -1, name: "Recorded Editor", isAlive: { false })
-        let (session, work) = runtime.releaseEarlyRecordingForTesting(load: load, buffer: buffer, destination: destination)
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: buffer, destination: destination)
         XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
         let deadline = ContinuousClock.now + .seconds(3)
         while await service.recordingWaiterCountForTesting == 0 {
