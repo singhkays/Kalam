@@ -26,9 +26,84 @@ struct EngineActiveCard: View {
             if present.contains(where: { $0.version == .ultra && $0.status == .active }) {
                 ultraChunkingOption
             }
+            if present.contains(where: { $0.status == .active }) {
+                integrityRow
+            }
         }
         .settingsCard(continuous: true)
         .accessibilityElement(children: .contain)
+    }
+
+    private var integrityRow: some View {
+        let status = model.activeModelIntegrity
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Offline integrity")
+                    .font(SettingsType.styleRowTitle)
+                    .compassTracking(SettingsType.trackRowTitle)
+                    .foregroundStyle(Color.kInk)
+                Text(integritySubtitle(for: status))
+                    .font(SettingsType.styleRowDetail)
+                    .foregroundStyle(integritySubtitleColor(for: status))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                if case .unverifiedCustom = status {
+                    Button("Trust local") {
+                        Task { await model.trustCustomActiveModel() }
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .disabled(model.isVerifyingModelIntegrity)
+                    .accessibilityLabel("Trust custom local model")
+                } else if case .tampered = status {
+                    Button("Trust updated") {
+                        Task { await model.trustCustomActiveModel() }
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .disabled(model.isVerifyingModelIntegrity)
+                    .accessibilityLabel("Trust updated model files")
+                }
+                Button(model.isVerifyingModelIntegrity ? "Verifying…" : "Verify integrity") {
+                    Task { await model.verifyActiveModelIntegrity() }
+                }
+                .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                .disabled(model.isVerifyingModelIntegrity)
+                .accessibilityLabel("Verify model integrity offline")
+            }
+        }
+        .padding(SettingsLayout.diveRowPad)
+        .rowTopEdge(first: false)
+    }
+
+    private func integritySubtitle(for status: ModelIntegrityStatus) -> String {
+        switch status {
+        case .unavailable:
+            return "SHA-256 fingerprint checked offline on import or verification."
+        case .verified(let provenance, let digest, let fileCount, _):
+            let shortHash = String(digest.prefix(12))
+            return "\(provenance.displayLabel) · \(fileCount) files · sha256:\(shortHash)"
+        case .unverifiedCustom(let fileCount, _):
+            return "Custom/unpinned local model (\(fileCount) files) — verify or trust to load."
+        case .tampered(let reason, let paths):
+            if paths.isEmpty {
+                return reason
+            }
+            let preview = paths.prefix(2).joined(separator: ", ")
+            let suffix = paths.count > 2 ? " (+\(paths.count - 2) more)" : ""
+            return "\(reason) Changed: \(preview)\(suffix)"
+        }
+    }
+
+    private func integritySubtitleColor(for status: ModelIntegrityStatus) -> Color {
+        switch status {
+        case .tampered:
+            return Color.kBad
+        case .unverifiedCustom:
+            return Color.kWarn
+        case .verified, .unavailable:
+            return Color.kInk2
+        }
     }
 
     private var ultraChunkingOption: some View {

@@ -63,6 +63,7 @@ final class SettingsModel {
     /// (notification, dictionary edit, mic hot-plug) invalidates SwiftUI views.
     /// Without this, @Observable never re-renders computed-only façades.
     private(set) var revision = 0
+    private(set) var isVerifyingModelIntegrity = false
 
     @ObservationIgnored private var onChangeTask: Task<Void, Never>?
 
@@ -221,6 +222,25 @@ final class SettingsModel {
     var ultraAlternateChunking: Bool {
         get { _ = revision; return store.ultraAlternateChunking }
         set { store.ultraAlternateChunking = newValue }
+    }
+
+    var activeModelIntegrity: ModelIntegrityStatus {
+        _ = revision
+        return store.activeModelIntegrity
+    }
+
+    func verifyActiveModelIntegrity() async {
+        guard !isVerifyingModelIntegrity else { return }
+        isVerifyingModelIntegrity = true
+        defer { isVerifyingModelIntegrity = false }
+        await store.verifyActiveModelIntegrity()
+    }
+
+    func trustCustomActiveModel() async {
+        guard !isVerifyingModelIntegrity else { return }
+        isVerifyingModelIntegrity = true
+        defer { isVerifyingModelIntegrity = false }
+        await store.trustCustomActiveModel()
     }
 
     func selectActiveModel(_ v: ASRModelVersion) { guard store.installedModelVersions.contains(v) else { return }; store.activeModelVersion = v }

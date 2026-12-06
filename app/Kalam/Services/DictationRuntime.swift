@@ -458,18 +458,22 @@ final class DictationRuntime {
         activeSession?.presentationTask?.cancel()
         activeSession?.overlayWatchdogTask?.cancel()
         pendingPreservation?.transcriptionTask?.cancel()
+        pendingPreservation?.committedText = nil
+        pendingPreservation = nil
         heldDeliveryTask?.cancel()
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
         activeSession?.transcriptionTask?.cancel()
-        if let session = activeSession, session.load != nil {
+        if let session = activeSession {
             clearEarlyRecording(session)
-            drainingSession?.drainTask?.cancel()
-            audio.discardBufferedCapture()
+            session.committedText = nil
         }
-        cancelMicStallWatchdog(activeSession)
+        drainingSession?.drainTask?.cancel()
+        audio.discardBufferedCapture()
         clearHeldTranscript(reason: .terminated, clearPendingPreservation: true)
         stopHeldTranscriptObservers()
+        cancelMicStallWatchdog(activeSession)
+        activeSession = nil
         audioMonitor?.stop()
         audioMonitor = nil
         appNapGuard.endIfNeeded()
@@ -628,10 +632,15 @@ final class DictationRuntime {
         // A bounded start in flight across sleep cannot be trusted to commit:
         // abandon it (self-cleans) so the first post-wake press starts fresh.
         cancelPendingStartIfActive(reason: "wake")
-        if let session = activeSession, session.load != nil {
-            clearEarlyRecording(session)
-            drainingSession?.drainTask?.cancel()
+        if let session = activeSession {
+            if session.load != nil {
+                clearEarlyRecording(session)
+            }
+            session.committedText = nil
         }
+        drainingSession?.drainTask?.cancel()
+        pendingPreservation?.committedText = nil
+        pendingPreservation = nil
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
         if isRecording || lifecycle.isActive {
@@ -2450,6 +2459,7 @@ extension DictationRuntime {
     var hasPendingPreservationForTesting: Bool { pendingPreservation != nil }
     var focusCaptureForTesting: Task<Void, Never>? { activeSession?.focusCaptureTask }
     var targetElementForTesting: AXUIElement? { activeSession?.targetElement }
+    var hasBufferedAudioForTesting: Bool { audio.hasBufferedAudioForTesting }
 
     func recordHeldTranscriptForTesting(_ held: PasteService.HeldTranscript) {
         setHeldTranscript(held)

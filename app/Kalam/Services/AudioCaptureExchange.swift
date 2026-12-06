@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import OSLog
@@ -238,8 +239,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
                 }
             }
             guard let scratchInput = reusableInputBuffer(for: format, frameCapacity: frameCount, state: &state) else {
-                let mono = extractMonoFloatSamples(from: wrappedList.pointer, frameCount: frameCount, format: format)
-                appendResampledMonoFallback(mono, sampleRate: format.sampleRate, into: &state)
+                var mono = extractMonoFloatSamples(from: wrappedList.pointer, frameCount: frameCount, format: format)
+                appendResampledMonoFallback(consume mono, sampleRate: format.sampleRate, into: &state)
                 return true
             }
             scratchInput.frameLength = frameCount
@@ -630,7 +631,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             let frames = Int(out.frameLength)
             if frames > 0, let channel = out.floatChannelData?[0] {
                 Self.appendCapture(UnsafeBufferPointer(start: channel, count: frames), to: &samples, remaining: &remaining)
-                memset(channel, 0, frames * MemoryLayout<Float>.stride)
+                let byteCount = frames * MemoryLayout<Float>.stride
+                _ = memset_s(channel, byteCount, 0, byteCount)
             }
             if status != .haveData || frames == 0 { break }
         } while true
@@ -703,15 +705,17 @@ final class AudioCaptureExchange: @unchecked Sendable {
         if buffer.format.commonFormat == .pcmFormatFloat32, let channels = buffer.floatChannelData {
             let channelCount = buffer.format.isInterleaved ? 1 : Int(buffer.format.channelCount)
             let sampleCount = Int(buffer.frameCapacity) * (buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1)
-            for c in 0..<channelCount {
-                memset(channels[c], 0, sampleCount * MemoryLayout<Float>.stride)
+            let byteCount = sampleCount * MemoryLayout<Float>.stride
+            for c in 0..<channelCount where byteCount > 0 {
+                _ = memset_s(channels[c], byteCount, 0, byteCount)
             }
             return
         }
         let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
         for i in 0..<list.count {
             if let data = list[i].mData, list[i].mDataByteSize > 0 {
-                memset(data, 0, Int(list[i].mDataByteSize))
+                let byteCount = Int(list[i].mDataByteSize)
+                _ = memset_s(data, byteCount, 0, byteCount)
             }
         }
     }
@@ -793,7 +797,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
                 if status != .error {
                     append(UnsafeBufferPointer(start: channel, count: frames), into: &state)
                 }
-                memset(channel, 0, frames * MemoryLayout<Float>.stride)
+                let byteCount = frames * MemoryLayout<Float>.stride
+                _ = memset_s(channel, byteCount, 0, byteCount)
             }
             if status == .error {
                 logger.warning("Audio conversion failed")
@@ -806,22 +811,63 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     private func appendPCMBufferFallback(_ buffer: AVAudioPCMBuffer, into state: inout State) {
-        let mono = extractMonoFloatSamples(from: buffer)
-        appendResampledMonoFallback(mono, sampleRate: buffer.format.sampleRate, into: &state)
+        var mono = extractMonoFloatSamples(from: buffer)
+        appendResampledMonoFallback(consume mono, sampleRate: buffer.format.sampleRate, into: &state)
     }
 
-    private func appendResampledMonoFallback(_ mono: [Float], sampleRate: Double, into state: inout State) {
-        var mutableMono = mono
+    @discardableResult
+    private func appendResampledMonoFallback(
+        _ mono: consuming [Float],
+        sampleRate: Double,
+        into state: inout State
+    ) -> (wipedInPlace: Bool, resampledWipedInPlace: Bool) {
+        var mutableMono = consume mono
         var resampled: [Float] = []
         if sampleRate == targetFormat.sampleRate {
             swap(&mutableMono, &resampled)
         } else {
             resampled = resampleLinear(mutableMono, from: sampleRate, to: targetFormat.sampleRate)
         }
+        let monoBaseBefore = mutableMono.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         mutableMono.secureZero()
+        let monoBaseAfter = mutableMono.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         resampled.withUnsafeBufferPointer { append($0, into: &state) }
+        let resampledBaseBefore = resampled.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
         resampled.secureZero()
+        let resampledBaseAfter = resampled.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        return (monoBaseBefore == monoBaseAfter, resampledBaseBefore == resampledBaseAfter)
     }
+
+    #if DEBUG
+    private final class ConsumedPCMBox: @unchecked Sendable {
+        var samples: [Float]
+        init(_ samples: consuming [Float]) { self.samples = consume samples }
+        func take() -> [Float] {
+            var out: [Float] = []
+            swap(&out, &samples)
+            return out
+        }
+    }
+
+    var hasBufferedAudioForTesting: Bool {
+        waveformCacheLock.withLock { cache in
+            let stateNonZero = lock.withLock { state in
+                state.sampleBuffer.contains { $0 != 0 } || state.recentWaveformSamples.contains { $0 != 0 }
+            }
+            return stateNonZero || cache.contains { $0 != 0 }
+        }
+    }
+
+    func appendResampledMonoFallbackWipesInPlaceForTesting(
+        _ mono: consuming [Float],
+        sampleRate: Double
+    ) -> (monoWipedInPlace: Bool, resampledWipedInPlace: Bool) {
+        let box = ConsumedPCMBox(consume mono)
+        return lock.withLock { state in
+            appendResampledMonoFallback(box.take(), sampleRate: sampleRate, into: &state)
+        }
+    }
+    #endif
 
     private func extractMonoFloatSamples(
         from audioBufferList: UnsafePointer<AudioBufferList>,
@@ -911,6 +957,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         for waiter in waiters.values {
             waiter.resolve()
         }
+        _ = takeDeferred()
         withCaptureBoundary { state in
             state.sampleBuffer.secureZero()
             Self.zeroPCMBuffer(state.scratchInputBuffer)

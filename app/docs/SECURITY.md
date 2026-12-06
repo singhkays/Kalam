@@ -17,10 +17,13 @@ Runtime behavior still depends on macOS permission grants and target-app support
 
 ## Data Privacy
 
-### Audio Data
-- Recorded audio is held temporarily in memory only during transcription
-- Audio sample arrays are cleared after use on best-effort Kalam-owned buffers; downstream framework/runtime copies are governed by their normal memory lifetimes
-- Audio is never written to disk or transmitted over the network
+### Audio Data & Sensitive Memory Lifetimes
+- Recorded audio is held temporarily in memory only during transcription and never written to disk or transmitted over the network.
+- Kalam-owned PCM buffers use `memset_s`-backed `secureZero()` / `zeroPCMBuffer()` across `AudioCaptureExchange` (capture buffer, waveform ring, display cache, scratch input/output `AVAudioPCMBuffer`s, `DeferredChunk`s, and `consuming` fallback resampling without Swift copy-on-write aliases), `AudioRecorder` (`CapturedPCM`, post-roll snapshots, drained tails), `AudioPreparation`, `SilenceTrimmer.WindowReusePreparation` (including cancelled previews and `stop()`), `SpeculativeASRSession`, `ASRService.transcribe`, `DictationOverlayController` waveform polling, and `DictationRuntime` (`finalizeTranscription`, `discardRecordingAudio`, `handleSystemWake`, and `terminate()`).
+- **Irreducible framework & runtime boundaries**:
+  - **Swift `String` & `Data`**: Transcript strings (`ASRTranscript`, `TranscriptPostProcessor`, `HeldTranscript`) and `PasteboardSnapshot` bytes are immutable/ARC-managed types cleared by dropping references (`committedText = nil`, `discardHeldTranscript()`, `terminate()`) rather than overwritten in place.
+  - **`FluidAudio` / CoreML / ANE / `AVAudioConverter`**: `FluidAudio`'s recording-scoped `BatchWindowReuseContext` retains up to 16 decoded window PCM `Data` keys until the session ends; CoreML `MLMultiArray` tensors, Apple Neural Engine driver buffers, and `AVAudioConverter` internal ring buffers live outside Kalam's direct `memset_s` control and follow framework/OS deallocation lifetimes.
+  - **`NSSpellChecker` & `NSPasteboard`**: Grammar checking (`NSSpellChecker`) and clipboard-backed paste (`NSPasteboard`) hand text to system frameworks/daemons; Kalam limits clipboard exposure via `.currentHostOnly` and immediate/guarded restore.
 
 ### Transcription Data
 - Transcribed text is processed entirely locally
@@ -53,7 +56,8 @@ The bundle contains no log excerpts, audio, transcripts, paths, device identifie
 
 - **Hardened Runtime**: Enabled to prevent code injection and tampering
 - **Library Validation**: Prevents malicious dynamic library injection
-- **Memory Security**: Kalam clears owned audio buffers after transcription where possible; it does not claim that every downstream framework/runtime copy is cryptographically wiped
+- **Memory Security**: Kalam wipes owned PCM buffers after transcription, cancellation, and termination with `memset_s`; irreducible downstream copies (Swift `String`s, `FluidAudio` `BatchWindowReuseContext`, CoreML/`MLMultiArray`/ANE buffers, `NSSpellChecker`, `NSPasteboard`) follow framework/OS lifetimes and are not claimed to be cryptographically wiped.
+- **Model Integrity**: `ModelIntegrityVerifier` performs strictly offline `CryptoKit` SHA-256 verification (1 MiB streaming reads, zero network calls) on model import/folder change, first load, and on-demand verification in Settings, while normal app launches run fast path/size/mtime metadata checks (0 ms full hashing on unchanged models). It rejects unexpected symlinks, distinguishes upstream-pinned manifests from user-trusted custom local variants (via `kalam-manifest.json` sidecar or local trust store), and blocks tampered models before CoreML loads them.
 - **Network Security**: Kalam is built with **zero network entitlements** in the Xcode project sandbox. This is a deliberate design choice; even if the app tried to make a network request, it would be blocked at the OS level. ASR models are user-provisioned and loaded from local disk only.
 - **Update Discovery**: Kalam does not auto-check for updates. The **View Latest Release…** action is user-initiated and opens GitHub in the user's browser; Kalam itself still has no outgoing network entitlement.
 
@@ -77,10 +81,10 @@ shasum -a 256 NemoTextProcessing.xcframework.zip
 
 ### ASR Models
 
-Models are user-provisioned in your selected model library folder (Settings > Models). You can verify integrity of all compiled bundles:
+Models are user-provisioned in your selected model library folder (Settings → The Engine). Kalam verifies models offline via `ModelIntegrityVerifier` (`CryptoKit` SHA-256 on import/first-load/on-demand, metadata fast-check on normal launches, and symlink rejection). You can also inspect bundle hashes manually in Terminal:
 
 ```bash
-find <your-model-library-folder> -name "*.mlmodelc" -exec shasum -a 256 {} \;
+find <your-model-library-folder> -type f -exec shasum -a 256 {} \;
 ```
 
 ### Release Artifacts & Provenance

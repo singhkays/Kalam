@@ -189,4 +189,17 @@ enum ModelSetupSupport {
         try updated.setModelLibraryURL(folderURL)
         return normalizedSelectedModel(in: updated)
     }
+
+    @discardableResult
+    static func verifyInstalledModelsOnImport(
+        in config: ModelsConfiguration,
+        verifier: ModelIntegrityVerifier = .shared
+    ) -> [ASRModelVersion: ModelIntegrityStatus] {
+        guard let libraryURL = config.modelLibraryURL else { return [:] }
+        return verifier.verifyLibraryOnImport(libraryURL: libraryURL, config: config)
+    }
+}
+
+extension Notification.Name {
+    static let modelIntegrityDidChange = Notification.Name("modelIntegrityDidChange")
 }

@@ -431,6 +431,8 @@ final class SpeculativeASRSession {
                         self.lastWindowReusePreviewSamples = uncommittedCount
                         let capturedPreview = CapturedPCM(consume snapshot)
                         self.windowReusePreviewTask = Task(priority: .utility) { [weak self] in
+                            defer { capturedPreview.discard() }
+                            guard !Task.isCancelled else { return }
                             let work = await preparation.preview(
                                 samples: capturedPreview.take(),
                                 from: start,
@@ -681,6 +683,7 @@ final class SpeculativeASRSession {
     ) -> PendingTail {
         let captured = CapturedPCM(consume samples)
         let task = Task(priority: .userInitiated) { [decode] in
+            defer { captured.discard() }
             var input = captured.take()
             defer { input.secureZero() }
             guard !Task.isCancelled else { return SpeculativeASRTaskResult.failedOrCancelled }

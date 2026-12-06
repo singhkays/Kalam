@@ -16,6 +16,7 @@ final class LiveSettingsBacking: SettingsBacking {
     private let manager: CustomDictionaryManager
     private let defaults: UserDefaults
     private let hotkeyRegistration: HotkeyRegistrationController
+    private let integrityVerifier: ModelIntegrityVerifier
     private var continuations: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var notificationObservers: [NSObjectProtocol] = []
     private var dictionarySink: AnyCancellable?
@@ -30,6 +31,7 @@ final class LiveSettingsBacking: SettingsBacking {
         manager: CustomDictionaryManager = .shared,
         defaults: UserDefaults = .standard,
         hotkeyRegistration: HotkeyRegistrationController,
+        integrityVerifier: ModelIntegrityVerifier? = nil,
         wakeExecutor: @escaping @Sendable (_ uid: String) async -> Bool = {
             await BluetoothMicWaker.openMicStream(forUID: $0)
         }
@@ -38,6 +40,7 @@ final class LiveSettingsBacking: SettingsBacking {
         self.manager = manager
         self.defaults = defaults
         self.hotkeyRegistration = hotkeyRegistration
+        self.integrityVerifier = integrityVerifier ?? (defaults === UserDefaults.standard ? .shared : ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
         DictionaryRuleMigration.runIfNeeded(manager: manager, defaults: defaults)
         refreshMicrophones()
         dictionarySink = manager.$entries.sink { [weak self] _ in
@@ -48,6 +51,7 @@ final class LiveSettingsBacking: SettingsBacking {
             Notification.Name.generalSettingsConfigurationDidChange,
             Notification.Name.modelsConfigurationDidChange,
             Notification.Name.microphonePriorityDidChange,
+            Notification.Name.modelIntegrityDidChange,
         ] {
             notificationObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -382,6 +386,7 @@ final class LiveSettingsBacking: SettingsBacking {
     private var enginePresenceCache: (path: String?, version: ASRModelVersion, value: EnginePresence)?
     private var installedVersionsCache: (path: String?, value: [ASRModelVersion])?
     private var manifestCache: [String: [ASRModelFileEntry]] = [:]
+    private var integrityCache: (path: String?, version: ASRModelVersion, value: ModelIntegrityStatus)?
     // The loaded config itself: resolving the security-scoped bookmark on
     // every getter cost ~1ms × dozens of reads per render. Cached alongside
     // the scan memos; every mutation path below clears it after saving.
@@ -399,6 +404,7 @@ final class LiveSettingsBacking: SettingsBacking {
         enginePresenceCache = nil
         installedVersionsCache = nil
         manifestCache = [:]
+        integrityCache = nil
     }
 
     // MARK: - Engine
@@ -440,6 +446,13 @@ final class LiveSettingsBacking: SettingsBacking {
             updated.save(to: defaults)
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
             ping()
+            let verifier = integrityVerifier
+            Task.detached(priority: .userInitiated) {
+                _ = ModelSetupSupport.verifyInstalledModelsOnImport(in: updated, verifier: verifier)
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+                }
+            }
         } catch {
             // Keep silent UI-wise (same posture as the old Models tab); state stays as-is.
         }
@@ -455,6 +468,13 @@ final class LiveSettingsBacking: SettingsBacking {
             clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
             ping()
+            let verifier = integrityVerifier
+            Task.detached(priority: .userInitiated) {
+                _ = ModelSetupSupport.verifyInstalledModelsOnImport(in: updated, verifier: verifier)
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+                }
+            }
             return true
         } catch {
             _ = await chooseModelFolder()
@@ -524,6 +544,69 @@ final class LiveSettingsBacking: SettingsBacking {
             clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         }
+    }
+
+    var activeModelIntegrity: ModelIntegrityStatus {
+        let config = loadedConfig()
+        guard let libraryURL = config.modelLibraryURL else { return .unavailable }
+        let path = libraryURL.path
+        if let hit = integrityCache, hit.path == path, hit.version == config.asrVersion {
+            return hit.value
+        }
+        let directory = config.asrVersion.directory(in: libraryURL)
+        let hasTrustRecord = integrityVerifier.store.record(forDirectory: directory, version: config.asrVersion) != nil
+        if case .verified = engine {
+            // Proceed to fast metadata check.
+        } else if !hasTrustRecord {
+            integrityCache = (path, config.asrVersion, .unavailable)
+            return .unavailable
+        }
+        let status = integrityVerifier.fastStatus(
+            modelDirectory: directory,
+            libraryURL: libraryURL,
+            version: config.asrVersion
+        )
+        integrityCache = (path, config.asrVersion, status)
+        return status
+    }
+
+    func verifyActiveModelIntegrity() async {
+        let config = loadedConfig()
+        guard let libraryURL = config.modelLibraryURL else {
+            integrityCache = nil
+            ping()
+            return
+        }
+        let version = config.asrVersion
+        let directory = version.directory(in: libraryURL)
+        let verifier = integrityVerifier
+        let status = await Task.detached(priority: .userInitiated) {
+            verifier.verifyOnDemand(
+                modelDirectory: directory,
+                libraryURL: libraryURL,
+                version: version
+            )
+        }.value
+        integrityCache = (libraryURL.path, version, status)
+        ping()
+    }
+
+    func trustCustomActiveModel() async {
+        let config = loadedConfig()
+        guard let libraryURL = config.modelLibraryURL else { return }
+        let version = config.asrVersion
+        let directory = version.directory(in: libraryURL)
+        let verifier = integrityVerifier
+        let status = await Task.detached(priority: .userInitiated) {
+            verifier.trustCustomModel(
+                modelDirectory: directory,
+                libraryURL: libraryURL,
+                version: version
+            )
+        }.value
+        integrityCache = (libraryURL.path, version, status)
+        ping()
+        NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
     }
 
     /// The selected/download version — mapped from settings backing.

@@ -99,7 +99,8 @@ Supporting cast:
 | `SilenceTrimmer.swift` | 309 | Energy-based endpointer (hysteresis, hangover, duration fallback) + peak normalization. Also exports `windowedEnergiesDb` / `percentile` used by SpeechQualityGuard. |
 | `PostRollDecision.swift` | 202 | Pure stop-timing policy: energy-polled early exit over a post-roll floor (+150 ms ceiling), SNR-aware extension (K-54). Headless-testable. |
 | `SpeechQualityGuard.swift` | 156 | Rejects noise/near-silence clips pre-ASR (Parakeet hallucinates "yeah" on boosted room tone). Requires sustained windows ≥ noise floor + 6 dB. Houses `CaptureHealthGuard` (capture-health paste gate). |
-| `ASRService.swift` | 271 | **Actor** wrapping FluidAudio. `initialize(version:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Status/errors model missing vs invalid model folders. |
+| `ASRService.swift` | 305 | **Actor** wrapping FluidAudio. `initialize(version:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
+| `ModelIntegrityVerifier.swift` | 410 | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `WarmEnginePool.swift` | 381 | Idle-prepared spare AVAudioEngine graph keyed by input-device UID; consumed by `prepare()`, rebuilt on device/wake events. Never `start()`s while idle (mic-indicator invariant). |
 | `TranscriptPostProcessor.swift` | 153 | off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots. Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
 | `PasteService.swift` | 990 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
@@ -213,6 +214,6 @@ panel styling are the reference for the app's light-mode design language
 2. Never log transcript or audio content.
 3. Sandbox + hardened runtime + library validation stay on.
 4. Deterministic text logic goes in KalamTextEngine with tests.
-5. Audio buffers `secureZero()`'d after use.
+5. Audio buffers `memset_s`-backed `secureZero()`'d after use (with `consuming` ownership in fallback paths; framework boundaries documented in `SECURITY.md`).
 6. Clipboard-restore guard semantics intact (changeCount + content equality).
 7. Pipeline order ASR → clean → ITN → dictionary → paste; update DEVELOPER_GUIDE if it ever changes.

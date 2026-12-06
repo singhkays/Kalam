@@ -1,0 +1,321 @@
+import Foundation
+import os
+import XCTest
+@preconcurrency import FluidAudio
+@testable import Kalam_test
+
+@MainActor
+final class ModelIntegrityTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var suiteName: String!
+    private var tempDirs: [URL] = []
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "ModelIntegrityTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        for dir in tempDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+        if let suiteName {
+            defaults?.removePersistentDomain(forName: suiteName)
+        }
+        defaults = nil
+        suiteName = nil
+        super.tearDown()
+    }
+
+    func testValidTrustedLocalModelPassesAndSkipsHashingOnSubsequentLaunchChecks() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .v2
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let hashCount = OSAllocatedUnfairLock(initialState: 0)
+        let verifier = ModelIntegrityVerifier(
+            store: ModelIntegrityStore(defaults: defaults),
+            hashFile: { url in
+                hashCount.withLock { $0 += 1 }
+                return try ModelIntegrityVerifier.streamingSHA256Hex(for: url)
+            }
+        )
+
+        let first = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(let provenance, let digest, let fileCount, let fastCheckOnly) = first else {
+            return XCTFail("Expected verified status on first import, got \(first)")
+        }
+        XCTAssertEqual(provenance, .customLocalVariant)
+        XCTAssertFalse(digest.isEmpty)
+        XCTAssertFalse(fastCheckOnly)
+        let initialHashes = hashCount.withLock { $0 }
+        XCTAssertEqual(initialHashes, fileCount)
+        XCTAssertGreaterThan(initialHashes, 0)
+
+        // Subsequent normal launch check must NOT re-hash unchanged files.
+        let second = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(let secondProvenance, let secondDigest, let secondCount, let secondFast) = second else {
+            return XCTFail("Expected fast verified status on subsequent launch, got \(second)")
+        }
+        XCTAssertEqual(secondProvenance, .customLocalVariant)
+        XCTAssertEqual(secondDigest, digest)
+        XCTAssertEqual(secondCount, fileCount)
+        XCTAssertTrue(secondFast, "Unchanged model files must use metadata fast-check with 0 SHA-256 reads")
+        XCTAssertEqual(hashCount.withLock { $0 }, initialHashes, "Launch check must perform zero file hashes when metadata matches")
+    }
+
+    func testTamperingWithBundleFileIsDetectedAndBlocksASRLoad() async throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .v2
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = version
+        try config.setModelLibraryURL(library)
+
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let initial = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        XCTAssertTrue(initial.isVerified)
+
+        // Tamper 1: modify Encoder.mlmodelc/model.mil (size & content change).
+        let encoderMIL = modelDir.appendingPathComponent("Encoder.mlmodelc/model.mil")
+        try Data("tampered program {}".utf8).write(to: encoderMIL)
+
+        let afterTamper = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .tampered(_, let mismatched) = afterTamper else {
+            return XCTFail("Expected tampered status after modifying Encoder.mlmodelc/model.mil, got \(afterTamper)")
+        }
+        XCTAssertTrue(mismatched.contains("Encoder.mlmodelc/model.mil"))
+
+        // ASRService must block loading the tampered model cleanly without invoking loadModel.
+        let service = ASRService(
+            loadModel: { _, _, _, _ in
+                XCTFail("Tampered model must never reach CoreML loader")
+                throw Kalam_test.ASRError.notInitialized
+            },
+            integrityVerifier: verifier
+        )
+        do {
+            try await service.initialize(using: config)
+            XCTFail("Expected modelIntegrityTampered error")
+        } catch Kalam_test.ASRError.modelIntegrityTampered(let errVersion, _, _) {
+            XCTAssertEqual(errVersion, version)
+        }
+        let status = await service.status
+        XCTAssertFalse(status.isReady)
+        XCTAssertTrue(status.isSetupIssue)
+        XCTAssertEqual(status.recordingBlockMessage, "Model integrity check failed")
+    }
+
+    func testSameSizeAndSameMtimeTamperDetectedOnDemand() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .v2
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let vocabURL = modelDir.appendingPathComponent(ModelNames.ASR.vocabularyFile)
+        try Data("[\"a\",\"b\"]".utf8).write(to: vocabURL)
+        let originalAttrs = try FileManager.default.attributesOfItem(atPath: vocabURL.path)
+        let originalMtime = try XCTUnwrap(originalAttrs[.modificationDate] as? Date)
+
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        XCTAssertTrue(verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version).isVerified)
+
+        // Same byte length, same modification timestamp, different content.
+        try Data("[\"x\",\"y\"]".utf8).write(to: vocabURL)
+        try FileManager.default.setAttributes([.modificationDate: originalMtime], ofItemAtPath: vocabURL.path)
+
+        let onDemand = verifier.verifyOnDemand(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .tampered(_, let mismatched) = onDemand else {
+            return XCTFail("On-demand SHA-256 verify must detect same-size/same-mtime tampering, got \(onDemand)")
+        }
+        XCTAssertEqual(mismatched, [ModelNames.ASR.vocabularyFile])
+    }
+
+    func testSidecarManifestVerificationSuccessAndTamper() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .tdtCtc110m
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let writerVerifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        try writerVerifier.computeAndWriteSidecarManifest(modelDirectory: modelDir, libraryURL: library, version: version)
+
+        // Verify with a fresh trust store that relies on the offline sidecar manifest.
+        let freshSuiteName = "ModelIntegrityTests.sidecar.\(UUID().uuidString)"
+        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: freshSuiteName))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: freshSuiteName) }
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: freshDefaults))
+
+        let first = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(let provenance, _, _, _) = first else {
+            return XCTFail("Expected sidecar-verified local model, got \(first)")
+        }
+        XCTAssertEqual(provenance, .customLocalVariant)
+
+        // Fresh store against a tampered file vs sidecar must fail immediately.
+        freshDefaults.removePersistentDomain(forName: freshSuiteName)
+        let decoderBin = modelDir.appendingPathComponent("Decoder.mlmodelc/coremldata.bin")
+        try Data([0xDE, 0xAD, 0xBE, 0xEF]).write(to: decoderBin)
+        let tampered = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .tampered(_, let paths) = tampered else {
+            return XCTFail("Expected sidecar mismatch to flag tampered, got \(tampered)")
+        }
+        XCTAssertTrue(paths.contains("Decoder.mlmodelc/coremldata.bin"))
+    }
+
+    func testUpstreamPinVsCustomLocalVariantDistinctionAndExplicitTrust() async throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .ultra
+
+        // Build canonical manifest from an "upstream" fixture folder.
+        let upstreamDir = try makeTempLibrary().appendingPathComponent("upstream", isDirectory: true)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: upstreamDir)
+        let helperVerifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let upstreamPin = try helperVerifier.computeAndWriteSidecarManifest(modelDirectory: upstreamDir, libraryURL: nil, version: version)
+        helperVerifier.store.clearAll()
+
+        let verifier = ModelIntegrityVerifier(
+            store: ModelIntegrityStore(defaults: defaults),
+            pinnedManifestProvider: { requested in
+                requested == .ultra ? upstreamPin : nil
+            }
+        )
+
+        // 1. Exact upstream-matching folder verifies as .upstreamPinned.
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+        let upstreamResult = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(let upstreamProvenance, _, _, _) = upstreamResult else {
+            return XCTFail("Expected upstream-pinned verification, got \(upstreamResult)")
+        }
+        XCTAssertEqual(upstreamProvenance, .upstreamPinned)
+
+        // 2. Custom local model variant in a separate library differs from upstream pin:
+        //    surfaced as .unverifiedCustom (NOT .upstreamPinned, NOT .tampered).
+        let customLibrary = try makeTempLibrary()
+        let customDir = version.directory(in: customLibrary)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: customDir)
+        try Data("{\"custom\":true}".utf8).write(to: customDir.appendingPathComponent(ModelNames.ASR.vocabularyFile))
+
+        let customStatus = verifier.verifyForLaunch(modelDirectory: customDir, libraryURL: customLibrary, version: version)
+        guard case .unverifiedCustom = customStatus else {
+            return XCTFail("Custom unpinned variant must be distinguished cleanly as unverifiedCustom, got \(customStatus)")
+        }
+
+        // ASRService blocks unverified custom variant until user trusts it explicitly.
+        var customConfig = ModelsConfiguration.defaults
+        customConfig.asrVersion = version
+        try customConfig.setModelLibraryURL(customLibrary)
+        let service = ASRService(
+            loadModel: { _, _, _, config in AsrManager(config: config) },
+            warmUpHook: { _ in },
+            integrityVerifier: verifier
+        )
+        do {
+            try await service.initialize(using: customConfig)
+            XCTFail("Expected modelNeedsCustomTrust before user trusts custom variant")
+        } catch Kalam_test.ASRError.modelNeedsCustomTrust(let errVersion, _) {
+            XCTAssertEqual(errVersion, version)
+        }
+
+        // 3. Explicit trust records .customLocalVariant and allows subsequent fast-checks + load without false positives.
+        let trusted = verifier.trustCustomModel(modelDirectory: customDir, libraryURL: customLibrary, version: version)
+        guard case .verified(let customProvenance, _, _, _) = trusted else {
+            return XCTFail("Expected customLocalVariant trust, got \(trusted)")
+        }
+        XCTAssertEqual(customProvenance, .customLocalVariant)
+
+        let relaunch = verifier.verifyForLaunch(modelDirectory: customDir, libraryURL: customLibrary, version: version)
+        guard case .verified(let relaunchProvenance, _, _, let fast) = relaunch else {
+            return XCTFail("Trusted custom model should verify cleanly on launch, got \(relaunch)")
+        }
+        XCTAssertEqual(relaunchProvenance, .customLocalVariant)
+        XCTAssertTrue(fast)
+
+        try await service.initialize(using: customConfig)
+        let ready = await service.isReady
+        XCTAssertTrue(ready)
+
+        // 4. Subsequent tampering of the trusted custom model is still caught!
+        try Data("corrupted".utf8).write(to: customDir.appendingPathComponent("JointDecisionv3.mlmodelc/model.mil"))
+        let postTamper = verifier.verifyForLaunch(modelDirectory: customDir, libraryURL: customLibrary, version: version)
+        XCTAssertTrue(postTamper.isTampered)
+    }
+
+    func testSymlinkInsideModelBundleIsFlaggedAsTampered() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .v2
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let symlinkURL = modelDir.appendingPathComponent("Encoder.mlmodelc/escape_link")
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: "/etc/hosts")
+
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let status = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .tampered(_, let paths) = status else {
+            return XCTFail("Expected symlink inside model bundle to be flagged as tampered, got \(status)")
+        }
+        XCTAssertTrue(paths.contains("Encoder.mlmodelc/escape_link"))
+    }
+
+    func testLiveSettingsBackingAndSettingsModelExposeIntegrityAndTrustActions() async throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .v2
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = version
+        try config.setModelLibraryURL(library)
+        config.save(to: defaults)
+
+        let dictURL = library.appendingPathComponent("dict.json")
+        let manager = CustomDictionaryManager(storeURL: dictURL)
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: defaults,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        let backing = LiveSettingsBacking(
+            manager: manager,
+            defaults: defaults,
+            hotkeyRegistration: registration
+        )
+        let model = SettingsModel(store: backing)
+
+        // Before verification, fastStatus sees unverifiedCustom (no hashing during UI render).
+        guard case .unverifiedCustom = model.activeModelIntegrity else {
+            return XCTFail("Expected unverifiedCustom before import/on-demand verify, got \(model.activeModelIntegrity)")
+        }
+
+        await model.verifyActiveModelIntegrity()
+        guard case .verified(let provenance, _, _, let fast) = model.activeModelIntegrity else {
+            return XCTFail("Expected verified after on-demand check, got \(model.activeModelIntegrity)")
+        }
+        XCTAssertEqual(provenance, ModelTrustProvenance.customLocalVariant)
+        XCTAssertFalse(fast)
+
+        // Tamper post-verification (preserving valid MIL closing brace so model remains structurally installed) -> fast status immediately surfaces tampered.
+        try Data("tampered program {}".utf8).write(to: modelDir.appendingPathComponent("Preprocessor.mlmodelc/model.mil"))
+        backing.rescanEngine()
+        XCTAssertTrue(model.activeModelIntegrity.isTampered)
+
+        // User can explicitly re-trust updated files.
+        await model.trustCustomActiveModel()
+        XCTAssertTrue(model.activeModelIntegrity.isVerified)
+    }
+
+    private func makeTempLibrary() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamIntegrityTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+}
