@@ -95,7 +95,7 @@ struct CaptureStats: Sendable, Equatable {
 /// published tap-callback count; reports `.warn` once when no new audio
 /// arrives for `stallThresholdMs`, and `.recovered` when the stream resumes
 /// after a warning (so the caller can heal the indicator). Pure; the
-/// polling loop lives in AppDelegate.
+/// polling loop lives in DictationRuntime.
 enum MicStallEvent: Sendable, Equatable {
     case ok
     case warn

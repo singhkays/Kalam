@@ -83,10 +83,10 @@ final class RealModelSmokeTests: XCTestCase {
             return XCTFail("Expected an in-flight load")
         }
 
-        let delegate = AppDelegate(asr: service, selectedASRModel: { selection })
+        let runtime = DictationRuntime(asr: service, selectedASRModel: { selection })
         let destination = PasteService.Destination(pid: -1, name: "Recorded Editor", isAlive: { false })
-        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: buffer, destination: destination)
-        XCTAssertEqual(delegate.overlayMessageForTesting, "Preparing model…")
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: buffer, destination: destination)
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
         let deadline = ContinuousClock.now + .seconds(3)
         while await service.recordingWaiterCountForTesting == 0 {
             guard .now < deadline else { return XCTFail("Released audio never reached the pending model") }
@@ -98,14 +98,14 @@ final class RealModelSmokeTests: XCTestCase {
         try await initialization.value
         await work?.value
 
-        XCTAssertEqual(delegate.dictationStateForTesting, .done(session: session, outcome: .held))
-        let held = try XCTUnwrap(delegate.heldTranscriptForTesting)
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .held))
+        let held = try XCTUnwrap(runtime.heldTranscriptForTesting)
         XCTAssertEqual(held.session, session)
         XCTAssertEqual(held.destination?.pid, destination.pid)
         XCTAssertEqual(held.destination?.name, destination.name)
         let words = held.text.lowercased().split { !$0.isLetter }
         XCTAssertEqual(words.filter { $0 == "meeting" }.count, 1)
-        XCTAssertNil(delegate.earlyPCMForTesting)
+        XCTAssertNil(runtime.earlyPCMForTesting)
     }
 
     func testParakeetUltraRecoversAfterSilenceAndTranscribesAcrossPauses() async throws {

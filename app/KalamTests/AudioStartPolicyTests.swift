@@ -134,20 +134,20 @@ final class AudioStartPolicyTests: XCTestCase {
     func testFailedSecondStartLeavesPriorTranscriptSessionAndTarget() async {
         let recorder = AudioRecorder()
         let first = ControlledAudioStart(released: true)
-        var sessions = RecordingSessionTracker()
+        var session: SessionID?
         var target: Int?
         let firstOutcome = await recorder.startCollectingBounded(deadline: .now + .seconds(10), operations: first.operations) {
-            sessions.beginNewRecording()
+            session = SessionID()
             target = 11
             return true
         }
         XCTAssertEqual(firstOutcome, .started)
-        let pendingTranscript = sessions.currentSessionID
+        let pendingTranscript = session
 
         let second = ControlledAudioStart(released: true, fails: true)
         let secondOutcome = await recorder.startCollectingBounded(deadline: .now + .seconds(10), operations: second.operations) {
             XCTFail("A failed start cannot promote its destination")
-            sessions.beginNewRecording()
+            session = SessionID()
             target = 22
             return true
         }
@@ -156,7 +156,7 @@ final class AudioStartPolicyTests: XCTestCase {
         XCTAssertTrue(slotAvailable)
         XCTAssertEqual(second.discards, 1)
         XCTAssertNotNil(pendingTranscript)
-        XCTAssertEqual(sessions.currentSessionID, pendingTranscript)
+        XCTAssertEqual(session, pendingTranscript)
         XCTAssertEqual(target, 11)
     }
 

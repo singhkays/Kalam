@@ -1,7 +1,7 @@
 import Foundation
 
-/// Identity of one dictation session, minted by `RecordingSessionTracker`
-/// when a recording commits. Every session-scoped lifecycle event carries it;
+/// Identity of one dictation session, minted for a hotkey press and credited
+/// to the lifecycle when microphone start commits. Every session-scoped lifecycle event carries it;
 /// events naming any session other than the live one are dropped BY POLICY.
 public typealias SessionID = UUID
 
@@ -19,7 +19,7 @@ public typealias SessionID = UUID
 ///   zero-retention posture) and delivered-text Esc mapping to hold.
 ///
 /// Contract (same split as `PTTStateMachine`): the machine owns only
-/// *decision* state and emits effects; `KalamApp` applies them in order.
+/// *decision* state and emits effects; `DictationRuntime` applies them in order.
 /// Zero side effects, fully headless-testable. `transition` returns `nil`
 /// for illegal moves AND for stale events — both mean "change nothing".
 public enum DictationStateMachine {

@@ -68,31 +68,31 @@ final class ASRModelSelectionTests: XCTestCase {
             return XCTFail("Expected an in-flight load")
         }
 
-        let delegate = AppDelegate(asr: service, selectedASRModel: { config.asrSelection })
-        let (oldSession, oldWork) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
-        XCTAssertEqual(delegate.overlayMessageForTesting, "Preparing model…")
+        let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
+        let (oldSession, oldWork) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
         await waitForRecordingWaiter(on: service)
-        XCTAssertEqual(delegate.dictationStateForTesting, .finalizing(session: oldSession))
-        let firstPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        XCTAssertEqual(runtime.dictationStateForTesting, .finalizing(session: oldSession))
+        let firstPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(firstPCM.count, 16_000)
 
-        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         XCTAssertNotEqual(session, oldSession)
         XCTAssertEqual(firstPCM.count, 0)
         await oldWork?.value
         await waitForRecordingWaiter(on: service)
-        let secondPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        let secondPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(secondPCM.count, 16_000)
-        XCTAssertEqual(delegate.dictationStateForTesting, .finalizing(session: session))
+        XCTAssertEqual(runtime.dictationStateForTesting, .finalizing(session: session))
 
         await loader.finish(.v2, fails: true)
         _ = await initialization.result
         await work?.value
-        XCTAssertEqual(delegate.dictationStateForTesting, .cancelled(session: session, reason: .abandoned))
-        XCTAssertEqual(delegate.overlayMessageForTesting, "Model initialization failed")
+        XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .abandoned))
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Model initialization failed")
         XCTAssertEqual(secondPCM.count, 0)
-        XCTAssertNil(delegate.earlyPCMForTesting)
-        XCTAssertNil(delegate.heldTranscriptForTesting)
+        XCTAssertNil(runtime.earlyPCMForTesting)
+        XCTAssertNil(runtime.heldTranscriptForTesting)
         let starts = await loader.startCount
         XCTAssertEqual(starts, 1)
     }
@@ -110,10 +110,10 @@ final class ASRModelSelectionTests: XCTestCase {
             return XCTFail("Expected an in-flight load")
         }
 
-        let delegate = AppDelegate(asr: service, selectedASRModel: { config.asrSelection })
-        let (session, work) = delegate.releaseEarlyRecordingForTesting(load: load, buffer: try makeAudioBuffer())
+        let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
+        let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         await waitForRecordingWaiter(on: service)
-        let pendingPCM = try XCTUnwrap(delegate.earlyPCMForTesting)
+        let pendingPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(pendingPCM.count, 16_000)
         let event = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -124,10 +124,10 @@ final class ASRModelSelectionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: GeneralSettingsKeys.escapeCancelsRecording)
-        delegate.handleEscapeEvent(event, defaults: defaults)
+        runtime.handleEscapeEvent(event, defaults: defaults)
         XCTAssertEqual(pendingPCM.count, 0, "Escape must wipe PCM synchronously")
-        XCTAssertNil(delegate.earlyPCMForTesting)
-        XCTAssertEqual(delegate.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
+        XCTAssertNil(runtime.earlyPCMForTesting)
+        XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
 
         // Teardown must finish with the loader deliberately still suspended.
         await waitForRecordingWaiter(on: service, count: 0)
@@ -136,7 +136,7 @@ final class ASRModelSelectionTests: XCTestCase {
         await loader.finish(.v2, fails: false)
         try await initialization.value
         await work?.value
-        XCTAssertNil(delegate.heldTranscriptForTesting)
+        XCTAssertNil(runtime.heldTranscriptForTesting)
     }
 
     func testRecordingWaitTimesOutWithoutStartingAnotherLoad() async throws {
