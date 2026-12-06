@@ -42,7 +42,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         XCTAssertEqual(timerWaiter.duration, SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout)
 
         timerWaiter.resume()
-        await Task.yield()
+        try await waitUntil { runtime.heldTranscriptForTesting == nil }
 
         XCTAssertNil(runtime.heldTranscriptForTesting)
         XCTAssertFalse(runtime.hasHeldTranscript)
@@ -249,7 +249,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
 
         // Now complete the second timer; the newer held transcript must expire cleanly.
         secondWaiter.resume()
-        await Task.yield()
+        try await waitUntil { runtime.heldTranscriptForTesting == nil }
 
         XCTAssertNil(runtime.heldTranscriptForTesting)
         XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
@@ -529,6 +529,17 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
                     waiter.cancel()
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: Duration = .milliseconds(500),
+        condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
         }
     }
 }

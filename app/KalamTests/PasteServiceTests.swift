@@ -1354,6 +1354,407 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(p50, 0)
         XCTAssertGreaterThanOrEqual(p95, p50)
     }
+
+    // MARK: - Proposal 3.2: Incomplete / oversized clipboard snapshot protection
+
+    func testDefaultMaxSnapshotBytesIs25MiB() {
+        XCTAssertEqual(PasteService.defaultMaxSnapshotBytes, 25 * 1024 * 1024)
+    }
+
+    func testNilDataProviderRepresentationAbortsCmdVWithoutClobberingClipboard() async {
+        final class NilProvider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                // Deliberately fail to materialize data -> item.data(forType:) returns nil.
+            }
+        }
+
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        let provider = NilProvider()
+        let item = NSPasteboardItem()
+        item.setDataProvider(provider, forTypes: [.string])
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        defer { pasteboard.clearContents() }
+
+        let beforeChangeCount = pasteboard.changeCount
+        var cmdVPosts = 0
+        strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+        let service = PasteService(strategies: strategies)
+
+        do {
+            try await service.paste("transcript-must-hold", preferPid: 99, pidPostingEnabled: false)
+            XCTFail("Cmd+V fallback must refuse when clipboard representation returns nil")
+        } catch PasteServiceError.clipboardSnapshotUnsafe(.missingRepresentationData) {
+            // expected
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(provider.reads, 1)
+        XCTAssertEqual(cmdVPosts, 0)
+        XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+    }
+
+    func testPartialMultiTypeItemWithNilRepresentationAbortsWithoutClobberingClipboard() async {
+        final class NilRTFProvider: NSObject, NSPasteboardItemDataProvider {
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                // Only omit .rtf; .string is already populated directly on the item.
+            }
+        }
+
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        let provider = NilRTFProvider()
+        let item = NSPasteboardItem()
+        item.setString("keep-me", forType: .string)
+        item.setDataProvider(provider, forTypes: [.rtf])
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        defer { pasteboard.clearContents() }
+
+        let beforeChangeCount = pasteboard.changeCount
+        var cmdVPosts = 0
+        strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+        let service = PasteService(strategies: strategies)
+
+        do {
+            try await service.paste("transcript", preferPid: 99, pidPostingEnabled: false)
+            XCTFail("Partial snapshot with nil secondary representation must abort")
+        } catch PasteServiceError.clipboardSnapshotUnsafe(.missingRepresentationData) {
+            // expected
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(cmdVPosts, 0)
+        XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        XCTAssertEqual(pasteboard.string(forType: .string), "keep-me")
+    }
+
+    func testPromisedFilePasteboardTypesAbortBeforeMaterialization() async {
+        final class CountingProvider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString("should-not-read", forType: type)
+            }
+        }
+
+        let promisedTypes = [
+            NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url"),
+            NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-content-type"),
+            NSPasteboard.PasteboardType("com.apple.NSFilePromiseItemMetaData")
+        ]
+
+        for promisedType in promisedTypes {
+            var strategies = makeFailingUnicodeStrategies()
+            let pasteboard = strategies.pasteboard
+            let provider = CountingProvider()
+            let item = NSPasteboardItem()
+            item.setString("keep-text", forType: .string)
+            item.setDataProvider(provider, forTypes: [promisedType])
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.writeObjects([item]))
+            defer { pasteboard.clearContents() }
+
+            let beforeChangeCount = pasteboard.changeCount
+            var cmdVPosts = 0
+            strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+            let service = PasteService(strategies: strategies)
+
+            XCTAssertEqual(service.capturePasteboardSnapshot(), .failure(.promisedRepresentation))
+            XCTAssertEqual(provider.reads, 0, "promised file types must be rejected before materializing")
+
+            do {
+                try await service.paste("transcript", preferPid: 99, pidPostingEnabled: false)
+                XCTFail("Promised file clipboard must block Cmd+V overwrite")
+            } catch PasteServiceError.clipboardSnapshotUnsafe(.promisedRepresentation) {
+                // expected
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+
+            XCTAssertEqual(provider.reads, 0)
+            XCTAssertEqual(cmdVPosts, 0)
+            XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+            XCTAssertEqual(pasteboard.string(forType: .string), "keep-text")
+        }
+    }
+
+    func testByteCapExceededAbortsCmdVWithoutClobberingClipboard() async {
+        var strategies = makeFailingUnicodeStrategies()
+        strategies.maxClipboardSnapshotBytes = 256
+        let pasteboard = strategies.pasteboard
+        let largePayload = String(repeating: "X", count: 512)
+        pasteboard.clearContents()
+        pasteboard.setString(largePayload, forType: .string)
+        defer { pasteboard.clearContents() }
+
+        let beforeChangeCount = pasteboard.changeCount
+        var cmdVPosts = 0
+        strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+        let service = PasteService(strategies: strategies)
+
+        do {
+            try await service.paste("transcript", preferPid: 99, pidPostingEnabled: false)
+            XCTFail("Over-budget clipboard must abort Cmd+V fallback")
+        } catch PasteServiceError.clipboardSnapshotUnsafe(.byteLimitExceeded(let limit, let observed)) {
+            XCTAssertEqual(limit, 256)
+            XCTAssertEqual(observed, 512)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(cmdVPosts, 0)
+        XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        XCTAssertEqual(pasteboard.string(forType: .string), largePayload)
+    }
+
+    func testByteCapStopsReadingSubsequentItemsOnceExceeded() {
+        final class ThirdItemProvider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString("third-item", forType: type)
+            }
+        }
+
+        var strategies = makeFailingUnicodeStrategies()
+        strategies.maxClipboardSnapshotBytes = 100
+        let pasteboard = strategies.pasteboard
+
+        let item1 = NSPasteboardItem()
+        item1.setString(String(repeating: "a", count: 60), forType: .string)
+        let item2 = NSPasteboardItem()
+        item2.setString(String(repeating: "b", count: 60), forType: .string)
+        let thirdProvider = ThirdItemProvider()
+        let item3 = NSPasteboardItem()
+        item3.setDataProvider(thirdProvider, forTypes: [.string])
+
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item1, item2, item3]))
+        defer { pasteboard.clearContents() }
+
+        let service = PasteService(strategies: strategies)
+        let result = service.capturePasteboardSnapshot()
+        XCTAssertEqual(result, .failure(.byteLimitExceeded(limitBytes: 100, observedBytes: 120)))
+        XCTAssertEqual(thirdProvider.reads, 0, "snapshot must abort before reading items past the byte limit")
+    }
+
+    func testPrefetchedOverLimitSnapshotBlocksCmdVWithoutReReading() async {
+        final class CountingLargeProvider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString(String(repeating: "z", count: 150), forType: type)
+            }
+        }
+
+        var strategies = makeFailingUnicodeStrategies()
+        strategies.maxClipboardSnapshotBytes = 100
+        let pasteboard = strategies.pasteboard
+        let provider = CountingLargeProvider()
+        let item = NSPasteboardItem()
+        item.setDataProvider(provider, forTypes: [.string])
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        defer { pasteboard.clearContents() }
+
+        var cmdVPosts = 0
+        strategies.postCmdV = { _ in cmdVPosts += 1; return true }
+        let service = PasteService(strategies: strategies)
+        let longText = String(repeating: "t", count: 220)
+
+        let prefetched = service.prefetchClipboardSnapshotIfLikelyCmdV(
+            textUTF16Count: longText.utf16.count,
+            targetElement: nil,
+            destinationPID: nil
+        )
+        XCTAssertNotNil(prefetched)
+        XCTAssertEqual(provider.reads, 1)
+
+        do {
+            try await service.paste(longText, preferPid: 99, pidPostingEnabled: false, prefetchedClipboard: prefetched)
+            XCTFail("Prefetched over-limit snapshot must still block Cmd+V")
+        } catch PasteServiceError.clipboardSnapshotUnsafe(.byteLimitExceeded(let limit, let observed)) {
+            XCTAssertEqual(limit, 100)
+            XCTAssertEqual(observed, 150)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        XCTAssertEqual(provider.reads, 1, "cached snapshot failure should avoid re-reading unchanged oversized clipboard")
+        XCTAssertEqual(cmdVPosts, 0)
+    }
+
+    func testTier1AXAndUnicodeSucceedWithoutTouchingIncompleteOrOversizedClipboard() async throws {
+        final class GuardedProvider: NSObject, NSPasteboardItemDataProvider {
+            var reads = 0
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                reads += 1
+                item.setString(String(repeating: "big", count: 100), forType: type)
+            }
+        }
+
+        // 1. Tier-1 AX delivery leaves promised/oversized clipboard untouched.
+        do {
+            let pasteboard = makeIsolatedPasteboard()
+            let provider = GuardedProvider()
+            let item = NSPasteboardItem()
+            item.setDataProvider(provider, forTypes: [.string, NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url")])
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.writeObjects([item]))
+            defer { pasteboard.clearContents() }
+            let beforeChangeCount = pasteboard.changeCount
+
+            let fakeElement = AXUIElementCreateSystemWide()
+            var strategies = PasteService.PasteStrategies()
+            strategies.isProcessTrusted = { true }
+            strategies.pasteboard = pasteboard
+            strategies.maxClipboardSnapshotBytes = 10
+            strategies.resolveFocusedElement = { _ in
+                .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "Editor", strategy: "test"))
+            }
+            strategies.isSecureEventInputEnabled = { false }
+            strategies.secureInputOwnerPID = { nil }
+            strategies.frontmostPID = { 42 }
+            strategies.axGetPid = { _ in 42 }
+            strategies.getElementRole = { _ in "AXTextField" }
+            var document = ""
+            strategies.axSetSelectedText = { _, text in document = text; return .success }
+            strategies.getElementValue = { _ in document }
+
+            let service = PasteService(strategies: strategies)
+            try await service.paste("ax-delivered", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(document, "ax-delivered")
+            XCTAssertEqual(provider.reads, 0)
+            XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        }
+
+        // 2. CGEvent Unicode delivery leaves promised/oversized clipboard untouched.
+        do {
+            let pasteboard = makeIsolatedPasteboard()
+            let provider = GuardedProvider()
+            let item = NSPasteboardItem()
+            item.setDataProvider(provider, forTypes: [.string, NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url")])
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.writeObjects([item]))
+            defer { pasteboard.clearContents() }
+            let beforeChangeCount = pasteboard.changeCount
+
+            var postedUnicode: [String] = []
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.pasteboard = pasteboard
+            strategies.maxClipboardSnapshotBytes = 10
+            strategies.postUnicodeText = { postedUnicode.append($0); return true }
+            strategies.postCmdV = { _ in XCTFail("Unicode success must not fall back to Cmd+V"); return false }
+
+            let service = PasteService(strategies: strategies)
+            try await service.paste("unicode-delivered", preferPid: 99, pidPostingEnabled: false)
+            XCTAssertEqual(postedUnicode, ["unicode-delivered"])
+            XCTAssertEqual(provider.reads, 0)
+            XCTAssertEqual(pasteboard.changeCount, beforeChangeCount)
+        }
+    }
+
+    func testRestoreFailureReleasesClipboardOwnershipWithoutCorruptingState() async throws {
+        var strategies = makeFailingUnicodeStrategies()
+        let pasteboard = strategies.pasteboard
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        defer { pasteboard.clearContents() }
+
+        var shouldFailWrite = true
+        var writeAttempts = 0
+        strategies.restoreDelay = 0
+        strategies.postCmdV = { _ in true }
+        strategies.writePasteboardObjects = { pb, objects in
+            writeAttempts += 1
+            if shouldFailWrite { return false }
+            return pb.writeObjects(objects)
+        }
+        let service = PasteService(strategies: strategies)
+
+        try await service.paste("first", preferPid: 99, pidPostingEnabled: false)
+        XCTAssertEqual(writeAttempts, 1)
+
+        // Subsequent paste must not deadlock on clipboardInUse and can restore normally once writes succeed.
+        pasteboard.clearContents()
+        pasteboard.setString("second-original", forType: .string)
+        shouldFailWrite = false
+        try await service.paste("second", preferPid: 99, pidPostingEnabled: false)
+        XCTAssertEqual(writeAttempts, 2)
+        XCTAssertEqual(pasteboard.string(forType: .string), "second-original")
+    }
+
+    func testIncompleteSnapshotRefusesToClearClipboardInRestore() {
+        final class NilProvider: NSObject, NSPasteboardItemDataProvider {
+            func pasteboard(_ sender: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {}
+        }
+
+        let pasteboard = makeIsolatedPasteboard()
+        let item = NSPasteboardItem()
+        item.setString("keep-me", forType: .string)
+        item.setDataProvider(NilProvider(), forTypes: [.rtf])
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        defer { pasteboard.clearContents() }
+
+        let snapshot = PasteService.PasteboardSnapshot(pasteboard: pasteboard)
+        XCTAssertFalse(snapshot.isComplete)
+        XCTAssertFalse(snapshot.restore(to: pasteboard))
+        XCTAssertEqual(pasteboard.string(forType: .string), "keep-me")
+    }
+
+    func testRestoreSkippedWhenChangeCountChangedEvenWithIdenticalContent() {
+        let pasteboard = makeIsolatedPasteboard()
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        defer { pasteboard.clearContents() }
+        let snapshot = PasteService.PasteboardSnapshot(pasteboard: pasteboard)
+
+        let service = PasteService(strategies: PasteService.PasteStrategies(
+            pasteboard: pasteboard, restoreDelay: 0))
+        let inserted = service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "same-text")
+
+        // Another app copies the exact same text, advancing changeCount.
+        pasteboard.clearContents()
+        pasteboard.setString("same-text", forType: .string)
+
+        let completionRan = expectation(description: "restore completion ran")
+        service.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV) {
+            completionRan.fulfill()
+        }
+        wait(for: [completionRan], timeout: 1.0)
+        XCTAssertEqual(pasteboard.string(forType: .string), "same-text")
+    }
+
+    func testRestoreSkippedWhenContentDiffersEvenIfChangeCountMatches() {
+        let pasteboard = makeIsolatedPasteboard()
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+        defer { pasteboard.clearContents() }
+        let snapshot = PasteService.PasteboardSnapshot(pasteboard: pasteboard)
+
+        let service = PasteService(strategies: PasteService.PasteStrategies(
+            pasteboard: pasteboard, restoreDelay: 0))
+        pasteboard.clearContents()
+        pasteboard.setString("actual-clipboard-text", forType: .string)
+        let mismatchedExpected = PasteService.InsertedPasteboardState(
+            text: "different-expected-text",
+            changeCount: pasteboard.changeCount
+        )
+
+        let completionRan = expectation(description: "restore completion ran")
+        service.restoreClipboardIfNeeded(snapshot, insertedState: mismatchedExpected, outcome: .cmdV) {
+            completionRan.fulfill()
+        }
+        wait(for: [completionRan], timeout: 1.0)
+        XCTAssertEqual(pasteboard.string(forType: .string), "actual-clipboard-text")
+    }
 }
 
 /// Mutable box so a Task closure can hand a result back to a sync test

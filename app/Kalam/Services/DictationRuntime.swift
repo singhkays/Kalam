@@ -1641,70 +1641,109 @@ final class DictationRuntime {
             }
             stageMark("paste-wait")
 
-            do {
-                guard let destination, destination.isAlive() else {
-                    throw PasteServiceError.destinationUnavailable
-                }
-                switch route {
-                case .frontmost:
-                    try await self.paster.paste(post.text, preferPid: destination.pid,
-                                               pidPostingEnabled: settings.pidPostingEnabled,
-                                               targetIsAlive: destination.isAlive, expectedElement: targetElement,
-                                               skipDescendantSearch: targetElement == nil,
-                                               prefetchedClipboard: prefetchedClipboard,
-                                               keyEventSettleDelayMs: delayMs,
-                                               keyEventSettleElapsedMs: elapsedSinceKeyUpMs)
-                case .capturedElement(let element):
-                    do {
-                        try await self.paster.paste(into: element, text: post.text, destination: destination)
-                    } catch PasteServiceError.pasteExecutionFailed {
-                        try await self.paster.pasteAfterActivation(post.text, destination: destination,
-                                                                   expectedElement: element, bringToFront: self.bringDestinationToFront)
-                    }
-                case .capturedApp:
-                    try await self.paster.pasteAfterActivation(post.text, destination: destination,
-                                                               bringToFront: self.bringDestinationToFront)
-                }
-                if self.heldTranscript?.session == stopSessionID {
-                    self.clearHeldTranscript(reason: .delivered, clearPendingPreservation: false)
-                    // Delivery may have completed before Escape was observed.
-                    if self.lifecycle == .done(session: stopSessionID, outcome: .held) {
-                        self.overlay.hide()
-                    }
-                }
-                guard self.lifecycle.session == stopSessionID, !Task.isCancelled else { return }
-                self.overlay.hide()
-                self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
+            let delivered = await self.deliverCommittedTranscript(
+                post.text,
+                session: stopSessionID,
+                route: route,
+                destination: destination,
+                targetElement: targetElement,
+                delayMs: delayMs,
+                elapsedSinceKeyUpMs: elapsedSinceKeyUpMs,
+                pidPostingEnabled: settings.pidPostingEnabled,
+                prefetchedClipboard: prefetchedClipboard
+            )
+            if delivered {
                 stageMark("paste-dispatch")
-            } catch is CancellationError {
-                return
-            } catch {
-                let unconfirmed: Bool
-                if case PasteServiceError.deliveryUnconfirmed = error {
-                    unconfirmed = true
-                } else {
-                    unconfirmed = false
-                }
-                let held = PasteService.HeldTranscript(
-                    session: stopSessionID, text: post.text, destination: destination,
-                    deliveryUnconfirmed: unconfirmed)
-                if self.lifecycle.session == stopSessionID, !Task.isCancelled {
-                    self.setHeldTranscript(held)
-                    self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
-                    self.showHeldTranscript(held)
-                } else if unconfirmed, self.heldTranscript?.session == stopSessionID {
-                    // A write may already have happened. Keep the held
-                    // transcript and warn before the user explicitly retries.
-                    self.setHeldTranscript(held)
-                    if self.lifecycle.phase == nil { self.showHeldTranscript(held) }
-                }
-                self.logger.info("Transcript delivery held")
             }
         } catch is CancellationError {
             return
         } catch {
             self.logger.warning("Transcription failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
             self.finishTranscription(.asrFailed, session: stopSessionID)
+        }
+    }
+
+    private func deliverCommittedTranscript(
+        _ text: String,
+        session stopSessionID: SessionID,
+        route: PasteService.PasteTarget,
+        destination: PasteService.Destination?,
+        targetElement: AXUIElement?,
+        delayMs: Int,
+        elapsedSinceKeyUpMs: Int,
+        pidPostingEnabled: Bool,
+        prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
+    ) async -> Bool {
+        do {
+            guard let destination, destination.isAlive() else {
+                throw PasteServiceError.destinationUnavailable
+            }
+            switch route {
+            case .frontmost:
+                try await paster.paste(
+                    text,
+                    preferPid: destination.pid,
+                    pidPostingEnabled: pidPostingEnabled,
+                    targetIsAlive: destination.isAlive,
+                    expectedElement: targetElement,
+                    skipDescendantSearch: targetElement == nil,
+                    prefetchedClipboard: prefetchedClipboard,
+                    keyEventSettleDelayMs: delayMs,
+                    keyEventSettleElapsedMs: elapsedSinceKeyUpMs
+                )
+            case .capturedElement(let element):
+                do {
+                    try await paster.paste(into: element, text: text, destination: destination)
+                } catch PasteServiceError.pasteExecutionFailed {
+                    try await paster.pasteAfterActivation(
+                        text,
+                        destination: destination,
+                        expectedElement: element,
+                        bringToFront: bringDestinationToFront
+                    )
+                }
+            case .capturedApp:
+                try await paster.pasteAfterActivation(
+                    text,
+                    destination: destination,
+                    bringToFront: bringDestinationToFront
+                )
+            }
+            if heldTranscript?.session == stopSessionID {
+                clearHeldTranscript(reason: .delivered, clearPendingPreservation: false)
+                // Delivery may have completed before Escape was observed.
+                if lifecycle == .done(session: stopSessionID, outcome: .held) {
+                    overlay.hide()
+                }
+            }
+            guard lifecycle.session == stopSessionID, !Task.isCancelled else { return false }
+            overlay.hide()
+            dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            let holdReason = PasteService.HeldTranscript.HoldReason(error: error)
+            let unconfirmed = holdReason == .deliveryUnconfirmed
+            let held = PasteService.HeldTranscript(
+                session: stopSessionID,
+                text: text,
+                destination: destination,
+                holdReason: holdReason
+            )
+            if lifecycle.session == stopSessionID, !Task.isCancelled {
+                setHeldTranscript(held)
+                dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
+                showHeldTranscript(held)
+            } else if unconfirmed, heldTranscript?.session == stopSessionID {
+                // A write may already have happened. Keep the held
+                // transcript and warn before the user explicitly retries.
+                setHeldTranscript(held)
+                if lifecycle.phase == nil { showHeldTranscript(held) }
+            }
+            let reason = holdReason?.logName ?? "pasteFailed"
+            logger.info("Transcript delivery held reason=\(reason, privacy: .public)")
+            return false
         }
     }
 
@@ -1995,10 +2034,17 @@ final class DictationRuntime {
         let message: String
         if held.destination?.isAlive() != true {
             message = "Transcript held. The original app is unavailable."
-        } else if held.deliveryUnconfirmed {
-            message = "Check \(name) for the transcript before retrying."
         } else {
-            message = "Transcript ready. Paste into \(name)?"
+            switch held.holdReason {
+            case .deliveryUnconfirmed:
+                message = "Check \(name) for the transcript before retrying."
+            case .clipboardIncomplete:
+                message = "Clipboard item couldn't be saved. Paste into \(name)?"
+            case .clipboardTooLarge:
+                message = "Clipboard is too large to save. Paste into \(name)?"
+            case nil:
+                message = "Transcript ready. Paste into \(name)?"
+            }
         }
         overlay.showHeldTranscript(message: message)
     }
@@ -2023,8 +2069,10 @@ final class DictationRuntime {
                 }
             } catch {
                 guard self.heldTranscript?.session == held.session else { return }
-                if case PasteServiceError.deliveryUnconfirmed = error {
-                    self.heldTranscript?.deliveryUnconfirmed = true
+                if let reason = PasteService.HeldTranscript.HoldReason(error: error) {
+                    self.heldTranscript?.holdReason = reason
+                } else if self.heldTranscript?.holdReason != .deliveryUnconfirmed {
+                    self.heldTranscript?.holdReason = nil
                 }
                 self.heldTranscriptGeneration &+= 1
                 self.scheduleHeldTranscriptExpiry()
@@ -2150,6 +2198,24 @@ extension DictationRuntime {
 
     func bringDestinationToFrontForTesting(_ destination: PasteService.Destination) async -> Bool {
         await bringDestinationToFront(destination)
+    }
+
+    func deliverTranscriptForTesting(
+        _ text: String,
+        session id: SessionID,
+        destination: PasteService.Destination?
+    ) async {
+        _ = await deliverCommittedTranscript(
+            text,
+            session: id,
+            route: .frontmost,
+            destination: destination,
+            targetElement: nil,
+            delayMs: 0,
+            elapsedSinceKeyUpMs: 0,
+            pidPostingEnabled: false,
+            prefetchedClipboard: nil
+        )
     }
 
     var dictationStateForTesting: DictationState { lifecycle }
