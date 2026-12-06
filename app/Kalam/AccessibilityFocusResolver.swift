@@ -45,7 +45,7 @@ struct AccessibilityFocusResolutionError: Error, Sendable {
 enum AccessibilityFocusResolver {
     private static let descendantSearchDepth = 12
     private static let maxDescendantNodes = 64
-    private static let descendantSearchBudgetSeconds: CFAbsoluteTime = 0.05
+    static let descendantSearchBudget: Duration = .milliseconds(50)
     private static let messagingTimeoutSeconds: Float = 0.75
 
     @MainActor
@@ -65,17 +65,20 @@ enum AccessibilityFocusResolver {
     @MainActor
     static func resolveFocusedElement(
         frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
-        allowDescendantSearch: Bool = true
+        allowDescendantSearch: Bool = true,
+        now: () -> ContinuousClock.Instant = { .now }
     ) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
         resolveFocusedElement(
             appSnapshot: AccessibilityAppSnapshot(application: frontmostApp),
-            allowDescendantSearch: allowDescendantSearch
+            allowDescendantSearch: allowDescendantSearch,
+            now: now
         )
     }
 
     nonisolated static func resolveFocusedElement(
         appSnapshot: AccessibilityAppSnapshot?,
-        allowDescendantSearch: Bool = true
+        allowDescendantSearch: Bool = true,
+        now: () -> ContinuousClock.Instant = { .now }
     ) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
         let appName = appSnapshot?.localizedName ?? "UnknownApp"
         let expectedPID = appSnapshot?.pid
@@ -149,13 +152,14 @@ enum AccessibilityFocusResolver {
 
             if allowDescendantSearch {
                 var remainingNodes = maxDescendantNodes
-                let deadline = CFAbsoluteTimeGetCurrent() + descendantSearchBudgetSeconds
+                let deadline = now().advanced(by: descendantSearchBudget)
                 if let focusedDescendant = findFocusedDescendant(
                     in: windowElement,
                     depth: 0,
                     maxDepth: descendantSearchDepth,
                     remainingNodes: &remainingNodes,
-                    deadline: deadline
+                    deadline: deadline,
+                    now: now
                 ) {
                     return resolved(focusedDescendant, via: "focused window descendant search")
                 }
@@ -210,14 +214,23 @@ enum AccessibilityFocusResolver {
         return element
     }
 
+    static func hasRemainingDescendantBudget(
+        remainingNodes: Int,
+        now: ContinuousClock.Instant,
+        deadline: ContinuousClock.Instant
+    ) -> Bool {
+        remainingNodes > 0 && now < deadline
+    }
+
     private static func findFocusedDescendant(
         in element: AXUIElement,
         depth: Int,
         maxDepth: Int,
         remainingNodes: inout Int,
-        deadline: CFAbsoluteTime
+        deadline: ContinuousClock.Instant,
+        now: () -> ContinuousClock.Instant
     ) -> AXUIElement? {
-        guard remainingNodes > 0, CFAbsoluteTimeGetCurrent() < deadline else { return nil }
+        guard hasRemainingDescendantBudget(remainingNodes: remainingNodes, now: now(), deadline: deadline) else { return nil }
         remainingNodes -= 1
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXFocusedAttribute as CFString, &focusedRef) == .success,
@@ -232,14 +245,15 @@ enum AccessibilityFocusResolver {
         if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
            let children = childrenRef as? [AXUIElement] {
             for child in children {
-                if remainingNodes <= 0 || CFAbsoluteTimeGetCurrent() >= deadline { break }
+                if !hasRemainingDescendantBudget(remainingNodes: remainingNodes, now: now(), deadline: deadline) { break }
                 _ = AXUIElementSetMessagingTimeout(child, messagingTimeoutSeconds)
                 if let focusedElement = findFocusedDescendant(
                     in: child,
                     depth: depth + 1,
                     maxDepth: maxDepth,
                     remainingNodes: &remainingNodes,
-                    deadline: deadline
+                    deadline: deadline,
+                    now: now
                 ) {
                     return focusedElement
                 }

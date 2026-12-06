@@ -281,13 +281,13 @@ enum PostRollDecision {
     /// window duration (clamped to `start`) so flushing a 60 ms tail window
     /// does not double-count on top of `quietToStopMs`.
     static func quietStartAfterTailClear(
-        now: CFAbsoluteTime,
-        start: CFAbsoluteTime,
+        now: ContinuousClock.Instant,
+        start: ContinuousClock.Instant,
         tailSampleCount: Int,
         sampleRate: Int = 16_000
-    ) -> CFAbsoluteTime {
-        let tailSeconds = Double(max(0, tailSampleCount)) / Double(max(1, sampleRate))
-        return max(start, now - tailSeconds)
+    ) -> ContinuousClock.Instant {
+        let tailNanoseconds = Int64((Double(max(0, tailSampleCount)) / Double(max(1, sampleRate)) * 1_000_000_000).rounded())
+        return max(start, now - .nanoseconds(tailNanoseconds))
     }
 
     /// Effective quiet duration before early exit in trusted rooms: high-SNR
@@ -307,7 +307,7 @@ enum PostRollDecision {
         return min(constants.quietToStopMs, constants.highSnrQuietToStopMs)
     }
 
-    /// Wall-clock continuous quiet duration finish predicate (immune to variable
+    /// Monotonic continuous quiet duration finish predicate (immune to variable
     /// buffer-arrival intervals vs fixed 15 ms timer ticks).
     static func shouldFinishWithSilenceDuration(
         config: Config,

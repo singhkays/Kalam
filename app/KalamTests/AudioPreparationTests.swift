@@ -12,7 +12,7 @@ final class AudioPreparationTests: XCTestCase {
         var builtInSampleCount = 0
         for padMs in [300, 1000] {
             let expected = SilenceTrimmer.trimAndNormalize(samples: clip, sampleRate: 16_000, padMs: padMs)
-            let before = CFAbsoluteTimeGetCurrent()
+            let before = ContinuousClock.now
             let outcome = await worker.prepare(
                 samples: clip.withUnsafeBufferPointer { Array($0) }, padMs: padMs
             )
@@ -26,7 +26,7 @@ final class AudioPreparationTests: XCTestCase {
                 XCTAssertGreaterThan(result.trimmedSampleCount, builtInSampleCount)
             }
             XCTAssertGreaterThanOrEqual(result.trimCompletedAt, before)
-            XCTAssertLessThanOrEqual(result.trimCompletedAt, CFAbsoluteTimeGetCurrent())
+            XCTAssertLessThanOrEqual(result.trimCompletedAt, ContinuousClock.now)
             let quality = try XCTUnwrap(result.quality)
             XCTAssertTrue(quality.verdict)
             assertDiagnosticsEqual(quality, SpeechQualityGuard.diagnose(samples: expected, sampleRate: 16_000))

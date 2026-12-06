@@ -137,13 +137,13 @@ final class InteractionStageMetricsTests: XCTestCase {
     }
 
     func testMainThreadStallTrackerMeasuresInjectedAndRealRunLoopTurns() async {
-        var fakeTime = 100.0
+        var fakeTime = ContinuousClock.now
         let injected = MainThreadStallTracker(now: { fakeTime })
         injected.begin()
-        fakeTime += 0.047
+        fakeTime += .milliseconds(47)
         XCTAssertEqual(injected.finish(), 47)
         // Idempotent after finish
-        fakeTime += 1.0
+        fakeTime += .seconds(1)
         XCTAssertEqual(injected.finish(), 47)
 
         let live = MainThreadStallTracker()

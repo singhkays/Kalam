@@ -428,7 +428,7 @@ final class ReleaseReplayRegressionTests: XCTestCase {
                 padMs: 300,
                 originalSampleCount: s.count,
                 trimmedSampleCount: s.count,
-                trimCompletedAt: CFAbsoluteTimeGetCurrent(),
+                trimCompletedAt: .now,
                 quality: diag,
                 asrInputMs: s.count / 16,
                 text: text,

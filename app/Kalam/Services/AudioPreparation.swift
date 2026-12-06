@@ -6,7 +6,7 @@ actor AudioPreparation {
     struct Result: Sendable {
         let originalSampleCount: Int
         let trimmedSampleCount: Int
-        let trimCompletedAt: CFAbsoluteTime
+        let trimCompletedAt: ContinuousClock.Instant
         let quality: SpeechQualityGuard.Diagnostics?
         var samples: [Float]
     }
@@ -26,7 +26,7 @@ actor AudioPreparation {
         defer { trimmedResult.samples.secureZero() }
         input.secureZero()
         input.removeAll(keepingCapacity: false)
-        let trimCompletedAt = CFAbsoluteTimeGetCurrent()
+        let trimCompletedAt = ContinuousClock.now
         guard !Task.isCancelled else { return nil }
 
         let trimmedSampleCount = trimmedResult.samples.count
