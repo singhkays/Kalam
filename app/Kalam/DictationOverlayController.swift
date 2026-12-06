@@ -67,9 +67,11 @@ final class DictationOverlayController {
     /// Monotonic generation bumped on every show transition and hide request so
     /// a stale fade-out completion handler cannot hide or wipe a newer session.
     private var visibilityGeneration: UInt64 = 0
+    private var isPresentingHeldTranscript = false
 
     var presentationStateForTesting: IndicatorPresentationState { presentationState }
     var isWindowVisibleForTesting: Bool { window?.isVisible ?? false }
+    var isShowingHeldTranscriptForTesting: Bool { isPresentingHeldTranscript }
 
     func setWaveformProvider(_ provider: @escaping () -> [Float]) {
         waveformProvider = provider
@@ -170,9 +172,16 @@ final class DictationOverlayController {
         return ceil(width)
     }
 
+    func hideIfShowingHeldTranscript() {
+        guard isPresentingHeldTranscript else { return }
+        hide()
+    }
+
     func hide() {
         visibilityGeneration &+= 1
         let hideGeneration = visibilityGeneration
+        isPresentingHeldTranscript = false
+        window?.ignoresMouseEvents = true
         stateTask?.cancel()
         stateTask = nil
         stopWaveformUpdates()
@@ -209,6 +218,11 @@ final class DictationOverlayController {
         visibilityGeneration &+= 1
         stateTask?.cancel()
         stateTask = nil
+        if case .error(_, .pasteHeldTranscript) = state {
+            isPresentingHeldTranscript = true
+        } else {
+            isPresentingHeldTranscript = false
+        }
         ensureWindow()
         let showsWaveform = isRecordingState(state)
         // K-48: whisper shrinks listening+transcribing to the pill; everything else keeps the deck.
@@ -359,6 +373,8 @@ final class DictationOverlayController {
                 message: message,
                 primaryActionTitle: actionTitle(for: action),
                 secondaryActionTitle: isHeld ? "Discard" : nil,
+                primaryActionAccessibilityLabel: isHeld ? "Paste held transcript" : actionTitle(for: action),
+                secondaryActionAccessibilityLabel: isHeld ? "Discard held transcript" : nil,
                 primaryAction: primaryAction,
                 secondaryAction: isHeld ? { [weak self] in self?.handle(action: .destroyHeldTranscript) } : nil,
                 canonicalState: canonical

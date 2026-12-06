@@ -761,11 +761,13 @@ struct IndicatorDeckSurface: View {
                             .font(IndicatorTokens.buttonFont)
                             .foregroundStyle(.white.opacity(0.7))
                             .buttonStyle(.plain)
+                            .accessibilityLabel(presentation.secondaryActionAccessibilityLabel ?? title)
                     }
                     if let title = presentation.primaryActionTitle, let action = presentation.primaryAction {
                         Button(title) { action() }
                             .font(IndicatorTokens.buttonFont)
                             .buttonStyle(.automatic)
+                            .accessibilityLabel(presentation.primaryActionAccessibilityLabel ?? title)
                     }
                 }
                 .padding(.horizontal, IndicatorTokens.hPadding)

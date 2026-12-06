@@ -38,4 +38,26 @@ enum SessionRecoveryPolicy {
             return idleSeconds >= timeoutSeconds
         }
     }
+
+    // MARK: - Held transcript lifetime & disposal
+
+    /// Explicit lifetime and disposal rules for in-memory held transcripts.
+    /// Held text is retained only for explicit retry and must be disposed of on
+    /// inactivity, security-boundary transitions (lock/sleep/user switch),
+    /// delivery, or manual discard.
+    enum HeldTranscriptLifetime {
+        static let defaultInactivityTimeout: Duration = .seconds(300)
+        static let screenLockedNotificationName = Notification.Name("com.apple.screenIsLocked")
+
+        enum ClearReason: String, Equatable {
+            case delivered
+            case manualDiscard
+            case inactivityTimeout
+            case screenLocked
+            case screensDidSleep
+            case sessionResigned
+            case replaced
+            case terminated
+        }
+    }
 }
