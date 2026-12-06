@@ -60,6 +60,7 @@ final class PasteServiceTests: XCTestCase {
         strategies.restoreDelay = 0.05
         // Force the clipboard path so failed posting exercises restoration.
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "test force fallback")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "test force fallback")) }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
         strategies.frontmostPID = { nil }
@@ -165,6 +166,7 @@ final class PasteServiceTests: XCTestCase {
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0.3
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "no field")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "no field")) }
         strategies.frontmostPID = { nil }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -329,6 +331,7 @@ final class PasteServiceTests: XCTestCase {
         // Task 5: Tier-1 verified path is now primary; mock it to succeed directly.
         let fakeElement = AXUIElementCreateSystemWide()
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "TestApp", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "TestApp", strategy: "test")) }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
         strategies.frontmostPID = { nil }
@@ -659,6 +662,7 @@ final class PasteServiceTests: XCTestCase {
         // to fail so Tier-1 is skipped (otherwise real AX on the test runner would
         // race the global path and flake). Also neutralize secure/PID checks.
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "test: force global path")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "test: force global path")) }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
         strategies.frontmostPID = { 99 }
@@ -724,6 +728,9 @@ final class PasteServiceTests: XCTestCase {
                 resolveCount += 1
                 return .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
             }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
+            }
             strategies.axGetPid = { _ in 99 }
             strategies.getElementRole = { _ in "AXTextField" }
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
@@ -749,6 +756,9 @@ final class PasteServiceTests: XCTestCase {
         strategies.resolveFocusedElement = { _ in
             resolveCount += 1
             return .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
         }
         strategies.axGetPid = { _ in 99 }
         strategies.getElementRole = { _ in "AXTextField" }
@@ -803,7 +813,7 @@ final class PasteServiceTests: XCTestCase {
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: true)
             XCTAssertEqual(fullResolveCalls, 0)
-            XCTAssertEqual(noCrawlResolveCalls, 1)
+            XCTAssertEqual(noCrawlResolveCalls, 3)
         }
 
         do {
@@ -824,7 +834,7 @@ final class PasteServiceTests: XCTestCase {
             let service = PasteService(strategies: strategies)
             try await service.paste("hello", preferPid: 99, pidPostingEnabled: false, skipDescendantSearch: false)
             XCTAssertEqual(fullResolveCalls, 1)
-            XCTAssertEqual(noCrawlResolveCalls, 0)
+            XCTAssertEqual(noCrawlResolveCalls, 2)
         }
     }
 
@@ -965,6 +975,384 @@ final class PasteServiceTests: XCTestCase {
         await fulfillment(of: [posted2], timeout: 1.0)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(pasteboard.string(forType: .string), "updated-clipboard")
+    }
+
+    // MARK: - Proposal 3.1: Same-app target-field guard
+
+    func testSameAppFieldSwitchAfterSettleWaitRefusesUnicodeAndCmdVDelivery() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let fieldB = AXUIElementCreateApplication(43)
+        XCTAssertFalse(CFEqual(fieldA, fieldB))
+
+        for expectedAtStart in [fieldA, nil] as [AXUIElement?] {
+            var currentField = fieldA
+            var fullResolveCalls = 0
+            var noCrawlResolveCalls = 0
+            var unicodeCalls = 0
+            var cmdVCalls = 0
+            let pasteboard = makeIsolatedPasteboard()
+            pasteboard.clearContents()
+            pasteboard.setString("original", forType: .string)
+            let startChangeCount = pasteboard.changeCount
+
+            var strategies = PasteService.PasteStrategies()
+            strategies.isProcessTrusted = { true }
+            strategies.isSecureEventInputEnabled = { false }
+            strategies.secureInputOwnerPID = { nil }
+            strategies.frontmostPID = { 42 }
+            strategies.frontmostBundleID = { nil }
+            strategies.axGetPid = { _ in 42 }
+            strategies.getElementRole = { _ in "AXTextField" }
+            strategies.getElementSubrole = { _ in nil }
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.pasteboard = pasteboard
+            strategies.activeModifierFlags = { .maskCommand }
+            strategies.resolveFocusedElement = { _ in
+                fullResolveCalls += 1
+                return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+            }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                noCrawlResolveCalls += 1
+                return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+            }
+            strategies.sleepMilliseconds = { _ in
+                // User switches to another field in the same app (same PID 42) during settle wait.
+                currentField = fieldB
+            }
+            strategies.postUnicodeChunk = { _ in
+                unicodeCalls += 1
+                return true
+            }
+            strategies.postCmdV = { _ in
+                cmdVCalls += 1
+                return true
+            }
+
+            let service = PasteService(strategies: strategies)
+            do {
+                try await service.paste(
+                    "hello world",
+                    preferPid: 42,
+                    pidPostingEnabled: false,
+                    expectedElement: expectedAtStart,
+                    skipDescendantSearch: expectedAtStart == nil,
+                    keyEventSettleDelayMs: 40
+                )
+                XCTFail("Expected frontmostChanged after same-app field switch during settle")
+            } catch PasteServiceError.frontmostChanged {}
+
+            XCTAssertEqual(unicodeCalls, 0)
+            XCTAssertEqual(cmdVCalls, 0)
+            XCTAssertEqual(pasteboard.changeCount, startChangeCount)
+            XCTAssertEqual(fullResolveCalls, expectedAtStart == nil ? 0 : 1)
+            XCTAssertGreaterThanOrEqual(noCrawlResolveCalls, 1)
+        }
+    }
+
+    func testSameAppFieldSwitchBeforeCmdVAbortsAndRestoresClipboard() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let fieldB = AXUIElementCreateApplication(43)
+        XCTAssertFalse(CFEqual(fieldA, fieldB))
+
+        var currentField = fieldA
+        var cmdVCalls = 0
+        var noCrawlResolveCalls = 0
+        let pasteboard = makeIsolatedPasteboard()
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+
+        var strategies = PasteService.PasteStrategies()
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.axGetPid = { _ in 42 }
+        strategies.getElementRole = { _ in "AXTextField" }
+        strategies.getElementSubrole = { _ in nil }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.pasteboard = pasteboard
+        strategies.restoreDelay = 0.2
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            noCrawlResolveCalls += 1
+            return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.afterClipboardWrite = {
+            currentField = fieldB
+        }
+        strategies.postCmdV = { _ in
+            cmdVCalls += 1
+            return true
+        }
+
+        let longText = String(repeating: "x", count: 220)
+        let service = PasteService(strategies: strategies)
+        do {
+            try await service.paste(longText, preferPid: 42, pidPostingEnabled: false, expectedElement: fieldA)
+            XCTFail("Expected frontmostChanged before Cmd+V when field switched in same app")
+        } catch PasteServiceError.frontmostChanged {}
+
+        XCTAssertEqual(cmdVCalls, 0)
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+        XCTAssertGreaterThanOrEqual(noCrawlResolveCalls, 2)
+    }
+
+    func testSameAppFieldSwitchBetweenUnicodeBurstsStopsWithDeliveryUnconfirmed() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let fieldB = AXUIElementCreateApplication(43)
+        XCTAssertFalse(CFEqual(fieldA, fieldB))
+
+        var currentField = fieldA
+        var sentChunks: [[UInt16]] = []
+        var cmdVCalls = 0
+        var noCrawlResolveCalls = 0
+        let pasteboard = makeIsolatedPasteboard()
+        let startChangeCount = pasteboard.changeCount
+
+        var strategies = PasteService.PasteStrategies()
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.axGetPid = { _ in 42 }
+        strategies.getElementRole = { _ in "AXTextField" }
+        strategies.getElementSubrole = { _ in nil }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.pasteboard = pasteboard
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            noCrawlResolveCalls += 1
+            return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.postUnicodeChunk = { chunk in
+            sentChunks.append(chunk)
+            return true
+        }
+        strategies.sleepMilliseconds = { _ in
+            // Switch field in same app between chunk 0 and chunk 1.
+            currentField = fieldB
+        }
+        strategies.postCmdV = { _ in
+            cmdVCalls += 1
+            return true
+        }
+
+        let text = String(repeating: "a", count: 64) + String(repeating: "b", count: 64)
+        let service = PasteService(strategies: strategies)
+        do {
+            try await service.paste(text, preferPid: 42, pidPostingEnabled: false, expectedElement: fieldA)
+            XCTFail("Expected deliveryUnconfirmed after mid-burst same-app field switch")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+
+        XCTAssertEqual(sentChunks.count, 1, "only chunk 0 may be sent before focus switched")
+        XCTAssertEqual(sentChunks[0].count, 64)
+        XCTAssertEqual(cmdVCalls, 0, "must not retry via Cmd+V after uncertain partial Unicode write")
+        XCTAssertEqual(pasteboard.changeCount, startChangeCount)
+        XCTAssertEqual(noCrawlResolveCalls, 2, "must recheck before chunk 0 and before chunk 1 using no-crawl resolver")
+    }
+
+    func testSecureFieldSwitchRefusalAfterSettleAndFromUnresolvedInitialTarget() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let secureField = AXUIElementCreateApplication(43)
+        XCTAssertFalse(CFEqual(fieldA, secureField))
+
+        for initialElement in [fieldA, nil] as [AXUIElement?] {
+            var currentResolution: AccessibilityFocusedElementResolution? = initialElement.map {
+                AccessibilityFocusedElementResolution(element: $0, appName: "Editor", strategy: "test")
+            }
+            var unicodeCalls = 0
+            var cmdVCalls = 0
+            let pasteboard = makeIsolatedPasteboard()
+            pasteboard.clearContents()
+            pasteboard.setString("original", forType: .string)
+            let startChangeCount = pasteboard.changeCount
+
+            var strategies = PasteService.PasteStrategies()
+            strategies.isProcessTrusted = { true }
+            strategies.isSecureEventInputEnabled = { false }
+            strategies.secureInputOwnerPID = { nil }
+            strategies.frontmostPID = { 42 }
+            strategies.frontmostBundleID = { nil }
+            strategies.axGetPid = { _ in 42 }
+            strategies.getElementRole = { _ in "AXTextField" }
+            strategies.getElementSubrole = { element in
+                CFEqual(element, secureField) ? kAXSecureTextFieldSubrole : nil
+            }
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.pasteboard = pasteboard
+            strategies.activeModifierFlags = { .maskCommand }
+            strategies.resolveFocusedElement = { _ in
+                if let currentResolution { return .success(currentResolution) }
+                return .failure(AccessibilityFocusResolutionError(reason: "unresolved initially"))
+            }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                if let currentResolution { return .success(currentResolution) }
+                return .failure(AccessibilityFocusResolutionError(reason: "unresolved initially"))
+            }
+            strategies.sleepMilliseconds = { _ in
+                currentResolution = AccessibilityFocusedElementResolution(element: secureField, appName: "Editor", strategy: "test")
+            }
+            strategies.postUnicodeChunk = { _ in
+                unicodeCalls += 1
+                return true
+            }
+            strategies.postCmdV = { _ in
+                cmdVCalls += 1
+                return true
+            }
+
+            let service = PasteService(strategies: strategies)
+            do {
+                try await service.paste(
+                    "secret payload",
+                    preferPid: 42,
+                    pidPostingEnabled: false,
+                    expectedElement: initialElement,
+                    skipDescendantSearch: initialElement == nil,
+                    keyEventSettleDelayMs: 40
+                )
+                XCTFail("Expected secureField refusal when focus moves to secure field")
+            } catch PasteServiceError.secureField {}
+
+            XCTAssertEqual(unicodeCalls, 0)
+            XCTAssertEqual(cmdVCalls, 0)
+            XCTAssertEqual(pasteboard.changeCount, startChangeCount)
+        }
+    }
+
+    func testSecureFieldSwitchBetweenUnicodeBurstsStopsWithDeliveryUnconfirmed() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let secureField = AXUIElementCreateApplication(43)
+        var currentField = fieldA
+        var sentChunks: [[UInt16]] = []
+        var cmdVCalls = 0
+
+        var strategies = PasteService.PasteStrategies()
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.axGetPid = { _ in 42 }
+        strategies.getElementRole = { _ in "AXTextField" }
+        strategies.getElementSubrole = { element in
+            CFEqual(element, secureField) ? kAXSecureTextFieldSubrole : nil
+        }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.pasteboard = makeIsolatedPasteboard()
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
+        }
+        strategies.postUnicodeChunk = { chunk in
+            sentChunks.append(chunk)
+            return true
+        }
+        strategies.sleepMilliseconds = { _ in
+            currentField = secureField
+        }
+        strategies.postCmdV = { _ in
+            cmdVCalls += 1
+            return true
+        }
+
+        let text = String(repeating: "a", count: 64) + String(repeating: "b", count: 64)
+        do {
+            try await PasteService(strategies: strategies).paste(text, preferPid: 42, pidPostingEnabled: false, expectedElement: fieldA)
+            XCTFail("Expected deliveryUnconfirmed when focus switches to secure field mid-burst")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+
+        XCTAssertEqual(sentChunks.count, 1)
+        XCTAssertEqual(cmdVCalls, 0)
+    }
+
+    func testUnresolvedInitialTargetPreservesPartialAXUnicodeFallbackWithoutDescendantCrawl() async throws {
+        var fullResolveCalls = 0
+        var noCrawlResolveCalls = 0
+        var sentChunks: [[UInt16]] = []
+
+        var strategies = PasteService.PasteStrategies()
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.pasteboard = makeIsolatedPasteboard()
+        strategies.resolveFocusedElement = { _ in
+            fullResolveCalls += 1
+            return .failure(AccessibilityFocusResolutionError(reason: "partial AX"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            noCrawlResolveCalls += 1
+            return .failure(AccessibilityFocusResolutionError(reason: "partial AX"))
+        }
+        strategies.postUnicodeChunk = { chunk in
+            sentChunks.append(chunk)
+            return true
+        }
+        strategies.sleepMilliseconds = { _ in }
+
+        let text = String(repeating: "a", count: 64) + String(repeating: "b", count: 64)
+        try await PasteService(strategies: strategies).paste(
+            text,
+            preferPid: 42,
+            pidPostingEnabled: false,
+            expectedElement: nil,
+            skipDescendantSearch: true
+        )
+
+        XCTAssertEqual(sentChunks.count, 2)
+        XCTAssertEqual(fullResolveCalls, 0, "must never run 50ms descendant crawl when target was unresolved")
+        XCTAssertEqual(noCrawlResolveCalls, 3, "initial + before chunk 0 + before chunk 1")
+    }
+
+    func testAXRecheckLatencyProbeP50P95() {
+        let app = NSWorkspace.shared.frontmostApplication ?? NSRunningApplication.current
+        let expectedElement = try? AccessibilityFocusResolver.resolveFocusedElement(
+            frontmostApp: app,
+            allowDescendantSearch: false
+        ).get().element
+
+        var samplesMs: [Double] = []
+        samplesMs.reserveCapacity(50)
+        var resolvedCount = 0
+        for _ in 0..<50 {
+            let start = CFAbsoluteTimeGetCurrent()
+            _ = SecureInput.isSecureEventInputEnabled()
+            _ = SecureInput.secureInputOwnerPID()
+            if case .success(let resolution) = AccessibilityFocusResolver.resolveFocusedElement(
+                frontmostApp: app,
+                allowDescendantSearch: false
+            ) {
+                resolvedCount += 1
+                var subroleRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(resolution.element, kAXSubroleAttribute as CFString, &subroleRef)
+                var pid: pid_t = 0
+                _ = AXUIElementGetPid(resolution.element, &pid)
+                if let expectedElement {
+                    _ = CFEqual(expectedElement, resolution.element)
+                }
+            }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            samplesMs.append(elapsedMs)
+        }
+
+        let sorted = samplesMs.sorted()
+        let p50 = sorted[sorted.count / 2]
+        let p95Index = min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))
+        let p95 = sorted[p95Index]
+        print(String(format: "AX_RECHECK_LATENCY samples=%d trusted=%@ resolved=%d p50_ms=%.4f p95_ms=%.4f",
+                     sorted.count, AXIsProcessTrusted() ? "true" : "false", resolvedCount, p50, p95))
+        XCTAssertGreaterThanOrEqual(p50, 0)
+        XCTAssertGreaterThanOrEqual(p95, p50)
     }
 }
 

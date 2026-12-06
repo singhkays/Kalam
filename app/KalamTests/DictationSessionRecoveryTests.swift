@@ -15,6 +15,7 @@ final class DictationSessionRecoveryTests: XCTestCase {
         strategies.isSecureEventInputEnabled = { false }
         strategies.activeModifierFlags = { [] }
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
         strategies.postUnicodeText = { posts.append($0); return true }
         let runtime = DictationRuntime(paster: PasteService(strategies: strategies))
 
@@ -74,6 +75,61 @@ final class DictationSessionRecoveryTests: XCTestCase {
         await secondWork.value
         XCTAssertTrue(runtime.canStartMicrophoneCheck)
         XCTAssertEqual(runtime.overlayMessageForTesting, "Microphone not ready")
+    }
+
+    func testMidBurstUnicodeFieldSwitchHoldsUncertainDeliveryWithoutRetry() async throws {
+        let fieldA = AXUIElementCreateApplication(42)
+        let fieldB = AXUIElementCreateApplication(43)
+        XCTAssertFalse(CFEqual(fieldA, fieldB))
+
+        var currentField = fieldA
+        var sentChunks: [[UInt16]] = []
+        var cmdVPosts = 0
+        var strategies = PasteService.PasteStrategies()
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.axGetPid = { _ in 42 }
+        strategies.getElementRole = { _ in "AXTextField" }
+        strategies.getElementSubrole = { _ in nil }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.pasteboard = NSPasteboard(name: NSPasteboard.Name("RecoveryTests.\(UUID().uuidString)"))
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Recorded Editor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Recorded Editor", strategy: "test"))
+        }
+        strategies.postUnicodeChunk = { chunk in
+            sentChunks.append(chunk)
+            return true
+        }
+        strategies.sleepMilliseconds = { _ in
+            // Switch focus to a different field in the same app between chunk 0 and chunk 1.
+            currentField = fieldB
+        }
+        strategies.postCmdV = { _ in
+            cmdVPosts += 1
+            return true
+        }
+
+        let destination = PasteService.Destination(pid: 42, name: "Recorded Editor", isAlive: { true })
+        let runtime = DictationRuntime(paster: PasteService(strategies: strategies))
+        let session = SessionID()
+        let text = String(repeating: "a", count: 64) + String(repeating: "b", count: 64)
+        let held = PasteService.HeldTranscript(session: session, text: text, destination: destination)
+        runtime.recordHeldTranscriptForTesting(held)
+        runtime.pasteHeldTranscript()
+
+        let delivery = try XCTUnwrap(runtime.heldDeliveryForTesting)
+        await delivery.value
+
+        XCTAssertEqual(sentChunks.count, 1, "must stop immediately after chunk 0 without retrying")
+        XCTAssertEqual(cmdVPosts, 0)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.deliveryUnconfirmed, true)
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Check Recorded Editor for the transcript before retrying.")
     }
 
     private final class SuspendedMicrophoneCheck: DictationRuntimeUI {
