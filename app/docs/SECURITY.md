@@ -72,6 +72,33 @@ Models are user-provisioned in your selected model library folder (Settings > Mo
 find <your-model-library-folder> -name "*.mlmodelc" -exec shasum -a 256 {} \;
 ```
 
+### Release Artifacts & Provenance
+
+Release builds run `.github/workflows/release.yml` with pinned GitHub Actions, verify the packaged `Kalam.app` signature and entitlements, publish a SHA-256 checksum (`Kalam.dmg.sha256`), and attach a GitHub build provenance attestation to `Kalam.dmg`:
+
+```bash
+shasum -a 256 -c Kalam.dmg.sha256
+gh attestation verify Kalam.dmg --owner singhkays
+```
+
+To inspect the packaged app bundle directly after mounting `Kalam.dmg`:
+
+```bash
+codesign --verify --deep --strict /Volumes/"Kalam Installer"/Kalam.app
+codesign -dvv /Volumes/"Kalam Installer"/Kalam.app
+codesign --display --entitlements - --xml /Volumes/"Kalam Installer"/Kalam.app
+```
+
+Expected posture: Hardened Runtime (`flags=...runtime`), App Sandbox enabled (`com.apple.security.app-sandbox=true`), library validation enabled (`com.apple.security.cs.disable-library-validation=false`), and no `com.apple.security.network.client` entitlement.
+
+### Developer ID Signing & Notarization Readiness
+
+By default, `./build.sh` falls back to ad-hoc signing (`CODE_SIGN_IDENTITY=-`) when `SIGNING_IDENTITY` is unset so local and CI builds work without Apple Developer credentials. To graduate releases to Developer ID signing and Apple notarization without breaking ad-hoc local builds:
+
+- [ ] Configure repository/environment secrets for the **Developer ID Application** `.p12` certificate, certificate password, keychain password, and App Store Connect API key (`APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_P8`).
+- [ ] In CI only when signing secrets are present, import the certificate into an ephemeral keychain, pass `SIGNING_IDENTITY="Developer ID Application: ..."` to `./build.sh`, and keep ad-hoc fallback intact when secrets are absent.
+- [ ] Submit the signed `Kalam.dmg` with `xcrun notarytool submit ... --wait`, run `xcrun stapler staple build/Kalam.dmg`, and verify Gatekeeper acceptance (`spctl -a -t open --context context:primary-signature -v build/Kalam.dmg`) before attesting and uploading the DMG.
+
 ## Reporting Security Issues
 
 If you discover a security vulnerability:

@@ -1,0 +1,57 @@
+name: PR Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Invariants, Engine & Xcode Tests
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check security & privacy invariants
+        run: ./scripts/check-invariants.sh
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: '26.6'
+
+      - name: Cache SwiftPM & DerivedData
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData
+            ~/Library/Caches/org.swift.swiftpm
+            ~/.swiftpm
+          key: macos-xcode-26-spm-${{ hashFiles('**/Package.resolved') }}
+          restore-keys: |
+            macos-xcode-26-spm-
+
+      - name: Run KalamTextEngine tests
+        run: ./scripts/test-engine.sh
+
+      - name: Run Xcode tests
+        # Keep serial test execution to match release.yml (runner resource stability).
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project app/Kalam.xcodeproj \
+            -scheme Kalam \
+            -destination 'platform=macOS' \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | xcbeautify
