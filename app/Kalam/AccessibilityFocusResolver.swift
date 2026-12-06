@@ -1,13 +1,44 @@
 import AppKit
 import ApplicationServices
 
-struct AccessibilityFocusedElementResolution {
+struct AccessibilityAppSnapshot: Sendable, Equatable {
+    let pid: pid_t
+    let localizedName: String
+
+    @MainActor
+    init?(application: NSRunningApplication?) {
+        guard let application else { return nil }
+        self.pid = application.processIdentifier
+        self.localizedName = application.localizedName ?? "UnknownApp"
+    }
+
+    init(pid: pid_t, localizedName: String) {
+        self.pid = pid
+        self.localizedName = localizedName
+    }
+}
+
+/// Sendable opaque handle wrapping an `AXUIElement` so references resolved on
+/// `AccessibilityWorker` can cross actor boundaries without running AX IPC on `@MainActor`.
+struct AXElementToken: @unchecked Sendable, Equatable {
+    let element: AXUIElement
+
+    init(_ element: AXUIElement) {
+        self.element = element
+    }
+
+    static func == (lhs: AXElementToken, rhs: AXElementToken) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
+}
+
+struct AccessibilityFocusedElementResolution: @unchecked Sendable {
     let element: AXUIElement
     let appName: String
     let strategy: String
 }
 
-struct AccessibilityFocusResolutionError: Error {
+struct AccessibilityFocusResolutionError: Error, Sendable {
     let reason: String
 }
 
@@ -17,8 +48,13 @@ enum AccessibilityFocusResolver {
     private static let descendantSearchBudgetSeconds: CFAbsoluteTime = 0.05
     private static let messagingTimeoutSeconds: Float = 0.75
 
+    @MainActor
     static func focusedElement() -> AXUIElement? {
-        switch resolveFocusedElement() {
+        focusedElement(appSnapshot: AccessibilityAppSnapshot(application: NSWorkspace.shared.frontmostApplication))
+    }
+
+    nonisolated static func focusedElement(appSnapshot: AccessibilityAppSnapshot?) -> AXUIElement? {
+        switch resolveFocusedElement(appSnapshot: appSnapshot) {
         case .success(let resolution):
             return resolution.element
         case .failure:
@@ -26,12 +62,23 @@ enum AccessibilityFocusResolver {
         }
     }
 
+    @MainActor
     static func resolveFocusedElement(
         frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
         allowDescendantSearch: Bool = true
     ) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
-        let appName = frontmostApp?.localizedName ?? "UnknownApp"
-        let expectedPID = frontmostApp?.processIdentifier
+        resolveFocusedElement(
+            appSnapshot: AccessibilityAppSnapshot(application: frontmostApp),
+            allowDescendantSearch: allowDescendantSearch
+        )
+    }
+
+    nonisolated static func resolveFocusedElement(
+        appSnapshot: AccessibilityAppSnapshot?,
+        allowDescendantSearch: Bool = true
+    ) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
+        let appName = appSnapshot?.localizedName ?? "UnknownApp"
+        let expectedPID = appSnapshot?.pid
         var diagnostics: [String] = []
 
         func resolved(_ element: AXUIElement, via strategy: String) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> {
@@ -64,14 +111,14 @@ enum AccessibilityFocusResolver {
             }
         }
 
-        guard let frontmostApp else {
+        guard let appSnapshot else {
             let detail = diagnostics.isEmpty
                 ? "No frontmost application found."
                 : diagnostics.joined(separator: "; ")
             return .failure(AccessibilityFocusResolutionError(reason: detail))
         }
 
-        let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        let appElement = AXUIElementCreateApplication(appSnapshot.pid)
         _ = AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
 
         if let focusedElement = copyElementAttribute(
@@ -202,10 +249,29 @@ enum AccessibilityFocusResolver {
         return nil
     }
 
-    private static func pid(of element: AXUIElement) -> pid_t? {
+    nonisolated private static func pid(of element: AXUIElement) -> pid_t? {
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { return nil }
         return pid
+    }
+
+    nonisolated static func frame(of element: AXUIElement) -> CGRect? {
+        var positionRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        var position = CGPoint.zero
+        var size = CGSize.zero
+
+        if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
+           let p = positionRef,
+           CFGetTypeID(p) == AXValueGetTypeID(),
+           AXValueGetValue((p as! AXValue), .cgPoint, &position),
+           AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+           let s = sizeRef,
+           CFGetTypeID(s) == AXValueGetTypeID(),
+           AXValueGetValue((s as! AXValue), .cgSize, &size) {
+            return CGRect(origin: position, size: size)
+        }
+        return nil
     }
 }
 

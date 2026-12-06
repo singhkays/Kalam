@@ -178,7 +178,8 @@ final class DictationRuntime {
     private let audio = AudioRecorder()
     private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
-    let overlay = DictationOverlayController()
+    private let accessibilityWorker: AccessibilityWorker
+    let overlay: DictationOverlayController
     private let paster: PasteService
     private let activationWaiter: AppActivationWaiter
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
@@ -201,6 +202,7 @@ final class DictationRuntime {
         var speculativeASR: SpeculativeASRSession?
         var committedText: String?
         var startTask: Task<Void, Never>?
+        var focusCaptureTask: Task<Void, Never>?
         var presentationTask: Task<Void, Never>?
         var transcriptionTask: Task<Void, Never>?
         var drainTask: Task<CapturedPCM, Never>?
@@ -340,6 +342,8 @@ final class DictationRuntime {
         asr: ASRService = ASRService(),
         selectedASRModel: @escaping () -> ASRModelSelection = { ModelsConfiguration.load().asrSelection },
         paster: PasteService = PasteService(),
+        overlay: DictationOverlayController? = nil,
+        accessibilityWorker: AccessibilityWorker? = nil,
         activationWaiter: AppActivationWaiter = AppActivationWaiter(),
         heldTranscriptTimeout: Duration = SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout,
         heldTranscriptSleep: (@Sendable (Duration) async throws -> Void)? = nil,
@@ -349,6 +353,9 @@ final class DictationRuntime {
         self.asr = asr
         self.selectedASRModel = selectedASRModel
         self.paster = paster
+        let worker = accessibilityWorker ?? paster.accessibilityWorker
+        self.accessibilityWorker = worker
+        self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
         self.heldTranscriptTimeout = heldTranscriptTimeout
         self.heldTranscriptSleep = heldTranscriptSleep ?? { duration in
@@ -429,6 +436,7 @@ final class DictationRuntime {
         // Deliberately no engine.stop() here: the audio stack is the one thing
         // that can hang, and process death reclaims the mic indicator anyway.
         cancelPendingStartIfActive(reason: "terminate")
+        activeSession?.focusCaptureTask?.cancel()
         activeSession?.presentationTask?.cancel()
         activeSession?.overlayWatchdogTask?.cancel()
         pendingPreservation?.transcriptionTask?.cancel()
@@ -609,6 +617,7 @@ final class DictationRuntime {
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
         if isRecording || lifecycle.isActive {
+            activeSession?.focusCaptureTask?.cancel()
             activeSession?.presentationTask?.cancel()
             activeSession?.transcriptionTask?.cancel()
             overlay.hide()
@@ -865,6 +874,9 @@ final class DictationRuntime {
             guard self.activeSession === session, !Task.isCancelled,
                   case .recording = self.lifecycle.phase else { return }
             self.overlay.showRecording(isHoldMode: presentedHoldMode)
+            if let element = session.targetElement {
+                self.overlay.refinePlacementIfMoved(focusHint: element)
+            }
             session.startProbe?.mark(.indicatorShown)
             if settings.startTimingEnabled,
                let line = session.startProbe?.summaryLine() {
@@ -933,21 +945,34 @@ final class DictationRuntime {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
         }
 
-        // record-time paste target capture - deliberately AFTER the mic is live and
-        // the indicator is up. Every AX reference involved is timeout-bounded
-        // (AccessibilityFocusResolver bounds the system-wide query AND every
-        // element it returns, so attribute reads cannot inherit the 6 s default).
+        // record-time paste target capture - off-main via AccessibilityWorker so
+        // stalled target apps never freeze `@MainActor` or Escape cancellation.
+        // Every AX reference involved is timeout-bounded (AccessibilityFocusResolver
+        // bounds the system-wide query AND every element it returns).
         if let frontmost {
             session.destination = PasteService.Destination(frontmost)
-            let element = AccessibilityWaker.resolveRecordingFocus(pid: frontmost.processIdentifier) {
-                try? AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: frontmost).get().element
-            }
-            session.targetElement = element
-            if let element {
-                overlay.refinePlacementIfMoved(focusHint: element)
+            if let appSnapshot = AccessibilityAppSnapshot(application: frontmost) {
+                startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
             }
         }
         return true
+    }
+
+    private func startRecordingFocusCapture(for session: Session, appSnapshot: AccessibilityAppSnapshot) {
+        let sessionID = session.id
+        session.focusCaptureTask?.cancel()
+        session.focusCaptureTask = Task { [weak self, weak session] in
+            guard let self, let session else { return }
+            defer { session.focusCaptureTask = nil }
+            let token = await self.accessibilityWorker.resolveRecordingFocus(appSnapshot: appSnapshot)
+            guard !Task.isCancelled,
+                  self.activeSession === session,
+                  self.lifecycle.session == sessionID else { return }
+            session.targetElement = token?.element
+            if let element = token?.element, case .recording = self.lifecycle.phase {
+                self.overlay.refinePlacementIfMoved(focusHint: element)
+            }
+        }
     }
 
     /// Returns true when a pending bounded start was active and has been
@@ -1213,7 +1238,6 @@ final class DictationRuntime {
         let recordingLoad = session.load
         let speculativeSession = session.speculativeASR
         let destination = session.destination
-        let targetElement = session.targetElement
         let settings = session.settings
         let stageTimingEnabled = settings.stageTimingEnabled
         let pipelineStart = CFAbsoluteTimeGetCurrent()
@@ -1582,14 +1606,14 @@ final class DictationRuntime {
                 post = precomputedPostProcess
                 prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                     textUTF16Count: trimmedText.utf16.count,
-                    targetElement: targetElement,
+                    targetElement: session.targetElement,
                     destinationPID: destination?.pid
                 )
             } else {
                 async let postResult = preProcessor.processOffMain(transcriptInput)
                 prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                     textUTF16Count: trimmedText.utf16.count,
-                    targetElement: targetElement,
+                    targetElement: session.targetElement,
                     destinationPID: destination?.pid
                 )
                 post = await postResult
@@ -1617,6 +1641,7 @@ final class DictationRuntime {
             }
 
             session.committedText = post.text
+            let targetElement = session.targetElement
             let route = PasteService.PasteRouting.target(
                 capturedPID: destination?.pid,
                 capturedElement: targetElement,
@@ -1866,6 +1891,7 @@ final class DictationRuntime {
         }
         lifecycle = transition.next
         if let starting {
+            previous?.focusCaptureTask?.cancel()
             previous?.overlayWatchdogTask?.cancel()
             activeSession = starting
         }
@@ -1884,6 +1910,7 @@ final class DictationRuntime {
                 }
             case .cancelWork(let ids):
                 if let previous, ids.contains(previous.id) {
+                    previous.focusCaptureTask?.cancel()
                     previous.presentationTask?.cancel()
                     previous.transcriptionTask?.cancel()
                 }
@@ -2222,9 +2249,16 @@ extension DictationRuntime {
     var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
     var heldTranscriptGenerationForTesting: UInt64 { heldTranscriptGeneration }
     var hasPendingPreservationForTesting: Bool { pendingPreservation != nil }
+    var focusCaptureForTesting: Task<Void, Never>? { activeSession?.focusCaptureTask }
+    var targetElementForTesting: AXUIElement? { activeSession?.targetElement }
 
     func recordHeldTranscriptForTesting(_ held: PasteService.HeldTranscript) {
         setHeldTranscript(held)
+    }
+
+    func beginRecordingFocusCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {
+        guard let session = activeSession, session.id == id else { return }
+        startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
     }
 }
 #endif

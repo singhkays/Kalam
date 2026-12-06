@@ -25,7 +25,7 @@ enum AccessibilityWaker {
 
     /// Prefetch AX connection for the captured PID. Best-effort, no throw,
     /// no log of content. Called off the critical paste path.
-    private static func prefetch(pid: pid_t) {
+    nonisolated static func prefetch(pid: pid_t) {
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, wakeTimeoutSeconds)
         var value: CFTypeRef?
