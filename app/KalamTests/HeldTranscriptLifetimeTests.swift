@@ -1,0 +1,534 @@
+import AppKit
+import XCTest
+@testable import Kalam_test
+
+@MainActor
+final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testInactivityTimeoutExpiryClearsHeldTextAndRecoveryState() async throws {
+        let distributedCenter = NotificationCenter()
+        let workspaceCenter = NotificationCenter()
+        let sleepRecorder = ControllableSleep()
+        let ui = RecordingRuntimeUI()
+        let destination = PasteService.Destination(pid: 42, name: "TextEdit", isAlive: { true })
+
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: sleepRecorder.sleep,
+            distributedNotificationCenter: distributedCenter,
+            workspaceNotificationCenter: workspaceCenter
+        )
+        runtime.ui = ui
+        let menu = HeldTranscriptMenuSection(
+            onPaste: { runtime.pasteHeldTranscript() },
+            onDiscard: { runtime.discardHeldTranscript() }
+        )
+        ui.onHeldTranscriptStateChanged = {
+            menu.update(
+                hasHeldTranscript: runtime.hasHeldTranscript,
+                destinationName: runtime.heldTranscriptDestinationName
+            )
+        }
+
+        let session = holdTranscriptViaSupersededASR(runtime: runtime, text: "Secret note", destination: destination)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, session)
+        XCTAssertTrue(runtime.hasHeldTranscript)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertFalse(menu.pasteItem.isHidden)
+        XCTAssertTrue(menu.pasteItem.isEnabled)
+        XCTAssertFalse(menu.discardItem.isHidden)
+        XCTAssertTrue(menu.discardItem.isEnabled)
+
+        let timerWaiter = try await sleepRecorder.waitForNextWaiter()
+        XCTAssertEqual(timerWaiter.duration, SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout)
+
+        timerWaiter.resume()
+        await Task.yield()
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.hasHeldTranscript)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertTrue(menu.pasteItem.isHidden)
+        XCTAssertFalse(menu.pasteItem.isEnabled)
+        XCTAssertTrue(menu.discardItem.isHidden)
+        XCTAssertFalse(menu.discardItem.isEnabled)
+        XCTAssertTrue(menu.separatorItem.isHidden)
+
+        // Subsequent retry must do nothing and must not crash.
+        runtime.pasteHeldTranscript()
+        XCTAssertNil(runtime.heldDeliveryForTesting)
+    }
+
+    func testInactivityTimeoutWithRealContinuousClockClearsHeldTextQuickly() async throws {
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptTimeout: .milliseconds(40),
+            distributedNotificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter()
+        )
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Ephemeral text", destination: destination)
+        XCTAssertNotNil(runtime.heldTranscriptForTesting)
+
+        let cleared = await waitUntil(timeoutSeconds: 0.3) {
+            runtime.heldTranscriptForTesting == nil
+        }
+        XCTAssertTrue(cleared, "Real ContinuousClock inactivity timeout must expire held transcript")
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+    }
+
+    func testScreenLockNotificationClearsHeldTextAndPendingPreservationImmediately() async throws {
+        let distributedCenter = NotificationCenter()
+        let workspaceCenter = NotificationCenter()
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: ControllableSleep().sleep,
+            distributedNotificationCenter: distributedCenter,
+            workspaceNotificationCenter: workspaceCenter
+        )
+        let ui = RecordingRuntimeUI()
+        runtime.ui = ui
+        let menu = HeldTranscriptMenuSection(
+            onPaste: { runtime.pasteHeldTranscript() },
+            onDiscard: { runtime.discardHeldTranscript() }
+        )
+        ui.onHeldTranscriptStateChanged = {
+            menu.update(
+                hasHeldTranscript: runtime.hasHeldTranscript,
+                destinationName: runtime.heldTranscriptDestinationName
+            )
+        }
+
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Locked secret", destination: destination)
+        XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertFalse(menu.discardItem.isHidden)
+
+        distributedCenter.post(
+            name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
+            object: nil
+        )
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.hasHeldTranscript)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertTrue(menu.pasteItem.isHidden)
+        XCTAssertTrue(menu.discardItem.isHidden)
+
+        // Also ensure pending preservation from a superseded ASR cannot materialize after screen lock.
+        let older = runtime.beginDictationForTesting(phase: .transcribing)
+        _ = runtime.beginDictationForTesting(phase: .recording(locked: false))
+        XCTAssertTrue(runtime.hasPendingPreservationForTesting)
+
+        distributedCenter.post(
+            name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
+            object: nil
+        )
+        XCTAssertFalse(runtime.hasPendingPreservationForTesting)
+        XCTAssertFalse(runtime.acceptTranscribedText("Late after lock", session: older, destination: destination))
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+    }
+
+    func testScreensDidSleepNotificationClearsHeldTextImmediately() throws {
+        let distributedCenter = NotificationCenter()
+        let workspaceCenter = NotificationCenter()
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: ControllableSleep().sleep,
+            distributedNotificationCenter: distributedCenter,
+            workspaceNotificationCenter: workspaceCenter
+        )
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Sleep secret", destination: destination)
+        XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+    }
+
+    func testSessionResignationClearsHeldTextImmediately() throws {
+        let distributedCenter = NotificationCenter()
+        let workspaceCenter = NotificationCenter()
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: ControllableSleep().sleep,
+            distributedNotificationCenter: distributedCenter,
+            workspaceNotificationCenter: workspaceCenter
+        )
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Fast user switch secret", destination: destination)
+        XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+    }
+
+    func testManualDiscardClearsHeldTextOverlayAndMenuItemsImmediately() throws {
+        var posts: [String] = []
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        let runtime = DictationRuntime(
+            paster: makeRecordingPaster(posts: { posts.append($0) }),
+            heldTranscriptSleep: ControllableSleep().sleep,
+            distributedNotificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter()
+        )
+        let ui = RecordingRuntimeUI()
+        runtime.ui = ui
+        let menu = HeldTranscriptMenuSection(
+            onPaste: { runtime.pasteHeldTranscript() },
+            onDiscard: { runtime.discardHeldTranscript() }
+        )
+        ui.onHeldTranscriptStateChanged = {
+            menu.update(
+                hasHeldTranscript: runtime.hasHeldTranscript,
+                destinationName: runtime.heldTranscriptDestinationName
+            )
+        }
+
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Discard me", destination: destination)
+        XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertFalse(menu.discardItem.isHidden)
+
+        // Trigger discard via the menu item action (mirrors user manual discard from menu bar).
+        let action = try XCTUnwrap(menu.discardItem.action)
+        _ = (menu.discardItem.target as AnyObject?)?.perform(action)
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.hasHeldTranscript)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertTrue(menu.pasteItem.isHidden)
+        XCTAssertFalse(menu.pasteItem.isEnabled)
+        XCTAssertTrue(menu.discardItem.isHidden)
+        XCTAssertFalse(menu.discardItem.isEnabled)
+        XCTAssertTrue(menu.separatorItem.isHidden)
+
+        runtime.pasteHeldTranscript()
+        XCTAssertNil(runtime.heldDeliveryForTesting)
+        XCTAssertTrue(posts.isEmpty)
+    }
+
+    func testNewHeldTranscriptResetsInactivityTimerAndStaleTimerCannotClearNewerHeldText() async throws {
+        let sleepRecorder = ControllableSleep()
+        let runtime = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: sleepRecorder.sleep,
+            distributedNotificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter()
+        )
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+
+        let first = holdTranscriptViaSupersededASR(runtime: runtime, text: "First held", destination: destination)
+        let firstWaiter = try await sleepRecorder.waitForNextWaiter()
+        let firstGen = runtime.heldTranscriptGenerationForTesting
+
+        let second = holdTranscriptViaSupersededASR(runtime: runtime, text: "Second held", destination: destination)
+        let secondWaiter = try await sleepRecorder.waitForNextWaiter()
+        let secondGen = runtime.heldTranscriptGenerationForTesting
+
+        XCTAssertNotEqual(first, second)
+        XCTAssertGreaterThan(secondGen, firstGen)
+        XCTAssertTrue(firstWaiter.wasCancelled, "Replacing held transcript must cancel earlier timer task")
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, second)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "Second held")
+
+        // Even if the stale timer's sleep resolves normally (race with cancellation),
+        // the generation guard must prevent it from clearing the newer held transcript.
+        firstWaiter.forceCompleteWithoutError()
+        await Task.yield()
+
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, second)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "Second held")
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+
+        // Now complete the second timer; the newer held transcript must expire cleanly.
+        secondWaiter.resume()
+        await Task.yield()
+
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+    }
+
+    func testFailedRetryResetsInactivityTimerAndSuccessfulRetryClearsMenuAndTimer() async throws {
+        var destinationAlive = false
+        var posts: [String] = []
+        let sleepRecorder = ControllableSleep()
+        let ui = RecordingRuntimeUI()
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { destinationAlive })
+
+        var strategies = PasteService.PasteStrategies()
+        strategies.frontmostPID = { destination.pid }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.postUnicodeText = { posts.append($0); return true }
+
+        let runtime = DictationRuntime(
+            paster: PasteService(strategies: strategies),
+            heldTranscriptSleep: sleepRecorder.sleep,
+            distributedNotificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: NotificationCenter()
+        )
+        runtime.ui = ui
+        let menu = HeldTranscriptMenuSection(
+            onPaste: { runtime.pasteHeldTranscript() },
+            onDiscard: { runtime.discardHeldTranscript() }
+        )
+        ui.onHeldTranscriptStateChanged = {
+            menu.update(
+                hasHeldTranscript: runtime.hasHeldTranscript,
+                destinationName: runtime.heldTranscriptDestinationName
+            )
+        }
+
+        let session = holdTranscriptViaSupersededASR(runtime: runtime, text: "Retry me", destination: destination)
+        let firstWaiter = try await sleepRecorder.waitForNextWaiter()
+        let gen1 = runtime.heldTranscriptGenerationForTesting
+
+        // Failed retry cancels first timer and starts a fresh inactivity window.
+        runtime.pasteHeldTranscript()
+        let failedTask = try XCTUnwrap(runtime.heldDeliveryForTesting)
+        await failedTask.value
+        let secondWaiter = try await sleepRecorder.waitForNextWaiter()
+        let gen2 = runtime.heldTranscriptGenerationForTesting
+
+        XCTAssertTrue(firstWaiter.wasCancelled)
+        XCTAssertGreaterThan(gen2, gen1)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, session)
+
+        // Stale timer cannot clear the transcript after retry reset.
+        firstWaiter.forceCompleteWithoutError()
+        await Task.yield()
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, session)
+
+        // Successful retry clears held text, cancels timer, hides overlay, and hides menu items.
+        destinationAlive = true
+        runtime.pasteHeldTranscript()
+        let successTask = try XCTUnwrap(runtime.heldDeliveryForTesting)
+        await successTask.value
+        await Task.yield()
+
+        XCTAssertEqual(posts, ["Retry me"])
+        XCTAssertNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(secondWaiter.wasCancelled)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertTrue(menu.pasteItem.isHidden)
+        XCTAssertTrue(menu.discardItem.isHidden)
+    }
+
+    func testHeldOverlayButtonsExposeClearAccessibilityLabels() {
+        let controller = DictationOverlayController()
+        controller.showHeldTranscript(message: "Transcript ready. Paste into Notes?")
+        let presentation = controller.presentationStateForTesting.presentation
+        XCTAssertEqual(presentation.primaryActionTitle, "Paste")
+        XCTAssertEqual(presentation.secondaryActionTitle, "Discard")
+        XCTAssertEqual(presentation.primaryActionAccessibilityLabel, "Paste held transcript")
+        XCTAssertEqual(presentation.secondaryActionAccessibilityLabel, "Discard held transcript")
+    }
+
+    func testObserversAreRemovedOnTerminateAndDeinit() {
+        let distributedCenter = NotificationCenter()
+        let workspaceCenter = NotificationCenter()
+        var runtime: DictationRuntime? = DictationRuntime(
+            paster: makeFailingPaster(),
+            heldTranscriptSleep: ControllableSleep().sleep,
+            distributedNotificationCenter: distributedCenter,
+            workspaceNotificationCenter: workspaceCenter
+        )
+        let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime!, text: "Teardown test", destination: destination)
+
+        runtime?.terminate()
+        XCTAssertNil(runtime?.heldTranscriptForTesting)
+
+        runtime = nil
+        // Posting after terminate + deinit must remain safe.
+        distributedCenter.post(
+            name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
+            object: nil
+        )
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    }
+
+    // MARK: - Helpers
+
+    private func holdTranscriptViaSupersededASR(
+        runtime: DictationRuntime,
+        text: String,
+        destination: PasteService.Destination
+    ) -> SessionID {
+        let older = runtime.beginDictationForTesting(phase: .transcribing)
+        let newer = runtime.beginDictationForTesting(phase: .recording(locked: false))
+        XCTAssertFalse(runtime.acceptTranscribedText(text, session: older, destination: destination))
+        let escape = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 53
+        )!
+        let defaults = makeDefaults(escapeCancels: true)
+        runtime.handleEscapeEvent(escape, defaults: defaults)
+        XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: newer, reason: .userEsc))
+        return older
+    }
+
+    private func makeDefaults(escapeCancels: Bool) -> UserDefaults {
+        let suite = "HeldTranscriptLifetimeTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(escapeCancels, forKey: GeneralSettingsKeys.escapeCancelsRecording)
+        return defaults
+    }
+
+    private func makeFailingPaster() -> PasteService {
+        var strategies = PasteService.PasteStrategies()
+        strategies.frontmostPID = { 999 }
+        strategies.isProcessTrusted = { false }
+        return PasteService(strategies: strategies)
+    }
+
+    private func makeRecordingPaster(posts: @escaping @MainActor (String) -> Void) -> PasteService {
+        var strategies = PasteService.PasteStrategies()
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.postUnicodeText = { text in
+            posts(text)
+            return true
+        }
+        return PasteService(strategies: strategies)
+    }
+
+    private func waitUntil(timeoutSeconds: TimeInterval, condition: @escaping @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
+    }
+
+    private final class RecordingRuntimeUI: DictationRuntimeUI {
+        var onHeldTranscriptStateChanged: (() -> Void)?
+        func stopMicrophoneCheckForDictation() async {}
+        func dictationRequirementsAreMet() -> Bool { true }
+        func showDictationSetupRepair() {}
+        func dictationReadinessChanged() {}
+        func heldTranscriptStateChanged() {
+            onHeldTranscriptStateChanged?()
+        }
+    }
+
+    private final class ControllableSleep: @unchecked Sendable {
+        final class Waiter: @unchecked Sendable {
+            let duration: Duration
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Error>?
+            private(set) var wasCancelled = false
+            private var resumed = false
+
+            init(duration: Duration) {
+                self.duration = duration
+            }
+
+            func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+                lock.lock()
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func cancel() {
+                lock.lock()
+                wasCancelled = true
+                let cont = continuation
+                if !resumed {
+                    resumed = true
+                    continuation = nil
+                    lock.unlock()
+                    cont?.resume(throwing: CancellationError())
+                } else {
+                    lock.unlock()
+                }
+            }
+
+            func resume() {
+                lock.lock()
+                let cont = continuation
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                continuation = nil
+                lock.unlock()
+                cont?.resume()
+            }
+
+            func forceCompleteWithoutError() {
+                lock.lock()
+                let cont = continuation
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                continuation = nil
+                lock.unlock()
+                cont?.resume()
+            }
+        }
+
+        @MainActor
+        func waitForNextWaiter(timeoutSeconds: TimeInterval = 0.3) async throws -> Waiter {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while true {
+                if let waiter = popNextWaiter() {
+                    return waiter
+                }
+                if Date() >= deadline {
+                    throw TimeoutError()
+                }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+
+        private func popNextWaiter() -> Waiter? {
+            lock.lock()
+            defer { lock.unlock() }
+            return queued.isEmpty ? nil : queued.removeFirst()
+        }
+
+        private struct TimeoutError: Error {}
+        private let lock = NSLock()
+        private var queued: [Waiter] = []
+
+        var sleep: @Sendable (Duration) async throws -> Void {
+            { [weak self] duration in
+                let waiter = Waiter(duration: duration)
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        waiter.setContinuation(continuation)
+                        if let self {
+                            self.lock.lock()
+                            self.queued.append(waiter)
+                            self.lock.unlock()
+                        }
+                    }
+                } onCancel: {
+                    waiter.cancel()
+                }
+            }
+        }
+    }
+}

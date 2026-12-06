@@ -32,7 +32,7 @@ struct KalamApp: App {
 // MARK: - App Delegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DictationRuntimeUI {
     private let dictation = DictationRuntime()
     private let hotkeyRegistration = HotkeyRegistrationController()
     private var overlay: DictationOverlayController { dictation.overlay }
@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
     /// while live TCC checks run cheaply per press and config listeners invalidate immediately.
     private static let onboardingSnapshotReadyMaxAge: Duration = .seconds(30)
     private var statusItem: NSStatusItem!
+    private var heldTranscriptMenuSection: HeldTranscriptMenuSection!
     private var setupMenuItem: NSMenuItem!
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
 
@@ -123,6 +124,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
             }
         }
         let menu = NSMenu()
+        menu.delegate = self
+        heldTranscriptMenuSection = HeldTranscriptMenuSection(
+            onPaste: { [weak self] in self?.dictation.pasteHeldTranscript() },
+            onDiscard: { [weak self] in self?.dictation.discardHeldTranscript() }
+        )
+        heldTranscriptMenuSection.insert(into: menu)
         setupMenuItem = NSMenuItem(title: "Complete Setup…", action: #selector(openSetup), keyEquivalent: "")
         setupMenuItem.target = self
         menu.addItem(setupMenuItem)
@@ -690,5 +697,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, DictationRuntimeUI {
 
     func dictationReadinessChanged() {
         invalidateOnboardingSnapshot()
+    }
+
+    func heldTranscriptStateChanged() {
+        syncHeldTranscriptMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem?.menu {
+            syncHeldTranscriptMenu()
+        }
+    }
+
+    private func syncHeldTranscriptMenu() {
+        heldTranscriptMenuSection?.update(
+            hasHeldTranscript: dictation.hasHeldTranscript,
+            destinationName: dictation.heldTranscriptDestinationName
+        )
     }
 }

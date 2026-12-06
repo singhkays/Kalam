@@ -12,6 +12,8 @@ final class IndicatorPresentationState: ObservableObject {
         var message: String = ""
         var primaryActionTitle: String?
         var secondaryActionTitle: String?
+        var primaryActionAccessibilityLabel: String?
+        var secondaryActionAccessibilityLabel: String?
         var primaryAction: (() -> Void)?
         var secondaryAction: (() -> Void)?
         var targetAppName: String = ""

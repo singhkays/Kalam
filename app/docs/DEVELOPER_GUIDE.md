@@ -227,9 +227,22 @@ recorder can be reused. Finalization consumes the PCM once and wipes it on exit.
 Cancellation during model preparation also wipes any buffered PCM immediately.
 
 A held transcript can outlive the recording that produced it. The runtime
-shows its action when the current dictation settles. Retry uses the original
-app identity and keeps the held text if that app is unavailable or delivery
-fails. An unconfirmed write requires the user to check the editor before retrying.
+shows its action when the current dictation settles (both on the overlay capsule
+and in the status bar menu). Retry uses the original app identity and keeps the
+held text if that app is unavailable or delivery fails. An unconfirmed write
+requires the user to check the editor before retrying. Held transcripts are
+strictly memory-resident and obey an explicit disposal policy
+(`SessionRecoveryPolicy.HeldTranscriptLifetime`): they expire automatically after
+5 minutes (`300 s`) of inactivity on a monotonic `ContinuousClock` (with a
+generation guard so a replaced or retried held transcript resets the timer
+without race-clearing from an earlier timer) and are cleared immediately on
+screen lock (`com.apple.screenIsLocked`), screen sleep
+(`NSWorkspace.screensDidSleepNotification`), user switching / session resignation
+(`NSWorkspace.sessionDidResignActiveNotification`), app termination, or manual
+discard (**Discard** on the overlay or **Discard Held Transcript** in the menu
+bar). Clearing held text cancels any in-flight retry or pending preservation,
+dismisses the held banner, and hides the menu bar recovery items while logging
+only the fixed clear reason.
 
 ## Stop-to-Paste Latency
 

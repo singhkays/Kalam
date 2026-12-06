@@ -27,6 +27,17 @@ Runtime behavior still depends on macOS permission grants and target-app support
 - Clipboard-backed injection writes text temporarily with `.currentHostOnly`
 - Original pasteboard contents are restored only if the pasteboard still contains Kalam's inserted text and the pasteboard change count has not advanced
 
+### Held Transcript Lifetime And Disposal
+- When automatic delivery fails, is unconfirmed, or is superseded by a rapid re-record, the resulting `HeldTranscript` is kept strictly in memory (never written to disk) for explicit retry or manual discard
+- Held transcripts and associated recovery state (including pending preservation from a superseded ASR task) are automatically cleared on:
+  - **Inactivity timeout**: 5 minutes (`300 s`) measured on a monotonic `ContinuousClock` (reset when a held transcript is replaced or retried)
+  - **Screen lock**: `DistributedNotificationCenter.default()` `com.apple.screenIsLocked`
+  - **Screen sleep**: `NSWorkspace.shared.notificationCenter` `NSWorkspace.screensDidSleepNotification`
+  - **User switching / session resignation**: `NSWorkspace.shared.notificationCenter` `NSWorkspace.sessionDidResignActiveNotification`
+  - **App termination**
+- Users can also discard held text immediately via the overlay **Discard** button or the menu bar **Discard Held Transcript** item
+- On delivery, expiration, or discard, Kalam releases the in-memory `HeldTranscript`, cancels any in-flight retry task, dismisses the held-transcript overlay banner, hides the menu bar recovery items, and logs only the fixed clear reason (`privacy: .public`) with no transcript text or destination identity
+
 ### Logging
 - The app logs timing and performance metrics for debugging
 - Audio diagnostics record nonidentifying metadata such as transport, channel and sample counts, timings, fixed reasons, and numeric error codes. They exclude audio content, microphone names, device UIDs and prefixes, and Core Audio device IDs.
@@ -112,4 +123,4 @@ We will acknowledge receipt within 48 hours and provide a timeline for the fix.
 
 ---
 
-Last updated: May 9, 2026
+Last updated: December 6, 2026

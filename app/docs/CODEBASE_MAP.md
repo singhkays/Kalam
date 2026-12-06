@@ -75,7 +75,9 @@ Supporting cast:
 | File | ~LOC | Responsibility |
 |---|---|---|
 | `KalamApp.swift` | 695 | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
-| `Services/DictationRuntime.swift` | 1980 | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, and held-transcript recovery. |
+| `Services/DictationRuntime.swift` | 2150 | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, held-transcript recovery, and held-text lifetime/disposal observers. |
+| `Services/HeldTranscriptMenuSection.swift` | 58 | `@MainActor`. Status-bar menu items (`Paste Held Transcript` / `Discard Held Transcript`) shown only while a held transcript is active. |
+| `Services/SessionRecoveryPolicy.swift` | 64 | Pure recovery rules (`OverlayWatchdog`, `HeldTranscriptLifetime` constants and clear reasons). |
 | `DictationOverlayController.swift` | 620 | Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction` (incl. `pasteHeldTranscript` support for record-time paste target capture). Rendering lives in the `Indicator*` files below — the AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |
 | `IndicatorSurfaces.swift` | 353 | SwiftUI indicator surfaces: `IndicatorStadium` chrome, `IndicatorRing` (green conic ring + glow), `ShimmerDots`/`BreathingDot`, `IndicatorLevelGlyph`, `IndicatorAppIcon`, `IndicatorDeckSurface`/`IndicatorPillSurface`, and the `IndicatorCapsuleRootView` window root. |
 | `IndicatorTokens.swift` | 82 | Every indicator dimension/alpha/font constant. Single source for surfaces so the deck and pill cannot drift. |
