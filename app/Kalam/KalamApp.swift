@@ -1789,558 +1789,576 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         recordingStopTask = stopTask
         
-        // Run as an actor-inherited task instead of Task.detached so Swift 6 does not
-        // send MainActor app state into an unisolated closure. Add post-roll to preserve trailing phonemes.
-        let task = Task(priority: .userInitiated) { [weak self, pttDown, pttUp, segmentEstimateMs, postRollMs, stopTask, stopSessionID, destination, targetElement, speculativeSession] in
+        let task = Task(priority: .userInitiated) { [weak self] in
             defer { speculativeSession?.cancel() }
             guard let self else { return }
             defer {
                 self.clearEarlyRecording(session: stopSessionID)
                 if self.transcriptionWork?.session == stopSessionID { self.transcriptionWork = nil }
             }
-            guard !Task.isCancelled else { return }
-            let defaults = UserDefaults.standard
-            let stageTimingEnabled = defaults.bool(forKey: LatencyTuningOptions.enableStageTimingKey)
-            let pipelineStart = CFAbsoluteTimeGetCurrent()
-            var mark = pipelineStart
-            
-            func stageMark(_ label: String, at timestamp: CFAbsoluteTime? = nil) {
-                guard stageTimingEnabled else { return }
-                let now = timestamp ?? CFAbsoluteTimeGetCurrent()
-                let deltaMs = Int((now - mark) * 1000.0)
-                let cumulativeMs = Int((now - pipelineStart) * 1000.0)
-                self.logger.info("Latency stage label=\(label, privacy: .public) deltaMs=\(deltaMs, privacy: .public) cumulativeMs=\(cumulativeMs, privacy: .public)")
-                mark = now
+            await self.finalizeTranscription(
+                session: stopSessionID, audioGeneration: audioGeneration, captureTransport: captureTransport,
+                pttDown: pttDown, pttUp: pttUp, segmentEstimateMs: segmentEstimateMs, postRollMs: postRollMs,
+                interruptedByDeviceChange: interruptedByDeviceChange, recordingLoad: recordingLoad,
+                showsModelPreparation: showsModelPreparation, stopTask: stopTask, destination: destination,
+                targetElement: targetElement, speculativeSession: speculativeSession
+            )
+        }
+        transcriptionWork = (session: stopSessionID, task: task)
+    }
+
+    private func finalizeTranscription(
+        session stopSessionID: SessionID,
+        audioGeneration: Int,
+        captureTransport: String,
+        pttDown: CFAbsoluteTime, pttUp: CFAbsoluteTime, segmentEstimateMs: Int, postRollMs: Int,
+        interruptedByDeviceChange: Bool,
+        recordingLoad: ASRService.RecordingLoad?, showsModelPreparation: Bool,
+        stopTask: Task<CapturedPCM, Never>,
+        destination: PasteService.Destination?, targetElement: AXUIElement?,
+        speculativeSession: SpeculativeASRSession?
+    ) async {
+        guard !Task.isCancelled else { return }
+        let defaults = UserDefaults.standard
+        let stageTimingEnabled = defaults.bool(forKey: LatencyTuningOptions.enableStageTimingKey)
+        let pipelineStart = CFAbsoluteTimeGetCurrent()
+        var mark = pipelineStart
+
+        func stageMark(_ label: String, at timestamp: CFAbsoluteTime? = nil) {
+            guard stageTimingEnabled else { return }
+            let now = timestamp ?? CFAbsoluteTimeGetCurrent()
+            let deltaMs = Int((now - mark) * 1000.0)
+            let cumulativeMs = Int((now - pipelineStart) * 1000.0)
+            self.logger.info("Latency stage label=\(label, privacy: .public) deltaMs=\(deltaMs, privacy: .public) cumulativeMs=\(cumulativeMs, privacy: .public)")
+            mark = now
+        }
+
+        let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
+        let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
+        let snrConstantsForStop = LatencyTuningOptions.snrConstants(from: defaults)
+        let preBaseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
+        let preProcessor = TranscriptPostProcessor(
+            cleanupConfig: preBaseCleanupConfig,
+            dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+        )
+        speculativeSession?.watchPostRoll(
+            enabled: LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults),
+            isBluetooth: captureTransport == "bluetooth",
+            padMs: prePostPadMs,
+            snrConstants: snrConstantsForStop,
+            keyUpStartedAt: keyUpToStopStart,
+            postProcessor: preProcessor,
+            isCurrent: { [weak self] in self?.recordingSessions.isCurrentSession(stopSessionID) == true }
+        )
+        let captured: CapturedPCM
+        if let speculativeSession {
+            captured = await speculativeSession.finishCapture(after: stopTask)
+        } else {
+            captured = await stopTask.value
+        }
+        defer { captured.discard() }
+        let interruptedDuringDrain = self.interruptedDrainGeneration == audioGeneration
+        if interruptedDuringDrain { self.interruptedDrainGeneration = nil }
+        let captureWasInterrupted = interruptedByDeviceChange || interruptedDuringDrain
+        let cancelled = Task.isCancelled
+        guard captured.count > 0 else {
+            Self.finishEmptyStop(
+                session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
+                cancelled: cancelled, interrupted: captureWasInterrupted,
+                dispatch: { _ = self.dispatchLifecycle($0, context: $1) },
+                showInfo: self.overlay.showInfoAndAutoHide,
+                showError: self.overlay.showError
+            )
+            return
+        }
+        guard !cancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+        if recordingLoad != nil {
+            if captureWasInterrupted {
+                self.abandonEarlyRecording(message: "Microphone disconnected", action: .openMicrophoneSettings)
+                return
             }
-            
-            let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
-            let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
-            let snrConstantsForStop = LatencyTuningOptions.snrConstants(from: defaults)
-            let preBaseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
-            let preProcessor = TranscriptPostProcessor(
-                cleanupConfig: preBaseCleanupConfig,
-                dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
-            )
-            speculativeSession?.watchPostRoll(
-                enabled: LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults),
-                isBluetooth: captureTransport == "bluetooth",
-                padMs: prePostPadMs,
-                snrConstants: snrConstantsForStop,
-                keyUpStartedAt: keyUpToStopStart,
-                postProcessor: preProcessor,
-                isCurrent: { [weak self] in self?.recordingSessions.isCurrentSession(stopSessionID) == true }
-            )
-            let captured: CapturedPCM
-            if let speculativeSession {
-                captured = await speculativeSession.finishCapture(after: stopTask)
+            if captured.count >= EarlyRecording.maxSamples {
+                self.abandonEarlyRecording(message: "Recording limit reached")
+                return
+            }
+        }
+        let afterStop = CFAbsoluteTimeGetCurrent()
+        let keyDownToUp = pttUp - pttDown
+        let upToSamples = afterStop - keyUpToStopStart
+        var sessionTimingExtras = ""
+        if stageTimingEnabled {
+            let st = self.audio.lastSessionTiming
+            if let fb = st.firstBufferAt {
+                sessionTimingExtras += " pttDownToFirstBufferMs=\(max(0, Int((fb - pttDown) * 1000)))"
+                if let es = st.engineStartAt {
+                    sessionTimingExtras += " engineStartToFirstBufferMs=\(max(0, Int((fb - es) * 1000)))"
+                }
+            }
+            sessionTimingExtras += " transport=\(st.transportTag)"
+            // Task 3: tag post-roll mode + room SNR with the latency summary
+            // (ring read-back SNR estimated at key-up; still 0 if fixed path).
+            let snr = self.audio.lastPostRollSNR
+            sessionTimingExtras += String(format: " roomSNR=%.1f", snr)
+            // Derive mode from the last config's policy + SNR trust gate for
+            // human-readable logs; exact effectiveMax is in the PostRoll log.
+            let trustDb = LatencyTuningOptions.snrConstants(from: defaults).trustSnrDb
+            let mode: String
+            if !LatencyTuningOptions.isSnrAwareEnabled(defaults: defaults) {
+                mode = "fixed"
             } else {
-                captured = await stopTask.value
+                mode = snr < trustDb ? "snrAware-low" : "snrAware-trusted"
             }
-            defer { captured.discard() }
-            let interruptedDuringDrain = self.interruptedDrainGeneration == audioGeneration
-            if interruptedDuringDrain { self.interruptedDrainGeneration = nil }
-            let captureWasInterrupted = interruptedByDeviceChange || interruptedDuringDrain
-            let cancelled = Task.isCancelled
-            guard captured.count > 0 else {
-                Self.finishEmptyStop(
-                    session: stopSessionID, currentSession: self.recordingSessions.currentSessionID,
-                    cancelled: cancelled, interrupted: captureWasInterrupted,
-                    dispatch: { _ = self.dispatchLifecycle($0, context: $1) },
-                    showInfo: self.overlay.showInfoAndAutoHide,
-                    showError: self.overlay.showError
-                )
-                return
-            }
-            guard !cancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-            if recordingLoad != nil {
-                if captureWasInterrupted {
-                    self.abandonEarlyRecording(message: "Microphone disconnected", action: .openMicrophoneSettings)
-                    return
-                }
-                if captured.count >= EarlyRecording.maxSamples {
-                    self.abandonEarlyRecording(message: "Recording limit reached")
-                    return
-                }
-            }
-            let afterStop = CFAbsoluteTimeGetCurrent()
-            let keyDownToUp = pttUp - pttDown
-            let upToSamples = afterStop - keyUpToStopStart
-            var sessionTimingExtras = ""
-            if stageTimingEnabled {
-                let st = self.audio.lastSessionTiming
-                if let fb = st.firstBufferAt {
-                    sessionTimingExtras += " pttDownToFirstBufferMs=\(max(0, Int((fb - pttDown) * 1000)))"
-                    if let es = st.engineStartAt {
-                        sessionTimingExtras += " engineStartToFirstBufferMs=\(max(0, Int((fb - es) * 1000)))"
-                    }
-                }
-                sessionTimingExtras += " transport=\(st.transportTag)"
-                // Task 3: tag post-roll mode + room SNR with the latency summary
-                // (ring read-back SNR estimated at key-up; still 0 if fixed path).
-                let snr = self.audio.lastPostRollSNR
-                sessionTimingExtras += String(format: " roomSNR=%.1f", snr)
-                // Derive mode from the last config's policy + SNR trust gate for
-                // human-readable logs; exact effectiveMax is in the PostRoll log.
-                let trustDb = LatencyTuningOptions.snrConstants(from: defaults).trustSnrDb
-                let mode: String
-                if !LatencyTuningOptions.isSnrAwareEnabled(defaults: defaults) {
-                    mode = "fixed"
-                } else {
-                    mode = snr < trustDb ? "snrAware-low" : "snrAware-trusted"
-                }
-                sessionTimingExtras += " postRollMode=\(mode)"
-            }
-            if KalamDiagnosticFlags.verboseAudio {
-                self.logger.debug("Recording timing holdMs=\(Int(keyDownToUp * 1000), privacy: .public) keyUpToSamplesMs=\(Int(upToSamples * 1000), privacy: .public) postRollMs=\(postRollMs, privacy: .public)\(sessionTimingExtras, privacy: .public)")
-            }
-            stageMark("audio-stop+fetch")
+            sessionTimingExtras += " postRollMode=\(mode)"
+        }
+        if KalamDiagnosticFlags.verboseAudio {
+            self.logger.debug("Recording timing holdMs=\(Int(keyDownToUp * 1000), privacy: .public) keyUpToSamplesMs=\(Int(upToSamples * 1000), privacy: .public) postRollMs=\(postRollMs, privacy: .public)\(sessionTimingExtras, privacy: .public)")
+        }
+        stageMark("audio-stop+fetch")
 
-            // Capture-pathology gate (Bluetooth-dropout hardening): when the
-            // microphone delivered far less audio than the hold implies, or
-            // near-total digital silence over a long capture, ASR would only
-            // transcribe garbage — refuse to paste and point at the
-            // microphone instead. Counts/levels only, never content.
-            // Conservative by design: short holds always pass; downstream
-            // stages still own quiet-but-real speech.
-            let captureAssessment = CaptureHealthGuard.assess(
-                stats: self.audio.lastCaptureStats, holdMs: segmentEstimateMs,
-                allowInterruptedCapture: captureWasInterrupted)
-            guard captureAssessment.healthy else {
-                // User-visible no-paste outcome: one info line with the reason.
-                self.logger.info("Capture pathological reason=\(captureAssessment.reason?.logName ?? "unknown", privacy: .public) capturedMs=\(captureAssessment.capturedMs, privacy: .public) holdMs=\(captureAssessment.holdMs, privacy: .public) nonZeroPct=\(Int(captureAssessment.nonZeroRatio * 100), privacy: .public)")
-                if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology") {
-                    self.overlay.showError("Microphone delivered no usable audio", action: .openMicrophoneSettings, autoHideAfter: 5.0)
-                }
-                return
+        // Capture-pathology gate (Bluetooth-dropout hardening): when the
+        // microphone delivered far less audio than the hold implies, or
+        // near-total digital silence over a long capture, ASR would only
+        // transcribe garbage — refuse to paste and point at the
+        // microphone instead. Counts/levels only, never content.
+        // Conservative by design: short holds always pass; downstream
+        // stages still own quiet-but-real speech.
+        let captureAssessment = CaptureHealthGuard.assess(
+            stats: self.audio.lastCaptureStats, holdMs: segmentEstimateMs,
+            allowInterruptedCapture: captureWasInterrupted)
+        guard captureAssessment.healthy else {
+            // User-visible no-paste outcome: one info line with the reason.
+            self.logger.info("Capture pathological reason=\(captureAssessment.reason?.logName ?? "unknown", privacy: .public) capturedMs=\(captureAssessment.capturedMs, privacy: .public) holdMs=\(captureAssessment.holdMs, privacy: .public) nonZeroPct=\(Int(captureAssessment.nonZeroRatio * 100), privacy: .public)")
+            if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "capture-pathology") {
+                self.overlay.showError("Microphone delivered no usable audio", action: .openMicrophoneSettings, autoHideAfter: 5.0)
             }
-            
-            if let recordingLoad {
-                guard await self.awaitEarlyModel(
-                    recordingLoad, session: stopSessionID, pcm: captured, showsModelPreparation: showsModelPreparation
-                ) else { return }
-                stageMark("model-ready")
-            }
-            var samples = captured.take()
-            defer { samples.secureZero() }
+            return
+        }
 
-            // Trim with hysteresis/hangover/padding + conservative fallback
-            // K-51: fused endpointing + peak normalization (one pass).
-            // Bluetooth SCO ramps: the first ~0.5-1s arrives attenuated
-            // while the codec/AGC settles, so speech there sits below the
-            // start threshold and the 300ms pad can't reach it back. Give
-            // Bluetooth a 1000ms pad (both edges; the trailing cost is ~30ms
-            // of ASR) so immediate speech survives the ramp.
-            let padMs = captureTransport == "bluetooth" ? 1000 : 300
-            let floorMarginDb = LatencyTuningOptions.snrConstants(from: defaults).floorMarginDb
+        if let recordingLoad {
+            guard await self.awaitEarlyModel(
+                recordingLoad, session: stopSessionID, pcm: captured, showsModelPreparation: showsModelPreparation
+            ) else { return }
+            stageMark("model-ready")
+        }
+        var samples = captured.take()
+        defer { samples.secureZero() }
 
-            do {
-                let text: String
-                let asrInputMs: Int
-                let asrMs: Int
-                let usedSpeculative: Bool
-                var timings: [TranscriptTiming] = []
-                var precomputedPostProcess: TranscriptPostProcessor.Output?
-                var enteredTranscribing = false
+        // Trim with hysteresis/hangover/padding + conservative fallback
+        // K-51: fused endpointing + peak normalization (one pass).
+        // Bluetooth SCO ramps: the first ~0.5-1s arrives attenuated
+        // while the codec/AGC settles, so speech there sits below the
+        // start threshold and the 300ms pad can't reach it back. Give
+        // Bluetooth a 1000ms pad (both edges; the trailing cost is ~30ms
+        // of ASR) so immediate speech survives the ramp.
+        let padMs = captureTransport == "bluetooth" ? 1000 : 300
+        let floorMarginDb = LatencyTuningOptions.snrConstants(from: defaults).floorMarginDb
 
-                @MainActor
-                func enterTranscribingIfNeeded(_ entered: inout Bool) -> Bool {
-                    if entered { return true }
-                    guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else {
-                        return false
-                    }
-                    self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
-                    entered = true
-                    return true
+        do {
+            let text: String
+            let asrInputMs: Int
+            let asrMs: Int
+            let usedSpeculative: Bool
+            var timings: [TranscriptTiming] = []
+            var precomputedPostProcess: TranscriptPostProcessor.Output?
+            var enteredTranscribing = false
+
+            @MainActor
+            func enterTranscribingIfNeeded(_ entered: inout Bool) -> Bool {
+                if entered { return true }
+                guard self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .delivered), context: "asr-in") else {
+                    return false
                 }
+                self.dispatchLifecycle(.asrStarted(session: stopSessionID), context: "asr-start")
+                entered = true
+                return true
+            }
 
-                // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
-                // and only prepare/transcribe the tail after `committedSampleOffset`.
-                var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool, preProcessed: TranscriptPostProcessor.Output?)?
-                if let session = speculativeSession, let sealedResults = await session.sealedResults() {
-                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                    var parts: [String] = []
-                    var preProcessedParts: [TranscriptPostProcessor.Output] = []
-                    var canReusePreProcessed = true
-                    var totalInputMs = 0
-                    var totalAsrMs = 0
-                    for result in sealedResults {
-                        switch result {
-                        case .transcribed(let outcome):
-                            parts.append(outcome.text)
-                            totalInputMs += outcome.asrInputMs
-                            totalAsrMs += outcome.asrDurationMs
-                            if let pre = outcome.postProcessed {
-                                preProcessedParts.append(pre)
-                            } else {
-                                canReusePreProcessed = false
-                            }
-                        case .noSpeech, .failedOrCancelled:
-                            break
+            // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
+            // and only prepare/transcribe the tail after `committedSampleOffset`.
+            var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool, preProcessed: TranscriptPostProcessor.Output?)?
+            if let session = speculativeSession, let sealedResults = await session.sealedResults() {
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                var parts: [String] = []
+                var preProcessedParts: [TranscriptPostProcessor.Output] = []
+                var canReusePreProcessed = true
+                var totalInputMs = 0
+                var totalAsrMs = 0
+                for result in sealedResults {
+                    switch result {
+                    case .transcribed(let outcome):
+                        parts.append(outcome.text)
+                        totalInputMs += outcome.asrInputMs
+                        totalAsrMs += outcome.asrDurationMs
+                        if let pre = outcome.postProcessed {
+                            preProcessedParts.append(pre)
+                        } else {
+                            canReusePreProcessed = false
                         }
+                    case .noSpeech, .failedOrCancelled:
+                        break
                     }
-                    var tailHandled = false
-                    var ranTailASR = false
-                    if let tailResult = await session.tailResult(
-                        finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
+                }
+                var tailHandled = false
+                var ranTailASR = false
+                if let tailResult = await session.tailResult(
+                    finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
+                ) {
+                    switch tailResult {
+                    case .transcribed(let tailOutcome):
+                        parts.append(tailOutcome.text)
+                        totalInputMs += tailOutcome.asrInputMs
+                        totalAsrMs += tailOutcome.asrDurationMs
+                        if let pre = tailOutcome.postProcessed {
+                            preProcessedParts.append(pre)
+                        } else {
+                            canReusePreProcessed = false
+                        }
+                        tailHandled = true
+                    case .noSpeech:
+                        tailHandled = true
+                    case .failedOrCancelled:
+                        tailHandled = false
+                    }
+                }
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+                if !tailHandled && samples.count > session.committedSampleOffset {
+                    let tailSlice = Array(samples[session.committedSampleOffset...])
+                    let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: session.committedSampleOffset)
+                    if var tailPrepared = await self.audioPreparation.prepare(
+                        samples: consume tailSlice,
+                        padMs: padMs
                     ) {
-                        switch tailResult {
-                        case .transcribed(let tailOutcome):
-                            parts.append(tailOutcome.text)
-                            totalInputMs += tailOutcome.asrInputMs
-                            totalAsrMs += tailOutcome.asrDurationMs
-                            if let pre = tailOutcome.postProcessed {
-                                preProcessedParts.append(pre)
-                            } else {
-                                canReusePreProcessed = false
-                            }
-                            tailHandled = true
-                        case .noSpeech:
-                            tailHandled = true
-                        case .failedOrCancelled:
-                            tailHandled = false
-                        }
-                    }
-                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-
-                    if !tailHandled && samples.count > session.committedSampleOffset {
-                        let tailSlice = Array(samples[session.committedSampleOffset...])
-                        let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: session.committedSampleOffset)
-                        if var tailPrepared = await self.audioPreparation.prepare(
-                            samples: consume tailSlice,
-                            padMs: padMs
-                        ) {
-                            defer { tailPrepared.samples.secureZero() }
-                            guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                            if let diag = tailPrepared.quality, diag.verdict {
-                                guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                                ranTailASR = true
-                                var tailNorm: [Float] = []
-                                swap(&tailNorm, &tailPrepared.samples)
-                                let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
-                                let tailAsrStart = CFAbsoluteTimeGetCurrent()
-                                let tailTranscript = try await self.asr.transcribe(
-                                    samples: consume tailNorm,
-                                    reuse: tailReuse
-                                )
-                                guard !Task.isCancelled else { return }
-                                parts.append(tailTranscript.text)
-                                totalInputMs += tailInputMs
-                                totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
-                                if canReusePreProcessed {
-                                    let trimmedTail = tailTranscript.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmedTail.isEmpty {
-                                        preProcessedParts.append(await preProcessor.processOffMain(trimmedTail, timings: tailTranscript.timings))
-                                    }
+                        defer { tailPrepared.samples.secureZero() }
+                        guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                        if let diag = tailPrepared.quality, diag.verdict {
+                            guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                            ranTailASR = true
+                            var tailNorm: [Float] = []
+                            swap(&tailNorm, &tailPrepared.samples)
+                            let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
+                            let tailAsrStart = CFAbsoluteTimeGetCurrent()
+                            let tailTranscript = try await self.asr.transcribe(
+                                samples: consume tailNorm,
+                                reuse: tailReuse
+                            )
+                            guard !Task.isCancelled else { return }
+                            parts.append(tailTranscript.text)
+                            totalInputMs += tailInputMs
+                            totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
+                            if canReusePreProcessed {
+                                let trimmedTail = tailTranscript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmedTail.isEmpty {
+                                    preProcessedParts.append(await preProcessor.processOffMain(trimmedTail, timings: tailTranscript.timings))
                                 }
                             }
                         }
                     }
-                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                    stageMark("trim")
-                    let mergedPreProcessed: TranscriptPostProcessor.Output? =
-                        (canReusePreProcessed && TextCleanupConfiguration.load(from: .standard) == preBaseCleanupConfig)
-                        ? TranscriptPostProcessor.Output.merged(preProcessedParts)
-                        : nil
-                    chunkedOutcome = (
-                        text: ChunkedASRPolicy.joinTranscripts(parts),
-                        asrInputMs: totalInputMs,
-                        asrMs: totalAsrMs,
-                        ranTailASR: ranTailASR,
-                        preProcessed: mergedPreProcessed
-                    )
                 }
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+                stageMark("trim")
+                let mergedPreProcessed: TranscriptPostProcessor.Output? =
+                    (canReusePreProcessed && TextCleanupConfiguration.load(from: .standard) == preBaseCleanupConfig)
+                    ? TranscriptPostProcessor.Output.merged(preProcessedParts)
+                    : nil
+                chunkedOutcome = (
+                    text: ChunkedASRPolicy.joinTranscripts(parts),
+                    asrInputMs: totalInputMs,
+                    asrMs: totalAsrMs,
+                    ranTailASR: ranTailASR,
+                    preProcessed: mergedPreProcessed
+                )
+            }
 
-                if let chunked = chunkedOutcome {
+            if let chunked = chunkedOutcome {
+                usedSpeculative = true
+                asrInputMs = chunked.asrInputMs
+                asrMs = chunked.asrMs
+                text = chunked.text
+                precomputedPostProcess = chunked.preProcessed
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chunked.ranTailASR {
+                    self.logger.info("No speech detected across chunked capture")
+                    if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "chunk-no-speech") {
+                        self.overlay.showInfoAndAutoHide("No speech detected")
+                    }
+                    return
+                }
+                guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+            } else {
+                let singleSpeculativeResult = await speculativeSession?.tailResult(
+                    finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
+                )
+                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+                switch singleSpeculativeResult {
+                case .transcribed(let outcome):
                     usedSpeculative = true
-                    asrInputMs = chunked.asrInputMs
-                    asrMs = chunked.asrMs
-                    text = chunked.text
-                    precomputedPostProcess = chunked.preProcessed
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chunked.ranTailASR {
-                        self.logger.info("No speech detected across chunked capture")
-                        if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "chunk-no-speech") {
+                    stageMark("trim")
+                    if KalamDiagnosticFlags.verboseAudio {
+                        let trimmedMs = Int(Double(outcome.trimmedSampleCount) / 16_000.0 * 1000)
+                        let originalMs = Int(Double(outcome.originalSampleCount) / 16_000.0 * 1000)
+                        let keepPct = Int(Double(outcome.trimmedSampleCount) / Double(max(1, outcome.originalSampleCount)) * 100)
+                        self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
+                        let guardDiag = outcome.quality
+                        self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) speculative=hit")
+                    }
+                    guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                    asrInputMs = outcome.asrInputMs
+                    text = outcome.text
+                    timings = outcome.timings
+                    asrMs = outcome.asrDurationMs
+                    precomputedPostProcess = outcome.postProcessed
+
+                case .noSpeech(let originalSampleCount, let trimmedSampleCount, let quality):
+                    stageMark("trim")
+                    let trimmedMs = Int(Double(trimmedSampleCount) / 16_000.0 * 1000)
+                    if KalamDiagnosticFlags.verboseAudio {
+                        let originalMs = Int(Double(originalSampleCount) / 16_000.0 * 1000)
+                        let keepPct = Int(Double(trimmedSampleCount) / Double(max(1, originalSampleCount)) * 100)
+                        self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
+                    }
+                    if let guardDiag = quality {
+                        self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
+                    } else {
+                        self.logger.info("No speech detected after trimming")
+                    }
+                    if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
+                        self.overlay.showInfoAndAutoHide("No speech detected")
+                    }
+                    return
+
+                case .failedOrCancelled, .none:
+                    usedSpeculative = false
+                    var preparationInput: [Float] = []
+                    swap(&preparationInput, &samples)
+                    let fullReuse = speculativeSession?.windowReuseContext(for: padMs, startSampleOffset: 0)
+                    guard var prepared = await self.audioPreparation.prepare(
+                        samples: consume preparationInput,
+                        padMs: padMs
+                    ) else { return }
+                    defer { prepared.samples.secureZero() }
+                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+
+                    stageMark("trim", at: prepared.trimCompletedAt)
+                    let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
+                    if KalamDiagnosticFlags.verboseAudio {
+                        let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
+                        let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(max(1, prepared.originalSampleCount)) * 100)
+                        self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
+                    }
+                    guard let guardDiag = prepared.quality else {
+                        self.logger.info("No speech detected after trimming")
+                        if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
                             self.overlay.showInfoAndAutoHide("No speech detected")
                         }
                         return
                     }
-                    guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                } else {
-                    let singleSpeculativeResult = await speculativeSession?.tailResult(
-                        finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
-                    )
-                    guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
 
-                    switch singleSpeculativeResult {
-                    case .transcribed(let outcome):
-                        usedSpeculative = true
-                        stageMark("trim")
-                        if KalamDiagnosticFlags.verboseAudio {
-                            let trimmedMs = Int(Double(outcome.trimmedSampleCount) / 16_000.0 * 1000)
-                            let originalMs = Int(Double(outcome.originalSampleCount) / 16_000.0 * 1000)
-                            let keepPct = Int(Double(outcome.trimmedSampleCount) / Double(max(1, outcome.originalSampleCount)) * 100)
-                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
-                            let guardDiag = outcome.quality
-                            self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) speculative=hit")
-                        }
-                        guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                        asrInputMs = outcome.asrInputMs
-                        text = outcome.text
-                        timings = outcome.timings
-                        asrMs = outcome.asrDurationMs
-                        precomputedPostProcess = outcome.postProcessed
-
-                    case .noSpeech(let originalSampleCount, let trimmedSampleCount, let quality):
-                        stageMark("trim")
-                        let trimmedMs = Int(Double(trimmedSampleCount) / 16_000.0 * 1000)
-                        if KalamDiagnosticFlags.verboseAudio {
-                            let originalMs = Int(Double(originalSampleCount) / 16_000.0 * 1000)
-                            let keepPct = Int(Double(trimmedSampleCount) / Double(max(1, originalSampleCount)) * 100)
-                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public) speculative=hit")
-                        }
-                        if let guardDiag = quality {
-                            self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
-                        } else {
-                            self.logger.info("No speech detected after trimming")
-                        }
+                    guard guardDiag.verdict else {
+                        self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
                         if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
                             self.overlay.showInfoAndAutoHide("No speech detected")
                         }
                         return
-
-                    case .failedOrCancelled, .none:
-                        usedSpeculative = false
-                        var preparationInput: [Float] = []
-                        swap(&preparationInput, &samples)
-                        let fullReuse = speculativeSession?.windowReuseContext(for: padMs, startSampleOffset: 0)
-                        guard var prepared = await self.audioPreparation.prepare(
-                            samples: consume preparationInput,
-                            padMs: padMs
-                        ) else { return }
-                        defer { prepared.samples.secureZero() }
-                        guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-
-                        stageMark("trim", at: prepared.trimCompletedAt)
-                        let trimmedMs = Int(Double(prepared.trimmedSampleCount) / 16_000.0 * 1000)
-                        if KalamDiagnosticFlags.verboseAudio {
-                            let originalMs = Int(Double(prepared.originalSampleCount) / 16_000.0 * 1000)
-                            let keepPct = Int(Double(prepared.trimmedSampleCount) / Double(max(1, prepared.originalSampleCount)) * 100)
-                            self.logger.debug("Trim summary originalMs=\(originalMs, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) keepPct=\(keepPct, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public) padMs=\(padMs, privacy: .public)")
-                        }
-                        guard let guardDiag = prepared.quality else {
-                            self.logger.info("No speech detected after trimming")
-                            if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "trim-empty") {
-                                self.overlay.showInfoAndAutoHide("No speech detected")
-                            }
-                            return
-                        }
-
-                        guard guardDiag.verdict else {
-                            self.logger.info("Clip rejected by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public) trimmedMs=\(trimmedMs, privacy: .public) holdMs=\(segmentEstimateMs, privacy: .public)")
-                            if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "quality-reject") {
-                                self.overlay.showInfoAndAutoHide("No speech detected")
-                            }
-                            return
-                        }
-                        if KalamDiagnosticFlags.verboseAudio {
-                            self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public)")
-                        }
-
-                        guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                        let asrStart = CFAbsoluteTimeGetCurrent()
-                        var normalized: [Float] = []
-                        swap(&normalized, &prepared.samples)
-                        asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
-                        let transcript = try await self.asr.transcribe(
-                            samples: consume normalized,
-                            reuse: fullReuse,
-                            recordingLoad: recordingLoad
-                        )
-                        text = transcript.text
-                        timings = transcript.timings
-                        guard !Task.isCancelled else { return }
-                        let asrEnd = CFAbsoluteTimeGetCurrent()
-                        asrMs = Int((asrEnd - asrStart) * 1000)
                     }
-                }
-                if let recordingLoad {
-                    guard !Task.isCancelled, self.earlyRecording?.session == stopSessionID else { return }
-                    guard self.selectedASRModel() == recordingLoad.selection else {
-                        self.abandonEarlyRecording(message: "Model changed. Try again.")
-                        return
+                    if KalamDiagnosticFlags.verboseAudio {
+                        self.logger.debug("Clip accepted by speech-quality guard floorDb=\(guardDiag.noiseFloorDb, privacy: .public) thresholdDb=\(guardDiag.speechThresholdDb, privacy: .public) peakDb=\(guardDiag.peakDb, privacy: .public) maxRun=\(guardDiag.maxRunWindows, privacy: .public)/\(guardDiag.requiredWindows, privacy: .public) windows=\(guardDiag.totalWindows, privacy: .public)")
                     }
-                }
-                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Empty/whitespace-only ASR output is NOT committed: committing it
-                // would enter `inserting` with no paste leg to rest it, leaving the
-                // machine stuck in inserting and causing the next start to preserve
-                // a phantom ("Earlier transcript ready" for nothing). Route to
-                // done(empty) instead so the next session starts from rest.
-                guard !trimmedText.isEmpty else {
-                    // User-visible no-paste outcome: one info line with the reason.
-                    self.logger.info("Empty transcription result; skipping paste")
-                    self.finishTranscription(.asrEmpty, session: stopSessionID)
-                    return
-                }
-                // This task is already MainActor-isolated. Commit and check
-                // delivery eligibility together before the next suspension.
-                guard self.acceptTranscribedText(text, session: stopSessionID, destination: destination) else { return }
-                defer {
-                    if self.committedTranscript?.session == stopSessionID {
-                        self.committedTranscript = nil
-                    }
-                }
-                stageMark("asr")
-                
-                // off-main post-processing: snapshot Sendable inputs on-main, run cleanup+ITN+
-                // dictionary OFF the main actor, keep only counts in logs.
-                // ValidationGate (kept, silent): validates TextCleanupEngine
-                // output only (ITN/dictionary are curated); on reject the
-                // processor falls back to raw. The K-55 auto-degrade trip
-                // store + banner were removed 2026-10-02 (owner: unrequested
-                // feature) — rejects fall back silently, every time.
-                let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
-                let post: TranscriptPostProcessor.Output
-                if let precomputedPostProcess {
-                    post = precomputedPostProcess
-                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
-                        textUTF16Count: trimmedText.utf16.count,
-                        targetElement: targetElement,
-                        destinationPID: destination?.pid
+
+                    guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
+                    let asrStart = CFAbsoluteTimeGetCurrent()
+                    var normalized: [Float] = []
+                    swap(&normalized, &prepared.samples)
+                    asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
+                    let transcript = try await self.asr.transcribe(
+                        samples: consume normalized,
+                        reuse: fullReuse,
+                        recordingLoad: recordingLoad
                     )
-                } else {
-                    let baseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
-                    let processor = TranscriptPostProcessor(
-                        cleanupConfig: baseCleanupConfig,
-                        dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
-                    )
-                    async let postResult = processor.processOffMain(trimmedText, timings: timings)
-                    prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
-                        textUTF16Count: trimmedText.utf16.count,
-                        targetElement: targetElement,
-                        destinationPID: destination?.pid
-                    )
-                    post = await postResult
+                    text = transcript.text
+                    timings = transcript.timings
+                    guard !Task.isCancelled else { return }
+                    let asrEnd = CFAbsoluteTimeGetCurrent()
+                    asrMs = Int((asrEnd - asrStart) * 1000)
                 }
-                guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                stageMark("cleanup+itn+dictionary")
-                // Post-processing (cleanup gate fallback aside) can empty the text:
-                // rest the machine instead of stranding it in inserting.
-                if post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // User-visible no-paste outcome: one info line with the reason.
-                    self.logger.info("Post-processed transcript empty; skipping paste")
-                    self.finishTranscription(.postProcessEmpty, session: stopSessionID)
-                    return
-                }
-                if KalamDiagnosticFlags.verboseAudio {
-                    let gateReason: String
-                    switch post.gateVerdict {
-                    case .accept: gateReason = "accept"
-                    case .reject(let r): gateReason = r
-                    }
-                    self.logger.debug("ValidationGate verdict=\(gateReason, privacy: .public) fallback=\(post.gateRawFallback, privacy: .public) lengthRatio=\(String(format: "%.2f", post.gateMetrics.lengthRatio), privacy: .public) containment=\(String(format: "%.2f", post.gateMetrics.tokenContainment), privacy: .public) trigram=\(post.gateMetrics.trigramOverlap.map { String(format: "%.2f", $0) } ?? "nil", privacy: .public) rawLen=\(trimmedText.count, privacy: .public) cleanedLen=\(post.text.count, privacy: .public)")
-                }
-                if KalamDiagnosticFlags.verboseAudio {
-                    self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) speculative=\(usedSpeculative, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) grammarEdits=\(post.stats.grammarEdits, privacy: .public) grammarAttempted=\(post.stats.grammarAttempted, privacy: .public) grammarTimedOut=\(post.stats.grammarTimedOut, privacy: .public) grammarSkippedForLength=\(post.stats.grammarSkippedForLength, privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
-                }
-
-                self.committedTranscript = CommittedTranscript(session: stopSessionID, text: post.text, destination: destination)
-                let route = PasteService.PasteRouting.target(
-                    capturedPID: destination?.pid,
-                    capturedElement: targetElement,
-                    frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
-                )
-                let pidPostingEnabled = defaults.bool(forKey: LatencyTuningOptions.pidPasteEnabledKey)
-                let configuredPasteDelayMs = max(20, min(300, defaults.integer(forKey: segmentEstimateMs < 5000
-                    ? LatencyTuningOptions.pasteDelayShortMsKey : LatencyTuningOptions.pasteDelayLongMsKey)))
-                let elapsedSinceKeyUpMs = pttUp > 0
-                    ? max(0, Int((CFAbsoluteTimeGetCurrent() - pttUp) * 1000.0))
-                    : 0
-                let delayMs = PasteService.frontmostSettleDelayMs(
-                    target: route,
-                    configuredDelayMs: configuredPasteDelayMs,
-                    elapsedSinceKeyUpMs: elapsedSinceKeyUpMs,
-                    activeModifierFlags: CGEventSource.flagsState(.hidSystemState)
-                )
-
-                try Task.checkCancellation()
-                guard self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                if let recordingLoad, self.selectedASRModel() != recordingLoad.selection {
+            }
+            if let recordingLoad {
+                guard !Task.isCancelled, self.earlyRecording?.session == stopSessionID else { return }
+                guard self.selectedASRModel() == recordingLoad.selection else {
                     self.abandonEarlyRecording(message: "Model changed. Try again.")
                     return
                 }
-                stageMark("paste-wait")
-
-                do {
-                    guard let destination, destination.isAlive() else {
-                        throw PasteServiceError.destinationUnavailable
-                    }
-                    switch route {
-                    case .frontmost:
-                        try await self.paster.paste(post.text, preferPid: destination.pid,
-                                                   pidPostingEnabled: pidPostingEnabled,
-                                                   targetIsAlive: destination.isAlive, expectedElement: targetElement,
-                                                   skipDescendantSearch: targetElement == nil,
-                                                   prefetchedClipboard: prefetchedClipboard,
-                                                   keyEventSettleDelayMs: delayMs,
-                                                   keyEventSettleElapsedMs: elapsedSinceKeyUpMs)
-                    case .capturedElement(let element):
-                        do {
-                            try await self.paster.paste(into: element, text: post.text, destination: destination)
-                        } catch PasteServiceError.pasteExecutionFailed {
-                            try await self.paster.pasteAfterActivation(post.text, destination: destination,
-                                                                       expectedElement: element, bringToFront: self.bringDestinationToFront)
-                        }
-                    case .capturedApp:
-                        try await self.paster.pasteAfterActivation(post.text, destination: destination,
-                                                                   bringToFront: self.bringDestinationToFront)
-                    }
-                    if self.heldTranscript?.session == stopSessionID {
-                        self.heldTranscript = nil
-                        // Delivery may have completed before Escape was observed.
-                        if self.lifecycle == .done(session: stopSessionID, outcome: .held) {
-                            self.overlay.hide()
-                        }
-                    }
-                    guard self.recordingSessions.isCurrentSession(stopSessionID), !Task.isCancelled else { return }
-                    self.dictationTargetElement = nil
-                    self.dictationDestination = nil
-                    self.overlay.hide()
-                    self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
-                    stageMark("paste-dispatch")
-                } catch is CancellationError {
-                    return
-                } catch {
-                    let unconfirmed: Bool
-                    if case PasteServiceError.deliveryUnconfirmed = error {
-                        unconfirmed = true
-                    } else {
-                        unconfirmed = false
-                    }
-                    let held = PasteService.HeldTranscript(
-                        session: stopSessionID, text: post.text, destination: destination,
-                        deliveryUnconfirmed: unconfirmed)
-                    if self.recordingSessions.isCurrentSession(stopSessionID), !Task.isCancelled {
-                        self.heldTranscript = held
-                        self.dictationTargetElement = nil
-                        self.dictationDestination = nil
-                        self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
-                        self.showHeldTranscript(held)
-                    } else if unconfirmed, self.heldTranscript?.session == stopSessionID {
-                        // A write may already have happened. Keep the held
-                        // transcript and warn before the user explicitly retries.
-                        self.heldTranscript = held
-                        if self.lifecycle.phase == nil { self.showHeldTranscript(held) }
-                    }
-                    self.logger.info("Transcript delivery held")
+            }
+            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Empty/whitespace-only ASR output is NOT committed: committing it
+            // would enter `inserting` with no paste leg to rest it, leaving the
+            // machine stuck in inserting and causing the next start to preserve
+            // a phantom ("Earlier transcript ready" for nothing). Route to
+            // done(empty) instead so the next session starts from rest.
+            guard !trimmedText.isEmpty else {
+                // User-visible no-paste outcome: one info line with the reason.
+                self.logger.info("Empty transcription result; skipping paste")
+                self.finishTranscription(.asrEmpty, session: stopSessionID)
+                return
+            }
+            // This task is already MainActor-isolated. Commit and check
+            // delivery eligibility together before the next suspension.
+            guard self.acceptTranscribedText(text, session: stopSessionID, destination: destination) else { return }
+            defer {
+                if self.committedTranscript?.session == stopSessionID {
+                    self.committedTranscript = nil
                 }
+            }
+            stageMark("asr")
+
+            // off-main post-processing: snapshot Sendable inputs on-main, run cleanup+ITN+
+            // dictionary OFF the main actor, keep only counts in logs.
+            // ValidationGate (kept, silent): validates TextCleanupEngine
+            // output only (ITN/dictionary are curated); on reject the
+            // processor falls back to raw. The K-55 auto-degrade trip
+            // store + banner were removed 2026-10-02 (owner: unrequested
+            // feature) — rejects fall back silently, every time.
+            let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
+            let post: TranscriptPostProcessor.Output
+            if let precomputedPostProcess {
+                post = precomputedPostProcess
+                prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                    textUTF16Count: trimmedText.utf16.count,
+                    targetElement: targetElement,
+                    destinationPID: destination?.pid
+                )
+            } else {
+                let baseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
+                let processor = TranscriptPostProcessor(
+                    cleanupConfig: baseCleanupConfig,
+                    dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+                )
+                async let postResult = processor.processOffMain(trimmedText, timings: timings)
+                prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
+                    textUTF16Count: trimmedText.utf16.count,
+                    targetElement: targetElement,
+                    destinationPID: destination?.pid
+                )
+                post = await postResult
+            }
+            guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+            stageMark("cleanup+itn+dictionary")
+            // Post-processing (cleanup gate fallback aside) can empty the text:
+            // rest the machine instead of stranding it in inserting.
+            if post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // User-visible no-paste outcome: one info line with the reason.
+                self.logger.info("Post-processed transcript empty; skipping paste")
+                self.finishTranscription(.postProcessEmpty, session: stopSessionID)
+                return
+            }
+            if KalamDiagnosticFlags.verboseAudio {
+                let gateReason: String
+                switch post.gateVerdict {
+                case .accept: gateReason = "accept"
+                case .reject(let r): gateReason = r
+                }
+                self.logger.debug("ValidationGate verdict=\(gateReason, privacy: .public) fallback=\(post.gateRawFallback, privacy: .public) lengthRatio=\(String(format: "%.2f", post.gateMetrics.lengthRatio), privacy: .public) containment=\(String(format: "%.2f", post.gateMetrics.tokenContainment), privacy: .public) trigram=\(post.gateMetrics.trigramOverlap.map { String(format: "%.2f", $0) } ?? "nil", privacy: .public) rawLen=\(trimmedText.count, privacy: .public) cleanedLen=\(post.text.count, privacy: .public)")
+            }
+            if KalamDiagnosticFlags.verboseAudio {
+                self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) speculative=\(usedSpeculative, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) grammarEdits=\(post.stats.grammarEdits, privacy: .public) grammarAttempted=\(post.stats.grammarAttempted, privacy: .public) grammarTimedOut=\(post.stats.grammarTimedOut, privacy: .public) grammarSkippedForLength=\(post.stats.grammarSkippedForLength, privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
+            }
+
+            self.committedTranscript = CommittedTranscript(session: stopSessionID, text: post.text, destination: destination)
+            let route = PasteService.PasteRouting.target(
+                capturedPID: destination?.pid,
+                capturedElement: targetElement,
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+            )
+            let pidPostingEnabled = defaults.bool(forKey: LatencyTuningOptions.pidPasteEnabledKey)
+            let configuredPasteDelayMs = max(20, min(300, defaults.integer(forKey: segmentEstimateMs < 5000
+                ? LatencyTuningOptions.pasteDelayShortMsKey : LatencyTuningOptions.pasteDelayLongMsKey)))
+            let elapsedSinceKeyUpMs = pttUp > 0
+                ? max(0, Int((CFAbsoluteTimeGetCurrent() - pttUp) * 1000.0))
+                : 0
+            let delayMs = PasteService.frontmostSettleDelayMs(
+                target: route,
+                configuredDelayMs: configuredPasteDelayMs,
+                elapsedSinceKeyUpMs: elapsedSinceKeyUpMs,
+                activeModifierFlags: CGEventSource.flagsState(.hidSystemState)
+            )
+
+            try Task.checkCancellation()
+            guard self.recordingSessions.isCurrentSession(stopSessionID) else { return }
+            if let recordingLoad, self.selectedASRModel() != recordingLoad.selection {
+                self.abandonEarlyRecording(message: "Model changed. Try again.")
+                return
+            }
+            stageMark("paste-wait")
+
+            do {
+                guard let destination, destination.isAlive() else {
+                    throw PasteServiceError.destinationUnavailable
+                }
+                switch route {
+                case .frontmost:
+                    try await self.paster.paste(post.text, preferPid: destination.pid,
+                                               pidPostingEnabled: pidPostingEnabled,
+                                               targetIsAlive: destination.isAlive, expectedElement: targetElement,
+                                               skipDescendantSearch: targetElement == nil,
+                                               prefetchedClipboard: prefetchedClipboard,
+                                               keyEventSettleDelayMs: delayMs,
+                                               keyEventSettleElapsedMs: elapsedSinceKeyUpMs)
+                case .capturedElement(let element):
+                    do {
+                        try await self.paster.paste(into: element, text: post.text, destination: destination)
+                    } catch PasteServiceError.pasteExecutionFailed {
+                        try await self.paster.pasteAfterActivation(post.text, destination: destination,
+                                                                   expectedElement: element, bringToFront: self.bringDestinationToFront)
+                    }
+                case .capturedApp:
+                    try await self.paster.pasteAfterActivation(post.text, destination: destination,
+                                                               bringToFront: self.bringDestinationToFront)
+                }
+                if self.heldTranscript?.session == stopSessionID {
+                    self.heldTranscript = nil
+                    // Delivery may have completed before Escape was observed.
+                    if self.lifecycle == .done(session: stopSessionID, outcome: .held) {
+                        self.overlay.hide()
+                    }
+                }
+                guard self.recordingSessions.isCurrentSession(stopSessionID), !Task.isCancelled else { return }
+                self.dictationTargetElement = nil
+                self.dictationDestination = nil
+                self.overlay.hide()
+                self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
+                stageMark("paste-dispatch")
             } catch is CancellationError {
                 return
             } catch {
-                self.logger.warning("Transcription failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
-                self.finishTranscription(.asrFailed, session: stopSessionID)
+                let unconfirmed: Bool
+                if case PasteServiceError.deliveryUnconfirmed = error {
+                    unconfirmed = true
+                } else {
+                    unconfirmed = false
+                }
+                let held = PasteService.HeldTranscript(
+                    session: stopSessionID, text: post.text, destination: destination,
+                    deliveryUnconfirmed: unconfirmed)
+                if self.recordingSessions.isCurrentSession(stopSessionID), !Task.isCancelled {
+                    self.heldTranscript = held
+                    self.dictationTargetElement = nil
+                    self.dictationDestination = nil
+                    self.dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
+                    self.showHeldTranscript(held)
+                } else if unconfirmed, self.heldTranscript?.session == stopSessionID {
+                    // A write may already have happened. Keep the held
+                    // transcript and warn before the user explicitly retries.
+                    self.heldTranscript = held
+                    if self.lifecycle.phase == nil { self.showHeldTranscript(held) }
+                }
+                self.logger.info("Transcript delivery held")
             }
+        } catch is CancellationError {
+            return
+        } catch {
+            self.logger.warning("Transcription failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+            self.finishTranscription(.asrFailed, session: stopSessionID)
         }
-        transcriptionWork = (session: stopSessionID, task: task)
     }
 
     /// Returns true when this result may continue through automatic delivery.
