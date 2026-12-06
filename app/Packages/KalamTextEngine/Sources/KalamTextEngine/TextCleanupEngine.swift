@@ -45,7 +45,15 @@ public struct TextCleanupEngine: Sendable {
     }
 
     public func clean(_ transcript: TranscriptInput, configuration: TextCleanupConfiguration) -> TextCleanupResult {
-        let started = CFAbsoluteTimeGetCurrent()
+        clean(transcript, configuration: configuration, now: { .now })
+    }
+
+    func clean(
+        _ transcript: TranscriptInput,
+        configuration: TextCleanupConfiguration,
+        now: @Sendable () -> ContinuousClock.Instant
+    ) -> TextCleanupResult {
+        let started = now()
         let input = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard configuration.enabled, !input.isEmpty else {
@@ -86,8 +94,8 @@ public struct TextCleanupEngine: Sendable {
             if out.count > Self.maxGrammarInputCharacters {
                 stats.grammarSkippedForLength = true
             } else {
-                let deadline = CFAbsoluteTimeGetCurrent() + (Double(configuration.boundedGrammarTimeoutMs) / 1000.0)
-                let grammarResult = runGrammar(text: out, mode: configuration.grammarMode, deadline: deadline)
+                let deadline = now().advanced(by: .milliseconds(configuration.boundedGrammarTimeoutMs))
+                let grammarResult = runGrammar(text: out, mode: configuration.grammarMode, deadline: deadline, now: now)
                 stats.grammarTimedOut = grammarResult.timedOut
                 if !grammarResult.timedOut {
                     out = grammarResult.text
@@ -102,7 +110,8 @@ public struct TextCleanupEngine: Sendable {
             out = input
         }
 
-        stats.durationMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        let elapsed = started.duration(to: now()).components
+        stats.durationMs = Double(elapsed.seconds) * 1_000.0 + Double(elapsed.attoseconds) / 1e15
         return TextCleanupResult(text: out, stats: stats)
     }
 
@@ -365,7 +374,12 @@ public struct TextCleanupEngine: Sendable {
 
 #if canImport(AppKit)
 
-    private func runGrammar(text: String, mode: TextCleanupGrammarMode, deadline: CFAbsoluteTime) -> (text: String, edits: Int, timedOut: Bool) {
+    private func runGrammar(
+        text: String,
+        mode: TextCleanupGrammarMode,
+        deadline: ContinuousClock.Instant,
+        now: @Sendable () -> ContinuousClock.Instant
+    ) -> (text: String, edits: Int, timedOut: Bool) {
         let checker = NSSpellChecker.shared
         let docTag = NSSpellChecker.uniqueSpellDocumentTag()
         let language = Locale.current.identifier
@@ -379,12 +393,12 @@ public struct TextCleanupEngine: Sendable {
         let passCap = mode == .light ? 1 : 2
 
         for _ in 0..<passCap {
-            if CFAbsoluteTimeGetCurrent() >= deadline {
+            if now() >= deadline {
                 return (text, 0, true)
             }
             var location = 0
             while location < (out as NSString).length, edits < correctionCap {
-                if CFAbsoluteTimeGetCurrent() >= deadline {
+                if now() >= deadline {
                     return (text, 0, true)
                 }
                 let misspelledRange = checker.checkSpelling(
@@ -431,7 +445,7 @@ public struct TextCleanupEngine: Sendable {
             }
         }
 
-        if CFAbsoluteTimeGetCurrent() >= deadline {
+        if now() >= deadline {
             return (text, 0, true)
         }
         let punctuationResult = normalizePunctuation(in: out)
@@ -439,7 +453,7 @@ public struct TextCleanupEngine: Sendable {
         edits += punctuationResult.1
 
         if mode == .full {
-            if CFAbsoluteTimeGetCurrent() >= deadline {
+            if now() >= deadline {
                 return (text, 0, true)
             }
             let sentenceResult = normalizeSentenceStarts(in: out)

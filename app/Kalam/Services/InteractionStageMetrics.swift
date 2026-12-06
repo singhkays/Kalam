@@ -139,13 +139,13 @@ struct InteractionStageMetrics: Sendable, Equatable {
 /// leaving observers attached when idle.
 @MainActor
 final class MainThreadStallTracker {
-    private let now: () -> CFAbsoluteTime
+    private let now: () -> ContinuousClock.Instant
     private nonisolated(unsafe) var observer: CFRunLoopObserver?
-    private var activeTurnStart: CFAbsoluteTime?
-    private var longestStallSeconds: CFAbsoluteTime = 0
+    private var activeTurnStart: ContinuousClock.Instant?
+    private var longestStall: Duration = .zero
     private var finished = false
 
-    init(now: @escaping () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }) {
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.now = now
     }
 
@@ -195,7 +195,7 @@ final class MainThreadStallTracker {
     }
 
     var longestStallMs: Int {
-        max(0, Int((longestStallSeconds * 1000.0).rounded()))
+        max(0, Int(longestStall.millisecondsDouble.rounded()))
     }
 
     private func handleRunLoopActivity(_ activity: CFRunLoopActivity) {
@@ -212,9 +212,9 @@ final class MainThreadStallTracker {
 
     private func sampleActiveTurnIfNeeded() {
         guard let start = activeTurnStart else { return }
-        let elapsed = max(0, now() - start)
-        if elapsed > longestStallSeconds {
-            longestStallSeconds = elapsed
+        let elapsed = max(.zero, start.duration(to: now()))
+        if elapsed > longestStall {
+            longestStall = elapsed
         }
         activeTurnStart = nil
     }

@@ -754,9 +754,9 @@ final class AudioRecorder: @unchecked Sendable {
     private func stopEngineIfStillIdle(expectedGeneration: Int) {
         guard !isStartInFlight, captureGeneration == expectedGeneration else { return }
         if engine.isRunning {
-            let stopStart = CFAbsoluteTimeGetCurrent()
+            let stopStart = ContinuousClock.now
             engine.stop()
-            let stopElapsed = (CFAbsoluteTimeGetCurrent() - stopStart) * 1000
+            let stopElapsed = stopStart.duration(to: .now).millisecondsDouble
             if KalamDiagnosticFlags.verboseAudio {
                 logger.debug("Audio engine stopped stopMs=\(Int(stopElapsed), privacy: .public)")
             }
@@ -932,8 +932,8 @@ final class AudioRecorder: @unchecked Sendable {
         let maxMs = snrContext.map {
             PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
         } ?? config.maxMs
-        let start = CFAbsoluteTimeGetCurrent()
-        var quietSince: CFAbsoluteTime? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
+        let start = ContinuousClock.now
+        var quietSince: ContinuousClock.Instant? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
         var postKeyUpQuietChecks = 0
         var consecutiveSilent = 0
         var pollCount = 0
@@ -944,8 +944,8 @@ final class AudioRecorder: @unchecked Sendable {
             )
             if Task.isCancelled { break }
             pollCount += 1
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsedMs = Int((now - start) * 1000)
+            let now = ContinuousClock.now
+            let elapsedMs = Int(start.duration(to: now).millisecondsDouble)
             lastObservedCallbacks = exchange.stats().callbacks
             let done: Bool
             if elapsedMs >= maxMs {
@@ -964,7 +964,7 @@ final class AudioRecorder: @unchecked Sendable {
                 done = snrContext == nil && config.requiredSilentPolls == 0 && elapsedMs >= config.minMs
             }
             if done {
-                let totalMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+                let totalMs = Int(start.duration(to: .now).millisecondsDouble)
                 if KalamDiagnosticFlags.verboseAudio {
                     if let snr = snrContext {
                         let mode = snr.snrDb < snr.constants.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
@@ -978,7 +978,7 @@ final class AudioRecorder: @unchecked Sendable {
         }
         return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
 
-        func evaluateTail(_ tail: [Float], now: CFAbsoluteTime, elapsedMs: Int) -> Bool {
+        func evaluateTail(_ tail: [Float], now: ContinuousClock.Instant, elapsedMs: Int) -> Bool {
             if var snr = snrContext {
                 let tailStatus = PostRollDecision.analyzeTail(
                     samples: tail, sampleRate: 16_000, floorMarginDb: snr.constants.floorMarginDb
@@ -1002,7 +1002,7 @@ final class AudioRecorder: @unchecked Sendable {
                     snr.minPostKeyUpChecks = config.requiredSilentPolls
                     snrContext = snr
                 }
-                let continuousQuietMs = quietSince.map { snr.creditedQuietMs + Int((now - $0) * 1000) } ?? 0
+                let continuousQuietMs = quietSince.map { snr.creditedQuietMs + Int($0.duration(to: now).millisecondsDouble) } ?? 0
                 return PostRollDecision.shouldFinishWithSilenceDuration(
                     config: config,
                     segmentEstimateMs: snr.segmentMs,

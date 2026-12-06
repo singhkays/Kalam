@@ -96,3 +96,53 @@ private func config(grammarMode: TextCleanupGrammarMode = .off, grammarTimeoutMs
     #expect(Array(result.0.utf16) == Array("E\u{301}lan! SSeta! Also hello.".utf16))
     #expect(result.1 == 3)
 }
+
+@Test func grammarTimeoutFollowsMonotonicClockBoundaries() {
+    final class ClockBox: @unchecked Sendable {
+        var instant: ContinuousClock.Instant
+        var checks = 0
+        let advanceAtCheck: Int
+        let step: Duration
+
+        init(start: ContinuousClock.Instant, advanceAtCheck: Int, step: Duration) {
+            self.instant = start
+            self.advanceAtCheck = advanceAtCheck
+            self.step = step
+        }
+
+        func now() -> ContinuousClock.Instant {
+            checks += 1
+            if checks == advanceAtCheck {
+                instant = instant.advanced(by: step)
+            }
+            return instant
+        }
+    }
+
+    let t0 = ContinuousClock.now
+    let input = "hello,world."
+    var cfg = config(grammarMode: .light, grammarTimeoutMs: 100)
+    cfg.punctuation = false
+
+    // Check 1 = started (t0), Check 2 = deadline seed (t0), Check 3 = loop entry (t0 + 99ms < 100ms):
+    // stays below deadline on first check, then advances past deadline on final duration read.
+    let beforeBoundaryClock = ClockBox(start: t0, advanceAtCheck: 3, step: .milliseconds(99))
+    let beforeResult = TextCleanupEngine().clean(
+        TranscriptInput(text: input),
+        configuration: cfg,
+        now: { beforeBoundaryClock.now() }
+    )
+    #expect(!beforeResult.stats.grammarTimedOut)
+    #expect(beforeResult.stats.durationMs >= 99)
+
+    // At exact deadline (t0 + 100ms), grammar pass immediately times out cleanly and preserves text.
+    let atBoundaryClock = ClockBox(start: t0, advanceAtCheck: 3, step: .milliseconds(100))
+    let atResult = TextCleanupEngine().clean(
+        TranscriptInput(text: input),
+        configuration: cfg,
+        now: { atBoundaryClock.now() }
+    )
+    #expect(atResult.stats.grammarTimedOut)
+    #expect(atResult.text == input)
+    #expect(atResult.stats.durationMs >= 100)
+}

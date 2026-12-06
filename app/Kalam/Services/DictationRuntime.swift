@@ -197,7 +197,7 @@ final class DictationRuntime {
         static let earlyCaptureLimitSamples = earlyCaptureLimitSeconds * 16_000
 
         let id = SessionID()
-        let pressedAt: CFAbsoluteTime
+        let pressedAt: ContinuousClock.Instant
         var startProbe: RecordingStartLatencyProbe?
         var destination: PasteService.Destination?
         var targetElement: AXUIElement?
@@ -218,7 +218,7 @@ final class DictationRuntime {
         var duckingStartWorkItem: DispatchWorkItem?
         let settings: SessionSettings
 
-        init(pressedAt: CFAbsoluteTime, defaults: UserDefaults = .standard) {
+        init(pressedAt: ContinuousClock.Instant, defaults: UserDefaults = .standard) {
             self.pressedAt = pressedAt
             self.settings = SessionSettings(defaults: defaults)
             var probe = RecordingStartLatencyProbe()
@@ -588,7 +588,7 @@ final class DictationRuntime {
         case .deferRebuild:
             break
         case .finishCapture:
-            stopRecordingAndTranscribe(releasedAt: CFAbsoluteTimeGetCurrent(), interruptedByDeviceChange: true)
+            stopRecordingAndTranscribe(releasedAt: .now, interruptedByDeviceChange: true)
         case .finishDrain:
             // An interrupted post-roll still owns the captured PCM. Cancel
             // its wait so its existing teardown hands the audio to ASR.
@@ -665,7 +665,7 @@ final class DictationRuntime {
     }
 
     func handleHotkeyEvent(
-        isDown: Bool, configuredMode: PTTActivationMode, receivedAt now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        isDown: Bool, configuredMode: PTTActivationMode, receivedAt now: ContinuousClock.Instant = .now
     ) {
         if isDown {
             pressedHotkeyActivationMode = configuredMode
@@ -876,14 +876,14 @@ final class DictationRuntime {
         session.presentationTask = Task { [weak self] in
             guard let self else { return }
             defer { session.presentationTask = nil }
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.5
+            let deadline = ContinuousClock.now + .milliseconds(500)
             var lastCallbacks = self.audio.publishedCallbackCount()
             while self.audio.lastSessionTiming.firstBufferAt == nil {
-                let remaining = deadline - CFAbsoluteTimeGetCurrent()
-                guard remaining > 0 else { break }
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
                 await self.audio.waitForNextBufferOrTimeout(
                     afterCallbackCount: lastCallbacks,
-                    timeoutNanoseconds: UInt64(max(1, Int(remaining * 1_000_000_000)))
+                    timeoutNanoseconds: max(1, remaining.clampedNanoseconds)
                 )
                 lastCallbacks = self.audio.publishedCallbackCount()
                 guard self.activeSession === session, !Task.isCancelled,
@@ -1159,7 +1159,7 @@ final class DictationRuntime {
         }
     }
 
-    private func stopRecordingAndTranscribe(releasedAt: CFAbsoluteTime, interruptedByDeviceChange: Bool = false) {
+    private func stopRecordingAndTranscribe(releasedAt: ContinuousClock.Instant, interruptedByDeviceChange: Bool = false) {
         if pttState.isPending {
             cancelPendingStartIfActive(reason: "stopDuringPending")
             return
@@ -1180,7 +1180,7 @@ final class DictationRuntime {
             overlay.showTranscribing()
         }
 
-        let segmentEstimateMs = Int((releasedAt - session.pressedAt) * 1000)
+        let segmentEstimateMs = Int(session.pressedAt.duration(to: releasedAt).millisecondsDouble)
         let settings = session.settings
         let bounds = settings.postRollBounds
         let postRollMs = interruptedByDeviceChange ? 0 : min(bounds.upperBound, max(bounds.lowerBound, segmentEstimateMs))
@@ -1251,7 +1251,7 @@ final class DictationRuntime {
     }
 
     private func finalizeTranscription(
-        _ session: Session, releasedAt pttUp: CFAbsoluteTime, segmentEstimateMs: Int, postRollMs: Int,
+        _ session: Session, releasedAt pttUp: ContinuousClock.Instant, segmentEstimateMs: Int, postRollMs: Int,
         captureTransport: String, showsModelPreparation: Bool, stopTask: Task<CapturedPCM, Never>,
         stallTracker: MainThreadStallTracker
     ) async {
@@ -1262,7 +1262,7 @@ final class DictationRuntime {
         let destination = session.destination
         let settings = session.settings
         let stageTimingEnabled = settings.stageTimingEnabled
-        let pipelineStart = CFAbsoluteTimeGetCurrent()
+        let pipelineStart = ContinuousClock.now
         var mark = pipelineStart
 
         var captureDrainedMs = 0
@@ -1275,8 +1275,8 @@ final class DictationRuntime {
         var stageRecovery: InteractionStageMetrics.Recovery = .none
         var finalOutcome: InteractionStageMetrics.Outcome?
 
-        func elapsedMs(from start: CFAbsoluteTime, to end: CFAbsoluteTime) -> Int {
-            max(0, Int(((end - start) * 1000.0).rounded()))
+        func elapsedMs(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Int {
+            max(0, Int(start.duration(to: end).millisecondsDouble.rounded()))
         }
 
         defer {
@@ -1297,7 +1297,7 @@ final class DictationRuntime {
                     resolvedRecovery = .none
                 }
             }
-            let totalMs = elapsedMs(from: pttUp, to: CFAbsoluteTimeGetCurrent())
+            let totalMs = elapsedMs(from: pttUp, to: .now)
             let metrics = InteractionStageMetrics(
                 captureDrainedMs: captureDrainedMs,
                 modelWaitMs: modelWaitMs,
@@ -1322,16 +1322,16 @@ final class DictationRuntime {
             }
         }
 
-        func stageMark(_ label: String, at timestamp: CFAbsoluteTime? = nil) {
+        func stageMark(_ label: String, at timestamp: ContinuousClock.Instant? = nil) {
             guard stageTimingEnabled else { return }
-            let now = timestamp ?? CFAbsoluteTimeGetCurrent()
-            let deltaMs = Int((now - mark) * 1000.0)
-            let cumulativeMs = Int((now - pipelineStart) * 1000.0)
+            let now = timestamp ?? .now
+            let deltaMs = Int(mark.duration(to: now).millisecondsDouble)
+            let cumulativeMs = Int(pipelineStart.duration(to: now).millisecondsDouble)
             self.logger.info("Latency stage label=\(label, privacy: .public) deltaMs=\(deltaMs, privacy: .public) cumulativeMs=\(cumulativeMs, privacy: .public)")
             mark = now
         }
 
-        let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
+        let keyUpToStopStart = ContinuousClock.now
         let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
         let preProcessor = settings.makePostProcessor()
         if !Task.isCancelled {
@@ -1352,7 +1352,7 @@ final class DictationRuntime {
             captured = await stopTask.value
         }
         defer { captured.discard() }
-        let afterStop = CFAbsoluteTimeGetCurrent()
+        let afterStop = ContinuousClock.now
         captureDrainedMs = elapsedMs(from: pttUp, to: afterStop)
         let captureWasInterrupted = session.interrupted
         let cancelled = Task.isCancelled
@@ -1383,15 +1383,15 @@ final class DictationRuntime {
                 return
             }
         }
-        let keyDownToUp = pttUp - pttDown
-        let upToSamples = afterStop - keyUpToStopStart
+        let keyDownToUp = pttDown.duration(to: pttUp).secondsDouble
+        let upToSamples = keyUpToStopStart.duration(to: afterStop).secondsDouble
         var sessionTimingExtras = ""
         if stageTimingEnabled {
             let st = capture.timing
             if let fb = st.firstBufferAt {
-                sessionTimingExtras += " pttDownToFirstBufferMs=\(max(0, Int((fb - pttDown) * 1000)))"
+                sessionTimingExtras += " pttDownToFirstBufferMs=\(max(0, Int(pttDown.duration(to: fb).millisecondsDouble)))"
                 if let es = st.engineStartAt {
-                    sessionTimingExtras += " engineStartToFirstBufferMs=\(max(0, Int((fb - es) * 1000)))"
+                    sessionTimingExtras += " engineStartToFirstBufferMs=\(max(0, Int(es.duration(to: fb).millisecondsDouble)))"
                 }
             }
             sessionTimingExtras += " transport=\(st.transportTag)"
@@ -1436,11 +1436,11 @@ final class DictationRuntime {
         }
 
         if let recordingLoad {
-            let modelWaitStart = CFAbsoluteTimeGetCurrent()
+            let modelWaitStart = ContinuousClock.now
             let ready = await self.awaitEarlyModel(
                 recordingLoad, session: session, pcm: captured, showsModelPreparation: showsModelPreparation
             )
-            modelWaitMs = elapsedMs(from: modelWaitStart, to: CFAbsoluteTimeGetCurrent())
+            modelWaitMs = elapsedMs(from: modelWaitStart, to: .now)
             guard ready else {
                 if finalOutcome == nil {
                     finalOutcome = Task.isCancelled ? .cancelled : .superseded
@@ -1484,7 +1484,7 @@ final class DictationRuntime {
             // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
             // and only prepare/transcribe the tail after `committedSampleOffset`.
             var chunkedOutcome: (input: TranscriptInput, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
-            let sealedWaitStart = CFAbsoluteTimeGetCurrent()
+            let sealedWaitStart = ContinuousClock.now
             let sealedResults = await speculativeSession?.sealedResults()
             if let session = speculativeSession, sealedResults == nil, session.committedSampleOffset > 0 {
                 stageRecovery = .chunkFallback
@@ -1522,14 +1522,14 @@ final class DictationRuntime {
                         tailHandled = false
                     }
                 }
-                let sealedAndTailDoneAt = CFAbsoluteTimeGetCurrent()
+                let sealedAndTailDoneAt = ContinuousClock.now
                 asrStageMs += elapsedMs(from: sealedWaitStart, to: sealedAndTailDoneAt)
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
 
                 if !tailHandled && samples.count > session.committedSampleOffset {
                     let tailSlice = Array(samples[session.committedSampleOffset...])
                     let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: session.committedSampleOffset)
-                    let tailPrepStart = CFAbsoluteTimeGetCurrent()
+                    let tailPrepStart = ContinuousClock.now
                     if var tailPrepared = await self.audioPreparation.prepare(
                         samples: consume tailSlice,
                         padMs: padMs
@@ -1543,20 +1543,20 @@ final class DictationRuntime {
                             var tailNorm: [Float] = []
                             swap(&tailNorm, &tailPrepared.samples)
                             let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
-                            let tailAsrStart = CFAbsoluteTimeGetCurrent()
+                            let tailAsrStart = ContinuousClock.now
                             let tailTranscript = try await self.asr.transcribe(
                                 samples: consume tailNorm,
                                 reuse: tailReuse
                             )
                             guard !Task.isCancelled else { return }
-                            let tailAsrElapsed = elapsedMs(from: tailAsrStart, to: CFAbsoluteTimeGetCurrent())
+                            let tailAsrElapsed = elapsedMs(from: tailAsrStart, to: .now)
                             parts.append((tailTranscript.text, tailTranscript.timings))
                             totalInputMs += tailInputMs
                             totalAsrMs += tailAsrElapsed
                             asrStageMs += tailAsrElapsed
                         }
                     } else {
-                        audioPrepMs += elapsedMs(from: tailPrepStart, to: CFAbsoluteTimeGetCurrent())
+                        audioPrepMs += elapsedMs(from: tailPrepStart, to: .now)
                     }
                 }
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
@@ -1584,11 +1584,11 @@ final class DictationRuntime {
                 }
                 guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
             } else {
-                let tailCheckStart = CFAbsoluteTimeGetCurrent()
+                let tailCheckStart = ContinuousClock.now
                 let singleSpeculativeResult = await speculativeSession?.tailResult(
                     finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
                 )
-                let tailCheckEnd = CFAbsoluteTimeGetCurrent()
+                let tailCheckEnd = ContinuousClock.now
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
 
                 switch singleSpeculativeResult {
@@ -1638,15 +1638,15 @@ final class DictationRuntime {
                     var preparationInput: [Float] = []
                     swap(&preparationInput, &samples)
                     let fullReuse = speculativeSession?.windowReuseContext(for: padMs, startSampleOffset: 0)
-                    let prepStart = CFAbsoluteTimeGetCurrent()
+                    let prepStart = ContinuousClock.now
                     guard var prepared = await self.audioPreparation.prepare(
                         samples: consume preparationInput,
                         padMs: padMs
                     ) else {
-                        audioPrepMs = elapsedMs(from: prepStart, to: CFAbsoluteTimeGetCurrent())
+                        audioPrepMs = elapsedMs(from: prepStart, to: .now)
                         return
                     }
-                    audioPrepMs = elapsedMs(from: prepStart, to: CFAbsoluteTimeGetCurrent())
+                    audioPrepMs = elapsedMs(from: prepStart, to: .now)
                     defer { prepared.samples.secureZero() }
                     guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
 
@@ -1679,7 +1679,7 @@ final class DictationRuntime {
                     }
 
                     guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                    let asrStart = CFAbsoluteTimeGetCurrent()
+                    let asrStart = ContinuousClock.now
                     var normalized: [Float] = []
                     swap(&normalized, &prepared.samples)
                     asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
@@ -1690,8 +1690,8 @@ final class DictationRuntime {
                     )
                     transcriptInput = TranscriptInput(text: transcript.text, timings: transcript.timings)
                     guard !Task.isCancelled else { return }
-                    let asrEnd = CFAbsoluteTimeGetCurrent()
-                    asrMs = Int((asrEnd - asrStart) * 1000)
+                    let asrEnd = ContinuousClock.now
+                    asrMs = Int(asrStart.duration(to: asrEnd).millisecondsDouble)
                     asrStageMs = elapsedMs(from: asrStart, to: asrEnd)
                 }
             }
@@ -1721,7 +1721,7 @@ final class DictationRuntime {
             guard self.acceptTranscribedText(transcriptInput.text, for: session) else { return }
             stageMark("asr")
 
-            let postProcessStart = CFAbsoluteTimeGetCurrent()
+            let postProcessStart = ContinuousClock.now
             let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
             let post: TranscriptPostProcessor.Output
             if let precomputedPostProcess {
@@ -1740,7 +1740,7 @@ final class DictationRuntime {
                 )
                 post = await postResult
             }
-            postProcessMs = elapsedMs(from: postProcessStart, to: CFAbsoluteTimeGetCurrent())
+            postProcessMs = elapsedMs(from: postProcessStart, to: .now)
             guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
             stageMark("cleanup+itn+dictionary")
             if post.gateRawFallback && stageRecovery == .none {
@@ -1783,9 +1783,7 @@ final class DictationRuntime {
             )
             pasteMetrics.addAxResolve(since: routeStart)
             let configuredPasteDelayMs = settings.pasteDelayMs(segmentEstimateMs: segmentEstimateMs)
-            let elapsedSinceKeyUpMs = pttUp > 0
-                ? max(0, Int((CFAbsoluteTimeGetCurrent() - pttUp) * 1000.0))
-                : 0
+            let elapsedSinceKeyUpMs = max(0, Int(pttUp.duration(to: .now).millisecondsDouble))
             let delayMs = PasteService.frontmostSettleDelayMs(
                 target: route,
                 configuredDelayMs: configuredPasteDelayMs,
@@ -2306,10 +2304,10 @@ final class DictationRuntime {
 extension DictationRuntime {
     /// Sets up the real lifecycle without starting the microphone or loading a model.
     func beginDictationForTesting(phase: DictationPhase) -> SessionID {
-        beginTestSession(phase: phase, pressedAt: CFAbsoluteTimeGetCurrent()).id
+        beginTestSession(phase: phase, pressedAt: .now).id
     }
 
-    private func beginTestSession(phase: DictationPhase, pressedAt: CFAbsoluteTime) -> Session {
+    private func beginTestSession(phase: DictationPhase, pressedAt: ContinuousClock.Instant) -> Session {
         let session = Session(pressedAt: pressedAt, defaults: defaults)
         dispatchLifecycle(.keyDown(session: session.id), context: "test", starting: session)
         dispatchLifecycle(.captureStarted(session: session.id, locked: false), context: "test")
@@ -2329,9 +2327,9 @@ extension DictationRuntime {
         transportTag: String? = nil, interrupted: Bool = false
     ) -> (SessionID, Task<Void, Never>?) {
         abandonEarlyRecording()
-        let releasedAt = CFAbsoluteTimeGetCurrent()
+        let releasedAt = ContinuousClock.now
         let duration = buffer.map { Double($0.frameLength) / $0.format.sampleRate } ?? 0
-        let session = beginTestSession(phase: .recording(locked: false), pressedAt: releasedAt - duration)
+        let session = beginTestSession(phase: .recording(locked: false), pressedAt: releasedAt - .secondsInterval(duration))
         session.load = load
         session.destination = destination
         session.targetElement = targetElement
@@ -2354,7 +2352,7 @@ extension DictationRuntime {
         watchSpeculative: Bool = false
     ) -> SessionID {
         abandonEarlyRecording()
-        let pressedAt = CFAbsoluteTimeGetCurrent()
+        let pressedAt = ContinuousClock.now
         let session = beginTestSession(phase: .recording(locked: false), pressedAt: pressedAt)
         session.destination = destination
         session.targetElement = targetElement
@@ -2394,7 +2392,7 @@ extension DictationRuntime {
 
     func stopSyntheticRecordingForTesting(interrupted: Bool = false) -> Task<Void, Never>? {
         let taskBefore = activeSession?.transcriptionTask
-        stopRecordingAndTranscribe(releasedAt: CFAbsoluteTimeGetCurrent(), interruptedByDeviceChange: interrupted)
+        stopRecordingAndTranscribe(releasedAt: .now, interruptedByDeviceChange: interrupted)
         return activeSession?.transcriptionTask ?? taskBefore
     }
 
@@ -2405,7 +2403,7 @@ extension DictationRuntime {
 
     func setPendingStartForTesting(_ task: Task<Void, Never>) {
         pttState.beginPending(.hold)
-        let session = Session(pressedAt: CFAbsoluteTimeGetCurrent(), defaults: defaults)
+        let session = Session(pressedAt: .now, defaults: defaults)
         session.startTask = task
         pendingStart = session
     }

@@ -156,7 +156,7 @@ struct SpeculativeASROutcome: Sendable {
     let padMs: Int
     let originalSampleCount: Int
     let trimmedSampleCount: Int
-    let trimCompletedAt: CFAbsoluteTime
+    let trimCompletedAt: ContinuousClock.Instant
     let quality: SpeechQualityGuard.Diagnostics
     let asrInputMs: Int
     let text: String
@@ -169,7 +169,7 @@ struct SpeculativeASROutcome: Sendable {
         padMs: Int,
         originalSampleCount: Int,
         trimmedSampleCount: Int,
-        trimCompletedAt: CFAbsoluteTime,
+        trimCompletedAt: ContinuousClock.Instant,
         quality: SpeechQualityGuard.Diagnostics,
         asrInputMs: Int,
         text: String,
@@ -510,7 +510,7 @@ final class SpeculativeASRSession {
         isBluetooth: Bool,
         padMs: Int,
         snrConstants: PostRollDecision.ExtensionConstants,
-        keyUpStartedAt: CFAbsoluteTime,
+        keyUpStartedAt: ContinuousClock.Instant,
         postProcessor: TranscriptPostProcessor,
         isCurrent: @escaping @MainActor () -> Bool
     ) {
@@ -550,7 +550,7 @@ final class SpeculativeASRSession {
                 if uncommitted > SpeculativeASRPolicy.maxSpeculativeSamples {
                     return
                 }
-                let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - keyUpStartedAt) * 1000.0)
+                let elapsedMs = Int(keyUpStartedAt.duration(to: .now).millisecondsDouble)
                 if elapsedMs >= minDelayMs,
                    analysis.trailingQuietMs >= minQuietMs,
                    analysis.snrDb < snrConstants.trustSnrDb {
@@ -719,11 +719,11 @@ final class SpeculativeASRSession {
         var normalized: [Float] = []
         swap(&normalized, &prepared.samples)
         let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
-        let asrStart = CFAbsoluteTimeGetCurrent()
+        let asrStart = ContinuousClock.now
         do {
             let transcript = try await asr.transcribe(samples: consume normalized)
             guard !Task.isCancelled else { return .failedOrCancelled }
-            let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
+            let asrDurationMs = Int(asrStart.duration(to: .now).millisecondsDouble)
             let preProcessed: TranscriptPostProcessor.Output?
             if let postProcessor {
                 let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)

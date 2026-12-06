@@ -76,9 +76,9 @@ final class DictationOverlayController {
     private var pasteHeldTranscriptAction: (() -> Void)?
     /// K-52 discard: injected by the app — clears the held transcript slot.
     private var destroyHeldTranscriptAction: (() -> Void)?
-    private var recordingStartTime: CFAbsoluteTime = 0
-    private var currentStateSetTime: CFAbsoluteTime = 0
-    private let minStateDwellSeconds: Double = 0.25
+    private var recordingStartTime: ContinuousClock.Instant?
+    private var currentStateSetTime: ContinuousClock.Instant?
+    private let minStateDwell: Duration = .milliseconds(250)
     private let fadeDuration: TimeInterval = 0.18
     /// Near-instant appearance for recording states; the general fade stays for
     /// transcribing/success/info/error transitions.
@@ -175,7 +175,7 @@ final class DictationOverlayController {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let targetName = frontApp?.localizedName ?? ""
         let targetIcon = frontApp?.icon
-        recordingStartTime = CFAbsoluteTimeGetCurrent()
+        recordingStartTime = ContinuousClock.now
         let state: OverlayState = isHoldMode ? .recordingHold : .recordingToggle
         transition(to: state, autoHideAfter: nil, targetAppName: targetName, targetAppIcon: targetIcon)
     }
@@ -317,7 +317,7 @@ final class DictationOverlayController {
             positionWindow(on: screen)
         }
         guard let w = window else { return }
-        currentStateSetTime = CFAbsoluteTimeGetCurrent()
+        currentStateSetTime = ContinuousClock.now
         // overlay action buttons unclickable: the overlay is click-through EXCEPT while an actionable state
         // (held-transcript "Paste", error "Open") is presented — with
         // ignoresMouseEvents stuck on, those buttons can never be clicked.
@@ -350,12 +350,16 @@ final class DictationOverlayController {
         if let autoHideAfter {
             stateTask = Task { [weak self] in
                 guard let self else { return }
-                let elapsed = CFAbsoluteTimeGetCurrent() - self.currentStateSetTime
-                let remainDwell = max(0.0, self.minStateDwellSeconds - elapsed)
-                if remainDwell > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(remainDwell * 1_000_000_000))
+                if let setTime = self.currentStateSetTime {
+                    let elapsed = setTime.duration(to: .now)
+                    let remainDwell = self.minStateDwell - elapsed
+                    if remainDwell > .zero {
+                        try? await Task.sleep(for: remainDwell)
+                    }
                 }
-                try? await Task.sleep(nanoseconds: UInt64(max(0.0, autoHideAfter) * 1_000_000_000))
+                if autoHideAfter > 0 {
+                    try? await Task.sleep(for: .secondsInterval(autoHideAfter))
+                }
                 guard !Task.isCancelled else { return }
                 self.hide()
             }
@@ -489,11 +493,12 @@ final class DictationOverlayController {
         stopTimerUpdates()
         timerTask = Task { [weak self] in
             guard let self else { return }
+            let startTime = self.recordingStartTime ?? .now
             while !Task.isCancelled {
-                let elapsed = Int(CFAbsoluteTimeGetCurrent() - self.recordingStartTime)
+                let elapsed = max(0, Int(startTime.duration(to: .now).components.seconds))
                 let formatted = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
                 self.presentationState.publishElapsed(formatted)
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }

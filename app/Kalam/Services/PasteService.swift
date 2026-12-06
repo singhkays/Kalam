@@ -102,6 +102,10 @@ final class PasteService {
         var sleepMilliseconds: (Int) async throws -> Void = {
             try await Task.sleep(for: .milliseconds($0))
         }
+        var now: @Sendable () -> ContinuousClock.Instant = { .now }
+        var sleepDuration: (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
         var activeModifierFlags: () -> CGEventFlags = {
             CGEventSource.flagsState(.hidSystemState)
         }
@@ -1110,12 +1114,14 @@ final class PasteService {
         if targetChangeCount <= pasteboard.changeCount {
             return (true, false)
         }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
+        let timeout = Duration.secondsInterval(timeoutSeconds)
+        let pollInterval = Duration.secondsInterval(pollIntervalSeconds)
+        let deadline = strategies.now().advanced(by: timeout)
+        while strategies.now() < deadline {
             // cooperative pasteboard polling: cooperative sleep — yields the MainActor between polls so
             // the UI and overlay animations never stall. Cancellation aborts
             // promptly; the caller decides what that means.
-            try? await Task.sleep(nanoseconds: UInt64(pollIntervalSeconds * 1_000_000_000))
+            try? await strategies.sleepDuration(pollInterval)
             if Task.isCancelled { return (false, true) }
             if pasteboard.changeCount >= targetChangeCount {
                 return (true, true)

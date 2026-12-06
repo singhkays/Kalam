@@ -267,7 +267,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
     private func watchPostRoll(_ session: SpeculativeASRSession) {
         session.watchPostRoll(
             enabled: true, isBluetooth: false, padMs: 300, snrConstants: .init(),
-            keyUpStartedAt: CFAbsoluteTimeGetCurrent(), postProcessor: processor, isCurrent: { true }
+            keyUpStartedAt: .now, postProcessor: processor, isCurrent: { true }
         )
     }
 

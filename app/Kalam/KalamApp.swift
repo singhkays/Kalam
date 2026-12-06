@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
 
         hotkeyRegistration.onPTTChanged = { [weak self] isDown in
             guard let self, let mode = self.hotkeyRegistration.activeConfiguration?.activationMode else { return }
-            let receivedAt = CFAbsoluteTimeGetCurrent()
+            let receivedAt = ContinuousClock.now
             if isDown { self.onboardingController?.microphoneCheck.stop() }
             self.dictation.handleHotkeyEvent(isDown: isDown, configuredMode: mode, receivedAt: receivedAt)
         }
@@ -339,7 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     private func currentOnboardingSnapshot() -> OnboardingStatusSnapshot {
-        let now = ContinuousClock().now
+        let now = ContinuousClock.now
         if let cached = cachedOnboardingSnapshot {
             let maxAge = OnboardingSnapshotCacheDecision.effectiveMaxAge(
                 isReady: cached.canStartDictating,

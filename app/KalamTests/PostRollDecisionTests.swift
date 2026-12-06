@@ -342,18 +342,16 @@ final class PostRollDecisionTests: XCTestCase {
     }
 
     func testQuietStartAfterTailClearBackdatesWithoutCrossingKeyUpStart() {
-        let keyUp = 100.000
+        let keyUp = ContinuousClock.now + .seconds(100)
         // Speech stopped right at keyUp; tail (960 samples = 60 ms) finishes clearing at +75 ms.
         XCTAssertEqual(
-            PostRollDecision.quietStartAfterTailClear(now: keyUp + 0.075, start: keyUp, tailSampleCount: 960),
-            keyUp + 0.015,
-            accuracy: 1e-6
+            PostRollDecision.quietStartAfterTailClear(now: keyUp + .milliseconds(75), start: keyUp, tailSampleCount: 960),
+            keyUp + .milliseconds(15)
         )
         // If tail clears earlier than 60 ms after keyUp, quiet start clamps cleanly to keyUp.
         XCTAssertEqual(
-            PostRollDecision.quietStartAfterTailClear(now: keyUp + 0.040, start: keyUp, tailSampleCount: 960),
-            keyUp,
-            accuracy: 1e-6
+            PostRollDecision.quietStartAfterTailClear(now: keyUp + .milliseconds(40), start: keyUp, tailSampleCount: 960),
+            keyUp
         )
     }
 

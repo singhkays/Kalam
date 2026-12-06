@@ -48,8 +48,8 @@ struct PTTStateMachine {
         /// eventual commit latches whatever the window decided.
         fileprivate(set) var pendingTriggerMode: TriggerMode?
         fileprivate(set) var ignoreNextKeyUp = false
-        fileprivate(set) var currentKeyDownTime: CFAbsoluteTime = 0
-        fileprivate(set) var lastTapReleaseTime: CFAbsoluteTime = 0
+        fileprivate(set) var currentKeyDownTime: ContinuousClock.Instant?
+        fileprivate(set) var lastTapReleaseTime: ContinuousClock.Instant?
 
         /// True while a started recording's bounded engine start is in flight.
         var isPending: Bool { pendingTriggerMode != nil }
@@ -108,7 +108,7 @@ struct PTTStateMachine {
         /// PTT configuration changed — clear timing state (mirrors the old
         /// observer reset at `KalamApp.swift:192–193`).
         mutating func resetForConfigurationChange() {
-            lastTapReleaseTime = 0
+            lastTapReleaseTime = nil
             ignoreNextKeyUp = false
         }
 
@@ -121,24 +121,24 @@ struct PTTStateMachine {
         mutating func abandonActiveSession() {
             recordingDidStop()
             pendingTriggerMode = nil
-            lastTapReleaseTime = 0
+            lastTapReleaseTime = nil
             ignoreNextKeyUp = false
         }
     }
 
     /// Hold shorter than this (holdOrToggle mode) converts to toggle.
-    let holdOrToggleTapThreshold: CFTimeInterval
+    let holdOrToggleTapThreshold: Duration
     /// Max gap between the two taps (doubleTap mode).
-    let doubleTapInterval: CFTimeInterval
+    let doubleTapInterval: Duration
 
-    init(holdOrToggleTapThreshold: CFTimeInterval = 0.45,
-         doubleTapInterval: CFTimeInterval = 0.35) {
+    init(holdOrToggleTapThreshold: Duration = .milliseconds(450),
+         doubleTapInterval: Duration = .milliseconds(350)) {
         self.holdOrToggleTapThreshold = holdOrToggleTapThreshold
         self.doubleTapInterval = doubleTapInterval
     }
 
     /// Feed one hotkey event into the machine. `now` is injected so tests
-    /// control time; the production caller passes `CFAbsoluteTimeGetCurrent()`.
+    /// control time; the production caller passes `ContinuousClock.now`.
     ///
     /// Pending-window semantics (bounded-start hardening): while a started
     /// recording's engine start is still in flight (`state.isPending`), every
@@ -146,7 +146,7 @@ struct PTTStateMachine {
     /// stop press ABORTS the pending start instead of being eaten by a stale
     /// idle read, and a holdOrToggle quick-tap release still converts the
     /// pending hold to toggle (the commit latches the converted mode).
-    func handle(isDown: Bool, now: CFAbsoluteTime, activationMode: PTTActivationMode, state: inout State) -> [Event] {
+    func handle(isDown: Bool, now: ContinuousClock.Instant, activationMode: PTTActivationMode, state: inout State) -> [Event] {
         if isDown {
             state.currentKeyDownTime = now
             switch activationMode {
@@ -191,13 +191,13 @@ struct PTTStateMachine {
         }
     }
 
-    private func doubleTapKeyDown(now: CFAbsoluteTime, state: inout State) -> [Event] {
+    private func doubleTapKeyDown(now: ContinuousClock.Instant, state: inout State) -> [Event] {
         if state.isRecording || state.isPending {
             return [.stop, .suppressNextKeyUp]
         }
-        guard state.lastTapReleaseTime > 0 else { return [] }
-        guard (now - state.lastTapReleaseTime) <= doubleTapInterval else { return [] }
-        state.lastTapReleaseTime = 0
+        guard let lastTapReleaseTime = state.lastTapReleaseTime else { return [] }
+        guard lastTapReleaseTime.duration(to: now) <= doubleTapInterval else { return [] }
+        state.lastTapReleaseTime = nil
         return [.start(.toggle)]
     }
 
@@ -215,13 +215,14 @@ struct PTTStateMachine {
         return [.start(.hold)]
     }
 
-    private func holdOrToggleKeyUp(now: CFAbsoluteTime, state: inout State) -> [Event] {
+    private func holdOrToggleKeyUp(now: ContinuousClock.Instant, state: inout State) -> [Event] {
         // Pending window: the start tap's release lands BEFORE the bounded
         // commit (freeze hardening), so the quick-tap→toggle conversion must
         // read the pending state, not the stale idle one. A long hold in the
         // window is a normal hold whose stop aborts the not-yet-live engine.
         if state.isPending {
-            if (now - state.currentKeyDownTime) < holdOrToggleTapThreshold {
+            if let keyDownTime = state.currentKeyDownTime,
+               keyDownTime.duration(to: now) < holdOrToggleTapThreshold {
                 state.pendingTriggerMode = .toggle
                 return []
             }
@@ -229,7 +230,8 @@ struct PTTStateMachine {
         }
         guard state.isRecording else { return [] }
         guard state.recordingTriggerMode == .hold else { return [] }
-        let pressDuration = now - state.currentKeyDownTime
+        guard let keyDownTime = state.currentKeyDownTime else { return [.stop] }
+        let pressDuration = keyDownTime.duration(to: now)
         if pressDuration < holdOrToggleTapThreshold {
             state.recordingTriggerMode = .toggle
             return []

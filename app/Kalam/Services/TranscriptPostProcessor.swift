@@ -121,7 +121,7 @@ struct TranscriptPostProcessor: Sendable {
         // cents." -> "$5.50 cents."). Strip each line's single trailing
         // terminator up front and re-append it after normalization.
         let span = UInt32(Self.itnSpanTokens())
-        let started = CFAbsoluteTimeGetCurrent()
+        let started = ContinuousClock.now
         let protector = ITNSpanProtector()
         let lines = text.components(separatedBy: "\n")
         var spansMasked = 0
@@ -147,7 +147,7 @@ struct TranscriptPostProcessor: Sendable {
         }
 
         let normalized = normalizedLines.joined(separator: "\n")
-        let durationMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        let durationMs = started.duration(to: .now).millisecondsDouble
         return (normalized, normalized != text, durationMs, nemoAvailable, enabled, spansMasked)
     }
 

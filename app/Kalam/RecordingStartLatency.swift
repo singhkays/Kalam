@@ -13,18 +13,18 @@ struct RecordingStartLatencyProbe {
         case indicatorShown
     }
 
-    private var times: [CFAbsoluteTime?] = Array(repeating: nil, count: Stage.allCases.count)
+    private var times: [ContinuousClock.Instant?] = Array(repeating: nil, count: Stage.allCases.count)
 
     var isComplete: Bool { times.allSatisfy { $0 != nil } }
 
-    mutating func mark(_ stage: Stage) {
-        markWithTime(stage, CFAbsoluteTimeGetCurrent())
+    mutating func mark(_ stage: Stage, now: () -> ContinuousClock.Instant = { .now }) {
+        markWithTime(stage, now())
     }
 
-    /// Marks relative to an absolute timestamp. Marks that would corrupt the
+    /// Marks relative to an absolute monotonic instant. Marks that would corrupt the
     /// sequence are ignored: earlier than the previously marked stage, or (when
     /// the predecessor is unmarked) earlier than the hotkeyReceived seed.
-    mutating func markWithTime(_ stage: Stage, _ time: CFAbsoluteTime) {
+    mutating func markWithTime(_ stage: Stage, _ time: ContinuousClock.Instant) {
         let index = stage.rawValue
         guard times[0] != nil || index == 0 else { return }
         if index > 0 {
@@ -41,7 +41,7 @@ struct RecordingStartLatencyProbe {
         var parts: [String] = []
         for stage in Stage.allCases.dropFirst() {
             guard let t = times[stage.rawValue] else { return nil }
-            let ms = max(0, Int(((t - start) * 1000).rounded()))
+            let ms = max(0, Int(start.duration(to: t).millisecondsDouble.rounded()))
             parts.append("\(labels[stage.rawValue - 1])=\(ms)")
         }
         return parts.joined(separator: " ")
@@ -51,11 +51,11 @@ struct RecordingStartLatencyProbe {
 // MARK: - Cross-leg session timing (Task 0, K-52–K-58 plan Appendix B)
 
 /// Immutable snapshot of one recording session's low-overhead timing stamps.
-/// Timestamps are absolute `CFAbsoluteTime`s (timings only, never content —
+/// Timestamps are monotonic `ContinuousClock.Instant`s (timings only, never content —
 /// SECURITY.md policy allows integer-ms deltas as `privacy: .public`).
 struct SessionTimingSnapshot: Sendable, Equatable {
-    var engineStartAt: CFAbsoluteTime?
-    var firstBufferAt: CFAbsoluteTime?
+    var engineStartAt: ContinuousClock.Instant?
+    var firstBufferAt: ContinuousClock.Instant?
     var transportTag: String
 }
 
@@ -64,9 +64,11 @@ struct SessionTimingSnapshot: Sendable, Equatable {
 ///
 /// Concurrency posture: the tap thread pays one uncontended `os_unfair_lock`
 /// acquisition per buffer (~tens of ns — three orders of magnitude below the
-/// 1 ms resolution of every value reported from these stamps). Steady-state
-/// rendering stays non-blocking in effect; deliberate trade-off reviewed
-/// against the render-thread rule documented in DEVELOPER_GUIDE.md.
+/// 1 ms resolution of every value reported from these stamps). `ContinuousClock.now`
+/// reads `CLOCK_MONOTONIC_RAW` / `mach_continuous_time()` directly via commpage
+/// (lock-free, allocation-free). Steady-state rendering stays non-blocking in
+/// effect; deliberate trade-off reviewed against the render-thread rule
+/// documented in DEVELOPER_GUIDE.md.
 ///
 /// Semantics: `beginSession()` clears both timestamps (transport tag survives
 /// — it describes the bound graph, re-resolved only when the graph rebuilds).
@@ -74,8 +76,8 @@ struct SessionTimingSnapshot: Sendable, Equatable {
 /// supersede); `markFirstBufferIfNeeded` records ONLY the first buffer.
 final class SessionTimingMarks: @unchecked Sendable {
     private var mutex = os_unfair_lock()
-    private var engineStartAt: CFAbsoluteTime?
-    private var firstBufferAt: CFAbsoluteTime?
+    private var engineStartAt: ContinuousClock.Instant?
+    private var firstBufferAt: ContinuousClock.Instant?
     private var transportTag: String
 
     init(initialTransportTag: String = AudioTransportTag.unknown) {
@@ -93,19 +95,19 @@ final class SessionTimingMarks: @unchecked Sendable {
     /// Records when the capture engine became usable for THIS session. Later
     /// marks win (recovery re-start path); explicit `time` injection mirrors
     /// `RecordingStartLatencyProbe.markWithTime` for headless testing.
-    func markEngineStart(at time: CFAbsoluteTime? = nil) {
+    func markEngineStart(at time: ContinuousClock.Instant? = nil) {
         os_unfair_lock_lock(&mutex)
         defer { os_unfair_lock_unlock(&mutex) }
-        engineStartAt = time ?? CFAbsoluteTimeGetCurrent()
+        engineStartAt = time ?? .now
     }
 
     /// Records the FIRST input buffer only. Subsequent calls (every remaining
     /// tap callback of the session) observe a non-nil stamp and exit.
-    func markFirstBufferIfNeeded(at time: CFAbsoluteTime? = nil) {
+    func markFirstBufferIfNeeded(at time: ContinuousClock.Instant? = nil) {
         os_unfair_lock_lock(&mutex)
         defer { os_unfair_lock_unlock(&mutex) }
         guard firstBufferAt == nil else { return }
-        firstBufferAt = time ?? CFAbsoluteTimeGetCurrent()
+        firstBufferAt = time ?? .now
     }
 
     func setTransportTag(_ tag: String) {
