@@ -377,7 +377,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
             guard state.collecting,
                   state.sessionGeneration == expectedGeneration,
                   !state.sampleBuffer.isEmpty else { return nil }
-            return Array(state.sampleBuffer)
+            // Array(Array) shares storage until the render callback appends.
+            // Copy here so the caller can hold and wipe its own PCM.
+            return state.sampleBuffer.withUnsafeBufferPointer { Array($0) }
         }
     }
 
