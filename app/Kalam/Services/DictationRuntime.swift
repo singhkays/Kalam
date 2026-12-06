@@ -175,6 +175,7 @@ final class DictationRuntime {
     private let warmPool = WarmEnginePool()
     let overlay = DictationOverlayController()
     private let paster: PasteService
+    private let activationWaiter: AppActivationWaiter
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
 
     /// Owns one attempt from the hotkey press through capture, ASR and delivery.
@@ -286,11 +287,13 @@ final class DictationRuntime {
     init(
         asr: ASRService = ASRService(),
         selectedASRModel: @escaping () -> ASRModelSelection = { ModelsConfiguration.load().asrSelection },
-        paster: PasteService = PasteService()
+        paster: PasteService = PasteService(),
+        activationWaiter: AppActivationWaiter = AppActivationWaiter()
     ) {
         self.asr = asr
         self.selectedASRModel = selectedASRModel
         self.paster = paster
+        self.activationWaiter = activationWaiter
     }
 
     func prepareForLaunch() {
@@ -1811,23 +1814,7 @@ final class DictationRuntime {
     }
 
     private func bringDestinationToFront(_ destination: PasteService.Destination) async -> Bool {
-        guard !Task.isCancelled, destination.isAlive(),
-              let app = NSRunningApplication(processIdentifier: destination.pid) else { return false }
-        if !app.activate() {
-            guard let url = app.bundleURL, destination.isAlive() else { return false }
-            do {
-                let opened = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
-                guard opened.processIdentifier == destination.pid else { return false }
-            } catch {
-                return false
-            }
-        }
-        for _ in 0..<20 {
-            guard !Task.isCancelled, destination.isAlive() else { return false }
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.pid { return true }
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        return false
+        await activationWaiter.bringToFront(destination)
     }
 
     func pasteHeldTranscript() {
@@ -1969,6 +1956,10 @@ extension DictationRuntime {
         guard let owner, owner.id == id else { return false }
         owner.destination = destination
         return acceptTranscribedText(text, for: owner)
+    }
+
+    func bringDestinationToFrontForTesting(_ destination: PasteService.Destination) async -> Bool {
+        await bringDestinationToFront(destination)
     }
 
     var dictationStateForTesting: DictationState { lifecycle }
