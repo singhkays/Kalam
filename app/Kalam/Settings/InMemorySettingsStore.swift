@@ -95,6 +95,24 @@ final class InMemorySettingsStore: SettingsBacking {
     var installedModelVersions: [ASRModelVersion] { _installed }
     var activeModelVersion: ASRModelVersion = .v2 { didSet { ping() } }
     var ultraAlternateChunking = false { didSet { ping() } }
+    var activeModelIntegrity: ModelIntegrityStatus = .unavailable { didSet { ping() } }
+
+    func verifyActiveModelIntegrity() async {
+        if case .verified = engine {
+            activeModelIntegrity = .verified(
+                provenance: .customLocalVariant,
+                manifestDigest: "fixture",
+                fileCount: max(1, modelFileManifest(for: activeModelVersion).count),
+                fastCheckOnly: false
+            )
+        } else {
+            activeModelIntegrity = .unavailable
+        }
+    }
+
+    func trustCustomActiveModel() async {
+        await verifyActiveModelIntegrity()
+    }
 
     func testSetInstalledVersions(_ versions: [ASRModelVersion]) {
         _installed = versions

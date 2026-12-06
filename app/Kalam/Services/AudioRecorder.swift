@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @preconcurrency import AVFoundation
 import CoreAudio
@@ -7,8 +8,9 @@ import OSLog
 extension Array where Element == Float {
     mutating func secureZero() {
         self.withUnsafeMutableBufferPointer { buffer in
-            if let baseAddress = buffer.baseAddress {
-                memset(baseAddress, 0, buffer.count * MemoryLayout<Float>.size)
+            if let baseAddress = buffer.baseAddress, !buffer.isEmpty {
+                let byteCount = buffer.count * MemoryLayout<Float>.size
+                _ = memset_s(baseAddress, byteCount, 0, byteCount)
             }
         }
     }
@@ -21,7 +23,7 @@ final class CapturedPCM {
     private var samples: [Float]
 
     init(_ samples: consuming [Float]) {
-        self.samples = samples
+        self.samples = consume samples
     }
 
     func take() -> [Float] {
@@ -1037,6 +1039,12 @@ final class AudioRecorder: @unchecked Sendable {
     func discardBufferedCapture() {
         exchange.discardCapture(expectedGeneration: captureGeneration)
     }
+
+    #if DEBUG
+    var hasBufferedAudioForTesting: Bool {
+        exchange.hasBufferedAudioForTesting
+    }
+    #endif
     
     /// Render-thread entry point (installTap callback). Never blocks — the
     /// publish path try-locks and drops (and counts) on contention (render-thread audio lock fix).

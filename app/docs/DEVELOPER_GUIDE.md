@@ -193,9 +193,17 @@ session so the macOS mic indicator turns off.
 ## Model selection
 
 The manifest checks the selected model directory inside the bookmarked library.
-A partial install lists the files missing from that directory. Identical load
-requests share an in-flight load. A newer selection owns readiness and errors,
-so a superseded load cannot replace the active model or clear its status.
+A partial install lists the files missing from that directory. Before CoreML
+loads an installed model, `ModelIntegrityVerifier` performs offline `CryptoKit`
+SHA-256 verification on import, first load, and on-demand verification in
+Settings (using fast path/size/mtime metadata checks on subsequent normal
+launches so unchanged weights add zero launch-time hashing). It rejects
+symlinks inside model bundles, distinguishes upstream-pinned manifests from
+custom local variants (`kalam-manifest.json` sidecar or local trust store), and
+blocks tampered models from loading until repaired or explicitly re-trusted.
+Identical load requests share an in-flight load. A newer selection owns
+readiness and errors, so a superseded load cannot replace the active model or
+clear its status.
 
 Once microphone, accessibility, shortcut, and model setup are ready, the hotkey
 can start capture while the selected model initializes. The recording indicator

@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 import OSLog
 
@@ -459,7 +460,11 @@ extension SilenceTrimmer {
         ) async -> Work? {
             var delta = consume samples
             defer { delta.secureZero() }
-            guard !stopped, !running, !Task.isCancelled,
+            guard !stopped, !Task.isCancelled else {
+                if !running { discardPrepared() }
+                return nil
+            }
+            guard !running,
                   start == Self.nextSnapshotStart(after: sampleCount),
                   start + delta.count > sampleCount else { return nil }
             running = true
@@ -607,10 +612,10 @@ extension SilenceTrimmer {
             }
             guard count < prepared.count else { return }
             prepared.withUnsafeMutableBufferPointer { buffer in
-                memset(
-                    buffer.baseAddress!.advanced(by: count), 0,
-                    (buffer.count - count) * MemoryLayout<Float>.stride
-                )
+                let byteCount = (buffer.count - count) * MemoryLayout<Float>.stride
+                if byteCount > 0 {
+                    _ = memset_s(buffer.baseAddress!.advanced(by: count), byteCount, 0, byteCount)
+                }
             }
             prepared.removeLast(prepared.count - count)
         }
@@ -620,5 +625,11 @@ extension SilenceTrimmer {
             prepared.removeAll()
             previousLayout = nil
         }
+
+        #if DEBUG
+        var hasNonZeroPreparedSamplesForTesting: Bool {
+            prepared.contains { $0 != 0 }
+        }
+        #endif
     }
 }

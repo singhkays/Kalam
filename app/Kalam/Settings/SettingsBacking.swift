@@ -63,6 +63,9 @@ protocol SettingsBacking: AnyObject {
     var installedModelVersions: [ASRModelVersion] { get }
     var activeModelVersion: ASRModelVersion { get set }
     var ultraAlternateChunking: Bool { get set }
+    var activeModelIntegrity: ModelIntegrityStatus { get }
+    func verifyActiveModelIntegrity() async
+    func trustCustomActiveModel() async
 
     // Engine wizard (Option D Setup) — Step-2 tool-install attestation + routing primitives
     /// Persisted Step-2 attestation ("I've installed the tool"). Machine-wide:

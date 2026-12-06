@@ -9,6 +9,8 @@ enum ASRError: LocalizedError, Sendable {
     case modelLibraryNotConfigured
     case modelFolderMissing(version: ASRModelVersion, expectedPath: String)
     case invalidModelFiles(version: ASRModelVersion, expectedPath: String)
+    case modelIntegrityTampered(version: ASRModelVersion, expectedPath: String, reason: String)
+    case modelNeedsCustomTrust(version: ASRModelVersion, expectedPath: String)
     
     var errorDescription: String? {
         switch self {
@@ -20,12 +22,17 @@ enum ASRError: LocalizedError, Sendable {
             return "Missing \(version.displayName) model folder at \(expectedPath)."
         case .invalidModelFiles(let version, let expectedPath):
             return "Incomplete or invalid files for \(version.displayName) at \(expectedPath)."
+        case .modelIntegrityTampered(let version, _, let reason):
+            return "Model integrity check failed for \(version.displayName): \(reason)"
+        case .modelNeedsCustomTrust(let version, _):
+            return "Custom local model variant for \(version.displayName) needs explicit verification in Settings."
         }
     }
 
     var isSetupRelated: Bool {
         switch self {
-        case .modelLibraryNotConfigured, .modelFolderMissing, .invalidModelFiles:
+        case .modelLibraryNotConfigured, .modelFolderMissing, .invalidModelFiles,
+             .modelIntegrityTampered, .modelNeedsCustomTrust:
             return true
         case .notInitialized:
             return false
@@ -40,6 +47,10 @@ enum ASRError: LocalizedError, Sendable {
             return "Selected model is missing"
         case .invalidModelFiles:
             return "Selected model files are invalid"
+        case .modelIntegrityTampered:
+            return "Model integrity check failed"
+        case .modelNeedsCustomTrust:
+            return "Verify custom model in Settings"
         case .notInitialized:
             return "Model loading..."
         }
@@ -114,14 +125,17 @@ actor ASRService {
     private let loadModel: ModelLoader
     private let warmUpHook: WarmUpHook?
     private let testTranscriber: Transcriber?
+    private let integrityVerifier: ModelIntegrityVerifier
 
     init(
         loadModel: @escaping ModelLoader = ASRService.loadFromDisk,
-        warmUpHook: WarmUpHook? = nil
+        warmUpHook: WarmUpHook? = nil,
+        integrityVerifier: ModelIntegrityVerifier = .shared
     ) {
         self.loadModel = loadModel
         self.warmUpHook = warmUpHook
         self.testTranscriber = nil
+        self.integrityVerifier = integrityVerifier
     }
 
     init(
@@ -131,6 +145,7 @@ actor ASRService {
         self.loadModel = ASRService.loadFromDisk
         self.warmUpHook = nil
         self.testTranscriber = transcribe
+        self.integrityVerifier = .shared
         self.currentSelection = testingSelection
     }
 
@@ -303,6 +318,32 @@ actor ASRService {
                 modelDirectory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
             }
             guard let library = selection.library else { throw ASRError.modelLibraryNotConfigured }
+
+            let integrity = integrityVerifier.verifyForLaunch(
+                modelDirectory: modelDirectory,
+                libraryURL: library,
+                version: version
+            )
+            await MainActor.run {
+                NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+            }
+            switch integrity {
+            case .verified:
+                break
+            case .tampered(let reason, _):
+                throw ASRError.modelIntegrityTampered(
+                    version: version,
+                    expectedPath: modelDirectory.path,
+                    reason: reason
+                )
+            case .unverifiedCustom:
+                throw ASRError.modelNeedsCustomTrust(
+                    version: version,
+                    expectedPath: modelDirectory.path
+                )
+            case .unavailable:
+                throw ASRError.invalidModelFiles(version: version, expectedPath: modelDirectory.path)
+            }
 
             let manager = try await loadModel(modelDirectory, library, version, Self.managerConfig(for: selection))
             guard generation == loadGeneration else { throw CancellationError() }
