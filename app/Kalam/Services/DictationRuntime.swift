@@ -2156,5 +2156,9 @@ extension DictationRuntime {
     var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
     var heldTranscriptGenerationForTesting: UInt64 { heldTranscriptGeneration }
     var hasPendingPreservationForTesting: Bool { pendingPreservation != nil }
+
+    func recordHeldTranscriptForTesting(_ held: PasteService.HeldTranscript) {
+        setHeldTranscript(held)
+    }
 }
 #endif

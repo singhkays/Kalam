@@ -219,6 +219,9 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.resolveFocusedElement = { _ in
             .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
         }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "Editor", strategy: "test"))
+        }
         strategies.postUnicodeText = { _ in XCTFail("Unexpected global unicode post"); return false }
         strategies.postCmdV = { _ in XCTFail("Unexpected Cmd+V"); return false }
         strategies.pasteboard = pasteboard
@@ -240,6 +243,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.postCmdV = { _ in XCTFail("CmdV must not be posted on secure field"); return false }
         strategies.pasteboard = pasteboard
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SecureApp", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SecureApp", strategy: "test")) }
         strategies.getElementRole = { _ in "AXTextField" }
         strategies.getElementSubrole = { _ in "AXSecureTextField" }
         strategies.isSecureEventInputEnabled = { false }
@@ -296,6 +300,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.postCmdV = { _ in XCTFail("must not CmdV on PID mismatch"); return false }
         strategies.pasteboard = pasteboard
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
         strategies.axGetPid = { _ in 999 }
         strategies.getElementRole = { _ in "AXTextField" }
         strategies.isSecureEventInputEnabled = { false }
@@ -328,6 +333,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.pasteboard = pasteboard
         // Tier-1 will fail verification (so we reach frontmost check)
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "App", strategy: "test")) }
         strategies.axGetPid = { _ in 42 }
         strategies.getElementRole = { _ in "AXTextField" }
         strategies.isSecureEventInputEnabled = { false }
@@ -364,6 +370,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.pasteboard = pasteboard
         strategies.restoreDelay = 0
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SlowApp", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "SlowApp", strategy: "test")) }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
         strategies.frontmostPID = { nil }
@@ -413,6 +420,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         strategies.postCmdV = { _ in cmdVCalls += 1; return true }
         strategies.pasteboard = isolatedPasteboard()
         strategies.resolveFocusedElement = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "TextEdit", strategy: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .success(AccessibilityFocusedElementResolution(element: fakeElement, appName: "TextEdit", strategy: "test")) }
         strategies.axSetSelectedText = { _, _ in axSetCalls += 1; return .success }
         strategies.getElementValue = { _ in axSetCalls == 0 ? "" : "hello" }
         strategies.isSecureEventInputEnabled = { false }

@@ -50,6 +50,7 @@ final class PasteService {
     struct PasteStrategies {
         var isProcessTrusted: () -> Bool = { AXIsProcessTrusted() }
         var postUnicodeText: ((String) -> Bool)?
+        var postUnicodeChunk: (([UInt16]) -> Bool)?
         var pasteKeyCode: () -> CGKeyCode = { [layout = PasteKeyboardLayout.shared] in layout.pasteKeyCode }
         var postCmdV: (CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $0) }
         /// K-50 experiment: deliver the Cmd+V chord directly to a PID instead
@@ -86,6 +87,7 @@ final class PasteService {
         var resolveFocusedElementWithoutDescendantSearch: (NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError> = { app in
             AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: app, allowDescendantSearch: false)
         }
+        var isElementFocused: (AXUIElement) -> Bool = { PasteService.boolAttribute(kAXFocusedAttribute, of: $0) == true }
         var sleepMilliseconds: (Int) async throws -> Void = {
             try await Task.sleep(for: .milliseconds($0))
         }
@@ -252,14 +254,62 @@ final class PasteService {
             guard strategies.frontmostPID() == expectedPID else { throw PasteServiceError.frontmostChanged }
         }
 
-        func resolveAndValidateFocus() throws -> AXUIElement? {
-            try validateFrontmost()
-            let element = focusedElement(skipDescendantSearch: skipDescendantSearch)
-            if let element { try validateElement(element, expectedPID: expectedPID) }
-            if let expectedElement, element.map({ CFEqual(expectedElement, $0) }) != true {
+        var pinnedElement = expectedElement
+        var pinnedResolutionStrategy: String?
+
+        func validateResolvedFocus(
+            _ resolution: AccessibilityFocusedElementResolution?,
+            allowUnresolvedFallback: Bool
+        ) throws -> AXUIElement? {
+            let element = resolution?.element
+            if let element {
+                try validateElement(element, expectedPID: expectedPID)
+            }
+            if let pinnedElement {
+                if let element {
+                    guard CFEqual(pinnedElement, element) else {
+                        throw PasteServiceError.frontmostChanged
+                    }
+                } else if pinnedResolutionStrategy == "focused window descendant search",
+                          strategies.isElementFocused(pinnedElement) {
+                    try validateElement(pinnedElement, expectedPID: expectedPID)
+                    return pinnedElement
+                } else {
+                    throw PasteServiceError.frontmostChanged
+                }
+            } else if !allowUnresolvedFallback, element != nil {
                 throw PasteServiceError.frontmostChanged
             }
             try validateFrontmost()
+            return element
+        }
+
+        func resolveAndValidateFocus() throws -> AXUIElement? {
+            try validateFrontmost()
+            let resolution = focusedResolution(skipDescendantSearch: skipDescendantSearch)
+            let element = try validateResolvedFocus(resolution, allowUnresolvedFallback: true)
+            if pinnedElement == nil, let element {
+                pinnedElement = element
+                pinnedResolutionStrategy = resolution?.strategy
+            } else if let resolution {
+                pinnedResolutionStrategy = resolution.strategy
+            }
+            return element
+        }
+
+        @discardableResult
+        func recheckFocusForDelivery(allowNewlyResolvedElement: Bool = true) throws -> AXUIElement? {
+            try validateFrontmost()
+            // Avoid the 50 ms descendant crawl on partial-AX apps during delivery rechecks.
+            let resolution = focusedResolution(skipDescendantSearch: true)
+            let element = try validateResolvedFocus(
+                resolution,
+                allowUnresolvedFallback: allowNewlyResolvedElement
+            )
+            if pinnedElement == nil, let element {
+                pinnedElement = element
+                pinnedResolutionStrategy = resolution?.strategy
+            }
             return element
         }
 
@@ -279,15 +329,23 @@ final class PasteService {
             elapsedSinceKeyUpMs: keyEventSettleElapsedMs
         )
 
-        try validateFrontmost()
+        let willAttemptChunkedUnicode = strategies.postUnicodeText == nil &&
+            !PasteService.unicodeEventChunks(text.utf16).isEmpty
+        if !willAttemptChunkedUnicode {
+            currentElement = try recheckFocusForDelivery()
+        }
+
         let unicodePosted: Bool
         if let postUnicodeText = strategies.postUnicodeText {
             unicodePosted = postUnicodeText(text)
         } else {
             unicodePosted = try await Self.postUnicodeTextIfPossible(
                 text,
-                validate: validateFrontmost,
-                sleepMilliseconds: strategies.sleepMilliseconds
+                validate: { chunkIndex in
+                    currentElement = try recheckFocusForDelivery(allowNewlyResolvedElement: chunkIndex == 0)
+                },
+                sleepMilliseconds: strategies.sleepMilliseconds,
+                postChunk: strategies.postUnicodeChunk
             )
         }
         if unicodePosted {
@@ -334,11 +392,9 @@ final class PasteService {
             afterWriteRan = false
         }
         let commitStatus = await waitForPasteboardCommitStatus(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
-        if afterWriteRan || commitStatus.didSuspend {
-            currentElement = try resolveAndValidateFocus()
+        currentElement = try recheckFocusForDelivery()
+        if afterWriteRan || commitStatus.didSuspend || currentElement != nil {
             focusResolvedAfterWrite = true
-        } else {
-            try validateFrontmost()
         }
         guard commitStatus.committed, pasteboardMatches(inserted) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
@@ -351,7 +407,7 @@ final class PasteService {
                 logLeg("cmd-v-pid", count: text.count)
                 return
             }
-            try validateFrontmost()
+            currentElement = try recheckFocusForDelivery()
             guard pasteboardMatches(inserted) else {
                 throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
             }
@@ -393,11 +449,11 @@ final class PasteService {
         logLeg("ax-captured", count: text.count)
     }
 
-    private func focusedElement(skipDescendantSearch: Bool = false) -> AXUIElement? {
+    private func focusedResolution(skipDescendantSearch: Bool = false) -> AccessibilityFocusedElementResolution? {
         let resolver = skipDescendantSearch
             ? strategies.resolveFocusedElementWithoutDescendantSearch
             : strategies.resolveFocusedElement
-        return try? resolver(NSWorkspace.shared.frontmostApplication).get().element
+        return try? resolver(NSWorkspace.shared.frontmostApplication).get()
     }
 
     private func validateElement(_ element: AXUIElement, expectedPID: pid_t?) throws {
@@ -765,8 +821,9 @@ final class PasteService {
 
     private static func postUnicodeTextIfPossible(
         _ text: String,
-        validate: () throws -> Void,
-        sleepMilliseconds: (Int) async throws -> Void
+        validate: (Int) throws -> Void,
+        sleepMilliseconds: (Int) async throws -> Void,
+        postChunk: (([UInt16]) -> Bool)? = nil
     ) async throws -> Bool {
         let utf16 = text.utf16
         let chunks = unicodeEventChunks(utf16)
@@ -783,23 +840,36 @@ final class PasteService {
         // intermittently swallowed by the browser pipeline. Post ≤64-unit
         // bursts mimicking keystrokes, with a cooperative 4ms gap so the runloop drains.
         for (index, chunk) in chunks.enumerated() {
-            guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-            else {
-                Self.logger.warning("Failed to create CGEvent unicode events")
-                if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
-                return false
+            let events: (keyDown: CGEvent, keyUp: CGEvent)?
+            if postChunk == nil {
+                guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                      let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+                else {
+                    Self.logger.warning("Failed to create CGEvent unicode events")
+                    if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
+                    return false
+                }
+                keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                events = (keyDown, keyUp)
+            } else {
+                events = nil
             }
-            keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
             do {
-                try validate()
+                try validate(index)
             } catch {
                 if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                 throw error
             }
-            keyDown.post(tap: .cghidEventTap)
-            keyUp.post(tap: .cghidEventTap)
+            if let postChunk {
+                guard postChunk(chunk) else {
+                    if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
+                    return false
+                }
+            } else if let events {
+                events.keyDown.post(tap: .cghidEventTap)
+                events.keyUp.post(tap: .cghidEventTap)
+            }
             if index + 1 < chunks.count {
                 do {
                     try await sleepMilliseconds(4)
@@ -818,6 +888,12 @@ final class PasteService {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return value as? String
+    }
+
+    private static func boolAttribute(_ attribute: String, of element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? Bool
     }
 
     private static func getElementValue(_ element: AXUIElement) -> String? {
