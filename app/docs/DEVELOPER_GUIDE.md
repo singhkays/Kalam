@@ -253,6 +253,8 @@ kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 requests a best-effort `256`-frame non-Bluetooth HAL ring buffer and attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
 audio callbacks arrive at the hardware HAL slice cadence rather than coalesced ~90 ms tap
 bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`.
+The whole-buffer snapshot copies into independent storage while holding the exchange
+lock. The caller can retain and wipe its copy while the render callback appends.
 With `internal.latency.speculativeAsrEnabled` (default `true`) enabled,
 `SpeculativeASRSession` owns the recording and post-roll watchers, pending decode,
 and sealed chunks for one capture generation. AppDelegate hands the session to
@@ -310,8 +312,10 @@ recognizer cannot reach automatic paste or become a held transcript. If text was
 committed, Escape stops automatic delivery and presents the held transcript for the
 recorded destination. Escape always abandons a pending microphone start.
 
-**Destination-safe delivery.** At key-up, the session retains the app captured when
-recording began and its AX element when available. Once recognition finishes,
+**Destination-safe delivery.** Recording start pins the destination PID and resolves
+the focused AX element. Successful resolution skips the separate AX wake read.
+If resolution fails, the best-effort wake uses the pinned PID and leaves the element
+unset. At key-up, the session retains the recorded app and element. Once recognition finishes,
 Kalam prefetches a clipboard snapshot for non-AX or force-paste targets only when
 the trimmed transcript exceeds 200 UTF-16 units. This can overlap post-processing.
 Cmd+V snapshots on demand if prefetch was skipped or the clipboard changed.

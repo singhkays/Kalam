@@ -13,14 +13,19 @@ enum AccessibilityWaker {
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "AccessibilityWaker")
     private static let wakeTimeoutSeconds: Float = 0.75
 
-    /// Prefetch AX connection for the given bundleID/pid. Best-effort, no throw,
+    /// A resolved element has already contacted AX. Keep the original
+    /// app-scoped prefetch only when focus resolution fails.
+    static func resolveRecordingFocus<Element>(
+        pid: pid_t, resolve: () -> Element?, wake: (pid_t) -> Void = { prefetch(pid: $0) }
+    ) -> Element? {
+        if let element = resolve() { return element }
+        wake(pid)
+        return nil
+    }
+
+    /// Prefetch AX connection for the captured PID. Best-effort, no throw,
     /// no log of content. Called off the critical paste path.
-    @discardableResult
-    static func wakeIfNeeded(bundleID: String?, pid: pid_t?) -> Bool {
-        guard let pid else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("AccessibilityWaker: no pid, skip") }
-            return false
-        }
+    private static func prefetch(pid: pid_t) {
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, wakeTimeoutSeconds)
         var value: CFTypeRef?
@@ -28,6 +33,5 @@ enum AccessibilityWaker {
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Accessibility prefetch result=\(result.rawValue, privacy: .public)")
         }
-        return result == .success
     }
 }

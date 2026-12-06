@@ -1509,21 +1509,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // element it returns, so attribute reads cannot inherit the 6 s default).
         if let frontmost {
             dictationDestination = PasteService.Destination(frontmost)
-            let resolution = try? AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: frontmost).get()
-            dictationTargetElement = resolution?.element
-            if let resolution {
-                overlay.refinePlacementIfMoved(focusHint: resolution.element)
+            let element = AccessibilityWaker.resolveRecordingFocus(pid: frontmost.processIdentifier) {
+                try? AccessibilityFocusResolver.resolveFocusedElement(frontmostApp: frontmost).get().element
+            }
+            dictationTargetElement = element
+            if let element {
+                overlay.refinePlacementIfMoved(focusHint: element)
             }
         } else {
             dictationDestination = nil
             dictationTargetElement = nil
-        }
-        // Task 5 (K-56): AX wake prefetch while the user is still speaking (not after transcript lands).
-        // Lightweight, best-effort — warms the AX connection for the later Tier-1 SET.
-        if let pid = dictationDestination?.pid {
-            let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            // Fire and forget; no await, no log of transcript.
-            _ = AccessibilityWaker.wakeIfNeeded(bundleID: bundleID, pid: pid)
         }
         return true
     }

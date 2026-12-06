@@ -908,6 +908,26 @@ final class AudioCaptureExchangeTests: XCTestCase {
         }
     }
 
+    func testWholeSnapshotHasIndependentStorageBeforeNextPublish() throws {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
+        XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
+        var snapshot = try XCTUnwrap(exchange.snapshotSamples(expectedGeneration: generation))
+        defer { snapshot.secureZero() }
+
+        let address = snapshot.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        let sharesStorage = exchange.withExclusiveAccess { state in
+            state.sampleBuffer.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) == address }
+        }
+        XCTAssertFalse(sharesStorage, "A retained snapshot forces the next callback to copy the capture")
+        snapshot.secureZero()
+        XCTAssertTrue(exchange.publish(makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
+        var drained = exchange.stopCapture()
+        defer { drained.secureZero() }
+        XCTAssertTrue(drained.prefix(snapshot.count).contains { $0 != 0 })
+    }
+
     func testSnapshotSamplesRangeSlicesAndRejectsInvalidOrStale() {
         let exchange = AudioCaptureExchange()
         exchange.resetForNewSession()
