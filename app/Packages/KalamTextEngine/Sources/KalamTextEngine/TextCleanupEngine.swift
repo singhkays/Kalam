@@ -41,8 +41,12 @@ public struct TextCleanupEngine: Sendable {
     public func clean(
         _ text: String, configuration: TextCleanupConfiguration, timings: [TranscriptTiming] = []
     ) -> TextCleanupResult {
+        clean(TranscriptInput(text: text, timings: timings), configuration: configuration)
+    }
+
+    public func clean(_ transcript: TranscriptInput, configuration: TextCleanupConfiguration) -> TextCleanupResult {
         let started = CFAbsoluteTimeGetCurrent()
-        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard configuration.enabled, !input.isEmpty else {
             return TextCleanupResult(text: input, stats: TextCleanupStats())
@@ -50,7 +54,7 @@ public struct TextCleanupEngine: Sendable {
 
         var out = input
         var stats = TextCleanupStats()
-        var pauses = TranscriptPauses(alignedTo: input, timings: configuration.backtrack ? timings : [])
+        var pauses = TranscriptPauses(alignedTo: transcript, enabled: configuration.backtrack)
 
         if configuration.removeFillers {
             let (updated, count) = removeFillers(in: out, pauses: &pauses)

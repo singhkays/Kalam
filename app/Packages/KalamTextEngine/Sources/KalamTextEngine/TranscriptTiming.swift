@@ -13,21 +13,52 @@ public struct TranscriptTiming: Sendable {
     }
 }
 
+/// Raw text and the separately timed recognizer inputs that produced it.
+public struct TranscriptInput: Sendable {
+    public let text: String
+    fileprivate let segments: [(text: String, timings: [TranscriptTiming])]
+
+    public init(text: String, timings: [TranscriptTiming] = []) {
+        self.text = text
+        segments = [(text.trimmingCharacters(in: .whitespacesAndNewlines), timings)]
+    }
+
+    public init(chunks: [(text: String, timings: [TranscriptTiming])]) {
+        segments = chunks.compactMap { chunk in
+            let text = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : (text, chunk.timings)
+        }
+        text = segments.map(\.text).joined(separator: " ")
+    }
+}
+
 /// UTF-16 offsets in the current cleanup text, updated only by known edits.
 struct TranscriptPauses {
     private static let minimumPause: TimeInterval = 0.7
 
     private var offsets: [Int] = []
 
-    init(alignedTo text: String, timings: [TranscriptTiming]) {
-        guard timings.count > 1 else { return }
+    init(alignedTo input: TranscriptInput, enabled: Bool) {
+        guard enabled else { return }
+        var baseOffset = 0
+        // Each ASR decode uses its own trimmed audio timeline. Only within-chunk
+        // pauses have timestamps on a shared clock.
+        for segment in input.segments {
+            let segmentOffsets = Self.alignedOffsets(in: segment.text, timings: segment.timings)
+            offsets.append(contentsOf: segmentOffsets.lazy.map { baseOffset + $0 })
+            baseOffset += segment.text.utf16.count + 1
+        }
+    }
+
+    private static func alignedOffsets(in text: String, timings: [TranscriptTiming]) -> [Int] {
+        guard timings.count > 1 else { return [] }
 
         let reconstructed = timings.lazy.map(\.piece).joined(separator: "")
         let trimmed = reconstructed.trimmingCharacters(in: .whitespacesAndNewlines)
         // Swift equality allows canonical equivalents, but offsets require the same UTF-16.
-        guard trimmed.utf16.elementsEqual(text.utf16) else { return }
+        guard trimmed.utf16.elementsEqual(text.utf16) else { return [] }
         let firstContent = (reconstructed as NSString).rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted)
-        guard firstContent.location != NSNotFound else { return }
+        guard firstContent.location != NSNotFound else { return [] }
 
         let textLength = text.utf16.count
         var offset = -firstContent.location
@@ -36,7 +67,7 @@ struct TranscriptPauses {
         var candidates: [Int] = []
         for timing in timings {
             guard !timing.piece.isEmpty, timing.start.isFinite, timing.end.isFinite,
-                  timing.start >= previousStart, timing.end > timing.start else { return }
+                  timing.start >= previousStart, timing.end > timing.start else { return [] }
 
             // Only use a gap at a word separator. A long gap inside a split word
             // or at an untimed/standalone separator has no safe deletion boundary.
@@ -54,7 +85,7 @@ struct TranscriptPauses {
             latestEnd = max(latestEnd, timing.end)
         }
 
-        offsets = candidates
+        return candidates
     }
 
     mutating func replace(_ range: NSRange, withLength length: Int) {

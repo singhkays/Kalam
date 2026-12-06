@@ -237,7 +237,6 @@ final class DictationRuntime {
         var stageTimingEnabled: Bool { defaults.bool(forKey: LatencyTuningOptions.enableStageTimingKey) }
         var startTimingEnabled: Bool { defaults.bool(forKey: LatencyTuningOptions.startStageTimingKey) }
         var pidPostingEnabled: Bool { defaults.bool(forKey: LatencyTuningOptions.pidPasteEnabledKey) }
-        var cleanupConfiguration: TextCleanupConfiguration { TextCleanupConfiguration.load(from: defaults) }
 
         func pasteDelayMs(segmentEstimateMs: Int) -> Int {
             let key = segmentEstimateMs < 5000
@@ -245,9 +244,9 @@ final class DictationRuntime {
             return max(20, min(300, defaults.integer(forKey: key)))
         }
 
-        func makePostProcessor(cleanupConfig: TextCleanupConfiguration) -> TranscriptPostProcessor {
+        func makePostProcessor() -> TranscriptPostProcessor {
             TranscriptPostProcessor(
-                cleanupConfig: cleanupConfig,
+                cleanupConfig: TextCleanupConfiguration.load(from: defaults),
                 dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
             )
         }
@@ -826,7 +825,7 @@ final class DictationRuntime {
                 guard let self else { return false }
                 return self.isRecording && self.lifecycle.session == sessionID
             },
-            makePostProcessor: { settings.makePostProcessor(cleanupConfig: settings.cleanupConfiguration) }
+            makePostProcessor: { settings.makePostProcessor() }
         )
 
         // Bluetooth HFP protection: opening the SCO mic flips the whole
@@ -1155,8 +1154,7 @@ final class DictationRuntime {
 
         let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
         let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
-        let preBaseCleanupConfig = settings.cleanupConfiguration
-        let preProcessor = settings.makePostProcessor(cleanupConfig: preBaseCleanupConfig)
+        let preProcessor = settings.makePostProcessor()
         if !Task.isCancelled {
             speculativeSession?.watchPostRoll(
                 enabled: settings.speculativeASREnabled,
@@ -1270,11 +1268,10 @@ final class DictationRuntime {
         let floorMarginDb = settings.snrConstants.floorMarginDb
 
         do {
-            let text: String
+            let transcriptInput: TranscriptInput
             let asrInputMs: Int
             let asrMs: Int
             let usedSpeculative: Bool
-            var timings: [TranscriptTiming] = []
             var precomputedPostProcess: TranscriptPostProcessor.Output?
             var enteredTranscribing = false
 
@@ -1291,25 +1288,18 @@ final class DictationRuntime {
 
             // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
             // and only prepare/transcribe the tail after `committedSampleOffset`.
-            var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool, preProcessed: TranscriptPostProcessor.Output?)?
+            var chunkedOutcome: (input: TranscriptInput, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
             if let session = speculativeSession, let sealedResults = await session.sealedResults() {
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
-                var parts: [String] = []
-                var preProcessedParts: [TranscriptPostProcessor.Output] = []
-                var canReusePreProcessed = true
+                var parts: [(text: String, timings: [TranscriptTiming])] = []
                 var totalInputMs = 0
                 var totalAsrMs = 0
                 for result in sealedResults {
                     switch result {
                     case .transcribed(let outcome):
-                        parts.append(outcome.text)
+                        parts.append((outcome.text, outcome.timings))
                         totalInputMs += outcome.asrInputMs
                         totalAsrMs += outcome.asrDurationMs
-                        if let pre = outcome.postProcessed {
-                            preProcessedParts.append(pre)
-                        } else {
-                            canReusePreProcessed = false
-                        }
                     case .noSpeech, .failedOrCancelled:
                         break
                     }
@@ -1321,14 +1311,9 @@ final class DictationRuntime {
                 ) {
                     switch tailResult {
                     case .transcribed(let tailOutcome):
-                        parts.append(tailOutcome.text)
+                        parts.append((tailOutcome.text, tailOutcome.timings))
                         totalInputMs += tailOutcome.asrInputMs
                         totalAsrMs += tailOutcome.asrDurationMs
-                        if let pre = tailOutcome.postProcessed {
-                            preProcessedParts.append(pre)
-                        } else {
-                            canReusePreProcessed = false
-                        }
                         tailHandled = true
                     case .noSpeech:
                         tailHandled = true
@@ -1359,30 +1344,19 @@ final class DictationRuntime {
                                 reuse: tailReuse
                             )
                             guard !Task.isCancelled else { return }
-                            parts.append(tailTranscript.text)
+                            parts.append((tailTranscript.text, tailTranscript.timings))
                             totalInputMs += tailInputMs
                             totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
-                            if canReusePreProcessed {
-                                let trimmedTail = tailTranscript.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmedTail.isEmpty {
-                                    preProcessedParts.append(await preProcessor.processOffMain(trimmedTail, timings: tailTranscript.timings))
-                                }
-                            }
                         }
                     }
                 }
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
                 stageMark("trim")
-                let mergedPreProcessed: TranscriptPostProcessor.Output? =
-                    (canReusePreProcessed && settings.cleanupConfiguration == preBaseCleanupConfig)
-                    ? TranscriptPostProcessor.Output.merged(preProcessedParts)
-                    : nil
                 chunkedOutcome = (
-                    text: ChunkedASRPolicy.joinTranscripts(parts),
+                    input: TranscriptInput(chunks: parts),
                     asrInputMs: totalInputMs,
                     asrMs: totalAsrMs,
-                    ranTailASR: ranTailASR,
-                    preProcessed: mergedPreProcessed
+                    ranTailASR: ranTailASR
                 )
             }
 
@@ -1390,9 +1364,8 @@ final class DictationRuntime {
                 usedSpeculative = true
                 asrInputMs = chunked.asrInputMs
                 asrMs = chunked.asrMs
-                text = chunked.text
-                precomputedPostProcess = chunked.preProcessed
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chunked.ranTailASR {
+                transcriptInput = chunked.input
+                if transcriptInput.text.isEmpty && !chunked.ranTailASR {
                     self.logger.info("No speech detected across chunked capture")
                     if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "chunk-no-speech") {
                         self.overlay.showInfoAndAutoHide("No speech detected")
@@ -1420,8 +1393,7 @@ final class DictationRuntime {
                     }
                     guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
                     asrInputMs = outcome.asrInputMs
-                    text = outcome.text
-                    timings = outcome.timings
+                    transcriptInput = TranscriptInput(text: outcome.text, timings: outcome.timings)
                     asrMs = outcome.asrDurationMs
                     precomputedPostProcess = outcome.postProcessed
 
@@ -1491,8 +1463,7 @@ final class DictationRuntime {
                         reuse: fullReuse,
                         recordingLoad: recordingLoad
                     )
-                    text = transcript.text
-                    timings = transcript.timings
+                    transcriptInput = TranscriptInput(text: transcript.text, timings: transcript.timings)
                     guard !Task.isCancelled else { return }
                     let asrEnd = CFAbsoluteTimeGetCurrent()
                     asrMs = Int((asrEnd - asrStart) * 1000)
@@ -1505,7 +1476,7 @@ final class DictationRuntime {
                     return
                 }
             }
-            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedText = transcriptInput.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Empty/whitespace-only ASR output is NOT committed: committing it
             // would enter `inserting` with no paste leg to rest it, leaving the
             // machine stuck in inserting and causing the next start to preserve
@@ -1519,7 +1490,7 @@ final class DictationRuntime {
             }
             // This task is already MainActor-isolated. Commit and check
             // delivery eligibility together before the next suspension.
-            guard self.acceptTranscribedText(text, for: session) else { return }
+            guard self.acceptTranscribedText(transcriptInput.text, for: session) else { return }
             stageMark("asr")
 
             // off-main post-processing: snapshot Sendable inputs on-main, run cleanup+ITN+
@@ -1539,8 +1510,7 @@ final class DictationRuntime {
                     destinationPID: destination?.pid
                 )
             } else {
-                let processor = settings.makePostProcessor(cleanupConfig: settings.cleanupConfiguration)
-                async let postResult = processor.processOffMain(trimmedText, timings: timings)
+                async let postResult = preProcessor.processOffMain(transcriptInput)
                 prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                     textUTF16Count: trimmedText.utf16.count,
                     targetElement: targetElement,
