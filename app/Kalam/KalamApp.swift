@@ -1816,9 +1816,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let keyUpToStopStart = CFAbsoluteTimeGetCurrent()
             let prePostPadMs = captureTransport == "bluetooth" ? 1000 : 300
             let snrConstantsForStop = LatencyTuningOptions.snrConstants(from: defaults)
-            let preBaseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
             let preProcessor = TranscriptPostProcessor(
-                cleanupConfig: preBaseCleanupConfig,
+                cleanupConfig: TextCleanupConfiguration.load(from: .standard),
                 dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
             )
             speculativeSession?.watchPostRoll(
@@ -1934,11 +1933,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let floorMarginDb = LatencyTuningOptions.snrConstants(from: defaults).floorMarginDb
 
             do {
-                let text: String
+                let transcriptInput: TranscriptInput
                 let asrInputMs: Int
                 let asrMs: Int
                 let usedSpeculative: Bool
-                var timings: [TranscriptTiming] = []
                 var precomputedPostProcess: TranscriptPostProcessor.Output?
                 var enteredTranscribing = false
 
@@ -1955,25 +1953,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
                 // and only prepare/transcribe the tail after `committedSampleOffset`.
-                var chunkedOutcome: (text: String, asrInputMs: Int, asrMs: Int, ranTailASR: Bool, preProcessed: TranscriptPostProcessor.Output?)?
+                var chunkedOutcome: (input: TranscriptInput, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
                 if let session = speculativeSession, let sealedResults = await session.sealedResults() {
                     guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
-                    var parts: [String] = []
-                    var preProcessedParts: [TranscriptPostProcessor.Output] = []
-                    var canReusePreProcessed = true
+                    var parts: [(text: String, timings: [TranscriptTiming])] = []
                     var totalInputMs = 0
                     var totalAsrMs = 0
                     for result in sealedResults {
                         switch result {
                         case .transcribed(let outcome):
-                            parts.append(outcome.text)
+                            parts.append((outcome.text, outcome.timings))
                             totalInputMs += outcome.asrInputMs
                             totalAsrMs += outcome.asrDurationMs
-                            if let pre = outcome.postProcessed {
-                                preProcessedParts.append(pre)
-                            } else {
-                                canReusePreProcessed = false
-                            }
                         case .noSpeech, .failedOrCancelled:
                             break
                         }
@@ -1985,14 +1976,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ) {
                         switch tailResult {
                         case .transcribed(let tailOutcome):
-                            parts.append(tailOutcome.text)
+                            parts.append((tailOutcome.text, tailOutcome.timings))
                             totalInputMs += tailOutcome.asrInputMs
                             totalAsrMs += tailOutcome.asrDurationMs
-                            if let pre = tailOutcome.postProcessed {
-                                preProcessedParts.append(pre)
-                            } else {
-                                canReusePreProcessed = false
-                            }
                             tailHandled = true
                         case .noSpeech:
                             tailHandled = true
@@ -2023,30 +2009,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     reuse: tailReuse
                                 )
                                 guard !Task.isCancelled else { return }
-                                parts.append(tailTranscript.text)
+                                parts.append((tailTranscript.text, tailTranscript.timings))
                                 totalInputMs += tailInputMs
                                 totalAsrMs += Int((CFAbsoluteTimeGetCurrent() - tailAsrStart) * 1000)
-                                if canReusePreProcessed {
-                                    let trimmedTail = tailTranscript.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmedTail.isEmpty {
-                                        preProcessedParts.append(await preProcessor.processOffMain(trimmedTail, timings: tailTranscript.timings))
-                                    }
-                                }
                             }
                         }
                     }
                     guard !Task.isCancelled, self.recordingSessions.isCurrentSession(stopSessionID) else { return }
                     stageMark("trim")
-                    let mergedPreProcessed: TranscriptPostProcessor.Output? =
-                        (canReusePreProcessed && TextCleanupConfiguration.load(from: .standard) == preBaseCleanupConfig)
-                        ? TranscriptPostProcessor.Output.merged(preProcessedParts)
-                        : nil
                     chunkedOutcome = (
-                        text: ChunkedASRPolicy.joinTranscripts(parts),
+                        input: TranscriptInput(chunks: parts),
                         asrInputMs: totalInputMs,
                         asrMs: totalAsrMs,
-                        ranTailASR: ranTailASR,
-                        preProcessed: mergedPreProcessed
+                        ranTailASR: ranTailASR
                     )
                 }
 
@@ -2054,9 +2029,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     usedSpeculative = true
                     asrInputMs = chunked.asrInputMs
                     asrMs = chunked.asrMs
-                    text = chunked.text
-                    precomputedPostProcess = chunked.preProcessed
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !chunked.ranTailASR {
+                    transcriptInput = chunked.input
+                    if transcriptInput.text.isEmpty && !chunked.ranTailASR {
                         self.logger.info("No speech detected across chunked capture")
                         if self.dispatchLifecycle(.captureEnded(session: stopSessionID, result: .noSpeech), context: "chunk-no-speech") {
                             self.overlay.showInfoAndAutoHide("No speech detected")
@@ -2084,8 +2058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
                         asrInputMs = outcome.asrInputMs
-                        text = outcome.text
-                        timings = outcome.timings
+                        transcriptInput = TranscriptInput(text: outcome.text, timings: outcome.timings)
                         asrMs = outcome.asrDurationMs
                         precomputedPostProcess = outcome.postProcessed
 
@@ -2155,8 +2128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             reuse: fullReuse,
                             recordingLoad: recordingLoad
                         )
-                        text = transcript.text
-                        timings = transcript.timings
+                        transcriptInput = TranscriptInput(text: transcript.text, timings: transcript.timings)
                         guard !Task.isCancelled else { return }
                         let asrEnd = CFAbsoluteTimeGetCurrent()
                         asrMs = Int((asrEnd - asrStart) * 1000)
@@ -2169,7 +2141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
                 }
-                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedText = transcriptInput.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Empty/whitespace-only ASR output is NOT committed: committing it
                 // would enter `inserting` with no paste leg to rest it, leaving the
                 // machine stuck in inserting and causing the next start to preserve
@@ -2183,7 +2155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 // This task is already MainActor-isolated. Commit and check
                 // delivery eligibility together before the next suspension.
-                guard self.acceptTranscribedText(text, session: stopSessionID, destination: destination) else { return }
+                guard self.acceptTranscribedText(transcriptInput.text, session: stopSessionID, destination: destination) else { return }
                 defer {
                     if self.committedTranscript?.session == stopSessionID {
                         self.committedTranscript = nil
@@ -2208,12 +2180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         destinationPID: destination?.pid
                     )
                 } else {
-                    let baseCleanupConfig = TextCleanupConfiguration.load(from: .standard)
-                    let processor = TranscriptPostProcessor(
-                        cleanupConfig: baseCleanupConfig,
-                        dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
-                    )
-                    async let postResult = processor.processOffMain(trimmedText, timings: timings)
+                    async let postResult = preProcessor.processOffMain(transcriptInput)
                     prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                         textUTF16Count: trimmedText.utf16.count,
                         targetElement: targetElement,

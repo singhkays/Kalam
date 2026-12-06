@@ -516,6 +516,41 @@ func correctionKeepsEarlierSpeechAcrossPause(cue: String) {
     #expect(result.stats.backtrackEdits == 2)
 }
 
+@Test func chunkJoinTrimsEdgesAndDropsEmptyFragments() {
+    let input = TranscriptInput(chunks: [("  Hello world. ", []), ("", []), (" \n ", []), ("How are you?  ", [])])
+    #expect(input.text == "Hello world. How are you?")
+    #expect(TranscriptInput(chunks: [("", []), ("   ", [])]).text.isEmpty)
+}
+
+@Test func chunkedCorrectionUsesAlignedPausesWithLocalClocks() {
+    let input = TranscriptInput(chunks: [
+        ("  save the café  ", timedPieces([" wrong", " text"], pauseBefore: [1])),
+        ("keep the notes book Friday scratch", timedPieces(
+            [" keep", " the", " notes", " book", " Friday", " scratch"], pauseBefore: [3]
+        )),
+        ("that call Sam", timedPieces([" that", " call", " Sam"], pauseBefore: []))
+    ])
+
+    let result = TextCleanupEngine().clean(input, configuration: config())
+
+    #expect(result.text == "save the café keep the notes call Sam")
+    #expect(result.stats.backtrackEdits == 1)
+}
+
+@Test func chunkBoundaryDoesNotCreateARecognizedPause() {
+    let tail = timedPieces([" book", " Friday", " scratch", " that", " call", " Sam"], pauseBefore: [])
+        .map { TranscriptTiming(piece: $0.piece, start: $0.start + 4, end: $0.end + 4) }
+    let input = TranscriptInput(chunks: [
+        ("save the report", timedPieces([" save", " the", " report"], pauseBefore: [])),
+        ("book Friday scratch that call Sam", tail)
+    ])
+
+    let result = TextCleanupEngine().clean(input, configuration: config())
+
+    #expect(result.text == "call Sam")
+    #expect(result.stats.backtrackEdits == 1)
+}
+
 private func timedPieces(_ pieces: [String], pauseBefore: Set<Int>) -> [TranscriptTiming] {
     var end = 0.0
     return pieces.enumerated().map { index, piece in

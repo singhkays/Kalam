@@ -234,7 +234,7 @@ enum BatchWindowReusePolicy {
 /// session to finalization, so late cleanup can only touch its own tasks.
 @MainActor
 final class SpeculativeASRSession {
-    typealias Decode = @MainActor (consuming [Float], Int, Int, TranscriptPostProcessor) async -> SpeculativeASRTaskResult
+    typealias Decode = @MainActor (consuming [Float], Int, Int, TranscriptPostProcessor?) async -> SpeculativeASRTaskResult
     typealias WindowReusePreview = @MainActor @Sendable ([Float], BatchWindowReuseContext) async -> Void
     private typealias DecodeTask = Task<SpeculativeASRTaskResult, Never>
 
@@ -382,7 +382,7 @@ final class SpeculativeASRSession {
                             startSampleOffset: committedOffset,
                             snapshotSampleCount: splitSample,
                             padMs: padMs,
-                            postProcessor: makePostProcessor()
+                            postProcessor: nil
                         ).task
                     } else {
                         sealedChunk = nil
@@ -472,12 +472,13 @@ final class SpeculativeASRSession {
                     continue
                 }
                 lastSpeculatedCount = count
+                // An unsealed decode from sample zero may become the whole transcript.
                 self.pendingTail = self.startDecode(
                     samples: consume snapshot,
                     startSampleOffset: committedOffset,
                     snapshotSampleCount: count,
                     padMs: padMs,
-                    postProcessor: makePostProcessor()
+                    postProcessor: committedOffset == 0 ? makePostProcessor() : nil
                 )
             }
         }
@@ -582,7 +583,7 @@ final class SpeculativeASRSession {
                         startSampleOffset: committedOffset,
                         snapshotSampleCount: count,
                         padMs: padMs,
-                        postProcessor: postProcessor
+                        postProcessor: committedOffset == 0 ? postProcessor : nil
                     )
                     return
                 }
@@ -676,7 +677,7 @@ final class SpeculativeASRSession {
         startSampleOffset: Int,
         snapshotSampleCount: Int,
         padMs: Int,
-        postProcessor: TranscriptPostProcessor
+        postProcessor: TranscriptPostProcessor?
     ) -> PendingTail {
         let captured = CapturedPCM(consume samples)
         let task = Task(priority: .userInitiated) { [decode] in
@@ -699,7 +700,7 @@ final class SpeculativeASRSession {
         samples: consuming [Float],
         totalSnapshotCount: Int,
         padMs: Int,
-        postProcessor: TranscriptPostProcessor,
+        postProcessor: TranscriptPostProcessor?,
         preparation: AudioPreparation,
         asr: ASRService
     ) async -> SpeculativeASRTaskResult {
@@ -724,9 +725,11 @@ final class SpeculativeASRSession {
             guard !Task.isCancelled else { return .failedOrCancelled }
             let asrDurationMs = Int((CFAbsoluteTimeGetCurrent() - asrStart) * 1000)
             let preProcessed: TranscriptPostProcessor.Output?
-            let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                preProcessed = await postProcessor.processOffMain(trimmed, timings: transcript.timings)
+            if let postProcessor {
+                let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                preProcessed = trimmed.isEmpty
+                    ? nil
+                    : await postProcessor.processOffMain(trimmed, timings: transcript.timings)
             } else {
                 preProcessed = nil
             }
@@ -832,12 +835,5 @@ enum ChunkedASRPolicy {
         let splitSample = capturedSamples - splitLeadBackSamples
         guard splitSample > committedOffset else { return nil }
         return splitSample
-    }
-
-    static func joinTranscripts(_ parts: [String]) -> String {
-        parts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
     }
 }
