@@ -111,6 +111,7 @@ Supporting cast:
 | `AccessibilityWorker.swift` | 185 | Dedicated off-main `actor` backed by a `DispatchSerialQueue` executor owning all cross-process AX IPC calls (focus resolution, wake prefetch, frame queries, element metadata, Tier-1 read/set/verify) in FIFO order. |
 | `AppQuirks.swift` | 34 | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
 | `SecureInput.swift` | 98 | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
+| `InteractionStageMetrics.swift` | 226 | Privacy-safe end-to-end stop-to-delivery stage summary + `MainThreadStallTracker` (`CFRunLoopObserver`). |
 
 ### Settings UI — `app/Kalam/Settings/`
 

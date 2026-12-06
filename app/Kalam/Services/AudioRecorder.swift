@@ -1100,3 +1100,11 @@ final class AudioRecorder: @unchecked Sendable {
         if KalamDiagnosticFlags.verboseAudio { logger.debug("AudioRecorder deinitialized; engine stopped and sink/tap removed") }
     }
 }
+
+#if DEBUG
+extension AudioRecorder {
+    func setTransportTagForTesting(_ tag: String) {
+        timingMarks.setTransportTag(tag)
+    }
+}
+#endif
