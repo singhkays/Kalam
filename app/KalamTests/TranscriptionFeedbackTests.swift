@@ -42,7 +42,7 @@ final class TranscriptionFeedbackTests: XCTestCase {
         let fixture = Fixture()
         let first = fixture.beginTranscribing()
         fixture.dispatch(.asrFinished(session: first, result: .text))
-        let (results, release) = AsyncStream.makeStream(of: AppDelegate.TranscriptionOutcome.self)
+        let (results, release) = AsyncStream.makeStream(of: DictationRuntime.TranscriptionOutcome.self)
         let completion = Task { @MainActor in
             for await result in results {
                 fixture.finish(result, session: first)
@@ -144,8 +144,8 @@ final class TranscriptionFeedbackTests: XCTestCase {
             return true
         }
 
-        func finish(_ outcome: AppDelegate.TranscriptionOutcome, session: SessionID, cancelled: Bool = false) {
-            AppDelegate.finishTranscription(
+        func finish(_ outcome: DictationRuntime.TranscriptionOutcome, session: SessionID, cancelled: Bool = false) {
+            DictationRuntime.finishTranscription(
                 outcome, session: session, currentSession: sessions.currentSessionID, cancelled: cancelled,
                 clearPendingPreservation: {
                     if self.pendingPreserveSession == session { self.pendingPreserveSession = nil }

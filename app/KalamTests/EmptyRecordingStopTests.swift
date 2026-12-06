@@ -96,7 +96,7 @@ final class EmptyRecordingStopTests: XCTestCase {
 
         @MainActor
         mutating func finishEmpty(_ session: SessionID, cancelled: Bool = false, interrupted: Bool = false) {
-            AppDelegate.finishEmptyStop(
+            DictationRuntime.finishEmptyStop(
                 session: session, currentSession: sessions.currentSessionID,
                 cancelled: cancelled, interrupted: interrupted,
                 dispatch: { event, _ in dispatch(event) },
