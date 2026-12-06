@@ -20,58 +20,6 @@ struct TranscriptPostProcessor: Sendable {
         let gateVerdict: GateVerdict
         let gateMetrics: GateMetrics
         let gateRawFallback: Bool
-
-        static func merged(_ outputs: [Output]) -> Output? {
-            guard let last = outputs.last else { return nil }
-            let mergedText = outputs
-                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-
-            var totalStats = TextCleanupStats()
-            var totalReplacements = 0
-            var totalItnSpansMasked = 0
-            var totalItnMs = 0
-            var anyItnChanged = false
-            var anyGateRawFallback = false
-            var firstReject: (GateVerdict, GateMetrics)?
-
-            for output in outputs {
-                totalReplacements += output.replacements
-                totalItnSpansMasked += output.itnSpansMasked
-                totalItnMs += output.itnMs
-                anyItnChanged = anyItnChanged || output.itnChanged
-                anyGateRawFallback = anyGateRawFallback || output.gateRawFallback
-
-                totalStats.fillerRemovals += output.stats.fillerRemovals
-                totalStats.backtrackEdits += output.stats.backtrackEdits
-                totalStats.listItemsFormatted += output.stats.listItemsFormatted
-                totalStats.punctuationEdits += output.stats.punctuationEdits
-                totalStats.grammarEdits += output.stats.grammarEdits
-                totalStats.durationMs += output.stats.durationMs
-                totalStats.grammarAttempted = totalStats.grammarAttempted || output.stats.grammarAttempted
-                totalStats.grammarTimedOut = totalStats.grammarTimedOut || output.stats.grammarTimedOut
-                totalStats.grammarSkippedForLength = totalStats.grammarSkippedForLength || output.stats.grammarSkippedForLength
-
-                if firstReject == nil, case .reject = output.gateVerdict {
-                    firstReject = (output.gateVerdict, output.gateMetrics)
-                }
-            }
-
-            return Output(
-                text: mergedText,
-                replacements: totalReplacements,
-                stats: totalStats,
-                itnEnabled: last.itnEnabled,
-                itnAvailable: last.itnAvailable,
-                itnChanged: anyItnChanged,
-                itnSpansMasked: totalItnSpansMasked,
-                itnMs: totalItnMs,
-                gateVerdict: firstReject?.0 ?? .accept,
-                gateMetrics: firstReject?.1 ?? last.gateMetrics,
-                gateRawFallback: anyGateRawFallback
-            )
-        }
     }
 
     private let cleanupConfig: TextCleanupConfiguration
@@ -86,9 +34,16 @@ struct TranscriptPostProcessor: Sendable {
         process(text, timings: timings)
     }
 
+    nonisolated func processOffMain(_ transcript: TranscriptInput) async -> Output {
+        process(transcript, rawInput: transcript.text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     func process(_ input: String, timings: [TranscriptTiming] = []) -> Output {
-        let rawInput = input
-        let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig, timings: timings)
+        process(TranscriptInput(text: input, timings: timings), rawInput: input)
+    }
+
+    private func process(_ input: TranscriptInput, rawInput: String) -> Output {
+        let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig)
         // K-55 ValidationGate: raw (ASR) vs *cleanup* output only.
         // ITN/dictionary are curated and legitimately change tokens (e.g. "fifty dollars" -> "$50.20",
         // "open ai" -> "OpenAI"), so they must not be counted as divergence.

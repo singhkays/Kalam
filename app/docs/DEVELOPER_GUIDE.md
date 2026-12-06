@@ -262,8 +262,9 @@ finalization at key-up and owns recorder teardown and paste.
 
 1. During trusted non-Bluetooth recording, the watcher snapshots the buffer after
    ≥80 ms of quiet (`triggerTrailingQuietMs`, with 0.5–15 s of uncommitted audio)
-   and starts preparation, ASR, and text processing. Finalization can reuse the
-   result if the audio after the snapshot stays quiet. The reuse check estimates
+   and starts preparation and ASR. A candidate that covers the recording from
+   sample zero also runs text processing. Finalization can reuse the result if
+   the audio after the snapshot stays quiet. The reuse check estimates
    the room floor using 4,096 samples of context before the snapshot boundary.
    During recording, a peak above the reuse ceiling in the post-snapshot ring
    invalidates the pending tail even when the callback ends quietly. A later
@@ -272,10 +273,12 @@ finalization at key-up and owns recorder teardown and paste.
    uncommitted audio and a ≥320 ms pause, tightening to ≥160 ms at ≥12 s. On
    Bluetooth/HFP it requires ≥6 s of uncommitted audio, a ≥600 ms pause, and
    ≥160 ms of trailing quiet. At ≥12 s the Bluetooth pause threshold drops to
-   ≥320 ms. Finalization processes the remaining tail and merges chunk outputs
-   using `TranscriptPostProcessor.Output.merged`. A failed sealed chunk falls
-   back to whole-clip ASR. A changed cleanup configuration triggers fresh text
-   processing.
+   ≥320 ms. Finalization decodes the remaining tail, joins the raw ASR text in
+   capture order, and runs cleanup, optional ITN, then dictionary replacement once
+   on the joined transcript. `KalamTextEngine` preserves aligned token pauses
+   within each decode and uses each decode's own clock. A chunk boundary alone
+   supplies no pause evidence. A failed sealed chunk falls back to whole-clip ASR.
+   See the [chunked text timing experiment](experiments/chunked-transcript/README.md).
 3. `BatchWindowReusePolicy` schedules previews at 16 seconds of uncommitted
    audio and then after each additional 13 seconds. The preview actor
    snapshots new PCM plus any incomplete 20 ms analysis window and retains RMS,

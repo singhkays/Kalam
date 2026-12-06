@@ -225,14 +225,6 @@ final class SpeculativeASRTests: XCTestCase {
         ))
     }
 
-    func testJoinTranscriptsTrimsAndDropsEmptyParts() {
-        XCTAssertEqual(
-            ChunkedASRPolicy.joinTranscripts(["  Hello world. ", "", " \n ", "How are you?  "]),
-            "Hello world. How are you?"
-        )
-        XCTAssertEqual(ChunkedASRPolicy.joinTranscripts(["", "   "]), "")
-    }
-
     func testShouldTriggerPostKeyUpGuardsBluetoothLowSnrBoundsAndQuietWindow() {
         let trustedPostQuiet = PostRollDecision.KeyUpRingAnalysis(snrDb: 18, trailingQuietMs: 20)
         XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerPostKeyUp(
@@ -335,58 +327,6 @@ final class SpeculativeASRTests: XCTestCase {
             ),
             198_400
         )
-    }
-
-    func testTranscriptPostProcessorOutputMergedAggregatesTextAndStats() {
-        XCTAssertNil(TranscriptPostProcessor.Output.merged([]))
-
-        var stats1 = TextCleanupStats()
-        stats1.fillerRemovals = 1
-        stats1.punctuationEdits = 2
-        stats1.durationMs = 1.5
-        stats1.grammarAttempted = true
-        let out1 = TranscriptPostProcessor.Output(
-            text: "First chunk.",
-            replacements: 1,
-            stats: stats1,
-            itnEnabled: true,
-            itnAvailable: true,
-            itnChanged: true,
-            itnSpansMasked: 1,
-            itnMs: 2,
-            gateVerdict: .accept,
-            gateMetrics: GateMetrics(lengthRatio: 0.95, tokenContainment: 1.0, trigramOverlap: 1.0),
-            gateRawFallback: false
-        )
-
-        var stats2 = TextCleanupStats()
-        stats2.grammarEdits = 1
-        stats2.durationMs = 2.0
-        stats2.grammarAttempted = true
-        let out2 = TranscriptPostProcessor.Output(
-            text: "  Second chunk. ",
-            replacements: 2,
-            stats: stats2,
-            itnEnabled: true,
-            itnAvailable: true,
-            itnChanged: false,
-            itnSpansMasked: 0,
-            itnMs: 1,
-            gateVerdict: .accept,
-            gateMetrics: GateMetrics(lengthRatio: 1.0, tokenContainment: 1.0, trigramOverlap: 1.0),
-            gateRawFallback: false
-        )
-
-        let merged = TranscriptPostProcessor.Output.merged([out1, out2])
-        XCTAssertEqual(merged?.text, "First chunk. Second chunk.")
-        XCTAssertEqual(merged?.replacements, 3)
-        XCTAssertEqual(merged?.stats.fillerRemovals, 1)
-        XCTAssertEqual(merged?.stats.punctuationEdits, 2)
-        XCTAssertEqual(merged?.stats.grammarEdits, 1)
-        XCTAssertEqual(merged?.stats.totalEdits, 4)
-        XCTAssertEqual(merged?.itnMs, 3)
-        XCTAssertEqual(merged?.itnChanged, true)
-        XCTAssertEqual(merged?.gateVerdict, .accept)
     }
 
     func testBatchWindowReusePolicyTriggersAtSixteenSecondsAndAdvancesByStride() {
