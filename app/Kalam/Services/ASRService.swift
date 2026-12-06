@@ -56,6 +56,11 @@ struct ASRTranscript: Sendable {
     let text: String
     let timings: [TranscriptTiming]
 
+    init(text: String, timings: [TranscriptTiming] = []) {
+        self.text = text
+        self.timings = timings
+    }
+
     init(text: String, duration: TimeInterval, tokenTimings: [TokenTiming]?) {
         self.text = text
         guard let tokenTimings, duration.isFinite, duration > 0,
@@ -105,8 +110,10 @@ actor ASRService {
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion, ASRConfig) async throws -> AsrManager
     typealias WarmUpHook = @Sendable (AsrManager) async -> Void
+    typealias Transcriber = @Sendable ([Float], BatchWindowReuseContext?) async throws -> ASRTranscript
     private let loadModel: ModelLoader
     private let warmUpHook: WarmUpHook?
+    private let testTranscriber: Transcriber?
 
     init(
         loadModel: @escaping ModelLoader = ASRService.loadFromDisk,
@@ -114,6 +121,17 @@ actor ASRService {
     ) {
         self.loadModel = loadModel
         self.warmUpHook = warmUpHook
+        self.testTranscriber = nil
+    }
+
+    init(
+        testingSelection: ASRModelSelection,
+        transcribe: @escaping Transcriber
+    ) {
+        self.loadModel = ASRService.loadFromDisk
+        self.warmUpHook = nil
+        self.testTranscriber = transcribe
+        self.currentSelection = testingSelection
     }
 
     struct RecordingLoad: Equatable, Sendable {
@@ -196,7 +214,7 @@ actor ASRService {
 
     // Public read-only property for readiness check
     var isReady: Bool {
-        asrManager != nil
+        asrManager != nil || testTranscriber != nil
     }
 
     var status: ASRServiceStatus {
@@ -569,12 +587,21 @@ actor ASRService {
         if let recordingLoad {
             guard recordingLoad.generation == loadGeneration else { throw ASRError.notInitialized }
             selection = recordingLoad.selection
+        } else if let testTranscriber {
+            let _ = testTranscriber
+            let configSelection = configuration?.asrSelection ?? currentSelection
+            guard let configSelection else { throw ASRError.notInitialized }
+            selection = configSelection
         } else {
             let config = configuration ?? ModelsConfiguration.load()
             try await initialize(using: config)
             selection = config.asrSelection
         }
         try Task.checkCancellation()
+        if let testTranscriber {
+            guard currentSelection == selection else { throw ASRError.notInitialized }
+            return try await testTranscriber(pcm, reuse)
+        }
         guard currentSelection == selection, let asrManager else {
             throw ASRError.notInitialized
         }

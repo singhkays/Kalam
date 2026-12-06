@@ -1,0 +1,239 @@
+import AVFoundation
+import KalamTextEngine
+import XCTest
+@testable import Kalam_test
+
+/// Diagnostic + regression suite for Open Capture Item 1:
+/// early stops in `AudioRecorder.stopWithEarlyExit` when speech resumes after a pause.
+///
+/// Separates **capture completeness** (whether the drained PCM retains the resumed
+/// speech burst) from **recognition parity** (whether `SpeculativeASRSession` +
+/// `AudioPreparation` retain and decode both bursts once captured), and measures
+/// the explicit quiet-room latency tradeoff of extending the post-roll silence gate.
+@MainActor
+final class ResumedSpeechEarlyStopTests: XCTestCase {
+    private func buffer(seconds: Double, amplitude: Float, sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+        let frames = AVAudioFrameCount(sampleRate * seconds)
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        buf.frameLength = frames
+        if amplitude > 0 {
+            let rateF = Float(sampleRate)
+            for i in 0..<Int(frames) {
+                let phase = (Float(i) / rateF) * (2 * Float.pi) * 220
+                buf.floatChannelData![0][i] = amplitude * sin(phase)
+            }
+        }
+        return buf
+    }
+
+    private func streamPostKeyUp(
+        recorder: AudioRecorder,
+        segments: [(seconds: Double, amplitude: Float)]
+    ) -> Task<Void, Never> {
+        Task { [weak recorder] in
+            for segment in segments {
+                let stepSeconds = 0.02
+                let steps = max(1, Int((segment.seconds / stepSeconds).rounded()))
+                for _ in 0..<steps {
+                    if Task.isCancelled { return }
+                    recorder?.process(buffer: buffer(seconds: stepSeconds, amplitude: segment.amplitude))
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            while !Task.isCancelled {
+                recorder?.process(buffer: buffer(seconds: 0.02, amplitude: 0.0))
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+    }
+
+    private func countActiveSamples(in samples: ArraySlice<Float>, threshold: Float = 0.05) -> Int {
+        samples.reduce(0) { $0 + (abs($1) > threshold ? 1 : 0) }
+    }
+
+    func testPreKeyUpPauseCreditStopsEarlyBeforeResumedSpeechArrives() async {
+        // Pre-key-up: 400 ms speech + 100 ms pause -> preKeyUpCredit shrinks
+        // effectiveMinMs to 15 ms, minPostKeyUpChecks to 2, and credits 100 ms.
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        recorder.process(buffer: buffer(seconds: 0.40, amplitude: 0.4))
+        recorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
+        let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
+
+        let feeder = streamPostKeyUp(recorder: recorder, segments: [
+            (0.06, 0.0),  // 60 ms more pause after key-up
+            (0.24, 0.4),  // resumed speech burst
+            (0.16, 0.0),  // trailing silence
+        ])
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        let start = CFAbsoluteTimeGetCurrent()
+        var captured = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 1500
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        defer { captured.secureZero() }
+
+        // Production behavior: exits within the credited quiet budget (< 65 ms),
+        // which causes capture incompleteness for speech resuming at +60 ms.
+        XCTAssertLessThan(elapsedMs, 65)
+        let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
+        XCTAssertEqual(countActiveSamples(in: postKeyUpTail), 0, "Pre-key-up credit exited before resumed speech arrived")
+    }
+
+    func testPostKeyUpInsertedPauseExceedingHighSnrGateStopsEarlyWithinEffectiveMax() async {
+        // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
+        // followed by a 140 ms inserted pause before resumed speech.
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0.0))
+        recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
+        let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
+
+        let feeder = streamPostKeyUp(recorder: recorder, segments: [
+            (0.14, 0.0),  // 140 ms pause (> 65 ms high-SNR quiet target, well inside 450 ms effectiveMaxMs)
+            (0.24, 0.4),  // resumed speech
+            (0.16, 0.0),
+        ])
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        let start = CFAbsoluteTimeGetCurrent()
+        var captured = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 1500
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        defer { captured.secureZero() }
+
+        // Stops during the 140 ms pause (~65–110 ms) before resumed speech arrives,
+        // even though effectiveMaxMs (450 ms) still had >300 ms remaining.
+        XCTAssertGreaterThanOrEqual(elapsedMs, 55)
+        XCTAssertLessThan(elapsedMs, 130)
+        let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
+        XCTAssertEqual(countActiveSamples(in: postKeyUpTail), 0, "High-SNR quiet gate exited during inserted pause")
+    }
+
+    func testWaitingThroughPauseRecoversCaptureCompletenessAndRecognitionParityButRegressesQuietLatency() async throws {
+        // 1. Capture completeness with relaxed quiet gate (waiting past 140 ms pause)
+        let relaxedConstants = PostRollDecision.ExtensionConstants(
+            quietToStopMs: 220,
+            highSnrQuietToStopMs: 220,
+            creditedMinMs: 60
+        )
+        let relaxedConfig = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(relaxedConstants)
+        )
+
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0.0))
+        recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
+        let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
+
+        let feeder = streamPostKeyUp(recorder: recorder, segments: [
+            (0.14, 0.0),
+            (0.24, 0.4),
+            (0.24, 0.0),
+        ])
+        var completeCapture = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: relaxedConfig,
+            segmentEstimateMs: 2000
+        )
+        feeder.cancel()
+        defer { completeCapture.secureZero() }
+
+        let postKeyUpActive = countActiveSamples(in: completeCapture.dropFirst(preKeyUpSamples))
+        XCTAssertGreaterThan(postKeyUpActive, 2_000, "Waiting past the pause must retain the resumed speech burst")
+
+        // 2. Recognition parity on complete capture: stale pre-pause speculative decode
+        // is rejected by `canReuse`, and full-clip AudioPreparation keeps both bursts.
+        XCTAssertFalse(SpeculativeASRPolicy.canReuse(
+            snapshotSampleCount: preKeyUpSamples,
+            finalSamples: completeCapture,
+            floorMarginDb: relaxedConstants.floorMarginDb
+        ))
+        let preparation = AudioPreparation()
+        let prepInput = completeCapture
+        let preparedOpt = await preparation.prepare(samples: consume prepInput, padMs: 300)
+        var prepared = try XCTUnwrap(preparedOpt)
+        defer { prepared.samples.secureZero() }
+        XCTAssertEqual(prepared.quality?.verdict, true)
+        XCTAssertGreaterThan(prepared.trimmedSampleCount, 10_000)
+
+        // 3. Explicit causal latency tradeoff: the same relaxed constants add >100 ms
+        // even with pre-key-up quiet credit (violating the < 65 ms quiet-room budget
+        // pinned by PostRollEarlyExitIntegrationTests), and >180 ms when speech is active at key-up.
+        let quietRecorder = AudioRecorder()
+        quietRecorder.beginCollectingForTesting()
+        let quietGen = quietRecorder.captureGeneration
+        quietRecorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
+        quietRecorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
+        let quietFeeder = streamPostKeyUp(recorder: quietRecorder, segments: [])
+        defer { quietFeeder.cancel() }
+
+        let quietStart = CFAbsoluteTimeGetCurrent()
+        var quietSamples = await quietRecorder.stopWithEarlyExit(
+            pinnedGeneration: quietGen,
+            config: relaxedConfig,
+            segmentEstimateMs: 2000
+        )
+        let quietElapsedMs = (CFAbsoluteTimeGetCurrent() - quietStart) * 1000
+        quietSamples.secureZero()
+        XCTAssertGreaterThanOrEqual(quietElapsedMs, 100)
+    }
+
+    func testResumedSpeechArrivingBeforeQuietGateClosesResetsCreditAndPreservesAudio() async {
+        // When speech resumes at +35 ms after active key-up (before the 60 ms min
+        // and 65 ms quiet gate expire), analyzeTail resets quiet tracking and keeps it.
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+        recorder.process(buffer: buffer(seconds: 0.06, amplitude: 0.0))
+        recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
+        let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
+
+        let feeder = streamPostKeyUp(recorder: recorder, segments: [
+            (0.03, 0.0),  // brief 30 ms gap (< 65 ms gate)
+            (0.16, 0.4),  // resumed speech arrives while post-roll is still open
+            (0.12, 0.0),
+        ])
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        let start = CFAbsoluteTimeGetCurrent()
+        var captured = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 2000
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        defer { captured.secureZero() }
+
+        XCTAssertGreaterThanOrEqual(elapsedMs, 150)
+        XCTAssertGreaterThan(countActiveSamples(in: captured.dropFirst(preKeyUpSamples)), 1_500)
+    }
+}

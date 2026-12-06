@@ -362,24 +362,80 @@ final class PasteService {
         }
     }
 
+    @MainActor
+    final class PasteMetricsCollector {
+        private let nowNanos: () -> UInt64
+        private var axResolveNanos: UInt64 = 0
+        private var pasteSettleNanos: UInt64 = 0
+        private var dispatchNanos: UInt64 = 0
+        private var verifiedInsertNanos: UInt64 = 0
+        var pasteLeg: InteractionStageMetrics.PasteLeg = .none
+        var recovery: InteractionStageMetrics.Recovery = .none
+
+        init(nowNanos: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+            self.nowNanos = nowNanos
+        }
+
+        func mark() -> UInt64 { nowNanos() }
+
+        func addAxResolve(since start: UInt64) {
+            let end = nowNanos()
+            if end >= start { axResolveNanos &+= (end - start) }
+        }
+
+        func addPasteSettle(since start: UInt64) {
+            let end = nowNanos()
+            if end >= start { pasteSettleNanos &+= (end - start) }
+        }
+
+        func addDispatch(since start: UInt64) {
+            let end = nowNanos()
+            if end >= start { dispatchNanos &+= (end - start) }
+        }
+
+        func addVerifiedInsert(since start: UInt64) {
+            let end = nowNanos()
+            if end >= start { verifiedInsertNanos &+= (end - start) }
+        }
+
+        var axResolveMs: Int { Self.roundedMs(axResolveNanos) }
+        var pasteSettleMs: Int { Self.roundedMs(pasteSettleNanos) }
+        var dispatchMs: Int { Self.roundedMs(dispatchNanos) }
+        var verifiedInsertMs: Int { Self.roundedMs(verifiedInsertNanos) }
+
+        private static func roundedMs(_ nanos: UInt64) -> Int {
+            Int((Double(nanos) / 1_000_000.0).rounded())
+        }
+    }
+
     func pasteAfterActivation(
         _ text: String,
         destination: Destination,
         expectedElement: AXUIElement? = nil,
-        bringToFront: (Destination) async -> Bool
+        bringToFront: (Destination) async -> Bool,
+        metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
         defer { releasePasteTurn() }
         try Task.checkCancellation()
         guard destination.isAlive() else { throw PasteServiceError.destinationUnavailable }
+        var activated = false
         if strategies.frontmostPID() != destination.pid {
-            guard await bringToFront(destination) else {
+            let activateStart = metrics?.mark() ?? 0
+            let didActivate = await bringToFront(destination)
+            if let metrics { metrics.addPasteSettle(since: activateStart) }
+            guard didActivate else {
                 try Task.checkCancellation()
                 throw PasteServiceError.destinationUnavailable
             }
+            activated = true
         }
         try await performPaste(text, preferPid: destination.pid, pidPostingEnabled: false,
-                               targetIsAlive: destination.isAlive, expectedElement: expectedElement)
+                               targetIsAlive: destination.isAlive, expectedElement: expectedElement,
+                               metrics: metrics)
+        if activated, let metrics, metrics.recovery == .none {
+            metrics.recovery = .activatedApp
+        }
     }
 
     func paste(_ text: String) async throws {
@@ -432,6 +488,10 @@ final class PasteService {
         return PrefetchedClipboardSnapshot(changeCount: before, result: result)
     }
 
+    var currentActiveModifierFlags: CGEventFlags {
+        strategies.activeModifierFlags()
+    }
+
     func prefetchClipboardSnapshotIfLikelyCmdV(
         textUTF16Count: Int,
         targetElement: AXUIElement?,
@@ -450,7 +510,8 @@ final class PasteService {
         skipDescendantSearch: Bool = false,
         prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
         keyEventSettleDelayMs: Int = 0,
-        keyEventSettleElapsedMs: Int = 0
+        keyEventSettleElapsedMs: Int = 0,
+        metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
         defer { releasePasteTurn() }
@@ -463,7 +524,8 @@ final class PasteService {
             skipDescendantSearch: skipDescendantSearch,
             prefetchedClipboard: prefetchedClipboard,
             keyEventSettleDelayMs: keyEventSettleDelayMs,
-            keyEventSettleElapsedMs: keyEventSettleElapsedMs
+            keyEventSettleElapsedMs: keyEventSettleElapsedMs,
+            metrics: metrics
         )
     }
 
@@ -476,7 +538,8 @@ final class PasteService {
         skipDescendantSearch: Bool = false,
         prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
         keyEventSettleDelayMs: Int = 0,
-        keyEventSettleElapsedMs: Int = 0
+        keyEventSettleElapsedMs: Int = 0,
+        metrics: PasteMetricsCollector? = nil
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         let expectedPID = preferPid ?? strategies.frontmostPID()
@@ -521,6 +584,10 @@ final class PasteService {
         }
 
         func resolveAndValidateFocus() async throws -> AXUIElement? {
+            let resolveStart = metrics?.mark() ?? 0
+            defer {
+                if let metrics { metrics.addAxResolve(since: resolveStart) }
+            }
             try validateFrontmost()
             let resolution = await focusedResolution(skipDescendantSearch: skipDescendantSearch)
             try Task.checkCancellation()
@@ -536,6 +603,10 @@ final class PasteService {
 
         @discardableResult
         func recheckFocusForDelivery(allowNewlyResolvedElement: Bool = true) async throws -> AXUIElement? {
+            let resolveStart = metrics?.mark() ?? 0
+            defer {
+                if let metrics { metrics.addAxResolve(since: resolveStart) }
+            }
             try validateFrontmost()
             // Avoid the 50 ms descendant crawl on partial-AX apps during delivery rechecks.
             let resolution = await focusedResolution(skipDescendantSearch: true)
@@ -556,16 +627,20 @@ final class PasteService {
         var focusResolvedAfterWrite = false
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: preferPid.flatMap(strategies.bundleIDForPID))
+        let attemptedInitialAX = element != nil && !forcePaste
         if let element, !forcePaste,
-           try await insertAndVerify(into: element, text: text, validate: validateFrontmost) {
+           try await insertAndVerify(into: element, text: text, validate: validateFrontmost, metrics: metrics) {
+            metrics?.pasteLeg = .ax
             logLeg("ax", count: text.count)
             return
         }
 
+        let settleStart = metrics?.mark() ?? 0
         try await waitForKeyEventSettle(
             maxDelayMs: keyEventSettleDelayMs,
             elapsedSinceKeyUpMs: keyEventSettleElapsedMs
         )
+        if let metrics { metrics.addPasteSettle(since: settleStart) }
 
         let willAttemptChunkedUnicode = strategies.postUnicodeText == nil &&
             !PasteService.unicodeEventChunks(text.utf16).isEmpty
@@ -573,6 +648,7 @@ final class PasteService {
             currentElement = try await recheckFocusForDelivery()
         }
 
+        let unicodeStart = metrics?.mark() ?? 0
         let unicodePosted: Bool
         if let postUnicodeText = strategies.postUnicodeText {
             unicodePosted = postUnicodeText(text)
@@ -586,12 +662,17 @@ final class PasteService {
                 postChunk: strategies.postUnicodeChunk
             )
         }
+        if let metrics { metrics.addDispatch(since: unicodeStart) }
         if unicodePosted {
+            metrics?.pasteLeg = .unicode
+            if attemptedInitialAX { metrics?.recovery = .fallbackUnicode }
             logLeg("unicode", count: text.count)
             return
         }
 
+        let clipboardAcquireStart = metrics?.mark() ?? 0
         let clipboardWaited = try await acquireClipboard()
+        if let metrics { metrics.addPasteSettle(since: clipboardAcquireStart) }
         var restoration: (snapshot: PasteboardSnapshot, inserted: InsertedPasteboardState)?
         var outcome = PasteOutcome.failed
         defer {
@@ -628,7 +709,9 @@ final class PasteService {
             throw PasteServiceError.clipboardSnapshotUnsafe(failure)
         }
         try Task.checkCancellation()
+        let writeStart = metrics?.mark() ?? 0
         let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: text)
+        if let metrics { metrics.addDispatch(since: writeStart) }
         restoration = (snapshot, inserted)
         let afterWriteRan: Bool
         if let afterClipboardWrite = strategies.afterClipboardWrite {
@@ -637,7 +720,9 @@ final class PasteService {
         } else {
             afterWriteRan = false
         }
+        let commitWaitStart = metrics?.mark() ?? 0
         let commitStatus = await waitForPasteboardCommitStatus(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
+        if let metrics { metrics.addPasteSettle(since: commitWaitStart) }
         currentElement = try await recheckFocusForDelivery()
         if afterWriteRan || commitStatus.didSuspend || currentElement != nil {
             focusResolvedAfterWrite = true
@@ -648,8 +733,13 @@ final class PasteService {
         try Task.checkCancellation()
         let pasteKeyCode = strategies.pasteKeyCode()
         if pidPostingEnabled, let preferPid {
-            if strategies.postCmdVToPid(preferPid, pasteKeyCode) {
+            let pidPostStart = metrics?.mark() ?? 0
+            let pidPosted = strategies.postCmdVToPid(preferPid, pasteKeyCode)
+            if let metrics { metrics.addDispatch(since: pidPostStart) }
+            if pidPosted {
                 outcome = .cmdV
+                metrics?.pasteLeg = .cmdVPid
+                if attemptedInitialAX { metrics?.recovery = .fallbackCmdVPid }
                 logLeg("cmd-v-pid", count: text.count)
                 return
             }
@@ -659,8 +749,15 @@ final class PasteService {
             }
             try Task.checkCancellation()
         }
-        if strategies.postCmdV(pasteKeyCode) {
+        let cmdVStart = metrics?.mark() ?? 0
+        let cmdVPosted = strategies.postCmdV(pasteKeyCode)
+        if let metrics { metrics.addDispatch(since: cmdVStart) }
+        if cmdVPosted {
             outcome = .cmdV
+            metrics?.pasteLeg = .cmdV
+            if attemptedInitialAX || (pidPostingEnabled && preferPid != nil) {
+                metrics?.recovery = .fallbackCmdV
+            }
             logLeg("cmd-v", count: text.count)
             return
         }
@@ -670,8 +767,10 @@ final class PasteService {
             currentElement = try await resolveAndValidateFocus()
         }
         if let currentElement, forcePaste || element.map({ CFEqual($0, currentElement) }) != true {
-            if try await insertAndVerify(into: currentElement, text: text, validate: validateFrontmost) {
+            if try await insertAndVerify(into: currentElement, text: text, validate: validateFrontmost, metrics: metrics) {
                 outcome = .accessibility
+                metrics?.pasteLeg = .axFallback
+                metrics?.recovery = .fallbackAX
                 logLeg("ax-fallback", count: text.count)
                 return
             }
@@ -679,7 +778,12 @@ final class PasteService {
         throw PasteServiceError.pasteExecutionFailed(reason: "The insertion methods declined the request.")
     }
 
-    func paste(into element: AXUIElement, text: String, destination: Destination? = nil) async throws {
+    func paste(
+        into element: AXUIElement,
+        text: String,
+        destination: Destination? = nil,
+        metrics: PasteMetricsCollector? = nil
+    ) async throws {
         try await acquirePasteTurn()
         defer { releasePasteTurn() }
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
@@ -689,12 +793,16 @@ final class PasteService {
             if let destination, !destination.isAlive() { throw PasteServiceError.destinationUnavailable }
             return try await validateElement(element, expectedPID: destination?.pid)
         }
+        let validateStart = metrics?.mark() ?? 0
         let initialMetadata = try await validate()
+        if let metrics { metrics.addAxResolve(since: validateStart) }
         let pid = destination?.pid ?? initialMetadata.pid
         guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)),
-              try await insertAndVerify(into: element, text: text, validate: { _ = try await validate() }) else {
+              try await insertAndVerify(into: element, text: text, validate: { _ = try await validate() }, metrics: metrics) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
         }
+        metrics?.pasteLeg = .axCaptured
+        metrics?.recovery = .capturedElement
         logLeg("ax-captured", count: text.count)
     }
 
@@ -1021,8 +1129,10 @@ final class PasteService {
     private func insertAndVerify(
         into element: AXUIElement,
         text: String,
-        validate: () async throws -> Void
+        validate: () async throws -> Void,
+        metrics: PasteMetricsCollector? = nil
     ) async throws -> Bool {
+        let preReadStart = metrics?.mark() ?? 0
         let overrideMs = UserDefaults.standard.integer(forKey: "internal.paste.setVerifyTimeoutOverrideMs")
         let timeoutOverrideSeconds: Float? = overrideMs > 0 ? Float(overrideMs) / 1000 : nil
         let token = AXElementToken(element)
@@ -1070,13 +1180,16 @@ final class PasteService {
         try Task.checkCancellation()
         try await validate()
         try Task.checkCancellation()
+        if let metrics { metrics.addVerifiedInsert(since: preReadStart) }
 
+        let setStart = metrics?.mark() ?? 0
         let setResult: AXError
         if let customSet = strategies.axSetSelectedText {
             setResult = customSet(element, text)
         } else {
             setResult = await strategies.accessibilityWorker.setSelectedText(token: token, text: text)
         }
+        if let metrics { metrics.addDispatch(since: setStart) }
         switch setResult {
         case .success:
             break
@@ -1084,6 +1197,10 @@ final class PasteService {
             return false
         default:
             throw PasteServiceError.deliveryUnconfirmed
+        }
+        let verifyStart = metrics?.mark() ?? 0
+        defer {
+            if let metrics { metrics.addVerifiedInsert(since: verifyStart) }
         }
         // Without a baseline, even an exact match cannot prove this write changed the field.
         guard !Task.isCancelled, let before = baseline.value else { throw PasteServiceError.deliveryUnconfirmed }
