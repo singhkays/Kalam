@@ -38,11 +38,39 @@ final class DictationOverlayController {
         case error(message: String, action: OverlayAction?)
     }
 
+    struct PlacementScreen: Equatable {
+        let id: String
+        let frame: CGRect
+        let visibleFrame: CGRect
+
+        init(_ screen: NSScreen) {
+            self.id = "\(ObjectIdentifier(screen))"
+            self.frame = screen.frame
+            self.visibleFrame = screen.visibleFrame
+        }
+
+        init(id: String, frame: CGRect, visibleFrame: CGRect) {
+            self.id = id
+            self.frame = frame
+            self.visibleFrame = visibleFrame
+        }
+
+        @MainActor
+        static func liveScreens() -> [PlacementScreen] {
+            NSScreen.screens.map { PlacementScreen($0) }
+        }
+    }
+
     private var window: NSWindow?
-    private var placementScreen: NSScreen?
+    private var placementScreen: PlacementScreen?
     private var stateTask: Task<Void, Never>?
+    private var placementTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
+    private let accessibilityWorker: AccessibilityWorker
+    private let screensProvider: () -> [PlacementScreen]
+    private let mainScreenProvider: () -> PlacementScreen?
+    private let frontmostAppSnapshotProvider: () -> AccessibilityAppSnapshot?
     private var waveformProvider: (() -> [Float])?
     /// record-time paste target capture: injected by the app — pastes a held transcript into the current frontmost app.
     private var pasteHeldTranscriptAction: (() -> Void)?
@@ -65,13 +93,36 @@ final class DictationOverlayController {
     /// Phase 2/3: published presentation for the (sole) SwiftUI surfaces.
     private let presentationState = IndicatorPresentationState()
     /// Monotonic generation bumped on every show transition and hide request so
-    /// a stale fade-out completion handler cannot hide or wipe a newer session.
+    /// a stale fade-out completion handler or AX placement lookup cannot hide,
+    /// wipe, or move a hidden or newer session's overlay.
     private var visibilityGeneration: UInt64 = 0
     private var isPresentingHeldTranscript = false
+    private var isOverlayActive = false
+
+    init(
+        accessibilityWorker: AccessibilityWorker = .shared,
+        screensProvider: @escaping () -> [PlacementScreen] = { PlacementScreen.liveScreens() },
+        mainScreenProvider: @escaping () -> PlacementScreen? = { NSScreen.main.map { PlacementScreen($0) } },
+        frontmostAppSnapshotProvider: @escaping () -> AccessibilityAppSnapshot? = {
+            AccessibilityAppSnapshot(application: NSWorkspace.shared.frontmostApplication)
+        }
+    ) {
+        self.accessibilityWorker = accessibilityWorker
+        self.screensProvider = screensProvider
+        self.mainScreenProvider = mainScreenProvider
+        self.frontmostAppSnapshotProvider = frontmostAppSnapshotProvider
+    }
 
     var presentationStateForTesting: IndicatorPresentationState { presentationState }
     var isWindowVisibleForTesting: Bool { window?.isVisible ?? false }
     var isShowingHeldTranscriptForTesting: Bool { isPresentingHeldTranscript }
+    var placementScreenForTesting: PlacementScreen? { placementScreen }
+    var windowFrameForTesting: CGRect? { window?.frame }
+    var placementTaskForTesting: Task<Void, Never>? { placementTask }
+
+    func invalidatePlacementScreenForTesting() {
+        placementScreen = nil
+    }
 
     func setWaveformProvider(_ provider: @escaping () -> [Float]) {
         waveformProvider = provider
@@ -111,10 +162,9 @@ final class DictationOverlayController {
     /// change AppKit drops the old instance from NSScreen.screens, so a
     /// non-member is stale by definition. False invalidation (same display,
     /// new instance) only costs one re-resolve to the same display.
-    private func validatedPlacementScreen() -> NSScreen? {
+    private func validatedPlacementScreen() -> PlacementScreen? {
         guard let ps = placementScreen else { return nil }
-        guard NSScreen.screens.contains(where: { $0 === ps }) else { return nil }
-        return ps
+        return screensProvider().first(where: { $0.id == ps.id })
     }
 
     func showRecording(isHoldMode: Bool) {
@@ -182,8 +232,11 @@ final class DictationOverlayController {
         let hideGeneration = visibilityGeneration
         isPresentingHeldTranscript = false
         window?.ignoresMouseEvents = true
+        isOverlayActive = false
         stateTask?.cancel()
         stateTask = nil
+        placementTask?.cancel()
+        placementTask = nil
         stopWaveformUpdates()
         stopTimerUpdates()
         // Pause frame-driven SwiftUI animations (TimelineView) immediately
@@ -216,6 +269,8 @@ final class DictationOverlayController {
     private func transition(to state: OverlayState, autoHideAfter: TimeInterval?,
                             targetAppName: String = "", targetAppIcon: NSImage? = nil) {
         visibilityGeneration &+= 1
+        let showGeneration = visibilityGeneration
+        isOverlayActive = true
         stateTask?.cancel()
         stateTask = nil
         if case .error(_, .pasteHeldTranscript) = state {
@@ -223,6 +278,8 @@ final class DictationOverlayController {
         } else {
             isPresentingHeldTranscript = false
         }
+        placementTask?.cancel()
+        placementTask = nil
         ensureWindow()
         let showsWaveform = isRecordingState(state)
         // K-48: whisper shrinks listening+transcribing to the pill; everything else keeps the deck.
@@ -253,7 +310,8 @@ final class DictationOverlayController {
             }
         }
         if validatedPlacementScreen() == nil {
-            placementScreen = resolvePlacementScreen() ?? fallbackScreen()
+            placementScreen = fallbackScreen()
+            schedulePlacementResolution(generation: showGeneration)
         }
         if let screen = validatedPlacementScreen() ?? fallbackScreen() {
             positionWindow(on: screen)
@@ -474,12 +532,12 @@ final class DictationOverlayController {
         window = w
     }
 
-    private func positionWindow(on screen: NSScreen) {
+    private func positionWindow(on screen: PlacementScreen) {
         guard let w = window else { return }
         // Belt-and-suspenders: never position on a screen that no longer
         // exists (sleep/disconnect between resolve and position).
-        let live = NSScreen.screens.contains(where: { $0 === screen }) ? screen : (fallbackScreen() ?? screen)
-        if live !== screen { placementScreen = live }
+        let live = screensProvider().first(where: { $0.id == screen.id }) ?? fallbackScreen() ?? screen
+        if live != screen { placementScreen = live }
         let screenFrame = live.visibleFrame
         let placement = GeneralSettingsConfiguration.load().indicatorPlacement
         let frame = frameForPlacement(placement, visibleFrame: screenFrame, screenFrame: live.frame)
@@ -517,7 +575,7 @@ final class DictationOverlayController {
     // MARK: Focus helpers
 
     private func flipAXRect(_ rect: CGRect) -> CGRect {
-        let primaryScreenHeight = NSScreen.main?.frame.height ?? NSScreen.screens.first?.frame.height ?? 0
+        let primaryScreenHeight = mainScreenProvider()?.frame.height ?? screensProvider().first?.frame.height ?? 0
         return CGRect(
             x: rect.minX,
             y: primaryScreenHeight - rect.maxY,
@@ -526,52 +584,63 @@ final class DictationOverlayController {
         )
     }
 
-    private func fallbackScreen() -> NSScreen? {
-        NSScreen.main ?? NSScreen.screens.first
+    private func fallbackScreen() -> PlacementScreen? {
+        mainScreenProvider() ?? screensProvider().first
     }
 
-    private func resolvePlacementScreen() -> NSScreen? {
-        guard let element = AccessibilityFocusResolver.focusedElement() else {
-            return fallbackScreen()
+    private func schedulePlacementResolution(generation: UInt64) {
+        let appSnapshot = frontmostAppSnapshotProvider()
+        placementTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.visibilityGeneration == generation {
+                    self.placementTask = nil
+                }
+            }
+            let rect = await self.accessibilityWorker.focusedElementFrame(appSnapshot: appSnapshot)
+            guard !Task.isCancelled,
+                  self.visibilityGeneration == generation,
+                  self.isOverlayActive,
+                  let rect,
+                  let screen = self.screenContainingAXRect(rect),
+                  screen != self.placementScreen else { return }
+            self.placementScreen = screen
+            self.positionWindow(on: screen)
         }
-        return screenContainingAXElement(element) ?? fallbackScreen()
     }
 
     /// Called once the bounded record-time focus capture lands. Repositions
     /// silently ONLY if the freshly learned screen differs from the one the
-    /// capsule was placed on. No second system-wide AX walk.
+    /// capsule was placed on. No second system-wide AX walk, and AX frame lookup
+    /// runs off `@MainActor` gated on `visibilityGeneration`.
     func refinePlacementIfMoved(focusHint: AXUIElement?) {
-        guard let element = focusHint,
-              let screen = screenContainingAXElement(element),
-              screen != placementScreen else { return }
-        placementScreen = screen
-        positionWindow(on: screen)
-    }
-
-    private func screenContainingAXElement(_ element: AXUIElement) -> NSScreen? {
-        guard AXIsProcessTrusted(), let frame = frameOfAXElement(element) else { return nil }
-        let appKitRect = flipAXRect(frame)
-        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
-        return NSScreen.screens.first(where: { $0.frame.contains(center) })
-    }
-
-    private func frameOfAXElement(_ element: AXUIElement) -> CGRect? {
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        var position = CGPoint.zero
-        var size = CGSize.zero
-
-        if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
-           let p = positionRef,
-           CFGetTypeID(p) == AXValueGetTypeID(),
-           AXValueGetValue((p as! AXValue), .cgPoint, &position),
-           AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-           let s = sizeRef,
-           CFGetTypeID(s) == AXValueGetTypeID(),
-           AXValueGetValue((s as! AXValue), .cgSize, &size) {
-            return CGRect(origin: position, size: size)
+        guard isOverlayActive, let element = focusHint else { return }
+        let generation = visibilityGeneration
+        let token = AXElementToken(element)
+        placementTask?.cancel()
+        placementTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.visibilityGeneration == generation {
+                    self.placementTask = nil
+                }
+            }
+            let rect = await self.accessibilityWorker.elementFrame(token)
+            guard !Task.isCancelled,
+                  self.visibilityGeneration == generation,
+                  self.isOverlayActive,
+                  let rect,
+                  let screen = self.screenContainingAXRect(rect),
+                  screen != self.placementScreen else { return }
+            self.placementScreen = screen
+            self.positionWindow(on: screen)
         }
-        return nil
+    }
+
+    private func screenContainingAXRect(_ rect: CGRect) -> PlacementScreen? {
+        let appKitRect = flipAXRect(rect)
+        let center = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+        return screensProvider().first(where: { $0.frame.contains(center) })
     }
 }
 

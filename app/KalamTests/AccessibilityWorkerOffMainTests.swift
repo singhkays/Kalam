@@ -1,0 +1,410 @@
+import AppKit
+import ApplicationServices
+import XCTest
+@testable import Kalam_test
+
+@MainActor
+final class AccessibilityWorkerOffMainTests: XCTestCase {
+
+    private final class LockedState<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Value
+
+        init(_ initial: Value) {
+            self.storage = initial
+        }
+
+        func withLock<R>(_ body: (inout Value) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&storage)
+        }
+    }
+
+    private func makeEscapeKeyDown() throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 53
+        ))
+    }
+
+    private func makeDefaults(escapeCancels: Bool = true) -> UserDefaults {
+        let suite = "AccessibilityWorkerOffMainTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(escapeCancels, forKey: GeneralSettingsKeys.escapeCancelsRecording)
+        return defaults
+    }
+
+    private func measureMainThreadTicks(while running: @escaping @MainActor () async throws -> Void) async throws -> (ticks: Int, maxGapMs: Double) {
+        var ticks = 0
+        var lastTick = CFAbsoluteTimeGetCurrent()
+        var maxGapMs = 0.0
+        var active = true
+
+        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+            guard active else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            let gapMs = (now - lastTick) * 1000.0
+            if gapMs > maxGapMs { maxGapMs = gapMs }
+            lastTick = now
+            ticks += 1
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        defer {
+            active = false
+            timer.invalidate()
+        }
+
+        try await running()
+        return (ticks, maxGapMs)
+    }
+
+    func testStalledAXResolveAndReadKeepMainActorResponsiveAndRespectEscape() async throws {
+        let fakeToken = AXElementToken(AXUIElementCreateSystemWide())
+        let state = LockedState((
+            document: "before",
+            setCalls: 0,
+            ranOffMain: true,
+            onResolveEnter: (@Sendable () -> Void)?(nil)
+        ))
+
+        var backend = AccessibilityWorker.Backend()
+        backend.isProcessTrusted = { true }
+        backend.resolveFocusedElement = { snapshot, _ in
+            if Thread.isMainThread {
+                state.withLock { $0.ranOffMain = false }
+            }
+            let callback = state.withLock { $0.onResolveEnter }
+            callback?()
+            Thread.sleep(forTimeInterval: 0.45)
+            return .success(AccessibilityFocusedElementResolution(
+                element: fakeToken.element,
+                appName: snapshot?.localizedName ?? "StalledEditor",
+                strategy: "test-stalled"
+            ))
+        }
+        backend.elementPid = { _ in
+            if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
+            return 42
+        }
+        backend.elementRole = { _ in
+            if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
+            return "AXTextField"
+        }
+        backend.elementSubrole = { _ in nil }
+        backend.elementValue = { _ in
+            if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
+            Thread.sleep(forTimeInterval: 0.15)
+            return state.withLock { $0.document }
+        }
+        backend.elementSelection = { _ in NSRange(location: 6, length: 0) }
+        backend.setSelectedText = { _, text in
+            if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
+            state.withLock {
+                $0.setCalls += 1
+                $0.document += text
+            }
+            return .success
+        }
+
+        let worker = AccessibilityWorker(backend: backend, queueLabel: "test.ax.stalled.paste")
+        var strategies = PasteService.PasteStrategies()
+        strategies.accessibilityWorker = worker
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.frontmostAppSnapshot = { AccessibilityAppSnapshot(pid: 42, localizedName: "StalledEditor") }
+        strategies.postUnicodeText = { _ in XCTFail("Should succeed via AX"); return false }
+        strategies.postCmdV = { _ in XCTFail("Should succeed via AX"); return false }
+
+        let paster = PasteService(strategies: strategies)
+        let metrics = try await measureMainThreadTicks {
+            try await paster.paste(" world", preferPid: 42, pidPostingEnabled: false)
+        }
+        print("[1.2-Metric] paste-stalled-ax ticks=\(metrics.ticks) maxMainGapMs=\(String(format: "%.2f", metrics.maxGapMs))")
+
+        let snapshot = state.withLock { $0 }
+        XCTAssertTrue(snapshot.ranOffMain, "All AX IPC backend calls must execute off the main thread")
+        XCTAssertEqual(snapshot.setCalls, 1)
+        XCTAssertEqual(snapshot.document, "before world")
+        XCTAssertGreaterThanOrEqual(metrics.ticks, 15, "MainActor runloop must stay responsive while AX IPC blocks for 600ms")
+        XCTAssertLessThan(metrics.maxGapMs, 100.0, "MainActor must not experience the 450ms AX IPC stall")
+
+        // Now verify Escape cancellation during an in-flight stalled AX resolve (< 25ms response).
+        let (enteredStream, enteredContinuation) = AsyncStream<CFAbsoluteTime>.makeStream()
+        let pasteErrorBox = LockedState<Error?>(nil)
+        state.withLock {
+            $0.document = "before"
+            $0.setCalls = 0
+            $0.onResolveEnter = { enteredContinuation.yield(CFAbsoluteTimeGetCurrent()) }
+        }
+        let runtime = DictationRuntime(paster: paster, accessibilityWorker: worker)
+        runtime.overlay.prewarm()
+        let defaults = makeDefaults(escapeCancels: true)
+        let session = runtime.beginDictationForTesting(phase: .transcribing)
+        let destination = PasteService.Destination(pid: 42, name: "StalledEditor", isAlive: { true })
+        XCTAssertTrue(runtime.acceptTranscribedText("Dictated text", session: session, destination: destination))
+
+        let transcription = Task {
+            do {
+                try await paster.paste("Dictated text", preferPid: 42, pidPostingEnabled: false)
+            } catch {
+                pasteErrorBox.withLock { $0 = error }
+            }
+        }
+        runtime.setDictationWorkForTesting(session: session, transcription: transcription)
+
+        var enteredIterator = enteredStream.makeAsyncIterator()
+        let maybeEnteredAt = await enteredIterator.next()
+        let axEnteredAt = try XCTUnwrap(maybeEnteredAt)
+
+        let escStart = CFAbsoluteTimeGetCurrent()
+        runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
+        let escNow = CFAbsoluteTimeGetCurrent()
+        let escElapsedMs = (escNow - escStart) * 1000.0
+        let sinceAXEnterMs = (escNow - axEnteredAt) * 1000.0
+        print("[1.2-Metric] paste-escape-latencyMs=\(String(format: "%.2f", escElapsedMs)) sinceAXEnterMs=\(String(format: "%.2f", sinceAXEnterMs))")
+
+        XCTAssertLessThan(escElapsedMs, 25.0, "Escape handling on @MainActor must complete promptly without waiting for stalled AX IPC")
+        XCTAssertLessThan(sinceAXEnterMs, 100.0, "Escape must run while the 450ms AX IPC is still blocked, not after it unblocks")
+        XCTAssertTrue(transcription.isCancelled)
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .held))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "Dictated text")
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Transcript ready. Paste into StalledEditor?")
+
+        await transcription.value
+        let caughtError = pasteErrorBox.withLock { $0 }
+        XCTAssertTrue(caughtError is CancellationError, "Cancelled paste must throw CancellationError before writing (got \(String(describing: caughtError)))")
+        XCTAssertEqual(state.withLock { $0.setCalls }, 0, "Cancelled paste must not write to stalled editor")
+    }
+
+    func testStalledRecordingFocusCaptureDoesNotBlockMainActorOrEscape() async throws {
+        let (enteredStream, enteredContinuation) = AsyncStream<CFAbsoluteTime>.makeStream()
+        let ranOffMain = LockedState(true)
+
+        var backend = AccessibilityWorker.Backend()
+        backend.resolveFocusedElement = { snapshot, _ in
+            if Thread.isMainThread { ranOffMain.withLock { $0 = false } }
+            enteredContinuation.yield(CFAbsoluteTimeGetCurrent())
+            Thread.sleep(forTimeInterval: 0.45)
+            return .success(AccessibilityFocusedElementResolution(
+                element: AXUIElementCreateSystemWide(),
+                appName: snapshot?.localizedName ?? "StalledEditor",
+                strategy: "test-stalled"
+            ))
+        }
+
+        let worker = AccessibilityWorker(backend: backend, queueLabel: "test.ax.stalled.recording")
+        let runtime = DictationRuntime(accessibilityWorker: worker)
+        runtime.overlay.prewarm()
+        let defaults = makeDefaults(escapeCancels: true)
+        let session = runtime.beginDictationForTesting(phase: .recording(locked: false))
+
+        runtime.beginRecordingFocusCaptureForTesting(
+            session: session,
+            appSnapshot: AccessibilityAppSnapshot(pid: 42, localizedName: "StalledEditor")
+        )
+        let focusTask = try XCTUnwrap(runtime.focusCaptureForTesting)
+
+        var iterator = enteredStream.makeAsyncIterator()
+        let maybeEnteredAt = await iterator.next()
+        let axEnteredAt = try XCTUnwrap(maybeEnteredAt)
+
+        let metrics = try await measureMainThreadTicks {
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        print("[1.2-Metric] recording-focus-stalled-ax ticks=\(metrics.ticks) maxMainGapMs=\(String(format: "%.2f", metrics.maxGapMs))")
+        XCTAssertGreaterThanOrEqual(metrics.ticks, 5, "MainActor ticks must continue while recording focus capture is stalled")
+        XCTAssertLessThan(metrics.maxGapMs, 50.0)
+
+        let escStart = CFAbsoluteTimeGetCurrent()
+        runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
+        let escNow = CFAbsoluteTimeGetCurrent()
+        let escElapsedMs = (escNow - escStart) * 1000.0
+        let sinceAXEnterMs = (escNow - axEnteredAt) * 1000.0
+        print("[1.2-Metric] recording-escape-latencyMs=\(String(format: "%.2f", escElapsedMs)) sinceAXEnterMs=\(String(format: "%.2f", sinceAXEnterMs))")
+
+        XCTAssertLessThan(escElapsedMs, 25.0, "Escape during stalled recording focus capture must not wait for AX IPC")
+        XCTAssertLessThan(sinceAXEnterMs, 250.0, "Escape must complete before the 450ms AX IPC unblocks")
+        XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
+        XCTAssertEqual(runtime.overlayMessageForTesting, "Recording canceled")
+        XCTAssertTrue(focusTask.isCancelled)
+
+        await focusTask.value
+        XCTAssertTrue(ranOffMain.withLock { $0 })
+        XCTAssertNil(runtime.targetElementForTesting, "Cancelled focus capture must not populate targetElement")
+    }
+
+    func testSequentialPasteRequestsPreserveStrictFIFOOrdering() async throws {
+        let fakeToken = AXElementToken(AXUIElementCreateSystemWide())
+        let (firstEnteredStream, firstEnteredContinuation) = AsyncStream<Void>.makeStream()
+        let state = LockedState((document: "", insertedOrder: [String](), firstEnteredSent: false))
+
+        var backend = AccessibilityWorker.Backend()
+        backend.isProcessTrusted = { true }
+        backend.resolveFocusedElement = { snapshot, _ in
+            if !state.withLock({ let was = $0.firstEnteredSent; $0.firstEnteredSent = true; return was }) {
+                firstEnteredContinuation.yield()
+                Thread.sleep(forTimeInterval: 0.25)
+            } else {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return .success(AccessibilityFocusedElementResolution(
+                element: fakeToken.element,
+                appName: snapshot?.localizedName ?? "Editor",
+                strategy: "test-fifo"
+            ))
+        }
+        backend.elementPid = { _ in 42 }
+        backend.elementRole = { _ in "AXTextField" }
+        backend.elementSubrole = { _ in nil }
+        backend.elementValue = { _ in state.withLock { $0.document } }
+        backend.elementSelection = { _ in
+            let len = state.withLock { $0.document.utf16.count }
+            return NSRange(location: len, length: 0)
+        }
+        backend.setSelectedText = { _, text in
+            state.withLock {
+                $0.insertedOrder.append(text)
+                $0.document += text
+            }
+            return .success
+        }
+
+        let worker = AccessibilityWorker(backend: backend, queueLabel: "test.ax.fifo")
+        var strategies = PasteService.PasteStrategies()
+        strategies.accessibilityWorker = worker
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostAppSnapshot = { AccessibilityAppSnapshot(pid: 42, localizedName: "Editor") }
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in false }
+
+        let paster = PasteService(strategies: strategies)
+
+        let first = Task { try await paster.paste("first|", preferPid: 42, pidPostingEnabled: false) }
+        var iterator = firstEnteredStream.makeAsyncIterator()
+        await iterator.next()
+
+        // Submit second and third while first is blocked in AX; FIFO turn order must prevail.
+        let second = Task { try await paster.paste("second|", preferPid: 42, pidPostingEnabled: false) }
+        await Task.yield()
+        let third = Task { try await paster.paste("third", preferPid: 42, pidPostingEnabled: false) }
+
+        try await first.value
+        try await second.value
+        try await third.value
+
+        let finalState = state.withLock { $0 }
+        XCTAssertEqual(finalState.insertedOrder, ["first|", "second|", "third"])
+        XCTAssertEqual(finalState.document, "first|second|third")
+    }
+
+    func testStalledOverlayPlacementUpdatesWhenActiveAndIgnoresStaleResultAfterHideOrNewShow() async throws {
+        let screenA = DictationOverlayController.PlacementScreen(
+            id: "screen-a",
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        let screenB = DictationOverlayController.PlacementScreen(
+            id: "screen-b",
+            frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+        )
+        let fakeToken = AXElementToken(AXUIElementCreateSystemWide())
+        let hooks = LockedState<(onResolve: (@Sendable () -> Void)?, onFrame: (@Sendable () -> Void)?)>((nil, nil))
+
+        var backend = AccessibilityWorker.Backend()
+        backend.isProcessTrusted = { true }
+        backend.resolveFocusedElement = { _, _ in
+            let cb = hooks.withLock { $0.onResolve }
+            cb?()
+            Thread.sleep(forTimeInterval: 0.25)
+            return .success(AccessibilityFocusedElementResolution(
+                element: fakeToken.element,
+                appName: "Editor",
+                strategy: "test-placement"
+            ))
+        }
+        backend.elementFrame = { _ in
+            let cb = hooks.withLock { $0.onFrame }
+            cb?()
+            Thread.sleep(forTimeInterval: 0.25)
+            // AX top-left coordinates mapping into screenB in AppKit coordinates
+            return CGRect(x: 1600, y: 100, width: 200, height: 40)
+        }
+
+        let worker = AccessibilityWorker(backend: backend, queueLabel: "test.ax.overlay")
+        let controller = DictationOverlayController(
+            accessibilityWorker: worker,
+            screensProvider: { [screenA, screenB] },
+            mainScreenProvider: { screenA },
+            frontmostAppSnapshotProvider: { AccessibilityAppSnapshot(pid: 42, localizedName: "Editor") }
+        )
+
+        // 1. Active session: showRecording returns immediately on screenA, then moves to screenB when AX returns.
+        controller.invalidatePlacementScreenForTesting()
+        let showStart = CFAbsoluteTimeGetCurrent()
+        controller.showRecording(isHoldMode: true)
+        let showElapsedMs = (CFAbsoluteTimeGetCurrent() - showStart) * 1000.0
+        XCTAssertLessThan(showElapsedMs, 50.0, "showRecording must not block on AX placement")
+        XCTAssertEqual(controller.placementScreenForTesting, screenA)
+        XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenA.frame.midX, accuracy: 2.0)
+
+        let placementTask1 = try XCTUnwrap(controller.placementTaskForTesting)
+        await placementTask1.value
+        XCTAssertEqual(controller.placementScreenForTesting, screenB)
+        XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenB.frame.midX, accuracy: 2.0)
+
+        // 2. Hidden before AX placement finishes: stale result must be ignored.
+        controller.hide()
+        controller.invalidatePlacementScreenForTesting()
+        let (hideEnteredStream, hideEnteredCont) = AsyncStream<Void>.makeStream()
+        hooks.withLock { $0.onResolve = { hideEnteredCont.yield() } }
+        controller.showRecording(isHoldMode: true)
+        let placementTask2 = try XCTUnwrap(controller.placementTaskForTesting)
+        var hideIter = hideEnteredStream.makeAsyncIterator()
+        await hideIter.next()
+        XCTAssertEqual(controller.placementScreenForTesting, screenA)
+
+        controller.hide()
+        XCTAssertTrue(placementTask2.isCancelled)
+        await placementTask2.value
+        XCTAssertEqual(controller.placementScreenForTesting, screenA, "Stale placement must not move a hidden overlay to screenB")
+        XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenA.frame.midX, accuracy: 2.0)
+        XCTAssertFalse(controller.presentationStateForTesting.isAnimating)
+
+        // 3. Superseded by a newer show before refinePlacementIfMoved finishes: stale result must be ignored.
+        hooks.withLock { $0.onResolve = nil }
+        controller.invalidatePlacementScreenForTesting()
+        controller.prewarm()
+        XCTAssertEqual(controller.placementScreenForTesting, screenA)
+
+        let (refineEnteredStream, refineEnteredCont) = AsyncStream<Void>.makeStream()
+        hooks.withLock { $0.onFrame = { refineEnteredCont.yield() } }
+        controller.showRecording(isHoldMode: true)
+        controller.refinePlacementIfMoved(focusHint: fakeToken.element)
+        let refineTask = try XCTUnwrap(controller.placementTaskForTesting)
+        var refineIter = refineEnteredStream.makeAsyncIterator()
+        await refineIter.next()
+
+        // Newer transition supersedes the in-flight refinePlacementIfMoved generation.
+        controller.showInfoAndAutoHide("Recording canceled")
+        XCTAssertTrue(refineTask.isCancelled)
+        await refineTask.value
+        XCTAssertEqual(controller.placementScreenForTesting, screenA, "Stale refinePlacementIfMoved must not move a newer overlay")
+    }
+}

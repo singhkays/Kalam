@@ -102,12 +102,13 @@ Supporting cast:
 | `ASRService.swift` | 271 | **Actor** wrapping FluidAudio. `initialize(version:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Status/errors model missing vs invalid model folders. |
 | `WarmEnginePool.swift` | 381 | Idle-prepared spare AVAudioEngine graph keyed by input-device UID; consumed by `prepare()`, rebuilt on device/wake events. Never `start()`s while idle (mic-indicator invariant). |
 | `TranscriptPostProcessor.swift` | 153 | off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots. Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
-| `PasteService.swift` | 679 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert. `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` (:158) picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
+| `PasteService.swift` | 990 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AppActivationWaiter.swift` | 310 | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
 | `AudioDeviceMonitor.swift` | 177 | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
 | `SystemAudioDucker.swift` | 142 | CoreAudio virtual-main ducking with fade; `Float.clamped(to:)`. Runtime-verified because sandboxed CoreAudio varies. |
 | `DiagnosticsSnapshot.swift` | 69 | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
-| `AccessibilityWaker.swift` | 42 | Prefetches AX access for the dictation target PID while the user is still speaking. |
+| `AccessibilityWaker.swift` | 42 | Prefetches AX access for the dictation target PID while the user is still speaking (executed off-main via `AccessibilityWorker`). |
+| `AccessibilityWorker.swift` | 185 | Dedicated off-main `actor` backed by a `DispatchSerialQueue` executor owning all cross-process AX IPC calls (focus resolution, wake prefetch, frame queries, element metadata, Tier-1 read/set/verify) in FIFO order. |
 | `AppQuirks.swift` | 34 | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
 | `SecureInput.swift` | 98 | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
 
