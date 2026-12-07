@@ -566,7 +566,8 @@ final class ASRModelSelectionTests: XCTestCase {
                     try? await Task.sleep(for: .milliseconds(5))
                 }
                 await cancelled.mark()
-            }
+            },
+            warmUpEnvironment: { (.nominal, false) }
         )
 
         try await service.initialize(using: config)

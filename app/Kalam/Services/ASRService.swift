@@ -89,6 +89,45 @@ struct ASRTranscript: Sendable {
     }
 }
 
+enum ASRWarmUpSkipReason: String, Equatable, Sendable {
+    case captureActive = "capture-active"
+    case thermalPressure = "thermal-pressure"
+    case lowPowerMode = "low-power-mode"
+}
+
+enum ASRWarmUpDecision: Equatable, Sendable {
+    case run
+    case skip(ASRWarmUpSkipReason)
+}
+
+struct ASRWarmUpConditions: Equatable, Sendable {
+    let thermalState: ProcessInfo.ThermalState
+    let isLowPowerModeEnabled: Bool
+    let hasActiveRecording: Bool
+}
+
+/// Demand-aware warmup gate: avoids competing with live capture or running
+/// speculative ANE warmup under thermal pressure or Low Power Mode.
+enum ASRWarmUpPolicy {
+    static func decide(_ conditions: ASRWarmUpConditions) -> ASRWarmUpDecision {
+        if conditions.hasActiveRecording {
+            return .skip(.captureActive)
+        }
+        switch conditions.thermalState {
+        case .serious, .critical:
+            return .skip(.thermalPressure)
+        case .nominal, .fair:
+            break
+        @unknown default:
+            break
+        }
+        if conditions.isLowPowerModeEnabled {
+            return .skip(.lowPowerMode)
+        }
+        return .run
+    }
+}
+
 actor ASRService {
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "ASRService")
 
@@ -128,19 +167,25 @@ actor ASRService {
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion, ASRConfig) async throws -> AsrManager
     typealias WarmUpHook = @Sendable (AsrManager) async -> Void
+    typealias WarmUpEnvironment = @Sendable () -> (thermalState: ProcessInfo.ThermalState, isLowPowerModeEnabled: Bool)
     typealias Transcriber = @Sendable ([Float], BatchWindowReuseContext?) async throws -> ASRTranscript
     private let loadModel: ModelLoader
     private let warmUpHook: WarmUpHook?
+    private let warmUpEnvironment: WarmUpEnvironment
     private let testTranscriber: Transcriber?
     private let integrityVerifier: ModelIntegrityVerifier
 
     init(
         loadModel: @escaping ModelLoader = ASRService.loadFromDisk,
         warmUpHook: WarmUpHook? = nil,
+        warmUpEnvironment: @escaping WarmUpEnvironment = {
+            (ProcessInfo.processInfo.thermalState, ProcessInfo.processInfo.isLowPowerModeEnabled)
+        },
         integrityVerifier: ModelIntegrityVerifier = .shared
     ) {
         self.loadModel = loadModel
         self.warmUpHook = warmUpHook
+        self.warmUpEnvironment = warmUpEnvironment
         self.testTranscriber = nil
         self.integrityVerifier = integrityVerifier
     }
@@ -151,6 +196,7 @@ actor ASRService {
     ) {
         self.loadModel = ASRService.loadFromDisk
         self.warmUpHook = nil
+        self.warmUpEnvironment = { (.nominal, false) }
         self.testTranscriber = transcribe
         self.integrityVerifier = .shared
         self.currentSelection = testingSelection
@@ -241,12 +287,19 @@ actor ASRService {
         case cancelled
     }
 
+    func preemptWarmUpForCapture() {
+        warmupTask?.cancel()
+        warmupTask = nil
+    }
+
     func recordingAvailability(for selection: ASRModelSelection) -> RecordingAvailability {
         if currentSelection == selection {
             if let asrManager {
+                preemptWarmUpForCapture()
                 return .ready(RecordingModel(selection: selection, manager: asrManager))
             }
             if let testTranscriber {
+                preemptWarmUpForCapture()
                 return .ready(RecordingModel(selection: selection, testTranscriber: testTranscriber))
             }
         }
@@ -392,12 +445,23 @@ actor ASRService {
                 let buckets = detectedLadder.map { String(format: "%.1fs", $0) }.joined(separator: ",")
                 logger.info("ASR initialized with model=\(version.displayName, privacy: .public) encoderLadderBuckets=\(buckets, privacy: .public)")
             }
-            let hook = warmUpHook
-            warmupTask = Task(priority: .utility) {
-                if let hook {
-                    await hook(manager)
-                } else {
-                    await self.warmUpCurrentManager(generation: generation)
+            let env = warmUpEnvironment()
+            let decision = ASRWarmUpPolicy.decide(ASRWarmUpConditions(
+                thermalState: env.thermalState,
+                isLowPowerModeEnabled: env.isLowPowerModeEnabled,
+                hasActiveRecording: lifetime.recordingModel != nil
+            ))
+            switch decision {
+            case .skip(let reason):
+                logger.info("ASR warm-up skipped reason=\(reason.rawValue, privacy: .public)")
+            case .run:
+                let hook = warmUpHook
+                warmupTask = Task(priority: .utility) {
+                    if let hook {
+                        await hook(manager)
+                    } else {
+                        await self.warmUpCurrentManager(generation: generation)
+                    }
                 }
             }
             await lifetime.recordingModel?.complete(with: manager)

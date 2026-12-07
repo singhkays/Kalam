@@ -36,6 +36,7 @@ PY
 for arm in before after; do
     if [ "$arm" = after ]; then
         rsync -ac --delete "$app/Kalam/" "$checkout/app/Kalam/"
+        rsync -ac --delete "$app/Packages/" "$checkout/app/Packages/"
     fi
     if ! xcodebuild test -configuration Release -enableCodeCoverage NO \
         -project "$checkout/app/Kalam.xcodeproj" -scheme Kalam -destination 'platform=macOS,arch=arm64' \

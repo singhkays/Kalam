@@ -159,8 +159,11 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    when a multifunction encoder ladder or fused model is present). When `Encoder.mlmodelc`
    exposes multifunction `encoderLadder` functions (`ASRService.detectEncoderLadderSeconds`),
    `warmUpCurrentManager` warms each ladder bucket (`3 s / 7 s / 15 s`) sequentially and
-   checks cancellation between buckets; an immediate first `ASRService.transcribe` cancels any
-   in-flight background warmup task (`warmupTask`) so it cannot contend with the user's real utterance.
+   checks cancellation between buckets. `ASRWarmUpPolicy` gates speculative warmup cleanly
+   (skipping when capture is active during load, under `.serious`/`.critical` thermal
+   pressure, or in Low Power Mode), and key-down (`recordingAvailability`) plus any
+   immediate `ASRService.transcribe` cancel an in-flight `warmupTask` so it cannot
+   contend with the user's real utterance.
 2. `prepareAudioForRecording()` reads priority-ordered microphones from a topology-cached
    `MicrophoneCandidatesCache` (invalidated on `AudioDeviceMonitor` topology changes,
    system wake, `.microphonePriorityDidChange`, and bind fallback) with zero press-time
