@@ -129,7 +129,7 @@ no tabbed settings UI anymore; `SettingsUI.swift` was deleted in the settings re
 | `SettingsModel.swift` | 553 | `@Observable` façade: attention priority (engine > mic > key > empty dictionary), hero strings, status tones. |
 | `Destination.swift` | 103 | Six destinations (beingHeard/trigger/cleanup/dictionary/engine/updates); journey vs maintenance split. |
 | `MapView.swift` 172 / `DiveView.swift` 86 / `ContentsNav.swift` 94 / `SettingsScrollView.swift` 91 | | Navigation chrome. |
-| `Panes/` | | One dive pane per destination: `TriggerPane` 148, `BeingHeardPane` 477 (behavior + indicator rows + mic priority), `CleanupPane` 208, `DictionaryPane` 495 (editor phase machine + Covers preview), `EnginePane` 77 + `EngineGetTheModelCard` 1050 (Setup wizard) + `EngineActiveCard` 485 (model selector), `UpdatesPane` 231 (release + diagnostics export). |
+| `Panes/` | | One dive pane per destination: `TriggerPane` 148, `BeingHeardPane` 477 (behavior + indicator rows + mic priority), `CleanupPane` 208, `DictionaryPane` 495 (editor phase machine + Covers preview), `EnginePane` + `EngineModelFolderCard` (verified steady-state layout switch + shared helpers) + `EngineGetTheModelCard` (first-run Setup wizard) + `EngineActiveCard` (unified `Models` peer card with in-place install drawer when verified, or empty/incomplete status during setup), `UpdatesPane` 231 (release + diagnostics export). |
 | `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20, `SettingsChrome`) | | Shared controls, chord capture, and Settings chrome/model display helpers. |
 | `SettingsTokens.swift` | 545 | Typography (`SettingsFont`: Instrument Serif display-only, New York book with opsz pinned to point size, SF Pro/SF Mono body) + color/radius tokens + `nsWeight` anchor-piecewise CSS→AppKit mapping. Fonts lazy-registered once per process. |
 
@@ -200,6 +200,16 @@ Test-file highlights: `PasteServiceTests` (clipboard guard), `PTTStateMachineTes
 |---|---|
 | `app/docs/DEVELOPER_GUIDE.md` | Architecture/runtime source of truth. Keep in sync when the pipeline or configuration changes. |
 | `app/docs/SECURITY.md` | Threat posture: sandbox, no network entitlement, logging policy (counts/timings only, never transcript/audio). |
+
+### Offline HTML design mock-ups (local, gitignored in `app/docs/plans/`)
+
+| File | Role / Active Status | Synced Build / Commit |
+|---|---|---|
+| `app/docs/plans/kalam-compass-1.7/kalam-compass-v1.7.html` | Settings window master mock-up (Light + Dark, Map + 6 dives + Engine states; **Option A** post-install `Models` + `Model folder` active) | **Kalam 1.2 (build 1)** · `cc53300` (PR #74, 2026-12-07) |
+| `app/docs/plans/kalam-compass-1.7/spec/kalam-compass-engine-installed-ux.html` | Interactive Engine post-install UX study (**Option A shipped**; Options B & C archived for reference) | **Kalam 1.2 (build 1)** · `cc53300` (PR #74, 2026-12-07) |
+| `app/docs/plans/kalam-compass-1.7/spec/kalam-compass-engine-options.html` | First-run Engine parity study (Option D 3-step wizard active for 0-model / setup states) | Frozen 2026-09-03 (setup states still active) |
+| `app/docs/plans/kalam-compass-1.7/spec/kalam-compass-engine-picker-directions.html` | Step-3 picker study (C4 selection cards active; C6 browse sheet deferred) | Frozen 2026-09-03 |
+| `app/docs/plans/kalam-onboarding-v3.2/kalam-onboarding-v3.2.html` | Onboarding deck v3.2 visual spec (Light + Dark) | Onboarding v3.2 |
 
 ## Landing page
 
