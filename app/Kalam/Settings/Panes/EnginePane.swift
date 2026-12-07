@@ -2,6 +2,7 @@ import SwiftUI
 
 struct EnginePane: View {
     @Bindable var model: SettingsModel
+    @State private var requestedAddModelVersion: ASRModelVersion?
 
     var body: some View {
             VStack(alignment: .leading, spacing: 0) {
@@ -12,11 +13,13 @@ struct EnginePane: View {
                 lede: model.setupStep.lede
             )
 
-            EngineGetTheModelCard(model: model)
+            EngineGetTheModelCard(model: model, requestedAddModelVersion: $requestedAddModelVersion)
                 .padding(.top, 18)
 
-            EngineActiveCard(model: model)
-                .padding(.top, 18)
+            EngineActiveCard(model: model) { version in
+                requestedAddModelVersion = version
+            }
+            .padding(.top, 18)
 
             VStack(alignment: .leading, spacing: 0) {
                 SettingsCardHeader(title: "Why there is no auto download", showsWash: true)

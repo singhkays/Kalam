@@ -2,6 +2,7 @@ import SwiftUI
 
 struct EngineActiveCard: View {
     @Bindable var model: SettingsModel
+    var onRequestDownload: ((ASRModelVersion) -> Void)? = nil
 
     var body: some View {
         let rows = model.activeModelRows
@@ -13,6 +14,9 @@ struct EngineActiveCard: View {
                 emptyRow
             } else if let row = present.first, present.count == 1, row.status == .active {
                 singleActiveRow(row)
+                if let recommended = model.preferredAdditionalDownloadVersion, onRequestDownload != nil {
+                    moreModelsRow(recommended)
+                }
             } else {
                 ForEach(present) { row in
                     modelRow(row)
@@ -188,6 +192,28 @@ struct EngineActiveCard: View {
         .rowTopEdge(first: true)
     }
 
+    private func moreModelsRow(_ version: ASRModelVersion) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(version.shortTitle)
+                    .font(SettingsType.styleRowTitle)
+                    .compassTracking(SettingsType.trackRowTitle)
+                    .foregroundStyle(Color.kInk)
+                Text("\(version.activeKindLabel) · \(version.modelSize)")
+                    .font(SettingsType.styleRowDetail)
+                    .foregroundStyle(Color.kInk2)
+            }
+            Spacer()
+            Button(version == .ultra ? "Get Ultra" : "Get \(version.compactBadge)") {
+                onRequestDownload?(version)
+            }
+            .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+            .accessibilityLabel("Add \(version.shortTitle)")
+        }
+        .padding(SettingsLayout.diveRowPad)
+        .rowTopEdge(first: false)
+    }
+
     private func modelRow(_ row: ActiveModelRow) -> some View {
         let isActive = row.status == .active
         let isIncomplete = row.status == .incomplete
@@ -221,9 +247,17 @@ struct EngineActiveCard: View {
                 .buttonStyle(SettingsSecondaryButtonStyle())
                 .accessibilityLabel("Use \(row.version.shortTitle)")
             } else if row.status == .missing {
-                Text("Missing")
-                    .font(SettingsFont.mono(10))
-                    .foregroundStyle(Color.kInk3)
+                if let onRequestDownload {
+                    Button("Get") {
+                        onRequestDownload(row.version)
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .accessibilityLabel("Get \(row.version.shortTitle)")
+                } else {
+                    Text("Missing")
+                        .font(SettingsFont.mono(10))
+                        .foregroundStyle(Color.kInk3)
+                }
             }
         }
         .padding(EdgeInsets(top: 13, leading: 16, bottom: 13, trailing: 16))

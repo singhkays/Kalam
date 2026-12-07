@@ -180,6 +180,19 @@ final class SettingsModel {
     var engine: EnginePresence { _ = revision; return store.engine }
     var installCommand: String { _ = revision; return store.installCommand }
     var downloadCommand: String { _ = revision; return store.downloadCommand }
+    func downloadCommand(for version: ASRModelVersion) -> String { _ = revision; return store.downloadCommand(for: version) }
+
+    var uninstalledModelVersions: [ASRModelVersion] {
+        _ = revision
+        let installed = Set(store.installedModelVersions)
+        return store.availableModelVersions.filter { !installed.contains($0) }
+    }
+
+    var preferredAdditionalDownloadVersion: ASRModelVersion? {
+        let uninstalled = uninstalledModelVersions
+        if uninstalled.contains(.ultra) { return .ultra }
+        return uninstalled.first
+    }
 
     var selectedDownloadVersion: ASRModelVersion {
         get { _ = revision; return store.selectedDownloadVersion }
@@ -369,16 +382,22 @@ final class SettingsModel {
         let size = store.selectedDownloadVersion.modelSize
 
         if case .verified = store.engine, folderComplete {
-            let multi = store.installedModelVersions.count >= 2
+            let count = store.installedModelVersions.count
+            let lede: String
+            if count >= 3 {
+                lede = "\(count) models in this folder — pick which one Kalam loads."
+            } else if count == 2 {
+                lede = "Two models in this folder — pick which one Kalam loads."
+            } else {
+                lede = "You supply the model and Kalam loads it locally on the Apple Neural Engine."
+            }
             return EngineSetupRouting(
                 activeStep: .done,
                 isToolLocked: false,
                 isDownloadLocked: false,
                 headerTrailing: "Verified",
                 headerTone: .ok,
-                lede: multi
-                    ? "Two models in this folder — pick which one Kalam loads."
-                    : "You supply the model and Kalam loads it locally on the Apple Neural Engine.",
+                lede: lede,
                 isRepoGuard: false
             )
         }

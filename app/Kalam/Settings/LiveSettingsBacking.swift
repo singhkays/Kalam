@@ -502,6 +502,10 @@ final class LiveSettingsBacking: SettingsBacking {
         return ModelSetupSupport.downloadCommand(for: config.asrVersion, config: config)
     }
 
+    func downloadCommand(for version: ASRModelVersion) -> String {
+        ModelSetupSupport.downloadCommand(for: version, config: loadedConfig())
+    }
+
     /// Step 3 model picker source — all `ASRModelVersion` cases.
     var availableModelVersions: [ASRModelVersion] {
         ASRModelVersion.allCases

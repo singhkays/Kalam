@@ -17,6 +17,7 @@ struct ModelAcquisitionPanel: View {
     let onConfirmCLIInstalled: () -> Void
     let onCopyDownloadCommand: () -> Void
     let onCopyInstallCommand: () -> Void
+    @State private var showAllLanguages = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -28,6 +29,11 @@ struct ModelAcquisitionPanel: View {
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: selectedVersion) { _, newValue in
+            if newValue != .ultra {
+                showAllLanguages = false
+            }
+        }
     }
 
     private var folderStep: some View {
@@ -137,9 +143,20 @@ struct ModelAcquisitionPanel: View {
                         label: { $0.displayName }
                     )
 
-                    Text(selectedVersion.description)
+                    Text("\(selectedVersion.description) · \(selectedVersion.modelSize)")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+
+                    if selectedVersion == .ultra {
+                        DisclosureGroup("All 25 languages", isExpanded: $showAllLanguages) {
+                            Text(ASRModelVersion.ultraSupportedLanguages.joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
+                        }
+                        .font(.footnote.weight(.medium))
+                    }
                 }
 
                 CommandCopyRow(

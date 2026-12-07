@@ -44,10 +44,21 @@ import SwiftUI
 
 struct EngineGetTheModelCard: View {
     @Bindable var model: SettingsModel
+    @Binding var requestedAddModelVersion: ASRModelVersion?
     @State private var showAllLanguages = false
     @State private var copiedInstallCommand = false
     @State private var copiedDownloadCommand = false
     @State private var revealFailed = false
+    @State private var showAdditionalModels = false
+    @State private var additionalDownloadVersion: ASRModelVersion = .ultra
+
+    init(
+        model: SettingsModel,
+        requestedAddModelVersion: Binding<ASRModelVersion?> = .constant(nil)
+    ) {
+        self.model = model
+        self._requestedAddModelVersion = requestedAddModelVersion
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -81,14 +92,38 @@ struct EngineGetTheModelCard: View {
                 }
             }
 
-            stepRow(number: 3, title: "Download model", state: step3State, trailingChange: false) {
+            stepRow(
+                number: 3,
+                title: "Download model",
+                state: step3State,
+                trailingChange: false,
+                trailingActionTitle: step3State == .complete && !model.uninstalledModelVersions.isEmpty
+                    ? (showAdditionalModels ? "Done" : "Add model")
+                    : nil,
+                trailingActionAccessibilityLabel: showAdditionalModels ? "Close additional model download" : "Add another speech model",
+                trailingAction: step3State == .complete && !model.uninstalledModelVersions.isEmpty
+                    ? {
+                        if !showAdditionalModels, let preferred = model.preferredAdditionalDownloadVersion {
+                            additionalDownloadVersion = preferred
+                        }
+                        showAdditionalModels.toggle()
+                        copiedDownloadCommand = false
+                        showAllLanguages = false
+                    }
+                    : nil
+            ) {
                 if step3State == .active {
                     step3Body
                 } else if step3State == .complete {
-                    Text(step3Summary)
-                        .font(SettingsType.styleRowDetail)
-                        .foregroundStyle(Color.kInk2)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(step3Summary)
+                            .font(SettingsType.styleRowDetail)
+                            .foregroundStyle(Color.kInk2)
+                            .lineLimit(1)
+                        if showAdditionalModels {
+                            additionalModelsBody
+                        }
+                    }
                 } else {
                     Text(step3LockedSub)
                         .font(SettingsType.styleRowDetail)
@@ -109,6 +144,14 @@ struct EngineGetTheModelCard: View {
             showAllLanguages = false
             copiedInstallCommand = false
             copiedDownloadCommand = false
+        }
+        .onChange(of: requestedAddModelVersion) { _, newValue in
+            guard let newValue else { return }
+            additionalDownloadVersion = newValue
+            showAdditionalModels = true
+            copiedDownloadCommand = false
+            showAllLanguages = false
+            requestedAddModelVersion = nil
         }
         .accessibilityElement(children: .contain)
     }
@@ -152,6 +195,9 @@ struct EngineGetTheModelCard: View {
         title: String,
         state: WizardStepState,
         trailingChange: Bool,
+        trailingActionTitle: String? = nil,
+        trailingActionAccessibilityLabel: String? = nil,
+        trailingAction: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
@@ -172,6 +218,11 @@ struct EngineGetTheModelCard: View {
                 .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
                 .accessibilityLabel("Change model folder")
                 .padding(.top, 1)
+            } else if let trailingActionTitle, let trailingAction {
+                Button(trailingActionTitle, action: trailingAction)
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .accessibilityLabel(trailingActionAccessibilityLabel ?? trailingActionTitle)
+                    .padding(.top, 1)
             }
         }
         .padding(SettingsLayout.diveRowPad)
@@ -356,11 +407,57 @@ struct EngineGetTheModelCard: View {
 
     // MARK: Step 3 fresh — selection cards + well
 
+    private var effectiveAdditionalDownloadVersion: ASRModelVersion? {
+        let uninstalled = model.uninstalledModelVersions
+        guard !uninstalled.isEmpty else { return nil }
+        if uninstalled.contains(additionalDownloadVersion) {
+            return additionalDownloadVersion
+        }
+        return model.preferredAdditionalDownloadVersion
+    }
+
+    @ViewBuilder
+    private var additionalModelsBody: some View {
+        if let selected = effectiveAdditionalDownloadVersion {
+            let command = model.downloadCommand(for: selected)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(spacing: 6) {
+                    ForEach(model.uninstalledModelVersions, id: \.self) { v in
+                        modelVersionCard(for: v, isSelected: v == selected) {
+                            additionalDownloadVersion = v
+                            copiedDownloadCommand = false
+                            if v != .ultra {
+                                showAllLanguages = false
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 8)
+                languageDisclosure
+                    .padding(.leading, 24)
+                    .opacity(selected == .ultra ? 1 : 0)
+                    .allowsHitTesting(selected == .ultra)
+                    .accessibilityHidden(selected != .ultra)
+                commandWell(command)
+                    .padding(.top, 10)
+                step3ActionBar(primaryTitle: "Copy download command", command: command)
+                Text("Downloads into your selected folder alongside your active model, then click Check again.")
+                    .font(SettingsFont.body(11))
+                    .foregroundStyle(Color.kInk3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+            .animation(.none, value: selected)
+        }
+    }
+
     private var downloadPickerBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 6) {
                 ForEach(model.availableModelVersions, id: \.self) { v in
-                    modelVersionCard(for: v)
+                    modelVersionCard(for: v, isSelected: v == model.selectedDownloadVersion) {
+                        model.selectedDownloadVersion = v
+                    }
                 }
             }
             .padding(.top, 8)
@@ -389,14 +486,13 @@ struct EngineGetTheModelCard: View {
     }
 
     /// Step-3 selection card (C4): title = `pickerLabel`, receipt =
-    /// per-version `derivedModelLine`, trailing 18px check-ring. Tap routes
-    /// through the existing `selectedDownloadVersion` binding (header size +
-    /// well swap re-derive; no routing changes).
-    private func modelVersionCard(for version: ASRModelVersion) -> some View {
-        let isSelected = version == model.selectedDownloadVersion
-        return Button {
-            model.selectedDownloadVersion = version
-        } label: {
+    /// per-version `derivedModelLine`, trailing 18px check-ring.
+    private func modelVersionCard(
+        for version: ASRModelVersion,
+        isSelected: Bool,
+        onSelect: @escaping () -> Void
+    ) -> some View {
+        return Button(action: onSelect) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(version.pickerLabel)
@@ -470,15 +566,6 @@ struct EngineGetTheModelCard: View {
 
     // MARK: Ultra language disclosure (progressive disclosure, not decoration)
 
-    /// Full language list in NVIDIA card order.
-    private static let ultraLanguages = [
-        "Bulgarian", "Croatian", "Czech", "Danish", "Dutch", "English",
-        "Estonian", "Finnish", "French", "German", "Greek", "Hungarian",
-        "Italian", "Latvian", "Lithuanian", "Maltese", "Polish", "Portuguese",
-        "Romanian", "Slovak", "Slovenian", "Spanish", "Swedish", "Russian",
-        "Ukrainian",
-    ]
-
     private var languageDisclosure: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -497,7 +584,7 @@ struct EngineGetTheModelCard: View {
             .accessibilityLabel(showAllLanguages ? "All 25 languages, expanded" : "All 25 languages, collapsed")
             if showAllLanguages {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 80), spacing: 6)], spacing: 6) {
-                    ForEach(Self.ultraLanguages, id: \.self) { language in
+                    ForEach(ASRModelVersion.ultraSupportedLanguages, id: \.self) { language in
                         Text(language)
                             .font(SettingsFont.mono(10.5))
                             .foregroundStyle(Color.kInk2)
@@ -582,10 +669,10 @@ struct EngineGetTheModelCard: View {
     }
 
     @ViewBuilder
-    private func step3ActionBar(primaryTitle: String) -> some View {
+    private func step3ActionBar(primaryTitle: String, command: String? = nil) -> some View {
         HStack(spacing: 8) {
             Button(copiedDownloadCommand ? "Copied ✓" : primaryTitle) {
-                copyCommand(model.downloadCommand) { copiedDownloadCommand = $0 }
+                copyCommand(command ?? model.downloadCommand) { copiedDownloadCommand = $0 }
             }
             .buttonStyle(SettingsPrimaryButtonStyle())
             .frame(minHeight: 44)

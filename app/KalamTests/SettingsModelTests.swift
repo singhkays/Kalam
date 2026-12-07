@@ -538,4 +538,52 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.engineDiskSpace.neededDescription, "~220 MB")
         XCTAssertTrue(model.engineDiskSpace.summary.hasPrefix("Needed ~220 MB · Free "))
     }
+
+    func testUninstalledModelVersionsAndPreferredAdditionalDownload() {
+        let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()
+        let model = makeModel(store)
+
+        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m])
+        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
+
+        store.testSetInstalledVersions([.ultra])
+        XCTAssertEqual(model.uninstalledModelVersions, [.v2, .tdtCtc110m])
+        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .v2)
+
+        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m])
+        XCTAssertTrue(model.uninstalledModelVersions.isEmpty)
+        XCTAssertNil(model.preferredAdditionalDownloadVersion)
+    }
+
+    func testDownloadCommandForVersionIsNonDestructive() {
+        let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()
+        let model = makeModel(store)
+        XCTAssertEqual(model.activeSelection, .v2)
+
+        let ultraCommand = model.downloadCommand(for: .ultra)
+
+        XCTAssertTrue(ultraCommand.contains("hf download FluidInference/parakeet-ultra-coreml"))
+        XCTAssertTrue(ultraCommand.contains("JointDecisionv3.mlmodelc"))
+        XCTAssertEqual(model.activeSelection, .v2)
+        XCTAssertEqual(model.selectedDownloadVersion, .v2)
+    }
+
+    func testSetupStepVerifiedLedeScalesWithThreeInstalledModels() {
+        let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()
+        let model = makeModel(store)
+        XCTAssertEqual(model.setupStep.lede, "You supply the model and Kalam loads it locally on the Apple Neural Engine.")
+
+        store.testSetInstalledVersions([.v2, .ultra])
+        XCTAssertEqual(model.setupStep.lede, "Two models in this folder — pick which one Kalam loads.")
+
+        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m])
+        XCTAssertEqual(model.setupStep.lede, "3 models in this folder — pick which one Kalam loads.")
+    }
+
+    func testUltraSupportedLanguagesListHas25Languages() {
+        XCTAssertEqual(ASRModelVersion.ultraSupportedLanguages.count, 25)
+        XCTAssertEqual(Set(ASRModelVersion.ultraSupportedLanguages).count, 25)
+        XCTAssertTrue(ASRModelVersion.ultraSupportedLanguages.contains("English"))
+        XCTAssertTrue(ASRModelVersion.ultraSupportedLanguages.contains("Ukrainian"))
+    }
 }

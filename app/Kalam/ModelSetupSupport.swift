@@ -53,7 +53,11 @@ enum ModelSetupSupport {
     }
 
     static func downloadCommand(for version: ASRModelVersion, config: ModelsConfiguration) -> String {
-        let basePath = config.modelLibraryURL?.path ?? "<SELECTED_FOLDER>"
+        downloadCommand(for: version, libraryURL: config.modelLibraryURL)
+    }
+
+    static func downloadCommand(for version: ASRModelVersion, libraryURL: URL?) -> String {
+        let basePath = libraryURL?.path ?? "<SELECTED_FOLDER>"
         let destination = shellQuote("\(basePath)/\(version.repositoryFolderName)")
         let includes = version.requiredModelDirectoryNames
             .map { "  --include \"\($0)/*\" \\" }

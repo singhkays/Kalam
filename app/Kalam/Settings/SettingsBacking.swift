@@ -57,6 +57,7 @@ protocol SettingsBacking: AnyObject {
     func rescanEngine()
     var installCommand: String { get }
     var downloadCommand: String { get }
+    func downloadCommand(for version: ASRModelVersion) -> String
     var selectedDownloadVersion: ASRModelVersion { get set }
     var availableModelVersions: [ASRModelVersion] { get }
     func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct OnboardingDeckCards: View {
@@ -426,11 +427,7 @@ struct OnboardingDeckCards: View {
                 }
 
                 if case .ready = presentation {
-                    OnboardingStatusCallout(
-                        title: "Model ready",
-                        message: "Kalam found a compatible local model. It remains on this Mac and can be changed later.",
-                        tone: .success
-                    )
+                    OnboardingReadyModelExtrasView(controller: controller)
                 }
             }
         } footer: {
@@ -740,5 +737,99 @@ private struct HotkeyCardContent: View {
                 controller.updateHotkeyConfiguration(config)
             }
         )
+    }
+}
+
+private struct OnboardingReadyModelExtrasView: View {
+    @ObservedObject var controller: OnboardingFlowController
+    @State private var showMoreModels = false
+    @State private var additionalVersion: ASRModelVersion = .ultra
+    @State private var additionalCommandCopied = false
+    @State private var copyResetToken = UUID()
+
+    private var uninstalledVersions: [ASRModelVersion] {
+        let installed = Set(controller.snapshot.installedModelVersions)
+        return ASRModelVersion.allCases.filter { !installed.contains($0) }
+    }
+
+    private var effectiveAdditionalVersion: ASRModelVersion? {
+        guard !uninstalledVersions.isEmpty else { return nil }
+        if uninstalledVersions.contains(additionalVersion) {
+            return additionalVersion
+        }
+        return uninstalledVersions.contains(.ultra) ? .ultra : uninstalledVersions.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            OnboardingStatusCallout(
+                title: "Model ready",
+                message: "Kalam will use \(controller.snapshot.selectedModelVersion.displayName). It stays on this Mac and can be changed anytime in Settings.",
+                tone: .success
+            )
+
+            if controller.snapshot.installedModelVersions.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Active model")
+                        .font(SettingsFont.body(12.5, weight: 400))
+                        .foregroundStyle(OnboardingDeckTokens.ink)
+                    SetupDropdownField(
+                        selection: $controller.selectedDownloadVersion,
+                        options: controller.snapshot.installedModelVersions,
+                        label: { $0.displayName }
+                    )
+                }
+            }
+
+            if let selected = effectiveAdditionalVersion {
+                let selectionBinding = Binding<ASRModelVersion>(
+                    get: { effectiveAdditionalVersion ?? selected },
+                    set: {
+                        additionalVersion = $0
+                        additionalCommandCopied = false
+                    }
+                )
+                let command = ModelSetupSupport.downloadCommand(
+                    for: selected,
+                    libraryURL: controller.snapshot.modelLibraryURL
+                )
+                DisclosureGroup("Want another model (e.g. Parakeet Ultra)?", isExpanded: $showMoreModels) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        SetupDropdownField(
+                            selection: selectionBinding,
+                            options: uninstalledVersions,
+                            label: { $0.displayName }
+                        )
+                        Text("\(selected.description) · \(selected.modelSize)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        CommandCopyRow(
+                            buttonTitle: "Copy Download Command",
+                            copiedTitle: "Copied",
+                            commandText: command,
+                            disclosureTitle: "Download command",
+                            helpText: "Run this in Terminal, then click Check again — your current model stays active.",
+                            isCopied: additionalCommandCopied,
+                            copyAction: {
+                                let pasteboard = NSPasteboard.general
+                                pasteboard.clearContents()
+                                pasteboard.setString(command, forType: .string)
+                                additionalCommandCopied = true
+                                let token = UUID()
+                                copyResetToken = token
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(2))
+                                    if copyResetToken == token {
+                                        additionalCommandCopied = false
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.footnote.weight(.medium))
+            }
+        }
     }
 }

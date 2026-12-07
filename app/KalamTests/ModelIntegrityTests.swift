@@ -311,6 +311,43 @@ final class ModelIntegrityTests: XCTestCase {
         XCTAssertTrue(model.activeModelIntegrity.isVerified)
     }
 
+    func testHuggingFaceCacheDirectoryIsIgnoredAcrossEditsWhileCacheSymlinkRemainsBlocked() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .ultra
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let cacheDownloadDir = modelDir.appendingPathComponent(".cache/huggingface/download", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDownloadDir, withIntermediateDirectories: true)
+        let metadataFile = cacheDownloadDir.appendingPathComponent("Encoder.mlmodelc.metadata")
+        let lockFile = cacheDownloadDir.appendingPathComponent("weight.bin.lock")
+        try Data("v1".utf8).write(to: metadataFile)
+        try Data("lock".utf8).write(to: lockFile)
+
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let initial = verifier.trustCustomModel(modelDirectory: modelDir, libraryURL: library, version: version)
+        XCTAssertTrue(initial.isVerified)
+
+        // Mutating or adding HuggingFace .cache files must not trigger a tamper alert.
+        try Data("v2-updated-metadata".utf8).write(to: metadataFile)
+        try Data("new".utf8).write(to: cacheDownloadDir.appendingPathComponent("extra.incomplete"))
+        XCTAssertTrue(verifier.fastStatus(modelDirectory: modelDir, libraryURL: library, version: version).isVerified)
+        XCTAssertTrue(verifier.verifyOnDemand(modelDirectory: modelDir, libraryURL: library, version: version).isVerified)
+
+        // A symlink named .cache must still be rejected as tampered.
+        try FileManager.default.removeItem(at: modelDir.appendingPathComponent(".cache"))
+        try FileManager.default.createSymbolicLink(
+            atPath: modelDir.appendingPathComponent(".cache").path,
+            withDestinationPath: "/tmp"
+        )
+        guard case .tampered(_, let paths) = verifier.verifyForLaunch(
+            modelDirectory: modelDir, libraryURL: library, version: version
+        ) else {
+            return XCTFail("Expected .cache symlink to be flagged as tampered")
+        }
+        XCTAssertTrue(paths.contains(".cache"))
+    }
+
     private func makeTempLibrary() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("KalamIntegrityTest-\(UUID().uuidString)", isDirectory: true)

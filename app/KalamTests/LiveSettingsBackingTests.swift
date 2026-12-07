@@ -768,4 +768,33 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertEqual(suite.string(forKey: GeneralSettingsKeys.appearanceMode), "dark")
         XCTAssertEqual(GeneralSettingsConfiguration.load(from: suite).appearanceMode, .dark)
     }
+
+    func testLiveBackingDownloadCommandForUltraDoesNotMutateActiveV2Selection() throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamUltraLive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: ASRModelVersion.v2.directory(in: library)
+        )
+
+        var config = ModelsConfiguration.load(from: suite)
+        config.asrVersion = .v2
+        try config.setModelLibraryURL(library)
+        config.save(to: suite)
+
+        let model = SettingsModel(store: makeBacking())
+        XCTAssertEqual(model.activeSelection, .v2)
+        if case .verified = model.engine {} else { XCTFail("Expected verified v2 engine") }
+        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m])
+        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
+
+        let ultraCommand = model.downloadCommand(for: .ultra)
+        XCTAssertTrue(ultraCommand.contains("FluidInference/parakeet-ultra-coreml"))
+        XCTAssertTrue(ultraCommand.contains("\(library.path)/parakeet-ultra"))
+        XCTAssertEqual(model.activeSelection, .v2)
+        XCTAssertEqual(ModelsConfiguration.load(from: suite).asrVersion, .v2)
+    }
 }
