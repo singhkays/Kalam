@@ -390,4 +390,23 @@ final class ModelSetupSupportTests: XCTestCase {
         XCTAssertEqual(availability.statusLabel, "4/5")
         XCTAssertFalse(availability.isInstalled)
     }
+
+    func testDownloadCommandForVersionWithLibraryURLOverloadMatchesConfigVariant() throws {
+        let folderURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelSetupOverload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folderURL) }
+
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(folderURL)
+
+        XCTAssertEqual(
+            ModelSetupSupport.downloadCommand(for: .ultra, libraryURL: config.modelLibraryURL),
+            ModelSetupSupport.downloadCommand(for: .ultra, config: config)
+        )
+        XCTAssertTrue(
+            ModelSetupSupport.downloadCommand(for: .ultra, libraryURL: nil)
+                .contains("<SELECTED_FOLDER>/parakeet-ultra")
+        )
+    }
 }

@@ -66,6 +66,14 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         library.appendingPathComponent(repositoryFolderName, isDirectory: true)
     }
 
+    public static let ultraSupportedLanguages = [
+        "Bulgarian", "Croatian", "Czech", "Danish", "Dutch", "English",
+        "Estonian", "Finnish", "French", "German", "Greek", "Hungarian",
+        "Italian", "Latvian", "Lithuanian", "Maltese", "Polish", "Portuguese",
+        "Romanian", "Slovak", "Slovenian", "Spanish", "Swedish", "Russian",
+        "Ukrainian",
+    ]
+
     public var requiredModelDirectoryNames: [String] {
         switch self {
         case .v2:

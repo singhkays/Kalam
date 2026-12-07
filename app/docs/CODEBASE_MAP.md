@@ -152,7 +152,7 @@ truth for settings styling.
 |---|---|---|
 | `SettingsConfiguration.swift` | 661 | `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration` (+ change notification), `MicrophoneDeviceDescriptor`, `MicrophoneDeviceService` (:98), AudioDeviceDebug. Note: mic config/service live HERE, not in separate files (older docs point elsewhere). |
 | `PTTHotkeyConfiguration.swift` | 567 | Activation modes, key combinations, settings redesign custom captured chords (`pttHotkey.custom*`), persistence/normalization. |
-| `ModelsConfiguration.swift` | 323 | `ASRModelVersion` (v2/v3/tdtCtc110m), security-scoped bookmark (`models.modelLibraryBookmark`), availability checks over required `.mlmodelc` dirs. |
+| `ModelsConfiguration.swift` | 323 | `ASRModelVersion` (v2/ultra/tdtCtc110m), security-scoped bookmark (`models.modelLibraryBookmark`), availability checks over required `.mlmodelc` dirs. |
 | `CustomDictionaryManager.swift` | 186 | `@MainActor` singleton. `~/Library/Application Support/Kalam/user_dictionary.json`, debounced save, corrupt-file `.bak` preservation, compiles via ReplacementCompiler. |
 | `AccessibilityFocusResolver.swift` | 248 | AX focused-element resolution for paste targeting + overlay placement (descendant search depth 12, 0.75 s messaging timeout). |
 | `AccessibilityHelper.swift` | 29 | AX trust check/prompt + explainer. |

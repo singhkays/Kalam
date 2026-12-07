@@ -196,6 +196,13 @@ final class InMemorySettingsStore: SettingsBacking {
         return ModelSetupSupport.downloadCommand(for: _selectedDownloadVersion, config: config)
     }
 
+    func downloadCommand(for version: ASRModelVersion) -> String {
+        ModelSetupSupport.downloadCommand(
+            for: version,
+            libraryURL: isModelLibraryConfigured ? modelFolder : nil
+        )
+    }
+
     var selectedDownloadVersion: ASRModelVersion {
         get { _selectedDownloadVersion }
         set {

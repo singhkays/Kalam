@@ -184,6 +184,9 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         ".DS_Store",
         sidecarManifestFilename,
     ]
+    private static let ignoredDirectoryNames: Set<String> = [
+        ".cache",
+    ]
 
     private struct FileMetadata: Equatable {
         let relativePath: String
@@ -577,6 +580,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let rootPrefix = standardizedRoot.path.hasSuffix("/") ? standardizedRoot.path : standardizedRoot.path + "/"
         let keys: [URLResourceKey] = [
             .isRegularFileKey,
+            .isDirectoryKey,
             .isSymbolicLinkKey,
             .fileSizeKey,
             .contentModificationDateKey,
@@ -601,6 +605,10 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 : filename
             if values.isSymbolicLink == true {
                 throw EnumerationError.symlinkDetected(relativePath: relPath.isEmpty ? filename : relPath)
+            }
+            if values.isDirectory == true, Self.ignoredDirectoryNames.contains(filename) {
+                enumerator.skipDescendants()
+                continue
             }
             guard values.isRegularFile == true else { continue }
             let byteCount = UInt64(max(0, values.fileSize ?? 0))

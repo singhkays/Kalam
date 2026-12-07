@@ -274,6 +274,51 @@ final class OnboardingFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingBetweenInstalledV2AndUltraInOnboarding() throws {
+        let previous = ModelsConfiguration.load()
+        defer { previous.save() }
+
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OnboardingUltraSwitch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: ASRModelVersion.v2.directory(in: library)
+        )
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .ultra),
+            to: ASRModelVersion.ultra.directory(in: library)
+        )
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .v2
+        try config.setModelLibraryURL(library)
+        config.save()
+
+        let snapshot = makeSnapshot(
+            microphoneAuthorization: .authorized,
+            accessibilityTrusted: true,
+            hasAttemptedAccessibilitySetup: false,
+            selectedModelVersion: .v2,
+            modelLibraryURL: library,
+            selectedModelAvailability: config.availability(for: .v2),
+            installedModelVersions: [.v2, .ultra],
+            hasCompletedRequiredSetup: false,
+            isAudioReady: true,
+            isASRReady: true
+        )
+        let controller = makeController(snapshot: snapshot)
+
+        XCTAssertEqual(controller.snapshot.installedModelVersions, [.v2, .ultra])
+        controller.selectedDownloadVersion = .ultra
+        XCTAssertEqual(controller.snapshot.selectedModelVersion, .ultra)
+        XCTAssertTrue(controller.snapshot.modelStatus.isReady)
+        XCTAssertEqual(ModelsConfiguration.load().asrVersion, .ultra)
+    }
+
+    @MainActor
     func testBeginHotkeyChangeClearsOnlyOnboardingProgress() {
         var savedConfiguration = OnboardingConfiguration.defaults
         savedConfiguration.hasPickedHotkey = true
