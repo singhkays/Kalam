@@ -586,4 +586,64 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertTrue(ASRModelVersion.ultraSupportedLanguages.contains("English"))
         XCTAssertTrue(ASRModelVersion.ultraSupportedLanguages.contains("Ukrainian"))
     }
+
+    // MARK: - Option A EngineActiveCard unified peer model helpers
+
+    func testEngineActiveCardUnifiedModeSingleInstalled() {
+        let model = makeModel(InMemorySettingsStore.fixtureSetupVerifiedSingle())
+        let rows = model.activeModelRows
+
+        XCTAssertTrue(EngineActiveCard.isUnifiedModelsMode(rows: rows))
+        XCTAssertEqual(EngineActiveCard.cardTitle(for: rows), "Models")
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: rows).label, "1 of 3 on disk")
+        XCTAssertEqual(EngineActiveCard.installActionTitle(for: .missing, isExpanded: false), "Install…")
+        XCTAssertEqual(EngineActiveCard.installActionTitle(for: .missing, isExpanded: true), "Close")
+    }
+
+    func testEngineActiveCardUnifiedModeMultipleAndAllInstalled() {
+        let store = InMemorySettingsStore.fixtureEngineMultiple()
+        let model = makeModel(store)
+
+        XCTAssertTrue(EngineActiveCard.isUnifiedModelsMode(rows: model.activeModelRows))
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "v2 active · 2 of 3")
+
+        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m])
+        store.testSetManifest(
+            presentCount: ModelSetupSupport.requiredModelFiles(for: .tdtCtc110m).count,
+            totalFor: .tdtCtc110m
+        )
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "All 3 on disk")
+    }
+
+    func testEngineActiveCardUnifiedModeWithIncompletePeer() {
+        let model = makeModel(InMemorySettingsStore.fixtureEngineMultipleIncomplete())
+        let rows = model.activeModelRows
+
+        XCTAssertTrue(EngineActiveCard.isUnifiedModelsMode(rows: rows))
+        XCTAssertEqual(EngineActiveCard.cardTitle(for: rows), "Models")
+        XCTAssertEqual(EngineActiveCard.installActionTitle(for: .incomplete, isExpanded: false), "Resume…")
+        XCTAssertEqual(EngineActiveCard.installActionTitle(for: .incomplete, isExpanded: true), "Close")
+        XCTAssertNil(EngineActiveCard.installActionTitle(for: .active, isExpanded: false))
+        XCTAssertNil(EngineActiveCard.installActionTitle(for: .installed, isExpanded: false))
+    }
+
+    func testEngineActiveCardSetupModeEmptyAndSingleIncomplete() {
+        let emptyModel = makeModel(InMemorySettingsStore.fixtureSetupMissingDefault())
+        let emptyRows = emptyModel.activeModelRows
+        XCTAssertFalse(EngineActiveCard.isUnifiedModelsMode(rows: emptyRows))
+        XCTAssertEqual(EngineActiveCard.cardTitle(for: emptyRows), "Active model")
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: emptyRows).label, "Missing")
+
+        let incompleteStore = InMemorySettingsStore()
+        incompleteStore.applyModelFolderForTesting(
+            URL(fileURLWithPath: NSHomeDirectory() + "/Models"),
+            presence: .incomplete
+        )
+        incompleteStore.testSetManifest(presentCount: 3, totalFor: .v2)
+        let incompleteRows = makeModel(incompleteStore).activeModelRows
+        XCTAssertFalse(EngineActiveCard.isUnifiedModelsMode(rows: incompleteRows))
+        XCTAssertEqual(EngineActiveCard.cardTitle(for: incompleteRows), "Active model")
+        let manifestCount = ModelSetupSupport.requiredModelFiles(for: .v2).count
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: incompleteRows).label, "v2 · 3 of \(manifestCount) files")
+    }
 }
