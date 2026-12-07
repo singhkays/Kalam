@@ -75,8 +75,10 @@ Core files:
   - render-thread audio lock fix render-thread/consumer exchange: `publish()` try-locks, drops + counts on contention so the render thread never blocks; session-generation guards against stale teardown
 - `Services/SpeechQualityGuard.swift`
   - Rejects noise/near-silence clips before ASR (Parakeet hallucinates fillers on boosted room tone)
+- `Services/RecordingProcessingConfiguration.swift`
+  - Captures one frozen `RecordingModel` and `TranscriptPostProcessor` (cleanup configuration, ITN span limit, and compiled dictionary) when a recording commits so mid-recording edits apply on the next recording
 - `Services/TranscriptPostProcessor.swift`
-  - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots, off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
+  - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots (with frozen ITN span limit), off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
 - `Services/AudioDeviceMonitor.swift`
   - CoreAudio input listeners defer graph rebuilds during recording and finish captured audio if the active input stops
 - `Services/SystemAudioDucker.swift`
@@ -202,16 +204,17 @@ symlinks inside model bundles, distinguishes upstream-pinned manifests from
 custom local variants (`kalam-manifest.json` sidecar or local trust store), and
 blocks tampered models from loading until repaired or explicitly re-trusted.
 Identical load requests share an in-flight load. A newer selection owns
-readiness and errors, so a superseded load cannot replace the active model or
-clear its status.
+readiness and errors for Settings and the next recording. If a recording
+captured the previous selection, its pending load can still finish for that
+recording. A loaded manager stays available to the recordings that captured it.
 
 Once microphone, accessibility, shortcut, and model setup are ready, the hotkey
 can start capture while the selected model initializes. The recording indicator
 and paste-destination capture follow the regular path. An early recording is
 limited to 30 seconds of 16 kHz mono PCM, and release can wait up to 15 seconds
 for the shared load. A recording that reaches the limit is discarded instead
-of producing a partial transcript. Escape (when enabled), model changes, an
-interrupted capture, system wake, and a new dictation discard untranscribed early
+of producing a partial transcript. Escape (when enabled), an interrupted
+capture, system wake, and a new dictation discard untranscribed early
 audio. Load failure and timeout also wipe the buffered audio. The shared model
 load continues when a dictation is canceled or times out.
 
@@ -221,9 +224,10 @@ A hotkey press creates a session and latches the PTT machine into pending start.
 The start task can promote that session once bounded microphone start succeeds.
 A failed or abandoned start leaves the preceding dictation's lifecycle and
 destination intact. The session carries the captured app and AX element, start
-timing, processing settings access, model load ticket when needed, and its work
-handles. Cleanup and dictionary snapshots are taken at the processing stages
-that use them.
+timing, frozen processing configuration (`RecordingProcessingConfiguration`),
+early-load flag when needed, and its work handles. Cleanup, ITN span limit, and
+dictionary snapshots are frozen when the recording commits, and edits take effect
+on the next recording.
 
 The state machine is the authority for automatic delivery. Its effects can
 cancel old work, discard audio, or let an older recognizer finish for explicit
@@ -296,7 +300,11 @@ lock. The caller can retain and wipe its copy while the render callback appends.
 With `internal.latency.speculativeAsrEnabled` (default `true`) enabled,
 `SpeculativeASRSession` owns the recording and post-roll watchers, pending decode,
 and sealed chunks for one capture generation. The dictation runtime hands
-speculation to the same session’s finalization at key-up.
+speculation to the same session’s finalization at key-up. At capture start,
+the recording captures one model, cleanup configuration, ITN span limit, and
+compiled dictionary. Speculative previews, sealed chunks, the remaining tail,
+and whole-recording fallback use those settings. Changes take effect on the
+next recording.
 
 1. During trusted non-Bluetooth recording, the watcher snapshots the buffer after
    ≥80 ms of quiet (`triggerTrailingQuietMs`, with 0.5–15 s of uncommitted audio)

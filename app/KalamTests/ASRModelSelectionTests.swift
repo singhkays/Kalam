@@ -3,10 +3,190 @@ import AVFoundation
 import Foundation
 @preconcurrency import FluidAudio
 import XCTest
+import KalamTextEngine
 @testable import Kalam_test
 
 @MainActor
 final class ASRModelSelectionTests: XCTestCase {
+    func testEachRecordingCapturesItsOwnCleanupAndCompiledDictionary() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let configuration = try makeConfiguration(.v2, in: library)
+        let service = ASRService(loadModel: { _, _, _, config in
+            AsrManager(config: config)
+        }, warmUpHook: { _ in })
+        try await service.initialize(using: configuration)
+        guard case .ready(let model) = await service.recordingAvailability(for: configuration.asrSelection) else {
+            return XCTFail("Expected a ready model")
+        }
+
+        let suite = "KalamRecordingProcessing-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var cleanup = TextCleanupConfiguration.defaults
+        cleanup.enabled = true
+        cleanup.removeFillers = true
+        cleanup.grammarMode = .off
+        cleanup.save(to: defaults)
+        defaults.set(16, forKey: "internal.itn.maxSpanTokens")
+        var dictionary = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: "sam", replacement: "Alex", preserveCase: false)
+        ])
+        let first = RecordingProcessingConfiguration(model: model, defaults: defaults, dictionaryEngine: dictionary)
+
+        cleanup.enabled = false
+        cleanup.save(to: defaults)
+        defaults.set(4, forKey: "internal.itn.maxSpanTokens")
+        dictionary = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: "sam", replacement: "Jordan", preserveCase: false)
+        ])
+        let next = RecordingProcessingConfiguration(model: model, defaults: defaults, dictionaryEngine: dictionary)
+
+        var cleanupOnSmallSpan = TextCleanupConfiguration.defaults
+        cleanupOnSmallSpan.enabled = true
+        cleanupOnSmallSpan.grammarMode = .off
+        cleanupOnSmallSpan.save(to: defaults)
+        let smallSpan = RecordingProcessingConfiguration(model: model, defaults: defaults, dictionaryEngine: dictionary)
+
+        let input = "um call sam"
+        let firstText = await first.postProcessor.processOffMain(input)
+        let nextText = await next.postProcessor.processOffMain(input)
+        XCTAssertTrue(firstText.itnEnabled)
+        XCTAssertFalse(nextText.itnEnabled)
+        XCTAssertEqual(firstText.text, "call Alex")
+        XCTAssertEqual(nextText.text, "um call Jordan")
+
+        if NemoTextProcessing.isAvailable {
+            let currency = "five dollars and fifty cents"
+            let firstCurrency = await first.postProcessor.processOffMain(currency)
+            let smallSpanCurrency = await smallSpan.postProcessor.processOffMain(currency)
+            XCTAssertEqual(firstCurrency.text, "$5.50")
+            XCTAssertNotEqual(smallSpanCurrency.text, "$5.50")
+        }
+    }
+
+    func testInFlightDictationKeepsFrozenProcessingSettingsWhileNextRecordingPicksUpEdits() async throws {
+        let suite = "KalamRuntimeFrozenSettings-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var cleanup = TextCleanupConfiguration.defaults
+        cleanup.enabled = true
+        cleanup.removeFillers = true
+        cleanup.grammarMode = .off
+        cleanup.save(to: defaults)
+        defaults.set(16, forKey: "internal.itn.maxSpanTokens")
+        defaults.set(false, forKey: "internal.latency.speculativeAsrEnabled")
+        defaults.set(60, forKey: "internal.latency.postRollMinMs")
+        defaults.set(80, forKey: "internal.latency.postRollMaxMs")
+        defaults.set(false, forKey: "internal.latency.snrAwareEnabled")
+
+        var currentDictionary = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: "sam", replacement: "Alex", preserveCase: false)
+        ])
+
+        let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let asr = ASRService(testingSelection: selection) { _, _ in
+            ASRTranscript(text: "um call sam at five dollars")
+        }
+        guard case .ready(let model) = await asr.recordingAvailability(for: selection) else {
+            return XCTFail("Expected ready testing model")
+        }
+
+        let element = AXUIElementCreateSystemWide()
+        let pid: pid_t = 6123
+        let board = NSPasteboard(name: NSPasteboard.Name("FrozenSettings.\(UUID().uuidString)"))
+        var pasted: [String] = []
+        var strategies = PasteService.PasteStrategies()
+        strategies.pasteboard = board
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.activeModifierFlags = { [] }
+        strategies.frontmostPID = { pid }
+        strategies.frontmostBundleID = { "com.example.SyntheticEditor" }
+        strategies.bundleIDForPID = { _ in "com.example.SyntheticEditor" }
+        strategies.axGetPid = { _ in pid }
+        strategies.getElementRole = { _ in kAXTextAreaRole as String }
+        strategies.getElementSubrole = { _ in nil }
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "SyntheticEditor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "SyntheticEditor", strategy: "test"))
+        }
+        strategies.getElementValue = { _ in nil }
+        strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.postUnicodeText = { text in
+            pasted.append(text)
+            return true
+        }
+        strategies.sleepMilliseconds = { ms in try await Task.sleep(for: .milliseconds(ms)) }
+
+        let runtime = DictationRuntime(
+            asr: asr,
+            selectedASRModel: { selection },
+            paster: PasteService(strategies: strategies),
+            defaults: defaults,
+            dictionaryEngine: { currentDictionary }
+        )
+        runtime.frontmostPIDOverrideForTesting = { pid }
+        let destination = PasteService.Destination(pid: pid, name: "Editor", isAlive: { true })
+
+        // Start first recording: captures cleanup=on, itnSpan=16, sam->Alex.
+        _ = runtime.beginSyntheticRecordingForTesting(
+            recordingModel: model,
+            destination: destination,
+            targetElement: element,
+            transportTag: "builtin"
+        )
+        runtime.feedSyntheticBufferForTesting(try makeSpeechBuffer())
+
+        // Mutate ALL processing settings mid-recording before stop/finalization.
+        cleanup.enabled = false
+        cleanup.removeFillers = false
+        cleanup.save(to: defaults)
+        defaults.set(4, forKey: "internal.itn.maxSpanTokens")
+        currentDictionary = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: "sam", replacement: "Jordan", preserveCase: false)
+        ])
+
+        let firstWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        await firstWork.value
+        XCTAssertEqual(pasted, ["call Alex at $5"], "In-flight recording must use settings frozen at start")
+
+        // Second recording starts after edits and must pick up the new settings.
+        _ = runtime.beginSyntheticRecordingForTesting(
+            recordingModel: model,
+            destination: destination,
+            targetElement: element,
+            transportTag: "builtin"
+        )
+        runtime.feedSyntheticBufferForTesting(try makeSpeechBuffer())
+        let secondWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        await secondWork.value
+        XCTAssertEqual(pasted, ["call Alex at $5", "um call Jordan at five dollars"])
+    }
+
+    private func makeSpeechBuffer() throws -> AVAudioPCMBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false
+        ))
+        let leadSamples = 2_400 // 0.15s quiet floor so SpeechQualityGuard accepts the speech burst
+        let speechSamples = 8_800 // 0.55s speech burst
+        let total = leadSamples + speechSamples
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)))
+        buffer.frameLength = buffer.frameCapacity
+        let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<leadSamples {
+            channel[index] = 0.001 * sin(Float(index) * 0.08)
+        }
+        for index in leadSamples..<total {
+            channel[index] = 0.35 * sin(Float(index) * 0.08)
+        }
+        return buffer
+    }
     func testAlreadyCancelledTranscriptionDoesNotReplaceReadyModel() async throws {
         let library = try makeEmptyLibrary()
         defer { try? FileManager.default.removeItem(at: library) }
@@ -47,12 +227,15 @@ final class ASRModelSelectionTests: XCTestCase {
             XCTFail("The selected model should admit recording during its existing load")
         }
         let otherAvailability = await service.recordingAvailability(for: other.asrSelection)
-        XCTAssertEqual(otherAvailability, .blocked)
+        guard case .blocked = otherAvailability else {
+            return XCTFail("An unrelated selection should not admit recording")
+        }
 
         await loader.finish(.v2, fails: false)
         try await initialization.value
         let readyAvailability = await service.recordingAvailability(for: config.asrSelection)
-        XCTAssertEqual(readyAvailability, .ready)
+        guard case .ready(let readyModel) = readyAvailability else { return XCTFail("Expected a ready model") }
+        XCTAssertEqual(readyModel.selection, config.asrSelection)
     }
 
     func testRerecordingDiscardsTheOlderClipAndWaitsForTheSameLoad() async throws {
@@ -71,7 +254,7 @@ final class ASRModelSelectionTests: XCTestCase {
         let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
         let (oldSession, oldWork) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
         XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
-        await waitForRecordingWaiter(on: service)
+        await waitForRecordingWaiter(on: load)
         XCTAssertEqual(runtime.dictationStateForTesting, .finalizing(session: oldSession))
         let firstPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(firstPCM.count, 16_000)
@@ -80,7 +263,7 @@ final class ASRModelSelectionTests: XCTestCase {
         XCTAssertNotEqual(session, oldSession)
         XCTAssertEqual(firstPCM.count, 0)
         await oldWork?.value
-        await waitForRecordingWaiter(on: service)
+        await waitForRecordingWaiter(on: load)
         let secondPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(secondPCM.count, 16_000)
         XCTAssertEqual(runtime.dictationStateForTesting, .finalizing(session: session))
@@ -112,7 +295,7 @@ final class ASRModelSelectionTests: XCTestCase {
 
         let runtime = DictationRuntime(asr: service, selectedASRModel: { config.asrSelection })
         let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: try makeAudioBuffer())
-        await waitForRecordingWaiter(on: service)
+        await waitForRecordingWaiter(on: load)
         let pendingPCM = try XCTUnwrap(runtime.earlyPCMForTesting)
         XCTAssertEqual(pendingPCM.count, 16_000)
         let event = try XCTUnwrap(NSEvent.keyEvent(
@@ -130,9 +313,10 @@ final class ASRModelSelectionTests: XCTestCase {
         XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
 
         // Teardown must finish with the loader deliberately still suspended.
-        await waitForRecordingWaiter(on: service, count: 0)
+        await waitForRecordingWaiter(on: load, count: 0)
         let availability = await service.recordingAvailability(for: config.asrSelection)
-        XCTAssertEqual(availability, .loading(load))
+        guard case .loading(let pending) = availability else { return XCTFail("Expected the same load to continue") }
+        XCTAssertTrue(pending === load)
         await loader.finish(.v2, fails: false)
         try await initialization.value
         await work?.value
@@ -152,12 +336,13 @@ final class ASRModelSelectionTests: XCTestCase {
             return XCTFail("Expected an in-flight load")
         }
 
-        let result = await service.waitForRecordingLoad(load, timeout: .milliseconds(10))
+        let result = await load.waitUntilReady(timeout: .milliseconds(10))
         XCTAssertEqual(result, .timedOut)
-        let count = await service.recordingWaiterCountForTesting
+        let count = await load.waiterCountForTesting
         XCTAssertEqual(count, 0)
         let availability = await service.recordingAvailability(for: config.asrSelection)
-        XCTAssertEqual(availability, .loading(load))
+        guard case .loading(let pending) = availability else { return XCTFail("Expected the same load to continue") }
+        XCTAssertTrue(pending === load)
 
         await loader.finish(.v2, fails: false)
         try await initialization.value
@@ -178,9 +363,9 @@ final class ASRModelSelectionTests: XCTestCase {
         return buffer
     }
 
-    private func waitForRecordingWaiter(on service: ASRService, count: Int = 1) async {
+    private func waitForRecordingWaiter(on load: ASRService.RecordingModel, count: Int = 1) async {
         let deadline = ContinuousClock.now + .seconds(3)
-        while await service.recordingWaiterCountForTesting != count {
+        while await load.waiterCountForTesting != count {
             guard .now < deadline else {
                 return XCTFail("Expected \(count) active recording waiters")
             }
@@ -311,26 +496,27 @@ final class ASRModelSelectionTests: XCTestCase {
             await loader.finish(.v2, fails: fails)
             return XCTFail("Expected an in-flight load")
         }
-        let waiting = Task { await service.waitForRecordingLoad(oldLoad) }
-        await waitForRecordingWaiter(on: service)
+        let waiting = Task { await oldLoad.waitUntilReady() }
+        await waitForRecordingWaiter(on: oldLoad)
         let second = Task { try await service.initialize(using: new) }
         try await loader.waitForStart(.ultra)
-        let recordingResult = await waiting.value
-        XCTAssertEqual(recordingResult, .superseded)
         await loader.finish(.ultra, fails: false)
         try await second.value
+        guard case .ready(let nextModel) = await service.recordingAvailability(for: new.asrSelection) else {
+            await loader.finish(.v2, fails: fails)
+            return XCTFail("The next recording should acquire the replacement model")
+        }
+        XCTAssertEqual(nextModel.selection, new.asrSelection)
+        XCTAssertEqual(oldLoad.selection, old.asrSelection)
+
         await loader.finish(.v2, fails: fails)
+        let recordingResult = await waiting.value
+        XCTAssertEqual(recordingResult, fails ? .failed : .ready)
         do {
             try await first.value
-            XCTFail("Superseded loads must report cancellation")
+            XCTFail("Superseded settings initialization must report cancellation")
         } catch {
             XCTAssertTrue(error is CancellationError)
-        }
-        do {
-            _ = try await service.transcribe(samples: [0], recordingLoad: oldLoad)
-            XCTFail("The old dictation must never use the replacement model")
-        } catch Kalam_test.ASRError.notInitialized {
-            // The recording is bound to the original generation.
         }
         let starts = await loader.startCount
         XCTAssertEqual(starts, 2)
