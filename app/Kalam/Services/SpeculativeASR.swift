@@ -280,18 +280,31 @@ final class SpeculativeASRSession {
         self.decode = decode
     }
 
-    convenience init(generation: Int, capture: AudioRecorder, preparation: AudioPreparation, asr: ASRService) {
+    convenience init(
+        generation: Int,
+        capture: AudioRecorder,
+        preparation: AudioPreparation,
+        asr: ASRService,
+        recordingModel: ASRService.RecordingModel? = nil
+    ) {
         self.init(
             generation: generation,
             capture: capture,
-            isReady: { await asr.isReady },
+            isReady: {
+                if recordingModel != nil { return true }
+                return await asr.isReady
+            },
             runWindowReusePreview: { samples, context in
-                await asr.primeWindowReuse(samples: samples, context: context)
+                if let recordingModel {
+                    await asr.primeWindowReuse(samples: samples, context: context, recordingModel: recordingModel)
+                } else {
+                    await asr.primeWindowReuse(samples: samples, context: context)
+                }
             },
             decode: { samples, totalSnapshotCount, padMs, postProcessor in
                 await Self.decode(
                     samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
-                    postProcessor: postProcessor, preparation: preparation, asr: asr
+                    postProcessor: postProcessor, preparation: preparation, asr: asr, recordingModel: recordingModel
                 )
             }
         )
@@ -303,7 +316,7 @@ final class SpeculativeASRSession {
         padMs: Int,
         snrConstants: PostRollDecision.ExtensionConstants,
         isCurrent: @escaping @MainActor () -> Bool,
-        makePostProcessor: @escaping @MainActor () -> TranscriptPostProcessor
+        postProcessor: TranscriptPostProcessor
     ) {
         guard phase == .recording, watcher == nil, enabled else { return }
         watcher = Task { [weak self] in
@@ -480,7 +493,7 @@ final class SpeculativeASRSession {
                     startSampleOffset: committedOffset,
                     snapshotSampleCount: count,
                     padMs: padMs,
-                    postProcessor: committedOffset == 0 ? makePostProcessor() : nil
+                    postProcessor: committedOffset == 0 ? postProcessor : nil
                 )
             }
         }
@@ -705,7 +718,8 @@ final class SpeculativeASRSession {
         padMs: Int,
         postProcessor: TranscriptPostProcessor?,
         preparation: AudioPreparation,
-        asr: ASRService
+        asr: ASRService,
+        recordingModel: ASRService.RecordingModel? = nil
     ) async -> SpeculativeASRTaskResult {
         guard var prepared = await preparation.prepare(samples: consume samples, padMs: padMs) else {
             return .failedOrCancelled
@@ -724,7 +738,12 @@ final class SpeculativeASRSession {
         let asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
         let asrStart = ContinuousClock.now
         do {
-            let transcript = try await asr.transcribe(samples: consume normalized)
+            let transcript: ASRTranscript
+            if let recordingModel {
+                transcript = try await asr.transcribe(samples: consume normalized, recordingModel: recordingModel)
+            } else {
+                transcript = try await asr.transcribe(samples: consume normalized)
+            }
             guard !Task.isCancelled else { return .failedOrCancelled }
             let asrDurationMs = Int(asrStart.duration(to: .now).millisecondsDouble)
             let preProcessed: TranscriptPostProcessor.Output?

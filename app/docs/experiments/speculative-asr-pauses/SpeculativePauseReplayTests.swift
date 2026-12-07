@@ -138,7 +138,7 @@ final class SpeculativePauseReplayTests: XCTestCase {
             session.watchRecording(
                 enabled: true, isBluetooth: false, padMs: 300, snrConstants: constants,
                 isCurrent: { recorder.captureGeneration == generation },
-                makePostProcessor: { self.processor }
+                postProcessor: processor
             )
             return (generation, session)
         }

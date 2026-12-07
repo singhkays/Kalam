@@ -447,7 +447,7 @@ final class ReleaseReplayRegressionTests: XCTestCase {
         capture.onIdle = { exhausted.fulfill() }
         session.watchRecording(
             enabled: true, isBluetooth: false, padMs: 300, snrConstants: .init(),
-            isCurrent: { true }, makePostProcessor: { processor }
+            isCurrent: { true }, postProcessor: processor
         )
         await fulfillment(of: [exhausted], timeout: 2)
         session.handoff(expectedGeneration: 1)

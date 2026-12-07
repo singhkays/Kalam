@@ -50,7 +50,7 @@ final class RealModelSmokeTests: XCTestCase {
     }
 
     @MainActor
-    func testReleasedEarlyDictationTranscribesOnceForItsRecordedDestination() async throws {
+    func testReleasedEarlyDictationKeepsItsModelAfterSelectionChanges() async throws {
         _ = try Self.fixtureSamples(for: .v2)
         let fixture = try XCTUnwrap(Self.fixtureURL())
         let file = try AVAudioFile(forReading: fixture, commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -63,15 +63,29 @@ final class RealModelSmokeTests: XCTestCase {
         config.asrVersion = .v2
         try config.setModelLibraryURL(Self.modelLibrary.resolvingSymlinksInPath())
         let selection = config.asrSelection
+        let nextLibrary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: nextLibrary) }
+        var nextConfiguration = ModelsConfiguration.defaults
+        nextConfiguration.asrVersion = .ultra
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .ultra),
+            to: nextLibrary.appendingPathComponent(ASRModelVersion.ultra.repositoryFolderName)
+        )
+        try nextConfiguration.setModelLibraryURL(nextLibrary)
+        let suite = "RealModelSmokeTests.\(UUID().uuidString)"
+        let verifierDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { verifierDefaults.removePersistentDomain(forName: suite) }
+        let integrityVerifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: verifierDefaults))
         let (entered, publishEntered) = AsyncStream.makeStream(of: Void.self)
         let (resumeLoad, publishResume) = AsyncStream.makeStream(of: Void.self)
         let service = ASRService(loadModel: { directory, _, version, managerConfig in
+            if version == .ultra { return AsrManager(config: managerConfig) }
             publishEntered.yield(())
             publishEntered.finish()
             for await _ in resumeLoad { break }
             let models = try await AsrModels.load(from: directory, version: version.fluidAudioVersion)
             return AsrManager(config: managerConfig, models: models)
-        }, warmUpHook: { _ in })
+        }, warmUpHook: { _ in }, integrityVerifier: integrityVerifier)
         let initialization = Task {
             defer { publishEntered.finish() }
             try await service.initialize(using: config)
@@ -83,20 +97,28 @@ final class RealModelSmokeTests: XCTestCase {
             return XCTFail("Expected an in-flight load")
         }
 
-        let runtime = DictationRuntime(asr: service, selectedASRModel: { selection })
+        var selected = selection
+        let runtime = DictationRuntime(asr: service, selectedASRModel: { selected })
         let destination = PasteService.Destination(pid: -1, name: "Recorded Editor", isAlive: { false })
         let (session, work) = runtime.releaseRecordingForTesting(load: load, buffer: buffer, destination: destination)
         XCTAssertEqual(runtime.overlayMessageForTesting, "Preparing model…")
         let deadline = ContinuousClock.now + .seconds(3)
-        while await service.recordingWaiterCountForTesting == 0 {
+        while await load.waiterCountForTesting == 0 {
             guard .now < deadline else { return XCTFail("Released audio never reached the pending model") }
             await Task.yield()
         }
 
+        selected = nextConfiguration.asrSelection
+        try await service.initialize(using: nextConfiguration)
         publishResume.yield(())
         publishResume.finish()
-        try await initialization.value
+        guard case .failure(let settingsError) = await initialization.result else {
+            return XCTFail("The new selection should supersede setup for the former model")
+        }
+        XCTAssertTrue(settingsError is CancellationError)
         await work?.value
+        let currentVersion = await service.currentModelVersion
+        XCTAssertEqual(currentVersion, .ultra)
 
         XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .held))
         let held = try XCTUnwrap(runtime.heldTranscriptForTesting)

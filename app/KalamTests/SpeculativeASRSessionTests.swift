@@ -260,7 +260,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         let processor = processor
         session.watchRecording(
             enabled: true, isBluetooth: false, padMs: 300, snrConstants: .init(),
-            isCurrent: { true }, makePostProcessor: { processor }
+            isCurrent: { true }, postProcessor: processor
         )
     }
 

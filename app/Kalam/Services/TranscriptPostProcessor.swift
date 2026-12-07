@@ -24,10 +24,16 @@ struct TranscriptPostProcessor: Sendable {
 
     private let cleanupConfig: TextCleanupConfiguration
     private let dictionaryEngine: CompiledReplacementEngine
+    private let itnSpanLimit: UInt32
 
-    init(cleanupConfig: TextCleanupConfiguration, dictionaryEngine: CompiledReplacementEngine) {
+    init(
+        cleanupConfig: TextCleanupConfiguration,
+        dictionaryEngine: CompiledReplacementEngine,
+        defaults: UserDefaults = .standard
+    ) {
         self.cleanupConfig = cleanupConfig
         self.dictionaryEngine = dictionaryEngine
+        self.itnSpanLimit = Self.itnSpanTokens(from: defaults)
     }
 
     nonisolated func processOffMain(_ text: String, timings: [TranscriptTiming] = []) async -> Output {
@@ -81,7 +87,7 @@ struct TranscriptPostProcessor: Sendable {
         } else {
             gateRawFallback = false
             // Normal path: ITN (gated by cleanup master) → dictionary
-            let itn = Self.applyITN(to: cleanupResult.text, masterEnabled: cleanupConfig.enabled)
+            let itn = applyITN(to: cleanupResult.text)
             itnResult = itn
             let (postProcessed, replaceCount) = dictionaryEngine.apply(to: itn.text)
             replacements = replaceCount
@@ -109,8 +115,8 @@ struct TranscriptPostProcessor: Sendable {
     private static let itnMinSpanTokens = 4
     private static let itnMaxSpanTokens = 64
 
-    private static func applyITN(to text: String, masterEnabled: Bool) -> (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spansMasked: Int) {
-        let enabled = masterEnabled
+    private func applyITN(to text: String) -> (text: String, changed: Bool, durationMs: Double, available: Bool, enabled: Bool, spansMasked: Int) {
+        let enabled = cleanupConfig.enabled
         let nemoAvailable = NemoTextProcessing.isAvailable
         guard enabled, nemoAvailable, !text.isEmpty else {
             return (text, false, 0, nemoAvailable, enabled, 0)
@@ -120,7 +126,6 @@ struct TranscriptPostProcessor: Sendable {
         // punctuation and strands the word "cents" ("Five dollars and fifty
         // cents." -> "$5.50 cents."). Strip each line's single trailing
         // terminator up front and re-append it after normalization.
-        let span = UInt32(Self.itnSpanTokens())
         let started = ContinuousClock.now
         let protector = ITNSpanProtector()
         let lines = text.components(separatedBy: "\n")
@@ -138,7 +143,7 @@ struct TranscriptPostProcessor: Sendable {
             // idioms, digit sequences), normalize, then restore.
             let masked = protector.protect(workingLine)
             spansMasked += masked.spans.count
-            let normalized = NemoTextProcessing.normalizeSentence(masked.text, maxSpanTokens: span)
+            let normalized = NemoTextProcessing.normalizeSentence(masked.text, maxSpanTokens: itnSpanLimit)
             var restored = protector.restore(normalized, spans: masked.spans)
             if let terminator {
                 restored += terminator
@@ -151,12 +156,11 @@ struct TranscriptPostProcessor: Sendable {
         return (normalized, normalized != text, durationMs, nemoAvailable, enabled, spansMasked)
     }
 
-    private static func itnSpanTokens() -> Int {
-        let defaults = UserDefaults.standard
+    private static func itnSpanTokens(from defaults: UserDefaults) -> UInt32 {
         guard defaults.object(forKey: itnSpanDefaultsKey) != nil else {
-            return itnDefaultSpanTokens
+            return UInt32(itnDefaultSpanTokens)
         }
         let value = defaults.integer(forKey: itnSpanDefaultsKey)
-        return min(itnMaxSpanTokens, max(itnMinSpanTokens, value))
+        return UInt32(min(itnMaxSpanTokens, max(itnMinSpanTokens, value)))
     }
 }

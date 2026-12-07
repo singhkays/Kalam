@@ -105,6 +105,23 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(out.text, "$5.50.", "got: \\(out.text)")
     }
 
+    func testITNSpanLimitIsCapturedWhenProcessorIsCreated() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
+        let suite = "KalamITNSpan-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "internal.itn.maxSpanTokens"
+
+        defaults.set(16, forKey: key)
+        let first = TranscriptPostProcessor(cleanupConfig: .defaults, dictionaryEngine: .empty, defaults: defaults)
+        defaults.set(4, forKey: key)
+        let second = TranscriptPostProcessor(cleanupConfig: .defaults, dictionaryEngine: .empty, defaults: defaults)
+
+        let phrase = "five dollars and fifty cents"
+        XCTAssertEqual(first.process(phrase).text, "$5.50")
+        XCTAssertNotEqual(second.process(phrase).text, "$5.50")
+    }
+
     func testTerminalBangAndQuestionAlsoRestored() {
         XCTAssertEqual(makeProcessor().process("Five dollars and fifty cents!").text, "$5.50!")
         XCTAssertEqual(makeProcessor().process("Five dollars and fifty cents?").text, "$5.50?")

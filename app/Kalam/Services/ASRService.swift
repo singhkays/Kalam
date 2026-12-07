@@ -102,9 +102,16 @@ actor ASRService {
         ModelHub.offlineMode = true
     }
 
+    // The loader can publish its result to a recording even after Settings
+    // requests a different model. Only a recording keeps this handle alive.
+    private final class LoadLifetime {
+        weak var recordingModel: RecordingModel?
+    }
+
     private struct PendingLoad {
         let selection: ASRModelSelection
         let task: Task<Void, Error>
+        let lifetime: LoadLifetime
     }
 
     private var asrManager: AsrManager?
@@ -149,82 +156,105 @@ actor ASRService {
         self.currentSelection = testingSelection
     }
 
-    struct RecordingLoad: Equatable, Sendable {
-        fileprivate let generation: Int
-        let selection: ASRModelSelection
+    actor RecordingModel {
+        nonisolated let selection: ASRModelSelection
+        fileprivate private(set) var manager: AsrManager?
+        fileprivate let testTranscriber: Transcriber?
+        private var loadFailed = false
+        private var waiters: [UUID: AsyncStream<RecordingLoadResult>.Continuation] = [:]
+
+        fileprivate init(
+            selection: ASRModelSelection,
+            manager: AsrManager? = nil,
+            testTranscriber: Transcriber? = nil
+        ) {
+            self.selection = selection
+            self.manager = manager
+            self.testTranscriber = testTranscriber
+        }
+
+        private var isReady: Bool {
+            manager != nil || testTranscriber != nil
+        }
+
+        /// Cancellation and timeout release only the recording's waiter.
+        func waitUntilReady(timeout: Duration = .seconds(15)) async -> RecordingLoadResult {
+            guard !Task.isCancelled else { return .cancelled }
+            if isReady { return .ready }
+            if loadFailed { return .failed }
+            guard timeout > .zero else { return .timedOut }
+
+            let id = UUID()
+            let (events, continuation) = AsyncStream.makeStream(
+                of: RecordingLoadResult.self, bufferingPolicy: .bufferingNewest(1)
+            )
+            waiters[id] = continuation
+            defer {
+                waiters[id] = nil
+                continuation.finish()
+            }
+
+            let result = await withTaskGroup(of: RecordingLoadResult.self) { group in
+                group.addTask {
+                    var iterator = events.makeAsyncIterator()
+                    return await iterator.next() ?? .cancelled
+                }
+                group.addTask {
+                    do {
+                        try await Task.sleep(for: timeout)
+                        return .timedOut
+                    } catch {
+                        return .cancelled
+                    }
+                }
+                defer { group.cancelAll() }
+                return await group.next() ?? .cancelled
+            }
+            return Task.isCancelled ? .cancelled : result
+        }
+
+        fileprivate func complete(with manager: AsrManager?) {
+            self.manager = manager
+            loadFailed = manager == nil
+            for waiter in waiters.values {
+                waiter.yield(loadFailed ? .failed : .ready)
+                waiter.finish()
+            }
+            waiters.removeAll()
+        }
+
+        #if DEBUG
+        var waiterCountForTesting: Int { waiters.count }
+        #endif
     }
 
-    enum RecordingAvailability: Equatable, Sendable {
-        case ready
-        case loading(RecordingLoad)
+    enum RecordingAvailability: Sendable {
+        case ready(RecordingModel)
+        case loading(RecordingModel)
         case blocked
     }
 
     enum RecordingLoadResult: Equatable, Sendable {
         case ready
         case failed
-        case superseded
         case timedOut
         case cancelled
     }
 
-    private var recordingWaiters: [UUID: AsyncStream<RecordingLoadResult>.Continuation] = [:]
-
     func recordingAvailability(for selection: ASRModelSelection) -> RecordingAvailability {
-        if currentSelection == selection, isReady { return .ready }
-        if pendingLoad?.selection == selection {
-            return .loading(RecordingLoad(generation: loadGeneration, selection: selection))
-        }
-        return .blocked
-    }
-
-    /// Observe the load credited at capture start. Cancelling or timing out a
-    /// dictation releases its waiter immediately without cancelling the shared loader.
-    func waitForRecordingLoad(_ load: RecordingLoad, timeout: Duration = .seconds(15)) async -> RecordingLoadResult {
-        guard !Task.isCancelled else { return .cancelled }
-        guard load.generation == loadGeneration else { return .superseded }
-        if currentSelection == load.selection, isReady { return .ready }
-        guard pendingLoad?.selection == load.selection else { return .failed }
-        guard timeout > .zero else { return .timedOut }
-
-        let id = UUID()
-        let (events, continuation) = AsyncStream.makeStream(of: RecordingLoadResult.self, bufferingPolicy: .bufferingNewest(1))
-        recordingWaiters[id] = continuation
-        defer {
-            recordingWaiters[id] = nil
-            continuation.finish()
-        }
-
-        let result = await withTaskGroup(of: RecordingLoadResult.self) { group in
-            group.addTask {
-                var iterator = events.makeAsyncIterator()
-                return await iterator.next() ?? .cancelled
+        if currentSelection == selection {
+            if let asrManager {
+                return .ready(RecordingModel(selection: selection, manager: asrManager))
             }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: timeout)
-                    return .timedOut
-                } catch {
-                    return .cancelled
-                }
+            if let testTranscriber {
+                return .ready(RecordingModel(selection: selection, testTranscriber: testTranscriber))
             }
-            defer { group.cancelAll() }
-            return await group.next() ?? .cancelled
         }
-        if Task.isCancelled { return .cancelled }
-        return load.generation == loadGeneration ? result : .superseded
-    }
-
-    #if DEBUG
-    var recordingWaiterCountForTesting: Int { recordingWaiters.count }
-    #endif
-
-    private func resolveRecordingWaiters(_ result: RecordingLoadResult) {
-        for waiter in recordingWaiters.values {
-            waiter.yield(result)
-            waiter.finish()
-        }
-        recordingWaiters.removeAll()
+        guard let pendingLoad, pendingLoad.selection == selection else { return .blocked }
+        if let model = pendingLoad.lifetime.recordingModel { return .loading(model) }
+        let model = RecordingModel(selection: selection)
+        pendingLoad.lifetime.recordingModel = model
+        return .loading(model)
     }
 
     // Public read-only property for readiness check
@@ -263,8 +293,9 @@ actor ASRService {
             return
         }
 
-        pendingLoad?.task.cancel()
-        resolveRecordingWaiters(.superseded)
+        if let pendingLoad, pendingLoad.lifetime.recordingModel == nil {
+            pendingLoad.task.cancel()
+        }
         warmupTask?.cancel()
         warmupTask = nil
         encoderLadderSeconds = []
@@ -275,10 +306,11 @@ actor ASRService {
         lastASRError = nil
         loadGeneration += 1
         let generation = loadGeneration
+        let lifetime = LoadLifetime()
         let task = Task {
-            try await self.loadAndActivate(using: config, selection: selection, generation: generation)
+            try await self.loadAndActivate(using: config, selection: selection, generation: generation, lifetime: lifetime)
         }
-        pendingLoad = PendingLoad(selection: selection, task: task)
+        pendingLoad = PendingLoad(selection: selection, task: task, lifetime: lifetime)
         try await waitForLoad(task, generation: generation)
     }
 
@@ -290,13 +322,10 @@ actor ASRService {
     }
 
     private func loadAndActivate(
-        using config: ModelsConfiguration, selection: ASRModelSelection, generation: Int
+        using config: ModelsConfiguration, selection: ASRModelSelection, generation: Int, lifetime: LoadLifetime
     ) async throws {
         defer {
-            if generation == loadGeneration {
-                pendingLoad = nil
-                resolveRecordingWaiters(isReady ? .ready : .failed)
-            }
+            if generation == loadGeneration { pendingLoad = nil }
         }
         do {
             try Task.checkCancellation()
@@ -346,9 +375,14 @@ actor ASRService {
             }
 
             let manager = try await loadModel(modelDirectory, library, version, Self.managerConfig(for: selection))
-            guard generation == loadGeneration else { throw CancellationError() }
-            let detectedLadder = await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
-            guard generation == loadGeneration else { throw CancellationError() }
+            let detectedLadder = generation == loadGeneration
+                ? await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
+                : []
+            guard generation == loadGeneration else {
+                // The old manager belongs only to the recordings that requested it.
+                await lifetime.recordingModel?.complete(with: manager)
+                return
+            }
             asrManager = manager
             currentSelection = selection
             encoderLadderSeconds = detectedLadder
@@ -366,11 +400,15 @@ actor ASRService {
                     await self.warmUpCurrentManager(generation: generation)
                 }
             }
+            await lifetime.recordingModel?.complete(with: manager)
         } catch {
-            guard generation == loadGeneration else { throw CancellationError() }
-            lastInitializationErrorDescription = error.localizedDescription
-            lastASRError = error as? ASRError
-            isSetupIssue = lastASRError?.isSetupRelated ?? true
+            if generation == loadGeneration {
+                lastInitializationErrorDescription = error.localizedDescription
+                lastASRError = error as? ASRError
+                isSetupIssue = lastASRError?.isSetupRelated ?? true
+                pendingLoad = nil
+            }
+            await lifetime.recordingModel?.complete(with: nil)
             throw error
         }
     }
@@ -601,62 +639,72 @@ actor ASRService {
     func transcribe(
         samples: consuming [Float],
         using configuration: ModelsConfiguration? = nil,
-        reuse: BatchWindowReuseContext? = nil,
-        recordingLoad: RecordingLoad? = nil
+        reuse: BatchWindowReuseContext? = nil
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
-        return try await recognize(pcm, using: configuration, reuse: reuse, recordingLoad: recordingLoad)
+        // A cancelled request must leave the active model and warmup alone.
+        try Task.checkCancellation()
+        if let testTranscriber {
+            let selection = configuration?.asrSelection ?? currentSelection
+            guard let selection, currentSelection == selection else { throw ASRError.notInitialized }
+            return try await testTranscriber(pcm, reuse)
+        }
+        let config = configuration ?? ModelsConfiguration.load()
+        try await initialize(using: config)
+        guard currentSelection == config.asrSelection, let asrManager else { throw ASRError.notInitialized }
+        return try await recognize(pcm, with: asrManager, reuse: reuse)
+    }
+
+    func transcribe(
+        samples: consuming [Float],
+        recordingModel: RecordingModel,
+        reuse: BatchWindowReuseContext? = nil
+    ) async throws -> ASRTranscript {
+        var pcm = consume samples
+        defer { pcm.secureZero() }
+        if let testTranscriber = await recordingModel.testTranscriber {
+            try Task.checkCancellation()
+            return try await testTranscriber(pcm, reuse)
+        }
+        guard let manager = await recordingModel.manager else { throw ASRError.notInitialized }
+        return try await recognize(pcm, with: manager, reuse: reuse)
     }
 
     /// The preview preparation actor owns and wipes this PCM. Borrowing the
     /// array keeps the prepared prefix available after FluidAudio returns.
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext) async {
-        _ = try? await recognize(samples, using: nil, reuse: context)
+        if let testTranscriber {
+            guard !Task.isCancelled else { return }
+            _ = try? await testTranscriber(samples, context)
+            return
+        }
+        guard let asrManager else { return }
+        _ = try? await recognize(samples, with: asrManager, reuse: context)
+    }
+
+    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel) async {
+        if let testTranscriber = await recordingModel.testTranscriber {
+            guard !Task.isCancelled else { return }
+            _ = try? await testTranscriber(samples, context)
+            return
+        }
+        guard let manager = await recordingModel.manager else { return }
+        _ = try? await recognize(samples, with: manager, reuse: context)
     }
 
     private func recognize(
-        _ pcm: [Float],
-        using configuration: ModelsConfiguration?,
-        reuse: BatchWindowReuseContext?,
-        recordingLoad: RecordingLoad? = nil
+        _ pcm: [Float], with manager: AsrManager, reuse: BatchWindowReuseContext?
     ) async throws -> ASRTranscript {
-        // A cancelled decode can reach this actor after a newer request has
-        // selected a model. It must leave the active model and warmup alone.
         try Task.checkCancellation()
-        let selection: ASRModelSelection
-        if let recordingLoad {
-            guard recordingLoad.generation == loadGeneration else { throw ASRError.notInitialized }
-            selection = recordingLoad.selection
-        } else if let testTranscriber {
-            let _ = testTranscriber
-            let configSelection = configuration?.asrSelection ?? currentSelection
-            guard let configSelection else { throw ASRError.notInitialized }
-            selection = configSelection
-        } else {
-            let config = configuration ?? ModelsConfiguration.load()
-            try await initialize(using: config)
-            selection = config.asrSelection
-        }
-        try Task.checkCancellation()
-        if let testTranscriber {
-            guard currentSelection == selection else { throw ASRError.notInitialized }
-            return try await testTranscriber(pcm, reuse)
-        }
-        guard currentSelection == selection, let asrManager else {
-            throw ASRError.notInitialized
-        }
-        // Preempt background warmup if the user starts dictating right after launch.
-        if let pendingWarmup = warmupTask {
-            pendingWarmup.cancel()
+        // An older recording must not cancel the replacement model's warmup.
+        if manager === asrManager {
+            warmupTask?.cancel()
             warmupTask = nil
         }
-        // Parakeet TDT expects 16kHz mono Float32
-        var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+        var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
         try Task.checkCancellation()
-        if let recordingLoad, recordingLoad.generation != loadGeneration { throw ASRError.notInitialized }
-        let result = try await asrManager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)
-        if let recordingLoad, recordingLoad.generation != loadGeneration { throw ASRError.notInitialized }
+        let result = try await manager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)
         return ASRTranscript(text: result.text, duration: result.duration, tokenTimings: result.tokenTimings)
     }
 }
