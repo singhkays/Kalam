@@ -1,4 +1,5 @@
 import AppKit
+import os
 import XCTest
 @testable import Kalam_test
 
@@ -1754,6 +1755,47 @@ final class PasteServiceTests: XCTestCase {
         }
         wait(for: [completionRan], timeout: 1.0)
         XCTAssertEqual(pasteboard.string(forType: .string), "actual-clipboard-text")
+    }
+
+    func testRecheckFocusForDeliveryFallsBackToCustomResolveFocusedElementWithoutCallingLiveWorker() async throws {
+        let workerResolveCalls = OSAllocatedUnfairLock(initialState: 0)
+        var backend = AccessibilityWorker.Backend()
+        backend.resolveFocusedElement = { _, _ in
+            workerResolveCalls.withLock { $0 += 1 }
+            return .success(AccessibilityFocusedElementResolution(
+                element: AXUIElementCreateSystemWide(),
+                appName: "OtherApp",
+                strategy: "poison"
+            ))
+        }
+        backend.elementPid = { _ in 999 }
+        backend.elementRole = { _ in "AXTextField" }
+        backend.elementSubrole = { _ in nil }
+        let poisonWorker = AccessibilityWorker(backend: backend, queueLabel: "PasteServiceTests.poisonWorker")
+
+        var posted: [String] = []
+        var strategies = PasteService.PasteStrategies()
+        strategies.accessibilityWorker = poisonWorker
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.activeModifierFlags = { [] }
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.resolveFocusedElement = { _ in
+            .failure(AccessibilityFocusResolutionError(reason: "mocked unresolved"))
+        }
+        // Intentionally leave resolveFocusedElementWithoutDescendantSearch == nil
+        strategies.postUnicodeText = {
+            posted.append($0)
+            return true
+        }
+
+        let service = PasteService(strategies: strategies)
+        try await service.paste("hello", preferPid: 42, pidPostingEnabled: false)
+
+        XCTAssertEqual(posted, ["hello"])
+        XCTAssertEqual(workerResolveCalls.withLock { $0 }, 0)
     }
 }
 

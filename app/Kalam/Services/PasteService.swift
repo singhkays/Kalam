@@ -812,7 +812,7 @@ final class PasteService {
 
     private func focusedResolution(skipDescendantSearch: Bool = false) async -> AccessibilityFocusedElementResolution? {
         let customResolver = skipDescendantSearch
-            ? strategies.resolveFocusedElementWithoutDescendantSearch
+            ? (strategies.resolveFocusedElementWithoutDescendantSearch ?? strategies.resolveFocusedElement)
             : strategies.resolveFocusedElement
         if let customResolver {
             return try? customResolver(NSWorkspace.shared.frontmostApplication).get()

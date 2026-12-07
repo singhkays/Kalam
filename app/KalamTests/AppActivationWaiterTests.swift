@@ -413,6 +413,7 @@ final class AppActivationWaiterTests: XCTestCase {
         strategies.frontmostPID = { harness.frontmostPID }
         strategies.frontmostBundleID = { nil }
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "test")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "test")) }
         strategies.postUnicodeText = { text in
             postedTexts.append(text)
             return true

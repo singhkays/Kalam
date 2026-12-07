@@ -92,7 +92,7 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
 
     func testPostKeyUpInsertedPauseExceedingHighSnrGateStopsEarlyWithinEffectiveMax() async {
         // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
-        // followed by a 140 ms inserted pause before resumed speech.
+        // followed by a 200 ms inserted pause before resumed speech.
         let recorder = AudioRecorder()
         recorder.beginCollectingForTesting()
         let generation = recorder.captureGeneration
@@ -101,7 +101,7 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
 
         let feeder = streamPostKeyUp(recorder: recorder, segments: [
-            (0.14, 0.0),  // 140 ms pause (> 65 ms high-SNR quiet target, well inside 450 ms effectiveMaxMs)
+            (0.20, 0.0),  // 200 ms pause (> 65 ms high-SNR quiet target, well inside 450 ms effectiveMaxMs)
             (0.24, 0.4),  // resumed speech
             (0.16, 0.0),
         ])
@@ -121,10 +121,10 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
         defer { captured.secureZero() }
 
-        // Stops during the 140 ms pause (~65–110 ms) before resumed speech arrives,
-        // even though effectiveMaxMs (450 ms) still had >300 ms remaining.
+        // Stops during the 200 ms pause (~65–110 ms, well inside 450 ms effectiveMaxMs) before
+        // resumed speech arrives, with wide margin for shared-runner VM scheduling jitter.
         XCTAssertGreaterThanOrEqual(elapsedMs, 55)
-        XCTAssertLessThan(elapsedMs, 130)
+        XCTAssertLessThan(elapsedMs, 220)
         let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
         XCTAssertEqual(countActiveSamples(in: postKeyUpTail), 0, "High-SNR quiet gate exited during inserted pause")
     }

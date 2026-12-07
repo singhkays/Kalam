@@ -269,6 +269,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         strategies.isSecureEventInputEnabled = { false }
         strategies.activeModifierFlags = { [] }
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
         strategies.postUnicodeText = { posts.append($0); return true }
 
         let runtime = DictationRuntime(
@@ -403,6 +404,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         strategies.isSecureEventInputEnabled = { false }
         strategies.activeModifierFlags = { [] }
         strategies.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(AccessibilityFocusResolutionError(reason: "No focused element")) }
         strategies.postUnicodeText = { text in
             posts(text)
             return true
