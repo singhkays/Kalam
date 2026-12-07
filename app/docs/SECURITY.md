@@ -6,7 +6,7 @@ Kalam is a privacy-first local dictation application. All audio processing, tran
 
 ## App Sandbox, Entitlements, And Runtime Capabilities
 
-Kalam treats App Sandbox as the intended security posture. The checked-in entitlement file enables `com.apple.security.app-sandbox`, `com.apple.security.device.audio-input`, and `com.apple.security.accessibility`, while deliberately omitting `com.apple.security.network.client`. Outgoing network access is therefore disabled for the sandboxed app.
+Kalam treats App Sandbox as the intended security posture. The checked-in entitlement file enables `com.apple.security.app-sandbox`, `com.apple.security.device.audio-input`, `com.apple.security.accessibility`, and `com.apple.security.files.bookmarks.app-scope` (alongside Xcode's `ENABLE_USER_SELECTED_FILES = readonly` for persistent read-only access to the user-selected local model library folder), while deliberately omitting `com.apple.security.network.client`. Outgoing network access is therefore disabled for the sandboxed app.
 
 Runtime behavior still depends on macOS permission grants and target-app support:
 
