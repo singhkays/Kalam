@@ -233,7 +233,9 @@ final class InteractionStageMetricsTests: XCTestCase {
             ASRTranscript(text: "hello world")
         }
         let defaults = makeDefaults()
-        defaults.set(80, forKey: "internal.latency.pasteDelayShortMs")
+        // Use max clamp (300 ms) so busy CI runners taking >80 ms in setup don't clamp
+        // frontmostSettleDelayMs to 0; activeModifierFlags still clears after 5 polls.
+        defaults.set(300, forKey: "internal.latency.pasteDelayShortMs")
         let runtime = DictationRuntime(
             asr: asr,
             selectedASRModel: { selection },
