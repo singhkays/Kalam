@@ -104,7 +104,15 @@ final class InteractionStageMetricsTests: XCTestCase {
             recovery: .fallbackUnicode,
             pasteLeg: .unicode,
             speculative: .miss,
-            transport: "Secret AirPods Name / Transcript Leakage"
+            transport: "Secret AirPods Name / Transcript Leakage",
+            postRollExit: .relativeCap,
+            keyUpSnrDb: 19,
+            keyUpQuietMs: 60,
+            tailFloorDb: -54,
+            tailMaxDb: -39,
+            quietResetCount: 2,
+            specReason: .rejectSuffixPeak,
+            specDetailDb: -28
         )
         let summary = metrics.summaryLine()
         for expected in [
@@ -124,6 +132,14 @@ final class InteractionStageMetricsTests: XCTestCase {
             "pasteLeg=unicode",
             "speculative=miss",
             "transport=unknown",
+            "postRollExit=relative-cap",
+            "keyUpSnrDb=19",
+            "keyUpQuietMs=60",
+            "tailFloorDb=-54",
+            "tailMaxDb=-39",
+            "quietResetCount=2",
+            "specReason=reject-suffix-peak",
+            "specDetailDb=-28",
         ] {
             XCTAssertTrue(summary.contains(expected), "Missing \(expected) in \(summary)")
         }

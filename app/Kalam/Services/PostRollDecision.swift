@@ -11,6 +11,27 @@ import Foundation
 /// a brief inter-word pause can never truncate mid-speech.
 enum PostRollDecision {
 
+    enum ExitReason: String, Sendable, Equatable {
+        case none
+        case quietSettled = "quiet-settled"
+        case relativeCap = "relative-cap"
+        case absoluteCap = "absolute-cap"
+        case fixedMin = "fixed-min"
+        case fixedCap = "fixed-cap"
+        case cancelled
+    }
+
+    struct Diagnostics: Sendable, Equatable {
+        var exitReason: ExitReason = .none
+        var keyUpSnrDb: Int = 0
+        var keyUpQuietMs: Int = 0
+        var tailFloorDb: Int = -120
+        var tailMaxDb: Int = -120
+        var quietResetCount: Int = 0
+
+        static let empty = Diagnostics()
+    }
+
     // MARK: - SNR-aware extension (Task 3 / K-54)
 
     /// Jot-derived constants mapped onto Kalam's floorDb/percentile model
@@ -343,11 +364,13 @@ enum PostRollDecision {
         let isSilent: Bool
         let isSpeechLike: Bool
         let maxWindowDb: Float
+        let floorDb: Float
 
-        init(isSilent: Bool, isSpeechLike: Bool, maxWindowDb: Float = -120) {
+        init(isSilent: Bool, isSpeechLike: Bool, maxWindowDb: Float = -120, floorDb: Float = -120) {
             self.isSilent = isSilent
             self.isSpeechLike = isSpeechLike
             self.maxWindowDb = maxWindowDb
+            self.floorDb = floorDb
         }
     }
 
@@ -363,17 +386,17 @@ enum PostRollDecision {
         floorMarginDb: Float = 3,
         absoluteCapDb: Float = -35
     ) -> TailStatus {
-        guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false, maxWindowDb: -120) }
+        guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
         let energiesDb = SilenceTrimmer.windowedEnergiesDb(
             samples: samples, sampleRate: sampleRate, windowMs: windowMs)
-        guard !energiesDb.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false, maxWindowDb: -120) }
+        guard !energiesDb.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }
         let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
         let maxWindowDb = energiesDb.max() ?? -120
         let silentThreshold = min(floorDb + stopMarginDb, absoluteCapDb)
         let speechThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
         let isSilent = energiesDb.allSatisfy { $0 <= silentThreshold }
         let isSpeechLike = !energiesDb.allSatisfy { $0 <= speechThreshold }
-        return TailStatus(isSilent: isSilent, isSpeechLike: isSpeechLike, maxWindowDb: maxWindowDb)
+        return TailStatus(isSilent: isSilent, isSpeechLike: isSpeechLike, maxWindowDb: maxWindowDb, floorDb: floorDb)
     }
 
     /// Tail-silence verdict for a trailing sample slice (16 kHz mono).

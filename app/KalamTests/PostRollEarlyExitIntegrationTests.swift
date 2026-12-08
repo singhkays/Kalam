@@ -238,4 +238,66 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(moderateSnrMs, 95)
         XCTAssertLessThan(highSnrMs + 15, moderateSnrMs)
     }
+
+    @MainActor
+    func testLastPostRollDiagnosticsReportsQuietSettledAndCapExits() async throws {
+        // 1. Trusted quiet tail settles cleanly with .quietSettled
+        let quietRecorder = AudioRecorder()
+        quietRecorder.beginCollectingForTesting()
+        let quietGen = quietRecorder.captureGeneration
+        quietRecorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
+        quietRecorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
+
+        let quietFeeder = Task { [weak quietRecorder] in
+            for _ in 0..<200 {
+                quietRecorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
+        }
+        defer { quietFeeder.cancel() }
+
+        let snrConfig = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        _ = await quietRecorder.stopWithEarlyExit(
+            pinnedGeneration: quietGen,
+            config: snrConfig,
+            segmentEstimateMs: 2000
+        )
+        let settledDiag = quietRecorder.lastPostRollDiagnostics
+        XCTAssertEqual(settledDiag.exitReason, .quietSettled)
+        XCTAssertGreaterThanOrEqual(settledDiag.keyUpSnrDb, 12)
+        XCTAssertEqual(settledDiag.quietResetCount, 0)
+
+        // 2. Continuous loud tail hits relative cap under SNR-aware policy with resets counted
+        let noisyRecorder = AudioRecorder()
+        noisyRecorder.beginCollectingForTesting()
+        let noisyGen = noisyRecorder.captureGeneration
+        noisyRecorder.process(buffer: buffer(seconds: 0.25, amplitude: 0.3))
+        let noisyFeeder = Task { [weak noisyRecorder] in
+            for _ in 0..<40 {
+                noisyRecorder?.process(buffer: buffer(seconds: 0.06, amplitude: 0.3))
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+        defer { noisyFeeder.cancel() }
+
+        var fastCapConstants = PostRollDecision.ExtensionConstants()
+        fastCapConstants.trustSnrDb = 0 // Force trusted branch so relativeCap (min 150 ms on 200 ms segment) applies cleanly
+        let capConfig = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(fastCapConstants)
+        )
+        _ = await noisyRecorder.stopWithEarlyExit(
+            pinnedGeneration: noisyGen,
+            config: capConfig,
+            segmentEstimateMs: 200
+        )
+        let capDiag = noisyRecorder.lastPostRollDiagnostics
+        XCTAssertEqual(capDiag.exitReason, .relativeCap)
+        XCTAssertGreaterThan(capDiag.quietResetCount, 0)
+    }
 }
