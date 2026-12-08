@@ -143,6 +143,12 @@ struct ASRModelSelection: Equatable, Sendable {
     let version: ASRModelVersion
     let library: URL?
     let ultraAlternateChunking: Bool
+
+    static func == (lhs: ASRModelSelection, rhs: ASRModelSelection) -> Bool {
+        lhs.version == rhs.version
+            && lhs.ultraAlternateChunking == rhs.ultraAlternateChunking
+            && lhs.library?.standardizedFileURL == rhs.library?.standardizedFileURL
+    }
 }
 
 // MARK: - Models Configuration
@@ -219,7 +225,7 @@ struct ModelsConfiguration: Equatable, Sendable {
     var asrSelection: ASRModelSelection {
         ASRModelSelection(
             version: asrVersion,
-            library: modelLibraryURL?.standardizedFileURL,
+            library: modelLibraryURL,
             ultraAlternateChunking: asrVersion == .ultra && ultraAlternateChunking
         )
     }
@@ -247,11 +253,19 @@ struct ModelsConfiguration: Equatable, Sendable {
         }
 
         return Self.withSecurityScopedAccess(to: modelLibraryURL) {
+            if Self.isPermissionDeniedReadingDirectory(modelLibraryURL) {
+                return .modelLibraryNotConfigured
+            }
+
             let expectedDirectory = version.directory(in: modelLibraryURL)
+            let expectedPath = version.directory(in: modelLibraryURL.standardizedFileURL).path
             var isDirectory: ObjCBool = false
             let fileExists = FileManager.default.fileExists(atPath: expectedDirectory.path, isDirectory: &isDirectory)
             if !fileExists || !isDirectory.boolValue {
-                return .missingModelFolder(expectedPath: expectedDirectory.path)
+                return .missingModelFolder(expectedPath: expectedPath)
+            }
+            if Self.isPermissionDeniedReadingDirectory(expectedDirectory) {
+                return .modelLibraryNotConfigured
             }
 
             let exists = AsrModels.modelsExist(at: expectedDirectory, version: version.fluidAudioVersion)
@@ -261,12 +275,12 @@ struct ModelsConfiguration: Equatable, Sendable {
                 // blanket "invalid folder".
                 let manifest = ModelSetupSupport.modelFileManifest(for: version, libraryURL: modelLibraryURL)
                 return ModelSetupSupport.refinedAvailability(
-                    base: .invalidModelFolder(expectedPath: expectedDirectory.path),
+                    base: .invalidModelFolder(expectedPath: expectedPath),
                     manifest: manifest
                 )
             }
 
-            return .installed(path: expectedDirectory.path)
+            return .installed(path: expectedPath)
         }
     }
 
@@ -288,12 +302,41 @@ struct ModelsConfiguration: Equatable, Sendable {
 
         do {
             let resolved = try resolveBookmark(bookmarkData)
-            let url = resolved.url.standardizedFileURL
-            let bookmarkData = resolved.isStale ? try makeBookmark(url) : bookmarkData
-            return ResolvedModelLibraryBookmark(url: url, bookmarkData: bookmarkData)
+            let url = resolved.url
+            let updatedBookmarkData: Data
+            if resolved.isStale {
+                updatedBookmarkData = try Self.withSecurityScopedAccess(to: url) {
+                    try makeBookmark(url)
+                }
+            } else {
+                updatedBookmarkData = bookmarkData
+            }
+            return ResolvedModelLibraryBookmark(url: url, bookmarkData: updatedBookmarkData)
         } catch {
             return nil
         }
+    }
+
+    private static func isPermissionDeniedReadingDirectory(_ url: URL) -> Bool {
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            return false
+        } catch let error as NSError {
+            return isPermissionDeniedError(error)
+        }
+    }
+
+    private static func isPermissionDeniedError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain && (error.code == Int(EPERM) || error.code == Int(EACCES)) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isPermissionDeniedError(underlying)
+        }
+        return false
     }
 
     private static func resolveSecurityScopedBookmark(_ bookmarkData: Data) throws -> (url: URL, isStale: Bool) {
@@ -308,8 +351,8 @@ struct ModelsConfiguration: Equatable, Sendable {
     }
 
     private static func makeSecurityScopedBookmark(for url: URL) throws -> Data {
-        try url.standardizedFileURL.bookmarkData(
-            options: [.withSecurityScope],
+        try url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )

@@ -49,7 +49,9 @@ enum ModelSetupSupport {
     @discardableResult
     @MainActor
     static func openModelLibraryFolder(_ url: URL) -> Bool {
-        NSWorkspace.shared.open(url)
+        ModelsConfiguration.withSecurityScopedAccess(to: url) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     static func downloadCommand(for version: ASRModelVersion, config: ModelsConfiguration) -> String {
@@ -57,7 +59,7 @@ enum ModelSetupSupport {
     }
 
     static func downloadCommand(for version: ASRModelVersion, libraryURL: URL?) -> String {
-        let basePath = libraryURL?.path ?? "<SELECTED_FOLDER>"
+        let basePath = libraryURL?.standardizedFileURL.path ?? "<SELECTED_FOLDER>"
         let destination = shellQuote("\(basePath)/\(version.repositoryFolderName)")
         let includes = version.requiredModelDirectoryNames
             .map { "  --include \"\($0)/*\" \\" }

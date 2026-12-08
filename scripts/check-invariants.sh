@@ -232,6 +232,9 @@ else:
     if ent.get("com.apple.security.app-sandbox") is not True:
         errors.append("[entitlements] com.apple.security.app-sandbox must be true")
 
+    if ent.get("com.apple.security.files.bookmarks.app-scope") is not True:
+        errors.append("[entitlements] com.apple.security.files.bookmarks.app-scope must be true")
+
     if "com.apple.security.network.client" in ent:
         errors.append("[entitlements] com.apple.security.network.client must not be present")
 

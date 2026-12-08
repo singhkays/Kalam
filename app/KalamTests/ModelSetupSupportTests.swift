@@ -126,7 +126,7 @@ final class ModelSetupSupportTests: XCTestCase {
         XCTAssertEqual(config.asrVersion.rawValue, "ultra")
         XCTAssertEqual(defaults.string(forKey: "models.asrVersion"), "ultra")
         XCTAssertEqual(config.modelLibraryBookmarkData, bookmark)
-        XCTAssertEqual(config.modelLibraryURL, library)
+        XCTAssertEqual(config.modelLibraryURL?.standardizedFileURL, library)
         XCTAssertEqual(config.installedVersions, [])
         XCTAssertEqual(config.availability(for: config.asrVersion), .missingModelFolder(expectedPath: ultraFolder.path))
         XCTAssertTrue(ModelSetupSupport.downloadCommand(for: config.asrVersion, config: config)
@@ -234,6 +234,85 @@ final class ModelSetupSupportTests: XCTestCase {
 
         XCTAssertNil(loaded.modelLibraryBookmarkData)
         XCTAssertNil(defaults.data(forKey: "models.modelLibraryBookmark"))
+    }
+
+    func testResolvedModelLibraryBookmarkPreservesRawResolvedURLWithoutStandardization() throws {
+        let initialBookmark = Data([0x10, 0x20, 0x30])
+        let refreshedBookmark = Data([0x40, 0x50, 0x60])
+        let rawResolvedURL = URL(fileURLWithPath: "/tmp/kalam-models/./sub/..", isDirectory: true)
+        XCTAssertNotEqual(rawResolvedURL.path, rawResolvedURL.standardizedFileURL.path)
+
+        let nonStale = try XCTUnwrap(ModelsConfiguration.resolvedModelLibraryBookmark(
+            from: initialBookmark,
+            resolveBookmark: { _ in (rawResolvedURL, false) },
+            makeBookmark: { _ in
+                XCTFail("Non-stale bookmark should not be recreated")
+                return Data()
+            }
+        ))
+        XCTAssertEqual(nonStale.url.path, rawResolvedURL.path)
+        XCTAssertEqual(nonStale.bookmarkData, initialBookmark)
+
+        var refreshedInputURL: URL?
+        let stale = try XCTUnwrap(ModelsConfiguration.resolvedModelLibraryBookmark(
+            from: initialBookmark,
+            resolveBookmark: { _ in (rawResolvedURL, true) },
+            makeBookmark: { url in
+                refreshedInputURL = url
+                return refreshedBookmark
+            }
+        ))
+        XCTAssertEqual(stale.url.path, rawResolvedURL.path)
+        XCTAssertEqual(refreshedInputURL?.path, rawResolvedURL.path)
+        XCTAssertEqual(stale.bookmarkData, refreshedBookmark)
+    }
+
+    func testASRModelSelectionEqualityNormalizesEquivalentLibraryPaths() {
+        let canonical = URL(fileURLWithPath: "/tmp/kalam-models", isDirectory: true)
+        let nonStandardized = URL(fileURLWithPath: "/tmp/kalam-models/./sub/..", isDirectory: true)
+        let lhs = ASRModelSelection(version: .v2, library: canonical, ultraAlternateChunking: false)
+        let rhs = ASRModelSelection(version: .v2, library: nonStandardized, ultraAlternateChunking: false)
+
+        XCTAssertEqual(lhs, rhs)
+        XCTAssertEqual(rhs.library?.path, nonStandardized.path)
+    }
+
+    func testAvailabilityReturnsNotConfiguredWhenModelDirectoryReadIsDenied() throws {
+        try XCTSkipIf(geteuid() == 0, "POSIX chmod 000 does not block root reads")
+
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelSetupSupportTests-Denied-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        let v2Dir = ASRModelVersion.v2.directory(in: library)
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: v2Dir
+        )
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: v2Dir.path)
+            try? FileManager.default.removeItem(at: library)
+        }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: v2Dir.path)
+
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(library)
+
+        XCTAssertEqual(config.availability(for: .v2), .modelLibraryNotConfigured)
+    }
+
+    func testCreateAndResolveReadOnlySecurityScopedBookmarkRoundTrip() throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ModelSetupSupportTests-Bookmark-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(library)
+
+        XCTAssertNotNil(config.modelLibraryBookmarkData)
+        XCTAssertEqual(config.modelLibraryURL?.standardizedFileURL, library.standardizedFileURL)
+        XCTAssertEqual(config.asrSelection.library?.standardizedFileURL, library.standardizedFileURL)
     }
 
     func testSystemSettingsNavigatorPrefersLegacyAccessibilityDeepLink() {

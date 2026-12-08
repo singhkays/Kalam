@@ -384,7 +384,6 @@ actor ASRService {
             try Task.checkCancellation()
             Self.enforceOfflineMode()
             let version = selection.version
-            let modelDirectory: URL
             switch config.availability(for: version) {
             case .modelLibraryNotConfigured:
                 throw ASRError.modelLibraryNotConfigured
@@ -396,10 +395,11 @@ actor ASRService {
                 throw ASRError.invalidModelFiles(
                     version: version, expectedPath: expectedPath + missing.map { "\nmissing: \($0)" }.joined()
                 )
-            case .installed(let path):
-                modelDirectory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            case .installed:
+                break
             }
             guard let library = selection.library else { throw ASRError.modelLibraryNotConfigured }
+            let modelDirectory = version.directory(in: library)
 
             let integrity = integrityVerifier.verifyForLaunch(
                 modelDirectory: modelDirectory,
@@ -429,7 +429,9 @@ actor ASRService {
 
             let manager = try await loadModel(modelDirectory, library, version, Self.managerConfig(for: selection))
             let detectedLadder = generation == loadGeneration
-                ? await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
+                ? await ModelsConfiguration.withSecurityScopedAccess(to: library) {
+                    await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
+                }
                 : []
             guard generation == loadGeneration else {
                 // The old manager belongs only to the recordings that requested it.
