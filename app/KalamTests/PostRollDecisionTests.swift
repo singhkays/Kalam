@@ -433,4 +433,58 @@ final class PostRollDecisionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(analysis.trailingEnergyDropDb, 20)
         XCTAssertLessThanOrEqual(analysis.lastWindowDb, -40)
     }
+
+    func testAnalyzeRingAtKeyUpPreservesTrustedSNRAfterPauseViaSessionPeak() {
+        // 256 ms uniform -45 dBFS room-floor ring (speech peak scrolled off ring during ~0.3 s pause)
+        let floorRing = sine(amplitude: 0.0079, seconds: 0.256) // RMS ~ -45 dBFS
+        XCTAssertEqual(floorRing.count, 4_096)
+
+        let withoutSessionPeak = PostRollDecision.analyzeRingAtKeyUp(
+            samples: floorRing,
+            sampleRate: 16_000,
+            sessionPeakDb: nil
+        )
+        XCTAssertLessThan(withoutSessionPeak.snrDb, 5)
+
+        let withSessionPeak = PostRollDecision.analyzeRingAtKeyUp(
+            samples: floorRing,
+            sampleRate: 16_000,
+            sessionPeakDb: -15
+        )
+        XCTAssertGreaterThanOrEqual(withSessionPeak.snrDb, 25)
+
+        // Truly noisy room (-26 dBFS floor, -18 dBFS speech peak) remains below trustSnrDb (< 12 dB)
+        let noisyFloorRing = sine(amplitude: 0.0708, seconds: 0.256) // RMS ~ -26 dBFS
+        let noisyAnalysis = PostRollDecision.analyzeRingAtKeyUp(
+            samples: noisyFloorRing,
+            sampleRate: 16_000,
+            sessionPeakDb: -18
+        )
+        XCTAssertLessThan(noisyAnalysis.snrDb, 12)
+    }
+
+    func testAnalyzeTailWithDefaultFloorMarginIgnoresThreePointFiveDbQuietRoomJitter() {
+        // 60 ms tail: two -45 dBFS windows + one -41.5 dBFS jitter window (+3.5 dB jitter)
+        var jitterTail = sine(amplitude: 0.0079, seconds: 0.04)
+        jitterTail.append(contentsOf: sine(amplitude: 0.0119, seconds: 0.02))
+        XCTAssertEqual(jitterTail.count, 960)
+
+        let constants = PostRollDecision.ExtensionConstants()
+        let jitterStatus = PostRollDecision.analyzeTail(
+            samples: jitterTail,
+            sampleRate: 16_000,
+            floorMarginDb: constants.floorMarginDb
+        )
+        XCTAssertFalse(jitterStatus.isSpeechLike, "3.5 dB quiet-room jitter must not reset quietSince")
+
+        // Real trailing phoneme at -28 dBFS stays speech-like
+        var phonemeTail = sine(amplitude: 0.0079, seconds: 0.04)
+        phonemeTail.append(contentsOf: sine(amplitude: 0.056, seconds: 0.02))
+        let phonemeStatus = PostRollDecision.analyzeTail(
+            samples: phonemeTail,
+            sampleRate: 16_000,
+            floorMarginDb: constants.floorMarginDb
+        )
+        XCTAssertTrue(phonemeStatus.isSpeechLike)
+    }
 }

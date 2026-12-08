@@ -66,8 +66,9 @@ enum SpeculativeASRPolicy {
     /// Minimum trailing quiet windows once key-up occurred to avoid burning ANE
     /// while active trailing phonemes are still arriving.
     static let postKeyUpMinTrailingQuietMs = 20
-    /// Peak amplitude ceiling (~ -34 dBFS) for post-snapshot suffix reuse.
-    static let suffixPeakQuietCeiling: Float = 0.02
+    /// Peak amplitude ceiling (~ -24.4 dBFS) for post-snapshot suffix reuse;
+    /// clears -43 dBFS ambient crest peaks (-33 dBFS) and mechanical key-up clicks (-28 dBFS).
+    static let suffixPeakQuietCeiling: Float = 0.06
 
     static func shouldTrigger(
         capturedSamples: Int,
@@ -137,7 +138,7 @@ enum SpeculativeASRPolicy {
         snapshotSampleCount: Int,
         finalSamples: [Float],
         sampleRate: Int = 16_000,
-        floorMarginDb: Float = 3,
+        floorMarginDb: Float = 5,
         absoluteCapDb: Float = -35
     ) -> ReuseVerdict {
         guard snapshotSampleCount > 0, finalSamples.count >= snapshotSampleCount else {
@@ -185,7 +186,7 @@ enum SpeculativeASRPolicy {
         snapshotSampleCount: Int,
         finalSamples: [Float],
         sampleRate: Int = 16_000,
-        floorMarginDb: Float = 3,
+        floorMarginDb: Float = 5,
         absoluteCapDb: Float = -35
     ) -> Bool {
         evaluateReuse(
@@ -438,7 +439,8 @@ final class SpeculativeASRSession {
                 let analysis = PostRollDecision.analyzeRingAtKeyUp(
                     samples: snapshot.samples,
                     sampleRate: 16_000,
-                    floorMarginDb: snrConstants.floorMarginDb
+                    floorMarginDb: snrConstants.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 // One callback can contain both resumed speech and a new quiet
                 // tail. Inspect only ring PCM captured after the decode snapshot.
@@ -677,7 +679,8 @@ final class SpeculativeASRSession {
                 let analysis = PostRollDecision.analyzeRingAtKeyUp(
                     samples: snapshot.samples,
                     sampleRate: 16_000,
-                    floorMarginDb: snrConstants.floorMarginDb
+                    floorMarginDb: snrConstants.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 snapshot.samples.secureZero()
                 let count = snapshot.capturedSampleCount

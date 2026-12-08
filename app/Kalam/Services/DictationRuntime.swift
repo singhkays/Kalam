@@ -99,7 +99,7 @@ final class DictationRuntime {
         static let defaultSnrAbsoluteCapMs = 1500
         static let defaultSnrQuietToStopMs = 100
         static let defaultSnrRelativeCap: Float = 0.30
-        static let defaultSnrFloorMarginDb: Float = 3
+        static let defaultSnrFloorMarginDb: Float = 5
         static let defaultSpeculativeAsrEnabled = true
 
         /// Build the Task-3 config from defaults. When the kill switch is OFF,

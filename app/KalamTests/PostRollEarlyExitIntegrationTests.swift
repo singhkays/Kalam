@@ -300,4 +300,43 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         XCTAssertEqual(capDiag.exitReason, .relativeCap)
         XCTAssertGreaterThan(capDiag.quietResetCount, 0)
     }
+
+    @MainActor
+    func testSessionPeakPreservesTrustedSNRAfterLongQuietPause() async throws {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let generation = recorder.captureGeneration
+
+        // 0.5 s speech burst followed by 0.35 s ambient floor (> 256 ms ring length)
+        recorder.process(buffer: buffer(seconds: 0.5, amplitude: 0.35))
+        recorder.process(buffer: buffer(seconds: 0.35, amplitude: 0.008))
+
+        var ringSnapshot = try XCTUnwrap(recorder.recentRingSnapshot(expectedGeneration: generation))
+        defer { ringSnapshot.samples.secureZero() }
+        XCTAssertGreaterThan(ringSnapshot.sessionPeakDb ?? -120, -20)
+
+        let feeder = Task { [weak recorder] in
+            for _ in 0..<200 {
+                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.008))
+                try? await Task.sleep(nanoseconds: 8_000_000)
+            }
+        }
+        defer { feeder.cancel() }
+
+        let config = PostRollDecision.Config(
+            minMs: 60,
+            maxMs: 150,
+            extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+        )
+        _ = await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation,
+            config: config,
+            segmentEstimateMs: 2000
+        )
+
+        let diag = recorder.lastPostRollDiagnostics
+        XCTAssertEqual(diag.exitReason, .quietSettled)
+        XCTAssertGreaterThanOrEqual(diag.keyUpSnrDb, 18)
+        XCTAssertEqual(diag.quietResetCount, 0)
+    }
 }

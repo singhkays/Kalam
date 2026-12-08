@@ -43,7 +43,7 @@ enum PostRollDecision {
         var highSnrTailPeakCapDb: Float = -45
         var creditedMinMs: Int = 15
         var absoluteCapMs: Int = 1500
-        var floorMarginDb: Float = 3
+        var floorMarginDb: Float = 5
         var trustSnrDb: Float = 12
         var relativeCap: Float = 0.30
     }
@@ -121,7 +121,7 @@ enum PostRollDecision {
         samples: [Float],
         sampleRate: Int,
         windowMs: Int = 20,
-        floorMarginDb: Float = 3,
+        floorMarginDb: Float = 5,
         absoluteCapDb: Float = -35
     ) -> Bool {
         !tailIsSilent(
@@ -231,8 +231,9 @@ enum PostRollDecision {
         samples: [Float],
         sampleRate: Int,
         windowMs: Int = 20,
-        floorMarginDb: Float = 3,
-        absoluteCapDb: Float = -35
+        floorMarginDb: Float = 5,
+        absoluteCapDb: Float = -35,
+        sessionPeakDb: Float? = nil
     ) -> KeyUpRingAnalysis {
         guard !samples.isEmpty else {
             return KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0, trailingEnergyDropDb: 0, lastWindowDb: -120)
@@ -246,7 +247,8 @@ enum PostRollDecision {
         let sorted = energiesDb.sorted()
         let floorDb = SilenceTrimmer.percentile(inSorted: sorted, p: 0.05)
         let peakDb = SilenceTrimmer.percentile(inSorted: sorted, p: 0.95)
-        let snrDb = min(60, max(0, peakDb - floorDb))
+        let effectivePeakDb = max(peakDb, sessionPeakDb ?? peakDb)
+        let snrDb = min(60, max(0, effectivePeakDb - floorDb))
         let quietThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
         var quietWindows = 0
         for db in energiesDb.reversed() {
@@ -383,7 +385,7 @@ enum PostRollDecision {
         sampleRate: Int,
         windowMs: Int = 20,
         stopMarginDb: Float = 6,
-        floorMarginDb: Float = 3,
+        floorMarginDb: Float = 5,
         absoluteCapDb: Float = -35
     ) -> TailStatus {
         guard !samples.isEmpty else { return TailStatus(isSilent: true, isSpeechLike: false) }

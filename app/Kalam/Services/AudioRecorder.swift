@@ -911,7 +911,10 @@ final class AudioRecorder: @unchecked Sendable {
             if var snapshot = recentRingSnapshot(expectedGeneration: pinnedGeneration) {
                 lastAnalyzedCallbacks = max(lastAnalyzedCallbacks, snapshot.callbackCount)
                 ringAnalysis = PostRollDecision.analyzeRingAtKeyUp(
-                    samples: snapshot.samples, sampleRate: 16_000, floorMarginDb: c.floorMarginDb
+                    samples: snapshot.samples,
+                    sampleRate: 16_000,
+                    floorMarginDb: c.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 snapshot.samples.secureZero()
             } else {

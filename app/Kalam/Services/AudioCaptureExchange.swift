@@ -40,6 +40,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         var waveformEnd = 0
         var waveformCount = 0
         var waveformCallbackCount = 0
+        var sessionPeakWindowDb: Float = -120
         var converter: AVAudioConverter?
         var converterInputSampleRate: Double = 0
         var converterInputChannelCount: AVAudioChannelCount = 0
@@ -498,6 +499,19 @@ final class AudioCaptureExchange: @unchecked Sendable {
         var samples: [Float]
         let callbackCount: Int
         let capturedSampleCount: Int
+        let sessionPeakDb: Float?
+
+        init(
+            samples: [Float],
+            callbackCount: Int,
+            capturedSampleCount: Int,
+            sessionPeakDb: Float? = nil
+        ) {
+            self.samples = samples
+            self.callbackCount = callbackCount
+            self.capturedSampleCount = capturedSampleCount
+            self.sessionPeakDb = sessionPeakDb
+        }
     }
 
     /// An owned copy for analysis. The generation, callback that produced PCM,
@@ -515,7 +529,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             return WaveformSnapshot(
                 samples: self.copyWaveform(sampleCount: sampleCount, state: state),
                 callbackCount: state.waveformCallbackCount,
-                capturedSampleCount: state.sampleBuffer.count
+                capturedSampleCount: state.sampleBuffer.count,
+                sessionPeakDb: state.sessionPeakWindowDb > -120 ? state.sessionPeakWindowDb : nil
             )
         } ?? nil
     }
@@ -664,6 +679,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         state.waveformEnd = 0
         state.waveformCount = 0
         state.waveformCallbackCount = 0
+        state.sessionPeakWindowDb = -120
     }
 
     private func append(_ samples: UnsafeBufferPointer<Float>, into state: inout State) {
@@ -672,6 +688,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         // It must not repopulate the waveform ring.
         guard state.collecting, !samples.isEmpty else { return }
         state.waveformCallbackCount = state.callbackCount
+        Self.updatePeakWindowDb(samples, peakDb: &state.sessionPeakWindowDb)
         let recent = samples.suffix(recentWaveformCapacity)
         let firstCount = min(recent.count, recentWaveformCapacity - state.waveformEnd)
         state.recentWaveformSamples.replaceSubrange(
@@ -679,6 +696,30 @@ final class AudioCaptureExchange: @unchecked Sendable {
         state.recentWaveformSamples.replaceSubrange(0..<(recent.count - firstCount), with: recent.dropFirst(firstCount))
         state.waveformEnd = (state.waveformEnd + recent.count) % recentWaveformCapacity
         state.waveformCount = min(state.waveformCount + recent.count, recentWaveformCapacity)
+    }
+
+    private static func updatePeakWindowDb(_ samples: UnsafeBufferPointer<Float>, peakDb: inout Float) {
+        let count = samples.count
+        guard count >= 64 else { return }
+        let windowSize = 320 // 20 ms @ 16 kHz
+        var offset = 0
+        while offset < count {
+            let end = min(offset + windowSize, count)
+            let span = end - offset
+            if span >= 64 {
+                var sumSq: Float = 0
+                for idx in offset..<end {
+                    let s = samples[idx]
+                    sumSq += s * s
+                }
+                let meanSq = sumSq / Float(span)
+                if meanSq > 1e-12 {
+                    let db = 10 * log10f(meanSq)
+                    if db > peakDb { peakDb = db }
+                }
+            }
+            offset = end
+        }
     }
 
     private static func appendCapture(

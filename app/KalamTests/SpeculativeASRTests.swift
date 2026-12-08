@@ -517,10 +517,56 @@ final class SpeculativeASRTests: XCTestCase {
         _ = await peakReject.finishCapture(after: Task { CapturedPCM([]) })
         var withClick = trustedAudio
         withClick.append(contentsOf: sine(amplitude: 0.1, seconds: 0.02))
-        let peakResult = await peakReject.tailResult(finalSamples: withClick, padMs: 300, floorMarginDb: 3)
+        let peakResult = await peakReject.tailResult(finalSamples: withClick, padMs: 300, floorMarginDb: 5)
         XCTAssertNil(peakResult)
         XCTAssertEqual(peakReject.lastDiagnosticReason, .rejectSuffixPeak)
-        XCTAssertGreaterThan(peakReject.lastDetailDb, -34)
+        XCTAssertGreaterThan(peakReject.lastDetailDb, -25)
+    }
+
+    func testEvaluateReuseAcceptsAmbientCrestPeakAndMildJitterWhileRejectingSpeech() {
+        // -43 dBFS ambient noise (~0.010 sine) + speech burst before pause
+        var base = sine(amplitude: 0.35, seconds: 0.5)
+        base.append(contentsOf: sine(amplitude: 0.010, seconds: 0.256))
+        let snapshotCount = base.count
+
+        // Add mechanical key-up impulse (-29 dBFS = 0.035) + +4 dB room flutter
+        var clickAndJitter = base
+        var suffix = sine(amplitude: 0.010, seconds: 0.02)
+        suffix[10] = 0.035 // -29.1 dBFS single-sample key-click crest
+        suffix.append(contentsOf: sine(amplitude: 0.0158, seconds: 0.02)) // +4 dB quiet room jitter (-39 dBFS)
+        clickAndJitter.append(contentsOf: suffix)
+
+        let margin = PostRollDecision.ExtensionConstants().floorMarginDb
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateReuse(
+                snapshotSampleCount: snapshotCount,
+                finalSamples: clickAndJitter,
+                floorMarginDb: margin
+            ),
+            .reusable
+        )
+
+        // Loud resumed speech (0.1 -> -20 dBFS > -24.4 dBFS) still rejects by peak
+        var loudSpeech = base
+        loudSpeech.append(contentsOf: sine(amplitude: 0.1, seconds: 0.04))
+        guard case .rejectedSuffixPeak = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount,
+            finalSamples: loudSpeech,
+            floorMarginDb: margin
+        ) else {
+            return XCTFail("Expected peak rejection for 0.1 speech burst")
+        }
+
+        // Sustained 0.03 sine (-33.5 dBFS RMS > -35 dBFS cap) rejects by floor
+        var sustainedSpeech = base
+        sustainedSpeech.append(contentsOf: sine(amplitude: 0.03, seconds: 0.04))
+        guard case .rejectedSuffixFloor = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount,
+            finalSamples: sustainedSpeech,
+            floorMarginDb: margin
+        ) else {
+            return XCTFail("Expected floor rejection for sustained -33.5 dBFS burst")
+        }
     }
 }
 
