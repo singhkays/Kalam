@@ -33,6 +33,27 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertTrue(PasteService.unicodeEventChunks("".utf16).isEmpty)
     }
 
+    func testUnicodeEventsClearModifierFlagsAndCarryUTF16Payload() throws {
+        let expected = Array("Hello, World! 😀".utf16)
+        let events = try XCTUnwrap(PasteService.unicodeEvents(for: expected))
+
+        XCTAssertEqual(events.keyDown.flags, [])
+        XCTAssertEqual(events.keyUp.flags, [])
+        XCTAssertTrue(events.keyDown.flags.intersection(PasteService.hotkeyModifierMask).isEmpty)
+        XCTAssertTrue(events.keyUp.flags.intersection(PasteService.hotkeyModifierMask).isEmpty)
+
+        for event in [events.keyDown, events.keyUp] {
+            var actualLength = 0
+            var buffer = [UniChar](repeating: 0, count: expected.count + 4)
+            event.keyboardGetUnicodeString(
+                maxStringLength: buffer.count,
+                actualStringLength: &actualLength,
+                unicodeString: &buffer
+            )
+            XCTAssertEqual(Array(buffer.prefix(actualLength)), expected)
+        }
+    }
+
     private func assertUnicodeEventChunks(_ text: String, lengths: [Int]) {
         let chunks = PasteService.unicodeEventChunks(text.utf16)
         XCTAssertEqual(chunks.map(\.count), lengths)

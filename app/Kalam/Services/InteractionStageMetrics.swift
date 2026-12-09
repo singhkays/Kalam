@@ -70,6 +70,14 @@ struct InteractionStageMetrics: Sendable, Equatable {
     var pasteLeg: PasteLeg
     var speculative: SpeculativeMode
     var transport: String
+    var postRollExit: PostRollDecision.ExitReason
+    var keyUpSnrDb: Int
+    var keyUpQuietMs: Int
+    var tailFloorDb: Int
+    var tailMaxDb: Int
+    var quietResetCount: Int
+    var specReason: SpeculativeDiagnosticReason
+    var specDetailDb: Int
     var transportTag: String { transport }
 
     private static let allowedTransports: Set<String> = [
@@ -92,7 +100,15 @@ struct InteractionStageMetrics: Sendable, Equatable {
         recovery: Recovery = .none,
         pasteLeg: PasteLeg = .none,
         speculative: SpeculativeMode = .off,
-        transport: String = AudioTransportTag.unknown
+        transport: String = AudioTransportTag.unknown,
+        postRollExit: PostRollDecision.ExitReason = .none,
+        keyUpSnrDb: Int = 0,
+        keyUpQuietMs: Int = 0,
+        tailFloorDb: Int = -120,
+        tailMaxDb: Int = -120,
+        quietResetCount: Int = 0,
+        specReason: SpeculativeDiagnosticReason = .none,
+        specDetailDb: Int = -120
     ) {
         self.captureDrainedMs = max(0, captureDrainedMs)
         self.modelWaitMs = max(0, modelWaitMs)
@@ -110,6 +126,14 @@ struct InteractionStageMetrics: Sendable, Equatable {
         self.pasteLeg = pasteLeg
         self.speculative = speculative
         self.transport = Self.allowedTransports.contains(transport) ? transport : AudioTransportTag.unknown
+        self.postRollExit = postRollExit
+        self.keyUpSnrDb = keyUpSnrDb
+        self.keyUpQuietMs = max(0, keyUpQuietMs)
+        self.tailFloorDb = tailFloorDb
+        self.tailMaxDb = tailMaxDb
+        self.quietResetCount = max(0, quietResetCount)
+        self.specReason = specReason
+        self.specDetailDb = specDetailDb
     }
 
     func summaryLine() -> String {
@@ -130,6 +154,14 @@ struct InteractionStageMetrics: Sendable, Equatable {
             "pasteLeg=\(pasteLeg.rawValue)",
             "speculative=\(speculative.rawValue)",
             "transport=\(transport)",
+            "postRollExit=\(postRollExit.rawValue)",
+            "keyUpSnrDb=\(keyUpSnrDb)",
+            "keyUpQuietMs=\(keyUpQuietMs)",
+            "tailFloorDb=\(tailFloorDb)",
+            "tailMaxDb=\(tailMaxDb)",
+            "quietResetCount=\(quietResetCount)",
+            "specReason=\(specReason.rawValue)",
+            "specDetailDb=\(specDetailDb)",
         ].joined(separator: " ")
     }
 }

@@ -348,4 +348,254 @@ final class SpeculativeASRTests: XCTestCase {
             previewCount: BatchWindowReusePolicy.maxPreviewCount
         ))
     }
+
+    func testEvaluateReuseReportsPeakAndFloorRejectionReasons() {
+        var base = sine(amplitude: 0.4, seconds: 0.5)
+        base.append(contentsOf: [Float](repeating: 0.0005, count: 2_400))
+        let snapshotCount = base.count
+
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateReuse(snapshotSampleCount: 0, finalSamples: base),
+            .rejectedEmpty
+        )
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateReuse(snapshotSampleCount: snapshotCount, finalSamples: base),
+            .reusable
+        )
+
+        var peaky = base
+        peaky.append(contentsOf: sine(amplitude: 0.1, seconds: 0.04))
+        guard case .rejectedSuffixPeak(let peakDb) = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount, finalSamples: peaky
+        ) else {
+            return XCTFail("Expected peak rejection")
+        }
+        XCTAssertGreaterThan(peakDb, -34)
+
+        var floorBreak = base
+        floorBreak.append(contentsOf: sine(amplitude: 0.015, seconds: 0.04))
+        guard case .rejectedSuffixFloor(let maxSuffixDb, let thresholdDb) = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount, finalSamples: floorBreak
+        ) else {
+            return XCTFail("Expected floor rejection")
+        }
+        XCTAssertGreaterThan(maxSuffixDb, thresholdDb)
+    }
+
+    @MainActor
+    func testSpeculativeSessionRecordsDiagnosticReasonsForMissesAndHit() async throws {
+        let postProcessor = TranscriptPostProcessor(
+            cleanupConfig: .defaults,
+            dictionaryEngine: ReplacementCompiler.compile(entries: [])
+        )
+        let quality = SpeechQualityGuard.Diagnostics(
+            verdict: true,
+            noiseFloorDb: -70,
+            speechThresholdDb: -50,
+            peakDb: -8,
+            requiredWindows: 3,
+            maxRunWindows: 20,
+            totalWindows: 40
+        )
+
+        // 1. Off when disabled
+        let capture = MockSpeculativeCapture(samples: sine(amplitude: 0.4, seconds: 0.6))
+        let offSession = SpeculativeASRSession(
+            generation: 1,
+            capture: capture,
+            isReady: { true },
+            decode: { _, _, _, _ in .failedOrCancelled }
+        )
+        offSession.watchRecording(
+            enabled: false,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: PostRollDecision.ExtensionConstants(),
+            isCurrent: { true },
+            postProcessor: postProcessor
+        )
+        XCTAssertEqual(offSession.lastDiagnosticReason, .off)
+
+        // 2. Post-key-up low SNR records noTriggerLowSnr
+        var lowSnrAudio = sine(amplitude: 0.05, seconds: 0.7)
+        lowSnrAudio.append(contentsOf: sine(amplitude: 0.05, seconds: 0.1))
+        let lowSnrCapture = MockSpeculativeCapture(samples: lowSnrAudio)
+        let lowSnrSession = SpeculativeASRSession(
+            generation: 1,
+            capture: lowSnrCapture,
+            isReady: { true },
+            decode: { _, _, _, _ in .failedOrCancelled }
+        )
+        lowSnrSession.handoff(expectedGeneration: 1)
+        lowSnrSession.watchPostRoll(
+            enabled: true,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: PostRollDecision.ExtensionConstants(),
+            keyUpStartedAt: .now - .milliseconds(40),
+            postProcessor: postProcessor,
+            isCurrent: { true }
+        )
+        for _ in 0..<25 where lowSnrSession.lastDiagnosticReason == .none {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(lowSnrSession.lastDiagnosticReason, .noTriggerLowSnr)
+
+        // 3. Successful post-roll trigger + clean reuse -> .hit
+        var trustedAudio = sine(amplitude: 0.4, seconds: 0.7)
+        trustedAudio.append(contentsOf: [Float](repeating: 0.0005, count: 1_600))
+        let capForHit = MockSpeculativeCapture(samples: trustedAudio)
+        let pendingHit = SpeculativeASRSession(
+            generation: 1,
+            capture: capForHit,
+            isReady: { true },
+            decode: { samples, snapCount, padMs, _ in
+                var copy = samples
+                copy.secureZero()
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: snapCount,
+                    padMs: padMs,
+                    originalSampleCount: snapCount,
+                    trimmedSampleCount: snapCount,
+                    trimCompletedAt: .now,
+                    quality: quality,
+                    asrInputMs: 700,
+                    text: "hello",
+                    asrDurationMs: 12
+                ))
+            }
+        )
+        pendingHit.handoff(expectedGeneration: 1)
+        pendingHit.watchPostRoll(
+            enabled: true,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: PostRollDecision.ExtensionConstants(),
+            keyUpStartedAt: .now - .milliseconds(40),
+            postProcessor: postProcessor,
+            isCurrent: { true }
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        _ = await pendingHit.finishCapture(after: Task { CapturedPCM([]) })
+        let hitResult = await pendingHit.tailResult(finalSamples: trustedAudio, padMs: 300, floorMarginDb: 3)
+        XCTAssertNotNil(hitResult)
+        XCTAssertEqual(pendingHit.lastDiagnosticReason, .hit)
+
+        // 4. Suffix peak rejection -> .rejectSuffixPeak
+        let capForPeak = MockSpeculativeCapture(samples: trustedAudio)
+        let peakReject = SpeculativeASRSession(
+            generation: 1,
+            capture: capForPeak,
+            isReady: { true },
+            decode: { samples, snapCount, padMs, _ in
+                var copy = samples
+                copy.secureZero()
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: snapCount,
+                    padMs: padMs,
+                    originalSampleCount: snapCount,
+                    trimmedSampleCount: snapCount,
+                    trimCompletedAt: .now,
+                    quality: quality,
+                    asrInputMs: 700,
+                    text: "hello",
+                    asrDurationMs: 12
+                ))
+            }
+        )
+        peakReject.handoff(expectedGeneration: 1)
+        peakReject.watchPostRoll(
+            enabled: true,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: PostRollDecision.ExtensionConstants(),
+            keyUpStartedAt: .now - .milliseconds(40),
+            postProcessor: postProcessor,
+            isCurrent: { true }
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        _ = await peakReject.finishCapture(after: Task { CapturedPCM([]) })
+        var withClick = trustedAudio
+        withClick.append(contentsOf: sine(amplitude: 0.1, seconds: 0.02))
+        let peakResult = await peakReject.tailResult(finalSamples: withClick, padMs: 300, floorMarginDb: 5)
+        XCTAssertNil(peakResult)
+        XCTAssertEqual(peakReject.lastDiagnosticReason, .rejectSuffixPeak)
+        XCTAssertGreaterThan(peakReject.lastDetailDb, -25)
+    }
+
+    func testEvaluateReuseAcceptsAmbientCrestPeakAndMildJitterWhileRejectingSpeech() {
+        // -43 dBFS ambient noise (~0.010 sine) + speech burst before pause
+        var base = sine(amplitude: 0.35, seconds: 0.5)
+        base.append(contentsOf: sine(amplitude: 0.010, seconds: 0.256))
+        let snapshotCount = base.count
+
+        // Add mechanical key-up impulse (-29 dBFS = 0.035) + +4 dB room flutter
+        var clickAndJitter = base
+        var suffix = sine(amplitude: 0.010, seconds: 0.02)
+        suffix[10] = 0.035 // -29.1 dBFS single-sample key-click crest
+        suffix.append(contentsOf: sine(amplitude: 0.0158, seconds: 0.02)) // +4 dB quiet room jitter (-39 dBFS)
+        clickAndJitter.append(contentsOf: suffix)
+
+        let margin = PostRollDecision.ExtensionConstants().floorMarginDb
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateReuse(
+                snapshotSampleCount: snapshotCount,
+                finalSamples: clickAndJitter,
+                floorMarginDb: margin
+            ),
+            .reusable
+        )
+
+        // Loud resumed speech (0.1 -> -20 dBFS > -24.4 dBFS) still rejects by peak
+        var loudSpeech = base
+        loudSpeech.append(contentsOf: sine(amplitude: 0.1, seconds: 0.04))
+        guard case .rejectedSuffixPeak = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount,
+            finalSamples: loudSpeech,
+            floorMarginDb: margin
+        ) else {
+            return XCTFail("Expected peak rejection for 0.1 speech burst")
+        }
+
+        // Sustained 0.03 sine (-33.5 dBFS RMS > -35 dBFS cap) rejects by floor
+        var sustainedSpeech = base
+        sustainedSpeech.append(contentsOf: sine(amplitude: 0.03, seconds: 0.04))
+        guard case .rejectedSuffixFloor = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: snapshotCount,
+            finalSamples: sustainedSpeech,
+            floorMarginDb: margin
+        ) else {
+            return XCTFail("Expected floor rejection for sustained -33.5 dBFS burst")
+        }
+    }
+}
+
+@MainActor
+private final class MockSpeculativeCapture: SpeculativeASRCapture {
+    private let samples: [Float]
+
+    init(samples: [Float]) {
+        self.samples = samples
+    }
+
+    func publishedCallbackCount() -> Int { 1 }
+
+    func waitForNextBufferOrTimeout(afterCallbackCount _: Int, timeoutNanoseconds _: UInt64) async {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+
+    func recentRingSnapshot(expectedGeneration _: Int, afterCallbackCount: Int?) -> AudioCaptureExchange.WaveformSnapshot? {
+        if afterCallbackCount != nil { return nil }
+        let ringCount = min(samples.count, 4_096)
+        return AudioCaptureExchange.WaveformSnapshot(
+            samples: Array(samples.suffix(ringCount)),
+            callbackCount: 1,
+            capturedSampleCount: samples.count
+        )
+    }
+
+    func snapshotCapturedSamples(expectedGeneration _: Int, range: Range<Int>) -> [Float]? {
+        guard range.lowerBound >= 0, range.upperBound <= samples.count else { return nil }
+        return Array(samples[range])
+    }
 }

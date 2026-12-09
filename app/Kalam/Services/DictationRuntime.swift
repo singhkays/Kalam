@@ -99,7 +99,7 @@ final class DictationRuntime {
         static let defaultSnrAbsoluteCapMs = 1500
         static let defaultSnrQuietToStopMs = 100
         static let defaultSnrRelativeCap: Float = 0.30
-        static let defaultSnrFloorMarginDb: Float = 3
+        static let defaultSnrFloorMarginDb: Float = 5
         static let defaultSpeculativeAsrEnabled = true
 
         /// Build the Task-3 config from defaults. When the kill switch is OFF,
@@ -1320,6 +1320,9 @@ final class DictationRuntime {
                 }
             }
             let totalMs = elapsedMs(from: pttUp, to: .now)
+            let postRollDiagnostics = self.audio.lastPostRollDiagnostics
+            let specReason = speculativeSession?.lastDiagnosticReason ?? .off
+            let specDetailDb = speculativeSession?.lastDetailDb ?? -120
             let metrics = InteractionStageMetrics(
                 captureDrainedMs: captureDrainedMs,
                 modelWaitMs: modelWaitMs,
@@ -1336,11 +1339,19 @@ final class DictationRuntime {
                 recovery: resolvedRecovery,
                 pasteLeg: pasteMetrics.pasteLeg,
                 speculative: speculativeMode,
-                transport: captureTransport
+                transport: captureTransport,
+                postRollExit: postRollDiagnostics.exitReason,
+                keyUpSnrDb: postRollDiagnostics.keyUpSnrDb,
+                keyUpQuietMs: postRollDiagnostics.keyUpQuietMs,
+                tailFloorDb: postRollDiagnostics.tailFloorDb,
+                tailMaxDb: postRollDiagnostics.tailMaxDb,
+                quietResetCount: postRollDiagnostics.quietResetCount,
+                specReason: specReason,
+                specDetailDb: specDetailDb
             )
             self.lastInteractionStageMetrics = metrics
             if stageTimingEnabled {
-                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public)")
+                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public) postRollExit=\(metrics.postRollExit.rawValue, privacy: .public) keyUpSnrDb=\(metrics.keyUpSnrDb, privacy: .public) keyUpQuietMs=\(metrics.keyUpQuietMs, privacy: .public) tailFloorDb=\(metrics.tailFloorDb, privacy: .public) tailMaxDb=\(metrics.tailMaxDb, privacy: .public) quietResetCount=\(metrics.quietResetCount, privacy: .public) specReason=\(metrics.specReason.rawValue, privacy: .public) specDetailDb=\(metrics.specDetailDb, privacy: .public)")
             }
         }
 

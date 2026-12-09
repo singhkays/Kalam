@@ -3,6 +3,33 @@ import Accelerate
 import Foundation
 import KalamTextEngine
 
+enum SpeculativeDiagnosticReason: String, Sendable, Equatable {
+    case none
+    case off
+    case hit
+    case chunked
+    case noTriggerLowSnr = "no-trigger-low-snr"
+    case noTriggerNoQuiet = "no-trigger-no-quiet"
+    case noTriggerTooShort = "no-trigger-too-short"
+    case noTriggerTooLong = "no-trigger-too-long"
+    case noTriggerNotReady = "no-trigger-not-ready"
+    case cancelledHoldQuiet = "cancelled-hold-quiet"
+    case cancelledHoldPeak = "cancelled-hold-peak"
+    case rejectSuffixPeak = "reject-suffix-peak"
+    case rejectSuffixFloor = "reject-suffix-floor"
+    case rejectPadMismatch = "reject-pad-mismatch"
+    case decodeFailed = "decode-failed"
+
+    var isNoTrigger: Bool {
+        switch self {
+        case .noTriggerLowSnr, .noTriggerNoQuiet, .noTriggerTooShort, .noTriggerTooLong, .noTriggerNotReady:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// Pure policy and payload types for 1C-2A speculative end-of-utterance ASR.
 ///
 /// While PTT is still held in a trusted, non-Bluetooth room, once the trailing
@@ -39,8 +66,9 @@ enum SpeculativeASRPolicy {
     /// Minimum trailing quiet windows once key-up occurred to avoid burning ANE
     /// while active trailing phonemes are still arriving.
     static let postKeyUpMinTrailingQuietMs = 20
-    /// Peak amplitude ceiling (~ -34 dBFS) for post-snapshot suffix reuse.
-    static let suffixPeakQuietCeiling: Float = 0.02
+    /// Peak amplitude ceiling (~ -24.4 dBFS) for post-snapshot suffix reuse;
+    /// clears -43 dBFS ambient crest peaks (-33 dBFS) and mechanical key-up clicks (-28 dBFS).
+    static let suffixPeakQuietCeiling: Float = 0.06
 
     static func shouldTrigger(
         capturedSamples: Int,
@@ -99,21 +127,29 @@ enum SpeculativeASRPolicy {
             ringAnalysis.lastWindowDb <= postKeyUpFallingCeilingDb
     }
 
-    static func canReuse(
+    enum ReuseVerdict: Equatable, Sendable {
+        case reusable
+        case rejectedEmpty
+        case rejectedSuffixPeak(peakDb: Int)
+        case rejectedSuffixFloor(maxSuffixDb: Int, thresholdDb: Int)
+    }
+
+    static func evaluateReuse(
         snapshotSampleCount: Int,
         finalSamples: [Float],
         sampleRate: Int = 16_000,
-        floorMarginDb: Float = 3,
+        floorMarginDb: Float = 5,
         absoluteCapDb: Float = -35
-    ) -> Bool {
+    ) -> ReuseVerdict {
         guard snapshotSampleCount > 0, finalSamples.count >= snapshotSampleCount else {
-            return false
+            return .rejectedEmpty
         }
         if finalSamples.count == snapshotSampleCount {
-            return true
+            return .reusable
         }
-        if suffixExceedsQuietPeak(sampleCount: finalSamples.count - snapshotSampleCount, in: finalSamples) {
-            return false
+        let suffixCount = finalSamples.count - snapshotSampleCount
+        if suffixExceedsQuietPeak(sampleCount: suffixCount, in: finalSamples) {
+            return .rejectedSuffixPeak(peakDb: suffixPeakDb(sampleCount: suffixCount, in: finalSamples))
         }
         let contextStart = max(0, snapshotSampleCount - 4_096)
         var contextSlice = Array(finalSamples[contextStart...])
@@ -133,21 +169,76 @@ enum SpeculativeASRPolicy {
             sampleRate: sampleRate,
             windowMs: 20
         )
+        var maxViolatingDb: Float?
         for db in suffixEnergies where db > quietThreshold {
-            return false
+            maxViolatingDb = max(maxViolatingDb ?? db, db)
         }
-        return true
+        if let maxViolatingDb {
+            return .rejectedSuffixFloor(
+                maxSuffixDb: Int(maxViolatingDb.rounded()),
+                thresholdDb: Int(quietThreshold.rounded())
+            )
+        }
+        return .reusable
+    }
+
+    static func canReuse(
+        snapshotSampleCount: Int,
+        finalSamples: [Float],
+        sampleRate: Int = 16_000,
+        floorMarginDb: Float = 5,
+        absoluteCapDb: Float = -35
+    ) -> Bool {
+        evaluateReuse(
+            snapshotSampleCount: snapshotSampleCount,
+            finalSamples: finalSamples,
+            sampleRate: sampleRate,
+            floorMarginDb: floorMarginDb,
+            absoluteCapDb: absoluteCapDb
+        ) == .reusable
     }
 
     fileprivate static func suffixExceedsQuietPeak(sampleCount: Int, in samples: [Float]) -> Bool {
+        suffixPeakAmplitude(sampleCount: sampleCount, in: samples) > suffixPeakQuietCeiling
+    }
+
+    fileprivate static func suffixPeakDb(sampleCount: Int, in samples: [Float]) -> Int {
+        let peak = suffixPeakAmplitude(sampleCount: sampleCount, in: samples)
+        guard peak > 0 else { return -120 }
+        return Int((20 * log10(Double(peak))).rounded())
+    }
+
+    private static func suffixPeakAmplitude(sampleCount: Int, in samples: [Float]) -> Float {
         let count = min(sampleCount, samples.count)
-        guard count > 0 else { return false }
+        guard count > 0 else { return 0 }
         var peak: Float = 0
         samples.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
             vDSP_maxmgv(base.advanced(by: buffer.count - count), 1, &peak, vDSP_Length(count))
         }
-        return peak > suffixPeakQuietCeiling
+        return peak
+    }
+
+    static func holdTriggerBlocker(
+        capturedSamples: Int,
+        ringAnalysis: PostRollDecision.KeyUpRingAnalysis,
+        trustSnrDb: Float
+    ) -> SpeculativeDiagnosticReason {
+        if capturedSamples < minCapturedSamples { return .noTriggerTooShort }
+        if capturedSamples > maxSpeculativeSamples { return .noTriggerTooLong }
+        if ringAnalysis.snrDb < trustSnrDb { return .noTriggerLowSnr }
+        return .noTriggerNoQuiet
+    }
+
+    static func postKeyUpTriggerBlocker(
+        uncommittedSamples: Int,
+        ringAnalysis: PostRollDecision.KeyUpRingAnalysis,
+        trustSnrDb: Float
+    ) -> SpeculativeDiagnosticReason {
+        if uncommittedSamples < minCapturedSamples { return .noTriggerTooShort }
+        if uncommittedSamples > maxSpeculativeSamples { return .noTriggerTooLong }
+        if ringAnalysis.snrDb < trustSnrDb { return .noTriggerLowSnr }
+        return .noTriggerNoQuiet
     }
 }
 
@@ -259,6 +350,8 @@ final class SpeculativeASRSession {
     private var pendingTail: PendingTail?
     private var sealedChunks: [DecodeTask] = []
     private(set) var committedSampleOffset = 0
+    private(set) var lastDiagnosticReason: SpeculativeDiagnosticReason = .none
+    private(set) var lastDetailDb: Int = -120
     private var windowReuseContext: BatchWindowReuseContext?
     private var windowReusePreparation: SilenceTrimmer.WindowReusePreparation?
     private var windowReusePadMs: Int?
@@ -318,7 +411,11 @@ final class SpeculativeASRSession {
         isCurrent: @escaping @MainActor () -> Bool,
         postProcessor: TranscriptPostProcessor
     ) {
-        guard phase == .recording, watcher == nil, enabled else { return }
+        guard phase == .recording, watcher == nil else { return }
+        guard enabled else {
+            lastDiagnosticReason = .off
+            return
+        }
         watcher = Task { [weak self] in
             guard let self else { return }
             var lastCallbacks = self.capture.publishedCallbackCount()
@@ -342,7 +439,8 @@ final class SpeculativeASRSession {
                 let analysis = PostRollDecision.analyzeRingAtKeyUp(
                     samples: snapshot.samples,
                     sampleRate: 16_000,
-                    floorMarginDb: snrConstants.floorMarginDb
+                    floorMarginDb: snrConstants.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 // One callback can contain both resumed speech and a new quiet
                 // tail. Inspect only ring PCM captured after the decode snapshot.
@@ -351,6 +449,13 @@ final class SpeculativeASRSession {
                        sampleCount: snapshot.capturedSampleCount - existing.snapshotSampleCount,
                        in: snapshot.samples
                    ) {
+                    let postSnapshotCount = snapshot.capturedSampleCount - existing.snapshotSampleCount
+                    if SpeculativeASRPolicy.suffixExceedsQuietPeak(sampleCount: postSnapshotCount, in: snapshot.samples) {
+                        self.lastDiagnosticReason = .cancelledHoldPeak
+                        self.lastDetailDb = SpeculativeASRPolicy.suffixPeakDb(sampleCount: postSnapshotCount, in: snapshot.samples)
+                    } else {
+                        self.lastDiagnosticReason = .cancelledHoldQuiet
+                    }
                     existing.task.cancel()
                     self.pendingTail = nil
                 }
@@ -468,14 +573,27 @@ final class SpeculativeASRSession {
                 }
 
                 guard self.pendingTail == nil else { continue }
-                guard SpeculativeASRPolicy.shouldTrigger(
+                let triggerAllowed = SpeculativeASRPolicy.shouldTrigger(
                     capturedSamples: uncommittedCount,
                     lastSpeculatedSampleCount: lastSpeculatedCount.map { $0 - committedOffset },
                     ringAnalysis: analysis,
                     trustSnrDb: snrConstants.trustSnrDb,
                     isBluetooth: isBluetooth
-                ),
-                await self.isReady() else {
+                )
+                guard triggerAllowed else {
+                    if self.lastDiagnosticReason == .none || self.lastDiagnosticReason.isNoTrigger {
+                        self.lastDiagnosticReason = SpeculativeASRPolicy.holdTriggerBlocker(
+                            capturedSamples: uncommittedCount,
+                            ringAnalysis: analysis,
+                            trustSnrDb: snrConstants.trustSnrDb
+                        )
+                    }
+                    continue
+                }
+                guard await self.isReady() else {
+                    if self.lastDiagnosticReason == .none || self.lastDiagnosticReason.isNoTrigger {
+                        self.lastDiagnosticReason = .noTriggerNotReady
+                    }
                     continue
                 }
                 guard !Task.isCancelled,
@@ -529,7 +647,11 @@ final class SpeculativeASRSession {
         postProcessor: TranscriptPostProcessor,
         isCurrent: @escaping @MainActor () -> Bool
     ) {
-        guard phase == .postRoll, watcher == nil, enabled, pendingTail == nil else { return }
+        guard phase == .postRoll, watcher == nil, pendingTail == nil else { return }
+        guard enabled else {
+            lastDiagnosticReason = .off
+            return
+        }
         let committedOffset = committedSampleOffset
         watcher = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -557,34 +679,55 @@ final class SpeculativeASRSession {
                 let analysis = PostRollDecision.analyzeRingAtKeyUp(
                     samples: snapshot.samples,
                     sampleRate: 16_000,
-                    floorMarginDb: snrConstants.floorMarginDb
+                    floorMarginDb: snrConstants.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 snapshot.samples.secureZero()
                 let count = snapshot.capturedSampleCount
                 let uncommitted = count - committedOffset
                 if uncommitted > SpeculativeASRPolicy.maxSpeculativeSamples {
+                    self.lastDiagnosticReason = .noTriggerTooLong
                     return
                 }
                 let elapsedMs = Int(keyUpStartedAt.duration(to: .now).millisecondsDouble)
                 if elapsedMs >= minDelayMs,
                    analysis.trailingQuietMs >= minQuietMs,
                    analysis.snrDb < snrConstants.trustSnrDb {
+                    if self.lastDiagnosticReason == .none || self.lastDiagnosticReason.isNoTrigger {
+                        self.lastDiagnosticReason = .noTriggerLowSnr
+                    }
                     return
                 }
-                if SpeculativeASRPolicy.postKeyUpDelaySatisfied(
+                let delayMet = SpeculativeASRPolicy.postKeyUpDelaySatisfied(
                     elapsedMs: elapsedMs,
                     trailingQuietMs: analysis.trailingQuietMs,
                     trailingEnergyDropDb: analysis.trailingEnergyDropDb,
                     lastWindowDb: analysis.lastWindowDb,
                     isBluetooth: isBluetooth
-                ),
-                SpeculativeASRPolicy.shouldTriggerPostKeyUp(
+                )
+                let postKeyUpAllowed = SpeculativeASRPolicy.shouldTriggerPostKeyUp(
                     uncommittedSamples: uncommitted,
                     ringAnalysis: analysis,
                     trustSnrDb: snrConstants.trustSnrDb,
                     isBluetooth: isBluetooth
-                ),
-                await self.isReady() {
+                )
+                guard delayMet && postKeyUpAllowed else {
+                    if self.lastDiagnosticReason == .none || self.lastDiagnosticReason.isNoTrigger {
+                        self.lastDiagnosticReason = SpeculativeASRPolicy.postKeyUpTriggerBlocker(
+                            uncommittedSamples: uncommitted,
+                            ringAnalysis: analysis,
+                            trustSnrDb: snrConstants.trustSnrDb
+                        )
+                    }
+                    continue
+                }
+                guard await self.isReady() else {
+                    if self.lastDiagnosticReason == .none || self.lastDiagnosticReason.isNoTrigger {
+                        self.lastDiagnosticReason = .noTriggerNotReady
+                    }
+                    continue
+                }
+                do {
                     guard !Task.isCancelled,
                           isCurrent(),
                           let snapshot = self.capture.snapshotCapturedSamples(
@@ -627,11 +770,13 @@ final class SpeculativeASRSession {
         for chunk in sealedChunks {
             let result = await awaitResult(chunk)
             if case .failedOrCancelled = result {
+                lastDiagnosticReason = .decodeFailed
                 cancel()
                 return nil
             }
             results.append(result)
         }
+        lastDiagnosticReason = .chunked
         return results
     }
 
@@ -641,17 +786,39 @@ final class SpeculativeASRSession {
         floorMarginDb: Float
     ) async -> SpeculativeASRTaskResult? {
         guard phase == .drained, let tail = pendingTail else { return nil }
-        guard tail.startSampleOffset == committedSampleOffset, tail.padMs == padMs,
-              SpeculativeASRPolicy.canReuse(
-                  snapshotSampleCount: tail.snapshotSampleCount,
-                  finalSamples: finalSamples,
-                  floorMarginDb: floorMarginDb
-              ) else {
+        guard tail.startSampleOffset == committedSampleOffset, tail.padMs == padMs else {
+            lastDiagnosticReason = .rejectPadMismatch
             tail.task.cancel()
             pendingTail = nil
             return nil
         }
-        return await awaitResult(tail.task)
+        let verdict = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: tail.snapshotSampleCount,
+            finalSamples: finalSamples,
+            floorMarginDb: floorMarginDb
+        )
+        switch verdict {
+        case .reusable:
+            let result = await awaitResult(tail.task)
+            switch result {
+            case .transcribed, .noSpeech:
+                lastDiagnosticReason = .hit
+            case .failedOrCancelled:
+                lastDiagnosticReason = .decodeFailed
+            }
+            return result
+        case .rejectedEmpty:
+            lastDiagnosticReason = .decodeFailed
+        case .rejectedSuffixPeak(let peakDb):
+            lastDiagnosticReason = .rejectSuffixPeak
+            lastDetailDb = peakDb
+        case .rejectedSuffixFloor(let maxSuffixDb, _):
+            lastDiagnosticReason = .rejectSuffixFloor
+            lastDetailDb = maxSuffixDb
+        }
+        tail.task.cancel()
+        pendingTail = nil
+        return nil
     }
 
     func windowReuseContext(for padMs: Int, startSampleOffset: Int) -> BatchWindowReuseContext? {
@@ -694,6 +861,8 @@ final class SpeculativeASRSession {
         padMs: Int,
         postProcessor: TranscriptPostProcessor?
     ) -> PendingTail {
+        lastDiagnosticReason = .none
+        lastDetailDb = -120
         let captured = CapturedPCM(consume samples)
         let task = Task(priority: .userInitiated) { [decode] in
             defer { captured.discard() }

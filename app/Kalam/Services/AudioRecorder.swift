@@ -273,12 +273,19 @@ final class AudioRecorder: @unchecked Sendable {
     /// key-up. Written only in the SNR-aware stop path; read by KalamApp's
     /// latency summary to tag `roomSNR=` without re-estimating.
     private var _lastPostRollSNR: Float = 0
+    private var _lastPostRollDiagnostics = PostRollDecision.Diagnostics.empty
     private let lastSNRlock = NSLock()
     var lastPostRollSNR: Float {
         lastSNRlock.lock(); defer { lastSNRlock.unlock() }; return _lastPostRollSNR
     }
+    var lastPostRollDiagnostics: PostRollDecision.Diagnostics {
+        lastSNRlock.lock(); defer { lastSNRlock.unlock() }; return _lastPostRollDiagnostics
+    }
     private func setLastPostRollSNR(_ v: Float) {
         lastSNRlock.lock(); _lastPostRollSNR = v; lastSNRlock.unlock()
+    }
+    private func setLastPostRollDiagnostics(_ d: PostRollDecision.Diagnostics) {
+        lastSNRlock.lock(); _lastPostRollDiagnostics = d; lastSNRlock.unlock()
     }
 
     /// Snapshot of the most recently finished capture session. Counts and
@@ -879,6 +886,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// `segmentEstimateMs` is required for the relative cap; when nil the
     /// policy falls back to the fixed path (backward compat for tests).
     func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil) async -> [Float] {
+        setLastPostRollDiagnostics(.empty)
         struct SNRPollingContext {
             let constants: PostRollDecision.ExtensionConstants
             let segmentMs: Int
@@ -892,6 +900,9 @@ final class AudioRecorder: @unchecked Sendable {
         var lastObservedCallbacks = exchange.stats().callbacks
         var lastAnalyzedCallbacks = lastObservedCallbacks
 
+        var keyUpSnrDb = 0
+        var keyUpQuietMs = 0
+
         // SNR-aware path needs both a policy and a segment estimate to compute
         // the per-segment relative cap. Fall back to the fixed loop otherwise.
         var snrContext: SNRPollingContext? = {
@@ -900,13 +911,18 @@ final class AudioRecorder: @unchecked Sendable {
             if var snapshot = recentRingSnapshot(expectedGeneration: pinnedGeneration) {
                 lastAnalyzedCallbacks = max(lastAnalyzedCallbacks, snapshot.callbackCount)
                 ringAnalysis = PostRollDecision.analyzeRingAtKeyUp(
-                    samples: snapshot.samples, sampleRate: 16_000, floorMarginDb: c.floorMarginDb
+                    samples: snapshot.samples,
+                    sampleRate: 16_000,
+                    floorMarginDb: c.floorMarginDb,
+                    sessionPeakDb: snapshot.sessionPeakDb
                 )
                 snapshot.samples.secureZero()
             } else {
                 ringAnalysis = PostRollDecision.KeyUpRingAnalysis(snrDb: 0, trailingQuietMs: 0)
             }
             setLastPostRollSNR(ringAnalysis.snrDb)
+            keyUpSnrDb = Int(ringAnalysis.snrDb.rounded())
+            keyUpQuietMs = ringAnalysis.trailingQuietMs
             let isBluetooth = timingMarks.snapshot().transportTag == "bluetooth"
             let credit = PostRollDecision.preKeyUpCredit(
                 config: config,
@@ -939,6 +955,11 @@ final class AudioRecorder: @unchecked Sendable {
         var postKeyUpQuietChecks = 0
         var consecutiveSilent = 0
         var pollCount = 0
+        var quietResetCount = 0
+        var lastTailFloorDb = -120
+        var lastTailMaxDb = -120
+        var exitedByMax = false
+        var lastElapsedMs = 0
         while true {
             await exchange.waitForNextBufferOrTimeout(
                 afterCallbackCount: lastObservedCallbacks,
@@ -948,9 +969,11 @@ final class AudioRecorder: @unchecked Sendable {
             pollCount += 1
             let now = ContinuousClock.now
             let elapsedMs = Int(start.duration(to: now).millisecondsDouble)
+            lastElapsedMs = elapsedMs
             lastObservedCallbacks = exchange.stats().callbacks
             let done: Bool
             if elapsedMs >= maxMs {
+                exitedByMax = true
                 done = true
             } else if var snapshot = exchange.freshWaveform(
                 sampleCount: 960,
@@ -978,6 +1001,26 @@ final class AudioRecorder: @unchecked Sendable {
                 break
             }
         }
+        let exitReason: PostRollDecision.ExitReason
+        if Task.isCancelled {
+            exitReason = .cancelled
+        } else if let snr = snrContext {
+            if exitedByMax || lastElapsedMs >= maxMs {
+                exitReason = maxMs >= snr.constants.absoluteCapMs ? .absoluteCap : .relativeCap
+            } else {
+                exitReason = .quietSettled
+            }
+        } else {
+            exitReason = (exitedByMax || lastElapsedMs >= maxMs) ? .fixedCap : .fixedMin
+        }
+        setLastPostRollDiagnostics(PostRollDecision.Diagnostics(
+            exitReason: exitReason,
+            keyUpSnrDb: keyUpSnrDb,
+            keyUpQuietMs: keyUpQuietMs,
+            tailFloorDb: lastTailFloorDb,
+            tailMaxDb: lastTailMaxDb,
+            quietResetCount: quietResetCount
+        ))
         return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
 
         func evaluateTail(_ tail: [Float], now: ContinuousClock.Instant, elapsedMs: Int) -> Bool {
@@ -985,6 +1028,8 @@ final class AudioRecorder: @unchecked Sendable {
                 let tailStatus = PostRollDecision.analyzeTail(
                     samples: tail, sampleRate: 16_000, floorMarginDb: snr.constants.floorMarginDb
                 )
+                lastTailFloorDb = Int(tailStatus.floorDb.rounded())
+                lastTailMaxDb = Int(tailStatus.maxWindowDb.rounded())
                 if tailStatus.isSilent && !tailStatus.isSpeechLike {
                     postKeyUpQuietChecks += 1
                     if quietSince == nil {
@@ -997,6 +1042,7 @@ final class AudioRecorder: @unchecked Sendable {
                     postKeyUpQuietChecks = 0
                     quietSince = nil
                     consecutiveSilent = 0
+                    quietResetCount += 1
                     // Trailing speech arrived after key-up — revoke any pre-key-up
                     // credit so the full uncredited quiet window protects the tail.
                     snr.creditedQuietMs = 0

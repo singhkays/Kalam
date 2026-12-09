@@ -957,6 +957,10 @@ final class PasteService {
             slept += step
             remaining -= step
         }
+        let remainingModifiers = strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask)
+        if !remainingModifiers.isEmpty {
+            Self.logger.warning("Modifier flags remained active after key-event settle mask=\(remainingModifiers.rawValue, privacy: .public)")
+        }
     }
 
     // Serialize paste operations in strict FIFO submission order so concurrent
@@ -1337,6 +1341,20 @@ final class PasteService {
         return chunks
     }
 
+    static func unicodeEvents(for chunk: [UInt16]) -> (keyDown: CGEvent, keyUp: CGEvent)? {
+        let source = CGEventSource(stateID: .privateState)
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+        else {
+            return nil
+        }
+        keyDown.flags = []
+        keyUp.flags = []
+        keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+        keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+        return (keyDown, keyUp)
+    }
+
     private static func postUnicodeTextIfPossible(
         _ text: String,
         validate: (Int) async throws -> Void,
@@ -1360,16 +1378,12 @@ final class PasteService {
         for (index, chunk) in chunks.enumerated() {
             let events: (keyDown: CGEvent, keyUp: CGEvent)?
             if postChunk == nil {
-                guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                      let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-                else {
+                guard let created = Self.unicodeEvents(for: chunk) else {
                     Self.logger.warning("Failed to create CGEvent unicode events")
                     if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                     return false
                 }
-                keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                events = (keyDown, keyUp)
+                events = created
             } else {
                 events = nil
             }
