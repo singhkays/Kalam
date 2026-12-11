@@ -119,6 +119,11 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           (cd build && shasum -a 256 Kalam.dmg > Kalam.dmg.sha256)
+          notes="app/docs/releases/${RELEASE_TAG}.md"
+          if [[ -f "$notes" ]]; then
+            cp "$notes" build/release-notes.md
+            exit 0
+          fi
           RELEASE_DATE="$(date -u +'%Y-%m-%d')"
           cat > build/release-notes.md <<EOF
           Kalam ${RELEASE_TAG}

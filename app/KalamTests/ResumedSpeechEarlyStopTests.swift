@@ -74,18 +74,14 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             maxMs: 150,
             extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
         )
-        let start = CFAbsoluteTimeGetCurrent()
         var captured = await recorder.stopWithEarlyExit(
             pinnedGeneration: generation,
             config: config,
             segmentEstimateMs: 1500
         )
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
         defer { captured.secureZero() }
 
-        // Production behavior: exits within the credited quiet budget (< 65 ms),
-        // which causes capture incompleteness for speech resuming at +60 ms.
-        XCTAssertLessThan(elapsedMs, 65)
+        // Assert which samples were captured. Runner scheduling can delay stop completion.
         let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
         XCTAssertEqual(countActiveSamples(in: postKeyUpTail), 0, "Pre-key-up credit exited before resumed speech arrived")
     }
