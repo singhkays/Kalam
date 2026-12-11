@@ -191,11 +191,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "::error::Release $RELEASE_TAG already exists. Its assets were preserved."
             exit 1
           fi
-          gh release create "$RELEASE_TAG" \
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" \
             build/Kalam.dmg build/Kalam.dmg.sha256 \
             --verify-tag --title "$RELEASE_TAG" --notes-file build/release-notes.md
