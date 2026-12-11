@@ -328,7 +328,12 @@ final class AudioCaptureExchangeTests: XCTestCase {
             for buffer in buffers {
                 XCTAssertTrue(publish(live, buffer))
             }
-            let expected = live.stopCapture() + live.drainConverterRemainder()
+            // Even without forced contention, the arrival notification can
+            // contend with the final publish. Drain in production order.
+            let liveGeneration = live.currentGeneration()
+            let expected = live.stopCapture(expectedGeneration: liveGeneration)
+                + live.drainDeferredChunks(expectedGeneration: liveGeneration)
+                + live.drainConverterRemainder()
             XCTAssertTrue(expected.contains { abs($0) > 0.05 })
 
             for drainAtStop in [false, true] {
