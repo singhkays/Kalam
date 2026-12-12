@@ -80,6 +80,17 @@ enum ModelSetupSupport {
         config.installedVersions
     }
 
+    static func onboardingAvailability(
+        for selection: ASRModelSelection,
+        availability: (ASRModelVersion, URL?) -> ASRModelAvailability = ModelsConfiguration.availability(for:libraryURL:)
+    ) -> (selected: ASRModelAvailability, installed: [ASRModelVersion]) {
+        let selected = availability(selection.version, selection.library)
+        let installed = ASRModelVersion.allCases.filter { version in
+            (version == selection.version ? selected : availability(version, selection.library)).isInstalled
+        }
+        return (selected, installed)
+    }
+
     // MARK: - Per-file manifest (v3 adoption, Task 6)
 
     /// The exact file set FluidAudio's `AsrModels.modelsExist` validates, derived

@@ -360,7 +360,7 @@ final class DictationRuntime {
 
     init(
         asr: ASRService = ASRService(),
-        selectedASRModel: @escaping () -> ASRModelSelection = { ModelsConfiguration.load().asrSelection },
+        selectedASRModel: @escaping () -> ASRModelSelection = { ModelsConfiguration.loadASRSelection() },
         paster: PasteService = PasteService(),
         overlay: DictationOverlayController? = nil,
         accessibilityWorker: AccessibilityWorker? = nil,

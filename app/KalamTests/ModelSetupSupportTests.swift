@@ -185,6 +185,105 @@ final class ModelSetupSupportTests: XCTestCase {
         return (library, bookmark)
     }
 
+    func testSelectionResolvesBookmarkOncePerReadAndObservesChangedPreferences() {
+        let bookmark = Data([0x01])
+        let rawLibrary = URL(fileURLWithPath: "/tmp/kalam-models/./sub/..", isDirectory: true)
+        XCTAssertNotEqual(rawLibrary.path, rawLibrary.standardizedFileURL.path)
+        defaults.set(bookmark, forKey: "models.modelLibraryBookmark")
+        defaults.set("v3", forKey: "models.asrVersion")
+        defaults.set(true, forKey: "models.ultraAlternateChunking")
+
+        var resolvedData: [Data] = []
+        func loadSelection() -> ASRModelSelection {
+            ModelsConfiguration.loadASRSelection(from: defaults, resolveBookmark: { data in
+                resolvedData.append(data)
+                return (rawLibrary, false)
+            })
+        }
+
+        let initial = loadSelection()
+        XCTAssertEqual(resolvedData, [bookmark])
+        XCTAssertEqual(initial.version, .ultra)
+        XCTAssertTrue(initial.ultraAlternateChunking)
+        XCTAssertEqual(initial.library?.path, rawLibrary.path)
+        XCTAssertEqual(defaults.string(forKey: "models.asrVersion"), "ultra")
+
+        let replacement = Data([0x02])
+        defaults.set(replacement, forKey: "models.modelLibraryBookmark")
+        defaults.set("v2", forKey: "models.asrVersion")
+        let current = loadSelection()
+        XCTAssertEqual(resolvedData, [bookmark, replacement])
+        XCTAssertEqual(current.version, .v2)
+        XCTAssertFalse(current.ultraAlternateChunking)
+        XCTAssertNotEqual(initial, current)
+    }
+
+    func testSelectionRepairsStaleBookmarkAndReusesItsResolvedURL() {
+        let stale = Data([0x01])
+        let refreshed = Data([0x02])
+        let rawLibrary = URL(fileURLWithPath: "/tmp/moved-models/./sub/..", isDirectory: true)
+        defaults.set(stale, forKey: "models.modelLibraryBookmark")
+
+        var resolvedData: [Data] = []
+        var recreatedPaths: [String] = []
+        func loadSelection() -> ASRModelSelection {
+            ModelsConfiguration.loadASRSelection(from: defaults, resolveBookmark: { data in
+                resolvedData.append(data)
+                return (rawLibrary, data == stale)
+            }, makeBookmark: { url in
+                recreatedPaths.append(url.path)
+                return refreshed
+            })
+        }
+
+        XCTAssertEqual(loadSelection().library?.path, rawLibrary.path)
+        XCTAssertEqual(resolvedData, [stale])
+        XCTAssertEqual(recreatedPaths, [rawLibrary.path])
+        XCTAssertEqual(defaults.data(forKey: "models.modelLibraryBookmark"), refreshed)
+
+        XCTAssertEqual(loadSelection().library?.path, rawLibrary.path)
+        XCTAssertEqual(resolvedData, [stale, refreshed])
+        XCTAssertEqual(recreatedPaths, [rawLibrary.path])
+    }
+
+    func testOnboardingAvailabilityReusesSelectedCheckAfterLibraryMoves() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamMovedLibrary-\(UUID())", isDirectory: true)
+        let original = root.appendingPathComponent("Original", isDirectory: true)
+        let moved = root.appendingPathComponent("Moved", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for version: ASRModelVersion in [.v2, .ultra] {
+            try ModelLayoutFixture.write(
+                ModelSetupSupport.requiredModelFiles(for: version),
+                to: version.directory(in: original)
+            )
+        }
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .ultra
+        try config.setModelLibraryURL(original)
+        config.save(to: defaults)
+
+        let before = ModelsConfiguration.loadASRSelection(from: defaults)
+        XCTAssertEqual(before.library?.standardizedFileURL.path, original.standardizedFileURL.path)
+        try FileManager.default.moveItem(at: original, to: moved)
+
+        let selection = ModelsConfiguration.loadASRSelection(from: defaults)
+        let resolved = try XCTUnwrap(selection.library)
+        XCTAssertEqual(resolved.standardizedFileURL.path, moved.standardizedFileURL.path)
+        XCTAssertNotEqual(before, selection)
+
+        var checkedVersions: [ASRModelVersion] = []
+        let status = ModelSetupSupport.onboardingAvailability(for: selection) { version, libraryURL in
+            checkedVersions.append(version)
+            XCTAssertEqual(libraryURL?.path, resolved.path)
+            return ModelsConfiguration.availability(for: version, libraryURL: libraryURL)
+        }
+        XCTAssertEqual(checkedVersions.count, ASRModelVersion.allCases.count)
+        XCTAssertEqual(Set(checkedVersions), Set(ASRModelVersion.allCases))
+        XCTAssertEqual(status.selected, .installed(path: ASRModelVersion.ultra.directory(in: resolved.standardizedFileURL).path))
+        XCTAssertEqual(status.installed, [.v2, .ultra])
+    }
+
     func testLoadRefreshesStaleModelLibraryBookmark() throws {
         let staleBookmark = Data([0x01, 0x02, 0x03])
         let refreshedBookmark = Data([0x04, 0x05, 0x06])
