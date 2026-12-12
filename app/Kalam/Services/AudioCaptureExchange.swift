@@ -393,7 +393,11 @@ final class AudioCaptureExchange: @unchecked Sendable {
             guard state.collecting,
                   state.sessionGeneration == expectedGeneration,
                   range.upperBound <= state.sampleBuffer.count else { return nil }
-            return Array(state.sampleBuffer[range])
+            // A full ArraySlice can share capture storage and force the next
+            // render callback to copy it. Copy the requested samples here.
+            return state.sampleBuffer.withUnsafeBufferPointer { buffer in
+                Array(UnsafeBufferPointer(rebasing: buffer[range]))
+            }
         }
     }
 
