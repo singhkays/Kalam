@@ -59,9 +59,13 @@ struct InteractionStageMetrics: Sendable, Equatable {
     var audioPrepMs: Int
     var asrMs: Int
     var postProcessMs: Int
+    /// Includes focus revalidation before Unicode bursts.
     var axResolveMs: Int
+    /// Includes both key-event settle and any waits between Unicode bursts.
     var pasteSettleMs: Int
+    /// Includes Unicode chunking, event construction and posting.
     var dispatchMs: Int
+    /// Readback-based editor verification for AX insertion.
     var verifiedInsertMs: Int
     var longestMainThreadStallMs: Int
     var totalMs: Int

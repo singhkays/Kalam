@@ -54,6 +54,48 @@ final class PasteServiceTests: XCTestCase {
         }
     }
 
+    func testUnicodeDispatchExcludesFocusRechecksAndInterBurstWaits() async throws {
+        for units in [48, 72] {
+            var now: UInt64 = 0
+            let metrics = PasteService.PasteMetricsCollector(nowNanos: { now })
+            var strategies = makeFailingUnicodeStrategies()
+            strategies.postUnicodeText = nil
+            strategies.resolveFocusedElement = { _ in
+                now += 10_000_000
+                return .failure(AccessibilityFocusResolutionError(reason: "test: no AX element"))
+            }
+            strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+                now += 20_000_000
+                return .failure(AccessibilityFocusResolutionError(reason: "test: no AX element"))
+            }
+            strategies.postUnicodeChunk = { _ in
+                now += 3_000_000
+                return true
+            }
+            var waits: [Int] = []
+            strategies.sleepMilliseconds = { requestedMs in
+                waits.append(requestedMs)
+                now += 7_000_000
+            }
+            strategies.postCmdV = { _ in XCTFail("unexpected Cmd+V"); return false }
+
+            try await PasteService(strategies: strategies).paste(
+                String(repeating: "a", count: units),
+                preferPid: 99,
+                pidPostingEnabled: false,
+                metrics: metrics
+            )
+
+            let bursts = units <= 64 ? 1 : 2
+            XCTAssertEqual(waits, bursts == 1 ? [] : [4])
+            XCTAssertEqual(metrics.axResolveMs, 10 + 20 * bursts)
+            XCTAssertEqual(metrics.pasteSettleMs, 7 * (bursts - 1))
+            XCTAssertEqual(metrics.dispatchMs, 3 * bursts)
+            XCTAssertEqual(metrics.verifiedInsertMs, 0)
+            XCTAssertEqual(metrics.pasteLeg, .unicode)
+        }
+    }
+
     private func assertUnicodeEventChunks(_ text: String, lengths: [Int]) {
         let chunks = PasteService.unicodeEventChunks(text.utf16)
         XCTAssertEqual(chunks.map(\.count), lengths)
