@@ -933,6 +933,41 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertTrue(drained.prefix(snapshot.count).contains { $0 != 0 })
     }
 
+    func testFullRangeSnapshotOwnsStorageThroughPublishAndDeferredDrain() throws {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
+        let initial = makeSyntheticBuffer(sampleRate: 16_000, frames: 1_024)
+        let next = makeSyntheticBuffer(sampleRate: 16_000, frames: 171)
+        let deferred = makeSyntheticBuffer(sampleRate: 16_000, frames: 19)
+        XCTAssertTrue(exchange.publish(initial))
+
+        var snapshot = try XCTUnwrap(exchange.snapshotSamples(expectedGeneration: generation, range: 0..<1_024))
+        defer { snapshot.secureZero() }
+        let address = snapshot.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        let sharesStorage = exchange.withExclusiveAccess { state in
+            state.sampleBuffer.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) == address }
+        }
+        XCTAssertFalse(sharesStorage, "A retained full-range snapshot must not force a render-thread copy")
+
+        XCTAssertTrue(exchange.publish(next))
+        withCaptureLockHeld(exchange) { XCTAssertTrue(exchange.publish(deferred)) }
+        XCTAssertEqual(exchange.stats().dropped, 0)
+        var captured = exchange.stopCapture(expectedGeneration: generation)
+        var recovered = exchange.drainDeferredChunks(expectedGeneration: generation)
+        defer {
+            captured.secureZero()
+            recovered.secureZero()
+        }
+
+        let expected = [initial, next, deferred].flatMap { buffer in
+            UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+        }
+        XCTAssertGreaterThanOrEqual(recovered.count, Int(deferred.frameLength))
+        XCTAssertEqual(captured + recovered, expected)
+        XCTAssertEqual(snapshot, Array(expected[..<1_024]))
+    }
+
     func testSnapshotSamplesRangeSlicesAndRejectsInvalidOrStale() {
         let exchange = AudioCaptureExchange()
         exchange.resetForNewSession()
@@ -941,7 +976,9 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertTrue(exchange.publish(buf))
 
         let full = exchange.snapshotSamples(expectedGeneration: gen)
+        let prefix = exchange.snapshotSamples(expectedGeneration: gen, range: 0..<350)
         let slice = exchange.snapshotSamples(expectedGeneration: gen, range: 200..<600)
+        XCTAssertEqual(prefix, Array(full![0..<350]))
         XCTAssertEqual(slice?.count, 400)
         XCTAssertEqual(slice, Array(full![200..<600]))
 
@@ -952,6 +989,11 @@ final class AudioCaptureExchangeTests: XCTestCase {
 
         _ = exchange.stopCapture(expectedGeneration: gen)
         XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 0..<100))
+
+        exchange.resetForNewSession()
+        XCTAssertTrue(exchange.publish(buf))
+        XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 0..<1_000))
+        XCTAssertNotNil(exchange.snapshotSamples(expectedGeneration: exchange.currentGeneration(), range: 0..<1_000))
     }
 }
 
