@@ -73,6 +73,7 @@ final class DictationRuntime {
         static let pasteDelayLongMsKey = "internal.latency.pasteDelayLongMs"
         /// K-50 experiment kill switch (default OFF — ships dark).
         static let pidPasteEnabledKey = "internal.latency.pidPasteEnabled"
+        static let keyUpTailRetryEnabledKey = "internal.latency.keyUpTailRetryEnabled"
         static let enableStageTimingKey = "internal.latency.enableStageTiming"
         static let startStageTimingKey = "internal.latency.startStageTiming"
         // Task 5 (K-56): Tier-1 SET+verify per-reference timeout override (default OFF, 0 = unset).
@@ -250,6 +251,7 @@ final class DictationRuntime {
         var snrConstants: PostRollDecision.ExtensionConstants { LatencyTuningOptions.snrConstants(from: defaults) }
         var snrAware: Bool { LatencyTuningOptions.isSnrAwareEnabled(defaults: defaults) }
         var speculativeASREnabled: Bool { LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults) }
+        var keyUpTailRetryEnabled: Bool { defaults.bool(forKey: LatencyTuningOptions.keyUpTailRetryEnabledKey) }
         var duckEnabled: Bool { defaults.bool(forKey: "duckEnabled") }
         var stageTimingEnabled: Bool {
             guard defaults.object(forKey: LatencyTuningOptions.enableStageTimingKey) != nil else {
@@ -1369,6 +1371,7 @@ final class DictationRuntime {
         if !Task.isCancelled {
             speculativeSession?.watchPostRoll(
                 enabled: settings.speculativeASREnabled,
+                keyUpTailRetryEnabled: settings.keyUpTailRetryEnabled,
                 isBluetooth: captureTransport == "bluetooth",
                 padMs: prePostPadMs,
                 snrConstants: settings.snrConstants,
