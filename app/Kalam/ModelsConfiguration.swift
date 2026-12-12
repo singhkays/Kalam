@@ -177,6 +177,27 @@ struct ModelsConfiguration: Equatable, Sendable {
         resolveBookmark: BookmarkResolver = Self.resolveSecurityScopedBookmark,
         makeBookmark: BookmarkCreator = Self.makeSecurityScopedBookmark
     ) -> ModelsConfiguration {
+        loadWithResolvedModelLibrary(
+            from: defaults, resolveBookmark: resolveBookmark, makeBookmark: makeBookmark
+        ).configuration
+    }
+
+    static func loadASRSelection(
+        from defaults: UserDefaults = .standard,
+        resolveBookmark: BookmarkResolver = Self.resolveSecurityScopedBookmark,
+        makeBookmark: BookmarkCreator = Self.makeSecurityScopedBookmark
+    ) -> ASRModelSelection {
+        let (configuration, libraryURL) = loadWithResolvedModelLibrary(
+            from: defaults, resolveBookmark: resolveBookmark, makeBookmark: makeBookmark
+        )
+        return configuration.asrSelection(libraryURL: libraryURL)
+    }
+
+    private static func loadWithResolvedModelLibrary(
+        from defaults: UserDefaults,
+        resolveBookmark: BookmarkResolver,
+        makeBookmark: BookmarkCreator
+    ) -> (configuration: ModelsConfiguration, libraryURL: URL?) {
         let versionRaw = defaults.string(forKey: userDefaultsASRVersionKey)
         let version: ASRModelVersion
         if versionRaw == "v3" {
@@ -186,31 +207,25 @@ struct ModelsConfiguration: Equatable, Sendable {
             version = versionRaw.flatMap(ASRModelVersion.init(rawValue:)) ?? Self.defaults.asrVersion
         }
         let storedBookmarkData = defaults.data(forKey: userDefaultsModelLibraryBookmarkKey)
-        let modelLibraryBookmarkData: Data?
-        if let resolvedBookmark = resolvedModelLibraryBookmark(
+        let resolvedBookmark = resolvedModelLibraryBookmark(
             from: storedBookmarkData,
             resolveBookmark: resolveBookmark,
             makeBookmark: makeBookmark
-        ) {
-            modelLibraryBookmarkData = resolvedBookmark.bookmarkData
-            if resolvedBookmark.bookmarkData != storedBookmarkData {
-                defaults.set(resolvedBookmark.bookmarkData, forKey: userDefaultsModelLibraryBookmarkKey)
-            }
-        } else {
-            modelLibraryBookmarkData = nil
-            if storedBookmarkData != nil {
-                defaults.removeObject(forKey: userDefaultsModelLibraryBookmarkKey)
-            }
+        )
+        let bookmarkData = resolvedBookmark?.bookmarkData
+        if bookmarkData != storedBookmarkData {
+            defaults.set(bookmarkData, forKey: userDefaultsModelLibraryBookmarkKey)
         }
-        
-        return ModelsConfiguration(
+
+        let configuration = ModelsConfiguration(
             asrVersion: version,
-            modelLibraryBookmarkData: modelLibraryBookmarkData,
+            modelLibraryBookmarkData: bookmarkData,
             textCleanup: TextCleanupConfiguration.load(from: defaults),
             ultraAlternateChunking: defaults.bool(forKey: userDefaultsUltraAlternateChunkingKey)
         )
+        return (configuration, resolvedBookmark?.url)
     }
-    
+
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
         defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
@@ -223,9 +238,13 @@ struct ModelsConfiguration: Equatable, Sendable {
     }
 
     var asrSelection: ASRModelSelection {
+        asrSelection(libraryURL: modelLibraryURL)
+    }
+
+    private func asrSelection(libraryURL: URL?) -> ASRModelSelection {
         ASRModelSelection(
             version: asrVersion,
-            library: modelLibraryURL,
+            library: libraryURL,
             ultraAlternateChunking: asrVersion == .ultra && ultraAlternateChunking
         )
     }
@@ -248,7 +267,11 @@ struct ModelsConfiguration: Equatable, Sendable {
     }
 
     func availability(for version: ASRModelVersion) -> ASRModelAvailability {
-        guard let modelLibraryURL else {
+        Self.availability(for: version, libraryURL: modelLibraryURL)
+    }
+
+    static func availability(for version: ASRModelVersion, libraryURL: URL?) -> ASRModelAvailability {
+        guard let modelLibraryURL = libraryURL else {
             return .modelLibraryNotConfigured
         }
 
