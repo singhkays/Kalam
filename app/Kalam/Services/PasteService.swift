@@ -368,11 +368,26 @@ final class PasteService {
 
     @MainActor
     final class PasteMetricsCollector {
+        enum UnicodePhase {
+            case chunking
+            case eventConstruction
+            case posting
+            case focusRecheck
+            case burstWait
+            case modifierQuery
+        }
+
         private let nowNanos: () -> UInt64
         private var axResolveNanos: UInt64 = 0
         private var pasteSettleNanos: UInt64 = 0
         private var dispatchNanos: UInt64 = 0
         private var verifiedInsertNanos: UInt64 = 0
+        private var unicodeChunkingNanos: UInt64 = 0
+        private var unicodeConstructionNanos: UInt64 = 0
+        private var unicodePostingNanos: UInt64 = 0
+        private var unicodeFocusNanos: UInt64 = 0
+        private var unicodeBurstWaitNanos: UInt64 = 0
+        private var modifierQueryNanos: UInt64 = 0
         var pasteLeg: InteractionStageMetrics.PasteLeg = .none
         var recovery: InteractionStageMetrics.Recovery = .none
 
@@ -400,6 +415,37 @@ final class PasteService {
         func addVerifiedInsert(since start: UInt64) {
             let end = nowNanos()
             if end >= start { verifiedInsertNanos &+= (end - start) }
+        }
+
+        func addUnicodePhase(_ phase: UnicodePhase, since start: UInt64) {
+            let end = nowNanos()
+            guard end >= start else { return }
+            let elapsed = end - start
+            switch phase {
+            case .chunking:
+                unicodeChunkingNanos &+= elapsed
+                dispatchNanos &+= elapsed
+            case .eventConstruction:
+                unicodeConstructionNanos &+= elapsed
+                dispatchNanos &+= elapsed
+            case .posting:
+                unicodePostingNanos &+= elapsed
+                dispatchNanos &+= elapsed
+            case .focusRecheck:
+                unicodeFocusNanos &+= elapsed
+                axResolveNanos &+= elapsed
+            case .burstWait:
+                unicodeBurstWaitNanos &+= elapsed
+                pasteSettleNanos &+= elapsed
+            case .modifierQuery:
+                // The enclosing key-event settle timer already includes these polls.
+                modifierQueryNanos &+= elapsed
+            }
+        }
+
+        func logUnicodeTiming(plannedBursts: Int) {
+            // Focus recheck includes AX worker scheduling, IPC and main-actor resumption.
+            PasteService.logger.info("Unicode timing plannedBursts=\(plannedBursts, privacy: .public) chunkingUs=\(self.unicodeChunkingNanos / 1_000, privacy: .public) constructionUs=\(self.unicodeConstructionNanos / 1_000, privacy: .public) postingUs=\(self.unicodePostingNanos / 1_000, privacy: .public) focusRecheckUs=\(self.unicodeFocusNanos / 1_000, privacy: .public) burstWaitUs=\(self.unicodeBurstWaitNanos / 1_000, privacy: .public) settleModifierQueryUs=\(self.modifierQueryNanos / 1_000, privacy: .public)")
         }
 
         var axResolveMs: Int { Self.roundedMs(axResolveNanos) }
@@ -493,7 +539,12 @@ final class PasteService {
     }
 
     var currentActiveModifierFlags: CGEventFlags {
-        strategies.activeModifierFlags()
+        guard KalamDiagnosticFlags.verboseAudio else { return strategies.activeModifierFlags() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let flags = strategies.activeModifierFlags()
+        let elapsedUs = (DispatchTime.now().uptimeNanoseconds - start) / 1_000
+        Self.logger.info("Key-event settle preflight modifierQueryUs=\(elapsedUs, privacy: .public)")
+        return flags
     }
 
     func prefetchClipboardSnapshotIfLikelyCmdV(
@@ -606,10 +657,17 @@ final class PasteService {
         }
 
         @discardableResult
-        func recheckFocusForDelivery(allowNewlyResolvedElement: Bool = true) async throws -> AXUIElement? {
+        func recheckFocusForDelivery(
+            allowNewlyResolvedElement: Bool = true,
+            forUnicodeBurst: Bool = false
+        ) async throws -> AXUIElement? {
             let resolveStart = metrics?.mark() ?? 0
             defer {
-                if let metrics { metrics.addAxResolve(since: resolveStart) }
+                if forUnicodeBurst {
+                    metrics?.addUnicodePhase(.focusRecheck, since: resolveStart)
+                } else {
+                    metrics?.addAxResolve(since: resolveStart)
+                }
             }
             try validateFrontmost()
             // Avoid the 50 ms descendant crawl on partial-AX apps during delivery rechecks.
@@ -642,31 +700,43 @@ final class PasteService {
         let settleStart = metrics?.mark() ?? 0
         try await waitForKeyEventSettle(
             maxDelayMs: keyEventSettleDelayMs,
-            elapsedSinceKeyUpMs: keyEventSettleElapsedMs
+            elapsedSinceKeyUpMs: keyEventSettleElapsedMs,
+            metrics: metrics
         )
-        if let metrics { metrics.addPasteSettle(since: settleStart) }
+        metrics?.addPasteSettle(since: settleStart)
 
-        let willAttemptChunkedUnicode = strategies.postUnicodeText == nil &&
-            !PasteService.unicodeEventChunks(text.utf16).isEmpty
-        if !willAttemptChunkedUnicode {
-            currentElement = try await recheckFocusForDelivery()
-        }
-
-        let unicodeStart = metrics?.mark() ?? 0
         let unicodePosted: Bool
         if let postUnicodeText = strategies.postUnicodeText {
+            currentElement = try await recheckFocusForDelivery()
+            let start = metrics?.mark() ?? 0
             unicodePosted = postUnicodeText(text)
+            metrics?.addDispatch(since: start)
         } else {
-            unicodePosted = try await Self.postUnicodeTextIfPossible(
-                text,
-                validate: { chunkIndex in
-                    currentElement = try await recheckFocusForDelivery(allowNewlyResolvedElement: chunkIndex == 0)
-                },
-                sleepMilliseconds: strategies.sleepMilliseconds,
-                postChunk: strategies.postUnicodeChunk
-            )
+            let utf16 = text.utf16
+            let start = metrics?.mark() ?? 0
+            let chunks = Self.unicodeEventChunks(utf16)
+            metrics?.addUnicodePhase(.chunking, since: start)
+            if chunks.isEmpty {
+                currentElement = try await recheckFocusForDelivery()
+                if !utf16.isEmpty, KalamDiagnosticFlags.verboseAudio {
+                    Self.logger.debug("CGEvent unicode skipped due to length=\(utf16.count, privacy: .public)")
+                }
+                unicodePosted = false
+            } else {
+                unicodePosted = try await Self.postUnicodeChunks(
+                    chunks,
+                    validate: { chunkIndex in
+                        currentElement = try await recheckFocusForDelivery(
+                            allowNewlyResolvedElement: chunkIndex == 0,
+                            forUnicodeBurst: true
+                        )
+                    },
+                    sleepMilliseconds: strategies.sleepMilliseconds,
+                    postChunk: strategies.postUnicodeChunk,
+                    metrics: metrics
+                )
+            }
         }
-        if let metrics { metrics.addDispatch(since: unicodeStart) }
         if unicodePosted {
             metrics?.pasteLeg = .unicode
             if attemptedInitialAX { metrics?.recovery = .fallbackUnicode }
@@ -942,12 +1012,24 @@ final class PasteService {
         return max(0, targetDelayMs - max(0, elapsedSinceKeyUpMs))
     }
 
-    private func waitForKeyEventSettle(maxDelayMs: Int, elapsedSinceKeyUpMs: Int) async throws {
+    private func waitForKeyEventSettle(
+        maxDelayMs: Int,
+        elapsedSinceKeyUpMs: Int,
+        metrics: PasteMetricsCollector?
+    ) async throws {
         guard maxDelayMs > 0 else { return }
+
+        func remainingHotkeyModifiers() -> CGEventFlags {
+            let start = metrics?.mark() ?? 0
+            let flags = strategies.activeModifierFlags()
+            metrics?.addUnicodePhase(.modifierQuery, since: start)
+            return flags.intersection(Self.hotkeyModifierMask)
+        }
+
         var remaining = maxDelayMs
         var slept = 0
         while remaining > 0 {
-            if strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask).isEmpty,
+            if remainingHotkeyModifiers().isEmpty,
                elapsedSinceKeyUpMs + slept >= Self.minCleanModifierSettleMs {
                 return
             }
@@ -957,7 +1039,7 @@ final class PasteService {
             slept += step
             remaining -= step
         }
-        let remainingModifiers = strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask)
+        let remainingModifiers = remainingHotkeyModifiers()
         if !remainingModifiers.isEmpty {
             Self.logger.warning("Modifier flags remained active after key-event settle mask=\(remainingModifiers.rawValue, privacy: .public)")
         }
@@ -1355,19 +1437,17 @@ final class PasteService {
         return (keyDown, keyUp)
     }
 
-    private static func postUnicodeTextIfPossible(
-        _ text: String,
+    private static func postUnicodeChunks(
+        _ chunks: [[UInt16]],
         validate: (Int) async throws -> Void,
         sleepMilliseconds: (Int) async throws -> Void,
-        postChunk: (([UInt16]) -> Bool)? = nil
+        postChunk: (([UInt16]) -> Bool)?,
+        metrics: PasteMetricsCollector?
     ) async throws -> Bool {
-        let utf16 = text.utf16
-        let chunks = unicodeEventChunks(utf16)
-        guard !chunks.isEmpty else {
-            if !utf16.isEmpty, KalamDiagnosticFlags.verboseAudio {
-                Self.logger.debug("CGEvent unicode skipped due to length=\(utf16.count)")
+        defer {
+            if let metrics, KalamDiagnosticFlags.verboseAudio {
+                metrics.logUnicodeTiming(plannedBursts: chunks.count)
             }
-            return false
         }
 
         // Chromium-host hardening (Vivaldi denies AX, so Tier-1 verification
@@ -1378,7 +1458,10 @@ final class PasteService {
         for (index, chunk) in chunks.enumerated() {
             let events: (keyDown: CGEvent, keyUp: CGEvent)?
             if postChunk == nil {
-                guard let created = Self.unicodeEvents(for: chunk) else {
+                let start = metrics?.mark() ?? 0
+                let created = Self.unicodeEvents(for: chunk)
+                metrics?.addUnicodePhase(.eventConstruction, since: start)
+                guard let created else {
                     Self.logger.warning("Failed to create CGEvent unicode events")
                     if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                     return false
@@ -1393,16 +1476,23 @@ final class PasteService {
                 if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
                 throw error
             }
+            let postStart = metrics?.mark() ?? 0
+            let posted: Bool
             if let postChunk {
-                guard postChunk(chunk) else {
-                    if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
-                    return false
-                }
-            } else if let events {
-                events.keyDown.post(tap: .cghidEventTap)
-                events.keyUp.post(tap: .cghidEventTap)
+                posted = postChunk(chunk)
+            } else {
+                events?.keyDown.post(tap: .cghidEventTap)
+                events?.keyUp.post(tap: .cghidEventTap)
+                posted = events != nil
+            }
+            metrics?.addUnicodePhase(.posting, since: postStart)
+            guard posted else {
+                if index > 0 { throw PasteServiceError.deliveryUnconfirmed }
+                return false
             }
             if index + 1 < chunks.count {
+                let waitStart = metrics?.mark() ?? 0
+                defer { metrics?.addUnicodePhase(.burstWait, since: waitStart) }
                 do {
                     try await sleepMilliseconds(4)
                 } catch {
@@ -1411,7 +1501,8 @@ final class PasteService {
             }
         }
         if KalamDiagnosticFlags.verboseAudio {
-            Self.logger.debug("CGEvent unicode posted chunks=\(chunks.count, privacy: .public) length=\(utf16.count, privacy: .public)")
+            let unitCount = chunks.reduce(0) { $0 + $1.count }
+            Self.logger.debug("CGEvent unicode posted chunks=\(chunks.count, privacy: .public) length=\(unitCount, privacy: .public)")
         }
         return true
     }
