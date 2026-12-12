@@ -69,6 +69,8 @@ enum SpeculativeASRPolicy {
     /// Peak amplitude ceiling (~ -24.4 dBFS) for post-snapshot suffix reuse;
     /// clears -43 dBFS ambient crest peaks (-33 dBFS) and mechanical key-up clicks (-28 dBFS).
     static let suffixPeakQuietCeiling: Float = 0.06
+    fileprivate static let suffixFloorContextSamples = 4_096
+    fileprivate static let maxKeyUpRetrySuffixSamples = 4_096
 
     static func shouldTrigger(
         capturedSamples: Int,
@@ -151,7 +153,7 @@ enum SpeculativeASRPolicy {
         if suffixExceedsQuietPeak(sampleCount: suffixCount, in: finalSamples) {
             return .rejectedSuffixPeak(peakDb: suffixPeakDb(sampleCount: suffixCount, in: finalSamples))
         }
-        let contextStart = max(0, snapshotSampleCount - 4_096)
+        let contextStart = max(0, snapshotSampleCount - suffixFloorContextSamples)
         var contextSlice = Array(finalSamples[contextStart...])
         defer { contextSlice.secureZero() }
         let contextEnergies = SilenceTrimmer.windowedEnergiesDb(
@@ -348,6 +350,7 @@ final class SpeculativeASRSession {
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
     private var pendingTail: PendingTail?
+    private var checkedKeyUpTail = false
     private var sealedChunks: [DecodeTask] = []
     private(set) var committedSampleOffset = 0
     private(set) var lastDiagnosticReason: SpeculativeDiagnosticReason = .none
@@ -638,8 +641,39 @@ final class SpeculativeASRSession {
         }
     }
 
+    private func discardFloorRejectedTailAtKeyUp(padMs: Int, floorMarginDb: Float) {
+        guard let tail = pendingTail,
+              tail.startSampleOffset == committedSampleOffset, tail.padMs == padMs,
+              var ring = capture.recentRingSnapshot(expectedGeneration: generation, afterCallbackCount: nil)
+        else { return }
+        let count = ring.capturedSampleCount
+        ring.samples.secureZero()
+        let suffixCount = count - tail.snapshotSampleCount
+        guard suffixCount > 0, suffixCount <= SpeculativeASRPolicy.maxKeyUpRetrySuffixSamples,
+              count - committedSampleOffset <= SpeculativeASRPolicy.maxSpeculativeSamples else { return }
+
+        // Use the same context and window alignment as final validation, with
+        // at most 256 ms of new PCM. Finalization still checks the drained clip.
+        let start = max(0, tail.snapshotSampleCount - SpeculativeASRPolicy.suffixFloorContextSamples)
+        guard var samples = capture.snapshotCapturedSamples(
+            expectedGeneration: generation, range: start..<count
+        ) else { return }
+        defer { samples.secureZero() }
+        guard case .rejectedSuffixFloor(let maxSuffixDb, _) = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: tail.snapshotSampleCount - start,
+            finalSamples: samples,
+            floorMarginDb: floorMarginDb
+        ) else { return }
+
+        tail.task.cancel()
+        pendingTail = nil
+        lastDiagnosticReason = .rejectSuffixFloor
+        lastDetailDb = maxSuffixDb
+    }
+
     func watchPostRoll(
         enabled: Bool,
+        keyUpTailRetryEnabled: Bool = false,
         isBluetooth: Bool,
         padMs: Int,
         snrConstants: PostRollDecision.ExtensionConstants,
@@ -647,7 +681,13 @@ final class SpeculativeASRSession {
         postProcessor: TranscriptPostProcessor,
         isCurrent: @escaping @MainActor () -> Bool
     ) {
-        guard phase == .postRoll, watcher == nil, pendingTail == nil else { return }
+        guard phase == .postRoll, watcher == nil else { return }
+        if enabled, keyUpTailRetryEnabled, !isBluetooth, !checkedKeyUpTail,
+           pendingTail != nil, isCurrent() {
+            checkedKeyUpTail = true
+            discardFloorRejectedTailAtKeyUp(padMs: padMs, floorMarginDb: snrConstants.floorMarginDb)
+        }
+        guard pendingTail == nil else { return }
         guard enabled else {
             lastDiagnosticReason = .off
             return
