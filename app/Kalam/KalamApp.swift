@@ -37,13 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     private let hotkeyRegistration = HotkeyRegistrationController()
     private var overlay: DictationOverlayController { dictation.overlay }
 
-    private var cachedOnboardingSnapshot: OnboardingStatusSnapshot?
-    private var cachedOnboardingSnapshotAt: ContinuousClock.Instant?
-    /// Freshness backstop; event-driven invalidation below is the primary mechanism.
-    private static let onboardingSnapshotMaxAge: Duration = .seconds(2)
-    /// Ready-state TTL: steady-state presses reuse cached model/mic enumeration for 30 s
-    /// while live TCC checks run cheaply per press and config listeners invalidate immediately.
-    private static let onboardingSnapshotReadyMaxAge: Duration = .seconds(30)
+    private var onboardingSnapshotCache = OnboardingSnapshotCache()
     private var statusItem: NSStatusItem!
     private var heldTranscriptMenuSection: HeldTranscriptMenuSection!
     private var setupMenuItem: NSMenuItem!
@@ -339,34 +333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     private func currentOnboardingSnapshot() -> OnboardingStatusSnapshot {
-        let now = ContinuousClock.now
-        if let cached = cachedOnboardingSnapshot {
-            let maxAge = OnboardingSnapshotCacheDecision.effectiveMaxAge(
-                isReady: cached.canStartDictating,
-                readyMaxAge: Self.onboardingSnapshotReadyMaxAge,
-                incompleteMaxAge: Self.onboardingSnapshotMaxAge
-            )
-            let fastPermissionsValid = cached.hasIncompleteRequirements || (
+        onboardingSnapshotCache.snapshot(
+            now: ContinuousClock.now,
+            permissionsAreValid: {
                 AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
                 AccessibilityHelper.isTrusted
-            )
-            if fastPermissionsValid,
-               OnboardingSnapshotCacheDecision.shouldReuse(
-                cachedAt: cachedOnboardingSnapshotAt,
-                now: now,
-                maxAge: maxAge) {
-                return cached
-            }
-        }
-        let snapshot = buildOnboardingSnapshot()
-        cachedOnboardingSnapshot = snapshot
-        cachedOnboardingSnapshotAt = now
-        return snapshot
+            },
+            rebuild: buildOnboardingSnapshot
+        )
     }
 
     private func invalidateOnboardingSnapshot() {
-        cachedOnboardingSnapshot = nil
-        cachedOnboardingSnapshotAt = nil
+        onboardingSnapshotCache = OnboardingSnapshotCache()
     }
 
     private func buildOnboardingSnapshot() -> OnboardingStatusSnapshot {
