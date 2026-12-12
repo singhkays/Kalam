@@ -443,9 +443,9 @@ final class PasteService {
             }
         }
 
-        func logUnicodeTiming(plannedBursts: Int) {
+        func logUnicodeTiming(plannedBurstCount: Int) {
             // Focus recheck includes AX worker scheduling, IPC and main-actor resumption.
-            PasteService.logger.info("Unicode timing plannedBursts=\(plannedBursts, privacy: .public) chunkingUs=\(self.unicodeChunkingNanos / 1_000, privacy: .public) constructionUs=\(self.unicodeConstructionNanos / 1_000, privacy: .public) postingUs=\(self.unicodePostingNanos / 1_000, privacy: .public) focusRecheckUs=\(self.unicodeFocusNanos / 1_000, privacy: .public) burstWaitUs=\(self.unicodeBurstWaitNanos / 1_000, privacy: .public) settleModifierQueryUs=\(self.modifierQueryNanos / 1_000, privacy: .public)")
+            PasteService.logger.info("Unicode timing plannedBursts=\(plannedBurstCount, privacy: .public) chunkingUs=\(Int(self.unicodeChunkingNanos / 1_000), privacy: .public) constructionUs=\(Int(self.unicodeConstructionNanos / 1_000), privacy: .public) postingUs=\(Int(self.unicodePostingNanos / 1_000), privacy: .public) focusRecheckUs=\(Int(self.unicodeFocusNanos / 1_000), privacy: .public) burstWaitUs=\(Int(self.unicodeBurstWaitNanos / 1_000), privacy: .public) settleModifierQueryUs=\(Int(self.modifierQueryNanos / 1_000), privacy: .public)")
         }
 
         var axResolveMs: Int { Self.roundedMs(axResolveNanos) }
@@ -543,7 +543,7 @@ final class PasteService {
         let start = DispatchTime.now().uptimeNanoseconds
         let flags = strategies.activeModifierFlags()
         let elapsedUs = (DispatchTime.now().uptimeNanoseconds - start) / 1_000
-        Self.logger.info("Key-event settle preflight modifierQueryUs=\(elapsedUs, privacy: .public)")
+        Self.logger.info("Key-event settle preflight modifierQueryUs=\(Int(elapsedUs), privacy: .public)")
         return flags
     }
 
@@ -1446,7 +1446,7 @@ final class PasteService {
     ) async throws -> Bool {
         defer {
             if let metrics, KalamDiagnosticFlags.verboseAudio {
-                metrics.logUnicodeTiming(plannedBursts: chunks.count)
+                metrics.logUnicodeTiming(plannedBurstCount: chunks.count)
             }
         }
 
