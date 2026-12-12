@@ -347,6 +347,11 @@ next recording.
    falls ≥12 dB from the prior peak to ≤−40 dBFS, or after ≥15 ms with ≥20 ms of
    quiet. Bluetooth/HFP requires ≥90 ms and ≥40 ms of quiet to allow the codec
    to drain. All paths require sufficient SNR and uncommitted audio.
+   With the key-up tail retry enabled, wired and built-in mics can also replace
+   a pending tail that already fails the suffix floor check at key-up. The
+   check reads at most 4,096 new frames and 4,096 frames of context. Kalam
+   cancels the rejected task and lets the normal post-roll watcher start at
+   most one replacement. Reuse still requires the full check on drained PCM.
 
 `SilenceTrimmer.trimAndNormalizeWithEnergies` computes per-window
 RMS energy once via `vDSP_svesq` and passes the normalized energy array directly to
@@ -647,6 +652,7 @@ UserDefaults keys include:
 - `internal.latency.snrRelativeCap` (`Float`, default `0.30`)
 - `internal.latency.snrFloorMarginDb` (`Float`, default `3`)
 - `internal.latency.speculativeAsrEnabled` (`Bool`, default `true`) — speculative pre-key-up ASR on trailing pause
+- `internal.latency.keyUpTailRetryEnabled` (`Bool`, default `false`) — experimental non-Bluetooth replacement of a floor-rejected pending tail at key-up
 - `internal.paste.setVerifyTimeoutOverrideMs` (`Int`, default `0` unset) — K-56 per-reference SET+verify override (1.2–1.5 s when set)
 - `retention.enabled` — REMOVED with K-57 (2026-10-02); no writer remains, a stale key is inert
 - `validationGate.isDegraded` / `validationGate.trips` / `validationGate.successStreak` — REMOVED with the K-55 auto-degrade cut (2026-10-02); the silent reject→raw fallback keeps no persisted state

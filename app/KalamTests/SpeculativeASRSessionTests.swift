@@ -42,6 +42,129 @@ final class SpeculativeASRSessionTests: XCTestCase {
         assertNoSpeech(reusable, sampleCount: 13_920)
     }
 
+    func testKeyUpReplacesFloorRejectedTailOnlyOnce() async {
+        await checkKeyUpTail(suffix: Array(repeating: 0.02, count: 640) + Array(repeating: 0, count: 1_280),
+                             expected: .replacement)
+    }
+
+    func testKeyUpRetryStillRejectsSpeechArrivingDuringPostRoll() async {
+        await checkKeyUpTail(suffix: Array(repeating: 0.02, count: 640) + Array(repeating: 0, count: 1_280),
+                             postRoll: Array(repeating: 0.2, count: 640), expected: .rejectedReplacement)
+    }
+
+    func testKeyUpRetryCancelsReplacementWithSession() async {
+        await checkKeyUpTail(suffix: Array(repeating: 0.02, count: 640) + Array(repeating: 0, count: 1_280),
+                             expected: .cancelledReplacement)
+    }
+
+    func testKeyUpRetryLeavesValidOrIneligibleTailsForFinalValidation() async {
+        await checkKeyUpTail(suffix: [], expected: .original)
+        await checkKeyUpTail(suffix: [0.02] + Array(repeating: 0, count: 1_919), expected: .original)
+        await checkKeyUpTail(suffix: [0.2] + Array(repeating: 0, count: 1_919), expected: .fallback)
+        let floorRejected = Array(repeating: Float(0.02), count: 640) + Array(repeating: 0, count: 1_280)
+        await checkKeyUpTail(suffix: floorRejected + Array(repeating: 0, count: 2_176), expected: .replacement)
+        await checkKeyUpTail(suffix: floorRejected, retryEnabled: false, expected: .fallback)
+        await checkKeyUpTail(suffix: floorRejected, isBluetooth: true, expected: .fallback)
+        await checkKeyUpTail(suffix: floorRejected + Array(repeating: 0, count: 2_177), expected: .fallback)
+    }
+
+    private enum KeyUpOutcome {
+        case original, fallback, replacement, rejectedReplacement, cancelledReplacement
+
+        var startsReplacement: Bool {
+            self == .replacement || self == .rejectedReplacement || self == .cancelledReplacement
+        }
+    }
+
+    private func checkKeyUpTail(
+        suffix: [Float],
+        postRoll: [Float] = [],
+        retryEnabled: Bool = true,
+        isBluetooth: Bool = false,
+        expected: KeyUpOutcome
+    ) async {
+        let originalCount = 12_000
+        let keyUpCount = originalCount + suffix.count
+        let capture = Capture(generation: 1, callbacks: [(originalCount, 100)])
+        capture.makeSnapshot = { range in
+            range.map { $0 < originalCount ? 0 : suffix[$0 - originalCount] }
+        }
+
+        let originalStarted = expectation(description: "original decode is pending")
+        let originalGate = Gate()
+        let retryStarted = expected.startsReplacement ? expectation(description: "replacement starts") : nil
+        let retryCancelled = expected == .cancelledReplacement ? expectation(description: "replacement is cancelled") : nil
+        let retryGate = Gate()
+        var decodeCounts: [Int] = []
+        var originalCancelled: Bool?
+        let session = SpeculativeASRSession(generation: 1, capture: capture, isReady: { true }) {
+            samples, count, _, _ in
+            var samples = consume samples
+            defer { samples.secureZero() }
+            decodeCounts.append(count)
+            if count == originalCount {
+                originalStarted.fulfill()
+                await originalGate.wait()
+                originalCancelled = Task.isCancelled
+            } else {
+                retryStarted?.fulfill()
+                if let retryCancelled {
+                    await withTaskCancellationHandler {
+                        await retryGate.wait()
+                    } onCancel: {
+                        retryCancelled.fulfill()
+                    }
+                }
+            }
+            return .noSpeech(originalSampleCount: samples.count, trimmedSampleCount: 0, quality: nil)
+        }
+        defer {
+            session.cancel()
+            originalGate.open()
+            retryGate.open()
+        }
+
+        watchRecording(session)
+        await fulfillment(of: [originalStarted], timeout: 2)
+        // Publish after handoff. The held watcher cannot observe this callback.
+        session.handoff(expectedGeneration: 1)
+        capture.publishAtHandoff(keyUpCount, quietMs: 80)
+        watchPostRoll(session, retryEnabled: retryEnabled, isBluetooth: isBluetooth)
+        watchPostRoll(session, retryEnabled: retryEnabled, isBluetooth: isBluetooth)
+        originalGate.open()
+        if let retryStarted { await fulfillment(of: [retryStarted], timeout: 2) }
+        if let retryCancelled {
+            session.cancel()
+            retryGate.open()
+            await fulfillment(of: [retryCancelled], timeout: 2)
+        }
+
+        let stop = Task { CapturedPCM(Array(repeating: Float(0), count: originalCount) + suffix + postRoll) }
+        var drained = await session.finishCapture(after: stop).take()
+        defer { drained.secureZero() }
+        let result = await session.tailResult(finalSamples: drained, padMs: 300, floorMarginDb: 3)
+
+        switch expected {
+        case .original:
+            let inspection = suffix.isEmpty ? [] : [(originalCount - 4_096)..<keyUpCount]
+            XCTAssertEqual(capture.requestedRanges, [0..<originalCount] + inspection)
+            assertNoSpeech(result, sampleCount: originalCount)
+            XCTAssertEqual(originalCancelled, false)
+        case .replacement:
+            assertNoSpeech(result, sampleCount: keyUpCount)
+        case .fallback, .rejectedReplacement, .cancelledReplacement:
+            XCTAssertNil(result)
+        }
+        if expected == .rejectedReplacement {
+            XCTAssertEqual(session.lastDiagnosticReason, .rejectSuffixPeak)
+        }
+        if expected.startsReplacement {
+            XCTAssertEqual(originalCancelled, true)
+            XCTAssertEqual(capture.requestedRanges, [0..<originalCount, (originalCount - 4_096)..<keyUpCount, 0..<keyUpCount])
+        }
+        XCTAssertEqual(decodeCounts, expected.startsReplacement ? [originalCount, keyUpCount] : [originalCount])
+    }
+
     func testKeyUpKeepsPromotedChunkAndPendingTail() async {
         let exhausted = expectation(description: "recording watcher consumes all callbacks")
         let capture = Capture(generation: 1, callbacks: [
@@ -264,9 +387,13 @@ final class SpeculativeASRSessionTests: XCTestCase {
         )
     }
 
-    private func watchPostRoll(_ session: SpeculativeASRSession) {
+    private func watchPostRoll(
+        _ session: SpeculativeASRSession,
+        retryEnabled: Bool = false,
+        isBluetooth: Bool = false
+    ) {
         session.watchPostRoll(
-            enabled: true, isBluetooth: false, padMs: 300, snrConstants: .init(),
+            enabled: true, keyUpTailRetryEnabled: retryEnabled, isBluetooth: isBluetooth, padMs: 300, snrConstants: .init(),
             keyUpStartedAt: .now, postProcessor: processor, isCurrent: { true }
         )
     }
@@ -315,6 +442,11 @@ final class SpeculativeASRSessionTests: XCTestCase {
         }
 
         func publishedCallbackCount() -> Int { callbackCount }
+
+        func publishAtHandoff(_ count: Int, quietMs: Int) {
+            frame = (count, quietMs)
+            callbackCount += 1
+        }
 
         func push(_ count: Int, quietMs: Int) {
             callbacks.append((count, quietMs))
