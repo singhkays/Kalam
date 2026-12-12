@@ -370,11 +370,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     private func buildOnboardingSnapshot() -> OnboardingStatusSnapshot {
-        let config = ModelsConfiguration.load()
+        let selection = ModelsConfiguration.loadASRSelection()
         let onboardingConfig = OnboardingConfiguration.load()
         let hotkeyConfig = hotkeyRegistration.configuration
-        let installedModels = ModelSetupSupport.installedModelVersions(in: config)
-        let selectedAvailability = config.availability(for: config.asrVersion)
+        let (selectedAvailability, installedModels) = ModelSetupSupport.onboardingAvailability(for: selection)
         
         let selectedInputUID = UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID)
         let selectedMicName = MicrophoneDeviceService.availableInputDevices().first(where: { $0.uid == selectedInputUID })?.name
@@ -389,8 +388,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
             hasPickedHotkey: onboardingConfig.hasPickedHotkey,
             hasRegisteredHotkey: hotkeyRegistration.activeConfiguration != nil,
             hotkeyRegistrationError: hotkeyRegistration.registrationError,
-            selectedModelVersion: config.asrVersion,
-            modelLibraryURL: config.modelLibraryURL,
+            selectedModelVersion: selection.version,
+            modelLibraryURL: selection.library,
             selectedModelAvailability: selectedAvailability,
             installedModelVersions: installedModels,
             hasCompletedRequiredSetup: onboardingConfig.hasCompletedRequiredSetup,
