@@ -8,6 +8,7 @@ struct OnboardingDeckView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var headingFocused: Bool
     @State private var route: OnboardingDeckRoute
+    @State private var reviewingStep = false
 #if DEBUG
     @State private var isOptionKeyPressed = false
     @State private var modifierMonitor: Any?
@@ -22,7 +23,14 @@ struct OnboardingDeckView: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                OnboardingDeckCards(route: route, controller: controller, onAdvance: advanceRoute, onBack: goBack, headingFocused: $headingFocused)
+                OnboardingDeckCards(
+                    route: route, controller: controller, onAdvance: advanceRoute, onBack: goBack,
+                    onRecover: { failure in
+                        setRoute(failure == .model ? .modelFolder : .microphoneSelection, reviewing: true)
+                        focusHeading()
+                    },
+                    headingFocused: $headingFocused
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Option B (2026-08-21): no horizontal/top padding — the card IS
@@ -102,7 +110,9 @@ struct OnboardingDeckView: View {
             // touched. Both pins live in routeAfterSnapshotUpdate (tested);
             // permission cards intentionally keep snapshot-following —
             // "Check again" depends on it.
-            setRoute(routeAfterSnapshotUpdate(current: route, snapshot: snapshot))
+            let destination = routeAfterSnapshotUpdate(current: route, snapshot: snapshot, reviewingStep: reviewingStep)
+            if reviewingStep && destination == route { return }
+            setRoute(destination)
             focusHeading()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
@@ -176,14 +186,15 @@ struct OnboardingDeckView: View {
         // Back skips satisfied gates (2026-08-22): the forward router holds
         // the model card open for first-run acknowledgment, so returning to
         // the naive predecessor would snapshot-advance straight back here.
-        setRoute(previousDeckRoute(before: route, snapshot: controller.snapshot))
+        setRoute(previousDeckRoute(before: route, snapshot: controller.snapshot), reviewing: route == .ready)
         focusHeading()
     }
 
-    private func setRoute(_ destination: OnboardingDeckRoute) {
+    private func setRoute(_ destination: OnboardingDeckRoute, reviewing: Bool = false) {
         if route == .microphoneSelection && destination != route {
             controller.microphoneCheck.stop()
         }
+        reviewingStep = reviewing
         route = destination
     }
 

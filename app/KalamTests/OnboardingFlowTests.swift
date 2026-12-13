@@ -77,6 +77,64 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertFalse(snapshot.canStartDictating)
     }
 
+    @MainActor
+    func testCompletionRequiresRuntimeReadiness() {
+        var completions = 0
+        let controller = makeController(snapshot: readySnapshot(isASRReady: false), completion: { completions += 1 })
+        controller.finishOnboarding()
+        XCTAssertEqual(completions, 0)
+        controller.apply(snapshot: readySnapshot())
+        XCTAssertEqual(completions, 0)
+        controller.finishOnboarding()
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testFinalCardProgressUsesElapsedTimeWithoutInferringFailure() {
+        let loading = readySnapshot(isASRReady: false)
+        func state(_ elapsed: Duration) -> OnboardingFinalState {
+            OnboardingFinalState(snapshot: loading, elapsed: elapsed)
+        }
+        XCTAssertEqual(state(.milliseconds(299)), .summary)
+        XCTAssertEqual(state(.milliseconds(300)), .preparing)
+        XCTAssertEqual(state(.milliseconds(4999)), .preparing)
+        XCTAssertEqual(state(.seconds(5)), .takingLonger)
+        XCTAssertEqual(state(.milliseconds(14999)), .takingLonger)
+        XCTAssertEqual(state(.seconds(15)), .stillPreparing)
+        XCTAssertEqual(state(.seconds(600)), .stillPreparing)
+        XCTAssertEqual(loading.runtimePreparationMessage, "Preparing dictation engine…")
+        for elapsed in [Duration.zero, .seconds(6), .seconds(30)] {
+            XCTAssertEqual(OnboardingFinalState(snapshot: readySnapshot(), elapsed: elapsed), .ready)
+        }
+    }
+
+    func testFinalCardShowsFailuresImmediatelyAndClearsProgress() {
+        for failure in [RuntimePreparationFailure.model, .microphone] {
+            var snapshot = readySnapshot(isAudioReady: failure != .microphone, isASRReady: failure != .model)
+            snapshot.preparationFailure = failure
+            XCTAssertEqual(OnboardingFinalState(snapshot: snapshot, elapsed: .zero), .failed(failure))
+            XCTAssertNil(snapshot.runtimePreparationMessage)
+            snapshot.preparationFailure = nil
+            XCTAssertEqual(OnboardingFinalState(snapshot: snapshot, elapsed: .seconds(1)), .preparing)
+        }
+    }
+
+    func testBackgroundReadinessDoesNotCloseRevisitedSteps() {
+        for route in [OnboardingDeckRoute.hotkey, .modelFolder, .microphoneSelection] {
+            for snapshot in [readySnapshot(isASRReady: false), readySnapshot()] {
+                XCTAssertEqual(routeAfterSnapshotUpdate(current: route, snapshot: snapshot, reviewingStep: true), route)
+            }
+        }
+    }
+
+    func testFinalInstructionsMatchActivationMode() {
+        let snapshot = readySnapshot()
+        for (mode, verb) in [(PTTActivationMode.hold, "Hold"), (.toggle, "Press"),
+                             (.doubleTap, "Double-tap"), (.holdOrToggle, "Hold")] {
+            let message = OnboardingFinalState.ready.message(snapshot: snapshot, mode: mode)
+            XCTAssertTrue(message?.hasPrefix("\(verb) \(snapshot.selectedHotkeyDisplay)") == true)
+        }
+    }
+
     func testEvaluateAllowsStartOnlyAfterRuntimePrep() {
         let baseSnapshot = makeSnapshot(
             microphoneAuthorization: .authorized,
@@ -94,7 +152,6 @@ final class OnboardingFlowTests: XCTestCase {
 
         XCTAssertEqual(baseSnapshot.completedRequirements, 4)
         XCTAssertFalse(baseSnapshot.canStartDictating)
-        XCTAssertTrue(baseSnapshot.isStartDictatingDisabled)
         XCTAssertEqual(baseSnapshot.runtimePreparationMessage, "Preparing microphone…")
 
         let readySnapshot = makeSnapshot(
@@ -112,7 +169,6 @@ final class OnboardingFlowTests: XCTestCase {
         )
 
         XCTAssertTrue(readySnapshot.canStartDictating)
-        XCTAssertFalse(readySnapshot.isStartDictatingDisabled)
         XCTAssertNil(readySnapshot.runtimePreparationMessage)
     }
 
@@ -638,6 +694,7 @@ final class OnboardingFlowTests: XCTestCase {
     @MainActor
     private func makeController(
         snapshot: OnboardingStatusSnapshot? = nil,
+        completion: @escaping () -> Void = {},
         accessibilityTrustCheck: @escaping () -> Bool = { false },
         loadOnboardingConfiguration: @escaping () -> OnboardingConfiguration = { .defaults },
         saveOnboardingConfiguration: @escaping (OnboardingConfiguration) -> Void = { _ in },
@@ -669,7 +726,7 @@ final class OnboardingFlowTests: XCTestCase {
             saveHotkeyConfiguration: saveHotkeyConfiguration,
             copyFeedbackScheduler: copyFeedbackScheduler,
             copyCommand: copyCommand,
-            startDictationAction: {}
+            finishOnboardingAction: completion
         )
     }
 
@@ -693,7 +750,7 @@ final class OnboardingFlowTests: XCTestCase {
         )
     }
 
-    private func readySnapshot() -> OnboardingStatusSnapshot {
+    private func readySnapshot(isAudioReady: Bool = true, isASRReady: Bool = true) -> OnboardingStatusSnapshot {
         makeSnapshot(
             microphoneAuthorization: .authorized,
             accessibilityTrusted: true,
@@ -703,8 +760,8 @@ final class OnboardingFlowTests: XCTestCase {
             selectedModelAvailability: .installed(path: "/tmp/models/parakeet-tdt-0.6b-v2"),
             installedModelVersions: [.v2],
             hasCompletedRequiredSetup: false,
-            isAudioReady: true,
-            isASRReady: true,
+            isAudioReady: isAudioReady,
+            isASRReady: isASRReady,
             hasPickedHotkey: true
         )
     }

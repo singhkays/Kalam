@@ -63,6 +63,10 @@ extension DictationRuntimeUI {
     func heldTranscriptStateChanged() {}
 }
 
+enum RuntimePreparationFailure {
+    case microphone, model
+}
+
 @MainActor
 final class DictationRuntime {
     weak var ui: (any DictationRuntimeUI)?
@@ -339,10 +343,18 @@ final class DictationRuntime {
     }
 
     private var isRecording: Bool { pttState.isRecording }
-    private(set) var isASRReady = false
+    private enum PreparationState { case preparing, ready, failed }
+    private var modelState = PreparationState.preparing
+    private var audioState = PreparationState.preparing
+    var isASRReady: Bool { modelState == .ready }
+    var isAudioReady: Bool { audioState == .ready }
+    var preparationFailure: RuntimePreparationFailure? {
+        if audioState == .failed { return .microphone }
+        if modelState == .failed { return .model }
+        return nil
+    }
     private var isASRSetupIssue = false
     private var asrRecordingBlockMessage = "Model loading..."
-    private(set) var isAudioReady = false
     private let appNapGuard = AppNapActivityGuard()
     private var isPreparingRuntime = false
     private var pressedHotkeyActivationMode: PTTActivationMode?
@@ -446,7 +458,7 @@ final class DictationRuntime {
     func modelConfigurationDidChange() {
         let selected = selectedASRModel()
         if requestedASRSelection != selected {
-            isASRReady = false
+            modelState = .preparing
             cancelPendingStartIfActive(reason: "modelChanged")
         }
     }
@@ -522,10 +534,13 @@ final class DictationRuntime {
         runtimePrepGeneration += 1
         let generation = runtimePrepGeneration
 
+        let previousAudio = audioState
+        let previousModel = modelState
+        if modelState == .failed { modelState = .preparing }
         let config = ModelsConfiguration.load()
         let selection = config.asrSelection
         if requestedASRSelection != selection {
-            isASRReady = false
+            modelState = .preparing
             isASRSetupIssue = false
             asrRecordingBlockMessage = "Model loading..."
         }
@@ -543,29 +558,33 @@ final class DictationRuntime {
 
         let microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
         if microphoneAuthorization != .authorized {
-            isAudioReady = false
+            audioState = .preparing
         } else if !isRecording, !audio.isStartInFlight, drainingSession?.drainTask == nil {
             do {
                 // Same candidate walk as press time so preparedInputDeviceID already
                 // matches the device the first press will request (early-return path).
                 _ = try prepareAudioForRecording()
-                isAudioReady = true
+                audioState = .ready
                 // Task-1: fill the spare so the next press hits the pool.
                 warmPool.prewarmNext()
             } catch {
-                isAudioReady = false
+                audioState = .failed
                 logger.warning("Audio prepare failed code=\((error as NSError).code, privacy: .public)")
             }
         }
 
+        // Surface microphone readiness while the model is still loading.
+        if previousAudio != audioState || previousModel != modelState {
+            ui?.dictationReadinessChanged()
+        }
         if let error = await asrInitError {
             if error is CancellationError { return }
             logger.warning("ASR init failed errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
         }
         let status = await asr.status
         guard generation == runtimePrepGeneration, selection == ModelsConfiguration.load().asrSelection else { return }
+        modelState = status.isReady ? .ready : .failed
         ui?.dictationReadinessChanged()
-        isASRReady = status.isReady
         isASRSetupIssue = status.isSetupIssue
         asrRecordingBlockMessage = status.recordingBlockMessage
         if !status.isReady, isRecording, let session = activeSession,
@@ -615,9 +634,9 @@ final class DictationRuntime {
 
         do {
             _ = try prepareAudioForRecording()
-            isAudioReady = true
+            audioState = .ready
         } catch {
-            isAudioReady = false
+            audioState = .failed
             logger.warning("Audio refresh after device change failed code=\((error as NSError).code, privacy: .public)")
         }
         ui?.dictationReadinessChanged()

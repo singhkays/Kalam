@@ -6,6 +6,7 @@ struct OnboardingDeckCards: View {
     @ObservedObject var controller: OnboardingFlowController
     let onAdvance: () -> Void
     let onBack: () -> Void
+    let onRecover: (RuntimePreparationFailure) -> Void
     let headingFocused: AccessibilityFocusState<Bool>.Binding
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// D1 welcome entrance: flips once per deck-window lifetime (onAppear).
@@ -13,6 +14,7 @@ struct OnboardingDeckCards: View {
     /// the settled plate — the staged entrance is the FIRST-impression moment,
     /// deliberately not a repeating flourish.
     @State private var welcomeEntered = false
+    @State private var preparationElapsed: Duration = .zero
 
     var body: some View {
         switch route {
@@ -470,43 +472,85 @@ struct OnboardingDeckCards: View {
     }
 
     private var readyCard: some View {
-        OnboardingCardContent(
+        let snapshot = controller.snapshot
+        let waiting = !snapshot.canStartDictating && snapshot.preparationFailure == nil
+        let state = OnboardingFinalState(snapshot: snapshot, elapsed: preparationElapsed)
+        let progress = state == .summary ? nil : snapshot.runtimePreparationMessage
+        return OnboardingCardContent(
             headingFocused: headingFocused,
-            kicker: "Ready",
-            kickerColor: OnboardingDeckTokens.accent,
-            title: "Everything is ready.",
-            message: controller.snapshot.runtimePreparationMessage ?? "Your setup is complete. Kalam is ready to dictate into the app you are using."
+            kicker: state.kicker,
+            kickerColor: state == .ready ? OnboardingDeckTokens.accent : OnboardingDeckTokens.ink2,
+            title: state.title,
+            message: state.message(snapshot: snapshot, mode: controller.hotkeyConfiguration.activationMode)
         ) {
             VStack(alignment: .leading, spacing: 8) {
-                summaryRow("Microphone", value: controller.snapshot.selectedMicrophoneName ?? "Default input")
-                summaryRow("Hotkey", value: controller.snapshot.selectedHotkeyDisplay)
-                summaryRow("AI model", value: controller.snapshot.selectedModelVersion.displayName)
+                summaryRow("Microphone", value: snapshot.selectedMicrophoneName ?? "Default input",
+                           progress: snapshot.isAudioReady ? nil : progress)
+                summaryRow("Hotkey", value: snapshot.selectedHotkeyDisplay)
+                summaryRow("AI model", value: snapshot.selectedModelVersion.displayName,
+                           progress: snapshot.isAudioReady ? progress : nil)
             }
         } footer: {
             HStack {
                 backButton
-                Text("Everything here is available in Settings")
-                    .font(SettingsFont.mono(9.5))
-                    .foregroundStyle(OnboardingDeckTokens.ink3)
                 Spacer()
-                Button("Start dictating", action: controller.startDictating)
+                switch state {
+                case .summary:
+                    EmptyView()
+                case .preparing, .takingLonger, .stillPreparing:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("Preparing…").font(SettingsFont.body(12.5, weight: 400))
+                    }
+                    .foregroundStyle(OnboardingDeckTokens.ink2)
+                    .frame(width: 112)
+                case .failed(let failure):
+                    Button(failure == .model ? "Change model" : "Change microphone") { onRecover(failure) }
+                        .buttonStyle(OnboardingActionButtonStyle(prominent: false))
+                    Button("Try again", action: controller.recheck)
+                        .buttonStyle(OnboardingActionButtonStyle(prominent: false))
+                        .keyboardShortcut(.defaultAction)
+                case .ready:
+                    Button(action: controller.finishOnboarding) {
+                        Text("Done").frame(width: 84)
+                    }
                     .buttonStyle(OnboardingActionButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(controller.snapshot.isStartDictatingDisabled)
+                }
             }
         }
+        .contentTransition(.opacity)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: state)
+        .task(id: waiting) {
+            preparationElapsed = .zero
+            guard waiting else { return }
+            let start = ContinuousClock.now
+            for threshold in OnboardingFinalState.thresholds {
+                do { try await Task.sleep(until: start + threshold, clock: .continuous) }
+                catch { return }
+                preparationElapsed = start.duration(to: .now)
+            }
+        }
+        .onDisappear { preparationElapsed = .zero }
     }
 
-    private func summaryRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title)
-                .font(SettingsFont.body(12.5, weight: 400))
-                .foregroundStyle(OnboardingDeckTokens.ink)
-            Spacer()
-            Text(value)
-                .font(SettingsFont.mono(10))
-                .foregroundStyle(OnboardingDeckTokens.ink3)
-                .lineLimit(1)
+    private func summaryRow(_ title: String, value: String, progress: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(SettingsFont.body(12.5, weight: 400))
+                    .foregroundStyle(OnboardingDeckTokens.ink)
+                Spacer()
+                Text(value)
+                    .font(SettingsFont.mono(10))
+                    .foregroundStyle(OnboardingDeckTokens.ink3)
+                    .lineLimit(1)
+            }
+            if let progress {
+                Text(progress)
+                    .font(SettingsFont.body(12.5, weight: 400))
+                    .foregroundStyle(OnboardingDeckTokens.ink2)
+            }
         }
         .padding(11)
         .background(OnboardingDeckTokens.tile)
@@ -599,7 +643,7 @@ struct OnboardingDeckCards: View {
         case .needsModel: "Get a local model onto your Mac"
         case .partialDownload(_, let missing, let total, _, _):
             "\(total - missing.count) of \(total) model files arrived"
-        case .ready: "Your local speech model is ready"
+        case .ready: "Your speech model is installed"
         }
     }
 
@@ -763,7 +807,7 @@ private struct OnboardingReadyModelExtrasView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             OnboardingStatusCallout(
-                title: "Model ready",
+                title: "Model installed",
                 message: "Kalam will use \(controller.snapshot.selectedModelVersion.displayName). It stays on this Mac and can be changed anytime in Settings.",
                 tone: .success
             )

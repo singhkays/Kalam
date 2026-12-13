@@ -208,6 +208,9 @@ struct OnboardingProgressRail: View {
         let mapped = railMilestone(for: activeRoute)
         let status = snapshotStatus(milestone)
 
+        // The final summary has no active setup step. Runtime progress lives on the card.
+        if activeRoute == .ready { return status.isReady ? .done : .broken(status) }
+
         // Honest-progress rule: only milestones BEFORE the current one may show
         // completion. A later requirement that is already satisfied (e.g. the
         // model survived a reset) stays muted — the rail reads as a journey, and
