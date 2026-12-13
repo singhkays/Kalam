@@ -71,10 +71,15 @@ func initialDeckRoute(
 func routeAfterSnapshotUpdate(
     current route: OnboardingDeckRoute,
     snapshot: OnboardingStatusSnapshot,
+    reviewingStep: Bool = false,
     preservingDebugResetWelcome: Bool = false
 ) -> OnboardingDeckRoute {
     if preservingDebugResetWelcome {
         return .welcome
+    }
+    // A background load finishing must not advance past Back or a recovery picker.
+    if reviewingStep, snapshot.microphoneStatus.isReady, snapshot.accessibilityStatus.isReady {
+        return route
     }
     // Pinned cards (2026-08-21): snapshot refreshes must not move the deck.
     // - .welcome: Begin setup is the only exit (TCC re-checks, audio prepare).
@@ -336,5 +341,86 @@ func railMilestone(for route: OnboardingDeckRoute) -> (milestone: OnboardingDeck
     case .ready:
         // Everything complete; the rail renders all columns done via snapshot.
         return (.key, 1)
+    }
+}
+
+enum OnboardingFinalState: Equatable {
+    case summary
+    case preparing
+    case takingLonger
+    case stillPreparing
+    case failed(RuntimePreparationFailure)
+    case ready
+
+    private static let reveal = Duration.milliseconds(300)
+    private static let explain = Duration.seconds(5)
+    private static let reassure = Duration.seconds(15)
+    static let thresholds = [reveal, explain, reassure]
+
+    init(snapshot: OnboardingStatusSnapshot, elapsed: Duration) {
+        if snapshot.canStartDictating { self = .ready }
+        else if let failure = snapshot.preparationFailure { self = .failed(failure) }
+        else if elapsed >= Self.reassure { self = .stillPreparing }
+        else if elapsed >= Self.explain { self = .takingLonger }
+        else if elapsed >= Self.reveal { self = .preparing }
+        else { self = .summary }
+    }
+
+    var kicker: String {
+        switch self {
+        case .ready: "Ready"
+        case .failed: "Needs attention"
+        default: "Finalizing"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .summary: "Your setup"
+        case .ready: "Everything is ready."
+        case .failed(.model): "Kalam couldn’t load the model."
+        case .failed(.microphone): "Kalam couldn’t start the microphone."
+        default: "Getting Kalam ready."
+        }
+    }
+
+    func message(snapshot: OnboardingStatusSnapshot, mode: PTTActivationMode) -> String? {
+        let microphone = !snapshot.isAudioReady
+        switch self {
+        case .summary: return nil
+        case .preparing:
+            return microphone ? "Kalam is connecting to your microphone."
+                : "Your speech model is loading on this Mac. This may take a moment the first time."
+        case .takingLonger:
+            return microphone ? "Connecting to your microphone is taking a little longer."
+                : "Preparing your speech model can take a little longer the first time."
+        case .stillPreparing:
+            return "You can leave this window open while you work. Kalam will show you when it’s ready."
+        case .failed(.model):
+            return "Check that the model files are accessible on this Mac, then try again or choose another model."
+        case .failed(.microphone):
+            return "Check that your microphone is connected, then try again or choose another input."
+        case .ready:
+            return mode.dictationInstruction(key: snapshot.selectedHotkeyDisplay)
+        }
+    }
+}
+
+extension PTTActivationMode {
+    func startInstruction(key: String) -> String {
+        switch self {
+        case .hold, .holdOrToggle: "Hold \(key) to dictate."
+        case .toggle: "Press \(key) to dictate."
+        case .doubleTap: "Double-tap \(key) to dictate."
+        }
+    }
+
+    func dictationInstruction(key: String) -> String {
+        switch self {
+        case .hold: startInstruction(key: key) + " Release to stop."
+        case .toggle: startInstruction(key: key) + " Press again to stop."
+        case .doubleTap: startInstruction(key: key) + " Press once to stop."
+        case .holdOrToggle: "Hold \(key) to dictate, or tap to start and tap again to stop."
+        }
     }
 }

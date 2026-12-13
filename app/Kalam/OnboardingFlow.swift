@@ -162,6 +162,7 @@ struct OnboardingStatusSnapshot: Equatable {
     var hasConfirmedModelLocation: Bool
     let isAudioReady: Bool
     let isASRReady: Bool
+    var preparationFailure: RuntimePreparationFailure? = nil
 
     var completedRequirements: Int {
         [microphoneStatus, accessibilityStatus, hotkeyStatus, modelStatus].filter(\.isReady).count
@@ -175,11 +176,8 @@ struct OnboardingStatusSnapshot: Equatable {
         completedRequirements == 4 && isAudioReady && isASRReady
     }
 
-    var isStartDictatingDisabled: Bool {
-        !canStartDictating
-    }
-
     var runtimePreparationMessage: String? {
+        guard preparationFailure == nil else { return nil }
         if completedRequirements == 4 {
             if !isAudioReady {
                 return "Preparing microphone…"
@@ -233,7 +231,8 @@ struct OnboardingStatusSnapshot: Equatable {
         hasCompletedRequiredSetup: Bool,
         hasConfirmedModelLocation: Bool,
         isAudioReady: Bool,
-        isASRReady: Bool
+        isASRReady: Bool,
+        preparationFailure: RuntimePreparationFailure? = nil
     ) -> OnboardingStatusSnapshot {
         let microphoneStatus: OnboardingRequirementStatus
         switch microphoneAuthorization {
@@ -285,7 +284,8 @@ struct OnboardingStatusSnapshot: Equatable {
             modelLibraryURL: modelLibraryURL,
             hasConfirmedModelLocation: hasConfirmedModelLocation,
             isAudioReady: isAudioReady,
-            isASRReady: isASRReady
+            isASRReady: isASRReady,
+            preparationFailure: preparationFailure
         )
     }
 
@@ -316,7 +316,7 @@ struct OnboardingStatusSnapshot: Equatable {
     private static func modelRequirementStatus(for availability: ASRModelAvailability) -> OnboardingRequirementStatus {
         switch availability {
         case .installed:
-            return .ready(message: "Downloaded and ready")
+            return .ready(message: "Model files found on this Mac")
         case .modelLibraryNotConfigured:
             return .actionRequired(message: "Set up your local speech model for on-device dictation.")
         case .missingModelFolder, .invalidModelFolder:
@@ -375,7 +375,7 @@ final class OnboardingFlowController: ObservableObject {
     private let openAccessibilitySettingsAction: () -> Void
     private let accessibilityTrustCheck: () -> Bool
     private let relaunchAppAction: () -> Void
-    private let startDictationAction: () -> Void
+    private let finishOnboardingAction: () -> Void
     private let selectMicrophoneAction: (MicrophoneDeviceDescriptor) -> Void
     private let clearMicrophoneSelectionAction: () -> Void
     private let availableMicrophoneDevicesAction: () -> [MicrophoneDeviceDescriptor]
@@ -452,7 +452,7 @@ final class OnboardingFlowController: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
         },
         copyCommand: @escaping @MainActor (String) -> Void = OnboardingFlowController.copyToPasteboard,
-        startDictationAction: @escaping () -> Void
+        finishOnboardingAction: @escaping () -> Void
     ) {
         self.snapshot = snapshot
         self.selectedDownloadVersion = snapshot.selectedModelVersion
@@ -471,7 +471,7 @@ final class OnboardingFlowController: ObservableObject {
         self.microphoneCheck = microphoneCheck
         self.loadHotkeyConfiguration = loadHotkeyConfiguration
         self.saveHotkeyConfiguration = saveHotkeyConfiguration
-        self.startDictationAction = startDictationAction
+        self.finishOnboardingAction = finishOnboardingAction
         self.copyFeedbackScheduler = copyFeedbackScheduler
         self.copyCommand = copyCommand
     }
@@ -583,8 +583,9 @@ final class OnboardingFlowController: ObservableObject {
         }
     }
 
-    func startDictating() {
-        startDictationAction()
+    func finishOnboarding() {
+        guard snapshot.canStartDictating else { return }
+        finishOnboardingAction()
     }
 
     func beginHotkeyChange() {

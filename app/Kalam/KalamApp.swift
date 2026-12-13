@@ -373,7 +373,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
             hasCompletedRequiredSetup: onboardingConfig.hasCompletedRequiredSetup,
             hasConfirmedModelLocation: onboardingConfig.hasConfirmedModelLocation,
             isAudioReady: dictation.isAudioReady,
-            isASRReady: dictation.isASRReady
+            isASRReady: dictation.isASRReady,
+            preparationFailure: dictation.preparationFailure
         )
     }
 
@@ -453,7 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
             saveHotkeyConfiguration: { [hotkeyRegistration] in
                 hotkeyRegistration.update(configuration: $0)
             },
-            startDictationAction: { [weak self] in
+            finishOnboardingAction: { [weak self] in
                 self?.completeOnboarding()
             }
         )
@@ -562,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         let snapshot = currentOnboardingSnapshot()
         if snapshot.canStartDictating {
             let hotkeyLabel = snapshot.selectedHotkeyDisplay
-            overlay.showInfoAndAutoHide("Kalam is ready. Press \(hotkeyLabel) to speak.")
+            overlay.showInfoAndAutoHide(hotkeyRegistration.configuration.activationMode.startInstruction(key: hotkeyLabel))
         }
     }
 
@@ -674,6 +675,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
 
     func dictationReadinessChanged() {
         invalidateOnboardingSnapshot()
+        guard onboardingWC?.window?.isVisible == true, let controller = onboardingController else { return }
+        let snapshot = controller.snapshot
+        if snapshot.isAudioReady != dictation.isAudioReady ||
+            snapshot.isASRReady != dictation.isASRReady ||
+            snapshot.preparationFailure != dictation.preparationFailure {
+            controller.apply(snapshot: currentOnboardingSnapshot())
+        }
     }
 
     func heldTranscriptStateChanged() {
