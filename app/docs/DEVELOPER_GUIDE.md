@@ -730,7 +730,7 @@ The `--include` flag downloads the required files. Plan on about 450 MB for v2, 
 
 SwiftPM packages:
 
-- `FluidAudio` (ASR integration), pinned to `0.18.5` in `Kalam.xcodeproj/project.pbxproj`. It supplies the NeMo Text Processing 0.3.4 binary used for ITN.
+- `FluidAudio` (ASR integration), pinned to `0.18.7` in `Kalam.xcodeproj/project.pbxproj`. It supplies the NeMo Text Processing 0.3.4 binary used for ITN.
 - `HotKey` (global hotkeys), pinned to `0.2.1` in `Kalam.xcodeproj/project.pbxproj`
 - transitive packages pinned in `Kalam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
 
