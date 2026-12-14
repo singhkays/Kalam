@@ -429,7 +429,7 @@ final class WarmEnginePool: @unchecked Sendable {
         // reconfigures the HAL mid-hold (overload → dropped tap callbacks →
         // builtin mic stall). The pool only constructs + binds + prepares +
         // prebuilds converter metadata (Track 2D).
-        let fmt = input.outputFormat(forBus: 0)
+        let fmt = input.inputFormat(forBus: 0)
         guard fmt.channelCount > 0, fmt.sampleRate > 0 else {
             throw AudioRecorderError.invalidInputFormat
         }

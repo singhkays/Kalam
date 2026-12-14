@@ -593,7 +593,9 @@ enum BluetoothMicWaker {
                 return false
             }
 
-            input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0)) { _, _ in }
+            let hwFormat = input.inputFormat(forBus: 0)
+            let tapFormat: AVAudioFormat? = (hwFormat.sampleRate > 0 && hwFormat.channelCount > 0) ? hwFormat : nil
+            input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { _, _ in }
             try engine.start()
             Thread.sleep(forTimeInterval: holdSeconds)
             engine.stop()

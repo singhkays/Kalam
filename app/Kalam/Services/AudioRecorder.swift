@@ -473,7 +473,7 @@ final class AudioRecorder: @unchecked Sendable {
             }
         }
 
-        let inputFormat = input.outputFormat(forBus: 0)
+        let inputFormat = input.inputFormat(forBus: 0)
         
         guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
             throw AudioRecorderError.invalidInputFormat
@@ -518,11 +518,16 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     var isPreparedStateInvalidatedForTesting: Bool { preparedStateInvalidated }
+
+    @discardableResult
+    func attachSinkNodeForTesting() -> Bool {
+        attachSinkNodeIfPossible()
+    }
     
     @discardableResult
     private func attachSinkNodeIfPossible() -> Bool {
         if sinkNode != nil { return true }
-        let sinkFormat = engine.inputNode.outputFormat(forBus: 0)
+        let sinkFormat = engine.inputNode.inputFormat(forBus: 0)
         guard sinkFormat.sampleRate > 0, sinkFormat.channelCount > 0 else { return false }
 
         if KalamDiagnosticFlags.verboseAudio {
