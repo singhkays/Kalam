@@ -109,6 +109,63 @@ final class AudioDeviceMonitorTests: XCTestCase {
         wait(for: [fired], timeout: 0.2)
     }
 
+    func testListenerQueueAvoidsMainThreadDeadlockDuringHALTeardown() async throws {
+        XCTAssertTrue(
+            AudioDeviceMonitor.listenerQueue !== DispatchQueue.main,
+            "CoreAudio listenerQueue must not be DispatchQueue.main"
+        )
+
+        final class ListenerBox: @unchecked Sendable {
+            var block: AudioObjectPropertyListenerBlock?
+        }
+
+        let box = ListenerBox()
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, address, block in
+                if address.mSelector == kAudioDevicePropertyDeviceIsAlive {
+                    box.block = block
+                }
+                return noErr
+            },
+            remove: { _, _, _ in },
+            defaultInput: { 42 }
+        )
+        let monitor = AudioDeviceMonitor(debounceInterval: 0, properties: properties)
+        let deviceChanged = expectation(description: "device change delivered on MainActor")
+        monitor.start(onDeviceChange: { deviceChanged.fulfill() }, onWake: {})
+        defer { monitor.stop() }
+
+        let listener = try XCTUnwrap(box.block)
+        let enteredPropertiesChanged = DispatchSemaphore(value: 0)
+        let finishedPropertiesChanged = DispatchSemaphore(value: 0)
+
+        // Simulate HALDevice::Teardown() -> HALObject::PropertiesChanged() holding
+        // the HALObject guard and synchronously dispatching the block listener onto listenerQueue.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsAlive,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            enteredPropertiesChanged.signal()
+            AudioDeviceMonitor.listenerQueue.sync {
+                listener(1, &address)
+            }
+            finishedPropertiesChanged.signal()
+        }
+
+        // Simulate AVCaptureHALDevice._removePropertyListeners() blocking MainActor
+        // inside AudioObjectRemovePropertyListener waiting for HALObject::PropertiesChanged().
+        XCTAssertEqual(enteredPropertiesChanged.wait(timeout: .now() + 1.0), .success)
+        XCTAssertEqual(
+            finishedPropertiesChanged.wait(timeout: .now() + 0.5),
+            .success,
+            "HAL listener sync deadlocked against MainActor"
+        )
+
+        await fulfillment(of: [deviceChanged], timeout: 1.0)
+    }
+
     private func makeMonitor(debounceInterval: TimeInterval) -> AudioDeviceMonitor {
         AudioDeviceMonitor(debounceInterval: debounceInterval, properties: .init(
             add: { _, _, _ in noErr },

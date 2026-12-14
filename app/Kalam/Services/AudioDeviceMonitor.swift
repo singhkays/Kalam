@@ -37,14 +37,24 @@ final class AudioDeviceMonitor {
     private var registeredListeners: [(object: AudioObjectID, address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     private var aliveListener: (object: AudioObjectID, address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)?
 
+    /// Dedicated serial queue for CoreAudio property listener blocks.
+    /// Never pass `DispatchQueue.main`: `HALObject::PropertiesChanged` dispatches
+    /// block listeners synchronously while holding the HALObject guard, which
+    /// AB-BA deadlocks with Apple's `AVCaptureHALDevice._removePropertyListeners`
+    /// on main when a USB audio device disconnects during sleep/wake.
+    nonisolated static let listenerQueue = DispatchQueue(
+        label: "singhkays.Kalam.audio.device-monitor",
+        qos: .utility
+    )
+
     struct PropertyIO {
         var add: (AudioObjectID, AudioObjectPropertyAddress, @escaping AudioObjectPropertyListenerBlock) -> OSStatus = { object, address, block in
             var address = address
-            return AudioObjectAddPropertyListenerBlock(object, &address, DispatchQueue.main, block)
+            return AudioObjectAddPropertyListenerBlock(object, &address, AudioDeviceMonitor.listenerQueue, block)
         }
         var remove: (AudioObjectID, AudioObjectPropertyAddress, @escaping AudioObjectPropertyListenerBlock) -> Void = { object, address, block in
             var address = address
-            AudioObjectRemovePropertyListenerBlock(object, &address, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(object, &address, AudioDeviceMonitor.listenerQueue, block)
         }
         var defaultInput: @MainActor () -> AudioDeviceID = AudioDeviceMonitor.defaultInputDeviceID
         var isAlive: @MainActor (AudioDeviceID) -> Bool? = AudioDeviceMonitor.deviceIsAlive
