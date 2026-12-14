@@ -191,6 +191,8 @@ final class DictationRuntime {
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
     private(set) var lastInteractionStageMetrics: InteractionStageMetrics?
     #if DEBUG
+    var onDeliveryPreparationForTesting: (() -> Void)?
+    var deliveryPreparationForTesting: Task<Void, Never>? { deliveryPreparation }
     var frontmostPIDOverrideForTesting: (() -> pid_t?)?
     #endif
 
@@ -286,6 +288,7 @@ final class DictationRuntime {
 
     private var lifecycle: DictationState = .idle
     private var activeSession: Session?
+    private var deliveryPreparation: Task<Void, Never>?
     private var pendingStart: Session?
     /// The audio graph can drain only one capture at a time. The drain is
     /// independent of transcription and can outlive the current lifecycle.
@@ -441,8 +444,11 @@ final class DictationRuntime {
         audioMonitor = monitor
     }
 
-    var canStartMicrophoneCheck: Bool {
-        !isRecording && !pttState.isPending && !audio.isStartInFlight && drainingSession?.drainTask == nil
+    var canStartMicrophoneCheck: Bool { captureIsIdle }
+
+    private var captureIsIdle: Bool {
+        pendingStart == nil && !isRecording && !pttState.isPending &&
+            !audio.engineIsBusy && drainingSession?.drainTask == nil
     }
 
     func microphonePriorityDidChange() {
@@ -468,6 +474,7 @@ final class DictationRuntime {
         // HAL-wedged) attempt can never commit or surface UI during teardown.
         // Deliberately no engine.stop() here: the audio stack is the one thing
         // that can hang, and process death reclaims the mic indicator anyway.
+        deliveryPreparation?.cancel()
         cancelPendingStartIfActive(reason: "terminate")
         activeSession?.focusCaptureTask?.cancel()
         activeSession?.presentationTask?.cancel()
@@ -559,7 +566,7 @@ final class DictationRuntime {
         let microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
         if microphoneAuthorization != .authorized {
             audioState = .preparing
-        } else if !isRecording, !audio.isStartInFlight, drainingSession?.drainTask == nil {
+        } else if !isRecording, !audio.engineIsBusy, drainingSession?.drainTask == nil {
             do {
                 // Same candidate walk as press time so preparedInputDeviceID already
                 // matches the device the first press will request (early-return path).
@@ -596,6 +603,7 @@ final class DictationRuntime {
     func refreshAudioInputAfterDeviceChange() {
         ui?.dictationReadinessChanged()
         microphoneCandidatesCache.invalidate()
+        deliveryPreparation?.cancel()
         inputRefreshPending = true
         warmPool.invalidate(reason: "deviceChange")
 
@@ -627,7 +635,7 @@ final class DictationRuntime {
 
     private func refreshDeferredInputWhenIdle() {
         guard inputRefreshPending, !isRecording, !pttState.isPending,
-              !audio.isStartInFlight, drainingSession?.drainTask == nil else { return }
+              !audio.engineIsBusy, drainingSession?.drainTask == nil else { return }
         let loaded = MicrophonePriorityConfiguration.load()
         let normalized = MicrophoneDeviceService.normalize(config: loaded)
         if normalized != loaded { normalized.save() }
@@ -719,6 +727,7 @@ final class DictationRuntime {
         for event in events {
             switch event {
             case .start(let triggerMode):
+                deliveryPreparation?.cancel()
                 if !isRecording { abandonEarlyRecording() }
                 pendingStart?.startTask?.cancel()
                 let session = Session(pressedAt: now, defaults: defaults)
@@ -850,7 +859,7 @@ final class DictationRuntime {
         }
         let slotAvailable = await audio.waitForStartSlot(until: deadline)
         guard pendingStart === session, !Task.isCancelled else { return false }
-        guard slotAvailable else {
+        guard slotAvailable, !audio.engineIsBusy else {
             warmPool.setRecordingActive(false)
             overlay.showError("Microphone unavailable", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             return false
@@ -1942,6 +1951,7 @@ final class DictationRuntime {
             guard lifecycle.session == stopSessionID, !Task.isCancelled else { return .cancelled }
             overlay.hide()
             dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
+            scheduleAudioPreparation(after: stopSessionID)
             return .pasted
         } catch is CancellationError {
             return .cancelled
@@ -1967,6 +1977,23 @@ final class DictationRuntime {
             let reason = holdReason?.logName ?? "pasteFailed"
             logger.info("Transcript delivery held reason=\(reason, privacy: .public)")
             return unconfirmed ? .heldUnconfirmed : .held
+        }
+    }
+
+    /// Give the next press priority, including presses queued while paste was completing.
+    private func scheduleAudioPreparation(after session: SessionID) {
+        guard !Task.isCancelled, captureIsIdle,
+              case .done(session, _) = lifecycle else { return }
+        let generation = audio.captureGeneration
+        deliveryPreparation = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.captureIsIdle,
+                  !self.inputRefreshPending, !self.isPreparingRuntime,
+                  case .done(session, _) = self.lifecycle else { return }
+            #if DEBUG
+            self.onDeliveryPreparationForTesting?()
+            #endif
+            await self.audio.prepareAfterDelivery(expectedGeneration: generation)
+            self.refreshDeferredInputWhenIdle()
         }
     }
 
@@ -2291,6 +2318,7 @@ final class DictationRuntime {
                 if self.heldTranscript?.session == held.session {
                     self.clearHeldTranscript(reason: .delivered, clearPendingPreservation: false, cancelDeliveryTask: false)
                     if self.lifecycle.phase == nil { self.overlay.hide() }
+                    self.scheduleAudioPreparation(after: held.session)
                 }
             } catch {
                 guard self.heldTranscript?.session == held.session else { return }

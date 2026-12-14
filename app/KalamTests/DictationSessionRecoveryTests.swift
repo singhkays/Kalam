@@ -4,6 +4,54 @@ import XCTest
 
 @MainActor
 final class DictationSessionRecoveryTests: XCTestCase {
+    func testAudioPreparationFollowsDeliveryAndSkipsPendingPress() async throws {
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        var events: [String] = []
+        var strategies = PasteService.PasteStrategies()
+        strategies.frontmostPID = { destination.pid }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .failure(AccessibilityFocusResolutionError(reason: "No focused element"))
+        }
+        strategies.resolveFocusedElement = strategies.resolveFocusedElementWithoutDescendantSearch
+        strategies.postUnicodeText = { _ in
+            events.append("delivered")
+            return true
+        }
+        let runtime = DictationRuntime(paster: PasteService(strategies: strategies))
+        runtime.onDeliveryPreparationForTesting = { events.append("prepare") }
+
+        for pending in [false, true] {
+            events.removeAll()
+            let id = runtime.beginDictationForTesting(phase: .transcribing)
+            XCTAssertTrue(runtime.acceptTranscribedText("Example", session: id, destination: destination))
+            if pending { runtime.setPendingStartForTesting(Task {}) }
+            await runtime.deliverTranscriptForTesting("Example", session: id, destination: destination)
+            await runtime.deliveryPreparationForTesting?.value
+            XCTAssertEqual(events, pending ? ["delivered"] : ["delivered", "prepare"])
+        }
+        runtime.cancelPendingStartIfActive(reason: "test")
+
+        events.removeAll()
+        var alive = false
+        let unavailable = PasteService.Destination(pid: 42, name: "Editor", isAlive: { alive })
+        let id = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("Example", session: id, destination: unavailable))
+        await runtime.deliverTranscriptForTesting("Example", session: id, destination: unavailable)
+        await runtime.deliveryPreparationForTesting?.value
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, id)
+
+        alive = true
+        runtime.pasteHeldTranscript()
+        await runtime.heldDeliveryForTesting?.value
+        await runtime.deliveryPreparationForTesting?.value
+        XCTAssertEqual(events, ["delivered", "prepare"])
+    }
+
     func testLateASRCanBeRetriedForItsDestinationAfterANewerInterruptedStop() async throws {
         var destinationAlive = false
         var posts: [String] = []

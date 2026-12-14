@@ -160,6 +160,60 @@ final class AudioStartPolicyTests: XCTestCase {
         XCTAssertEqual(target, 11)
     }
 
+    @MainActor
+    func testPreparationOwnsGraphUntilReturnEvenAfterCancellation() async {
+        let recorder = AudioRecorder()
+        let gate = ControlledAudioStart()
+        let preparation = Task { @MainActor in
+            await recorder.prepareStoppedGraph(validate: { true }) {
+                XCTAssertFalse(Thread.isMainThread)
+                gate.entered.fulfill()
+                XCTAssertEqual(gate.release.wait(timeout: .now() + 3), .success)
+            }
+        }
+        await fulfillment(of: [gate.entered], timeout: 2)
+        preparation.cancel()
+        XCTAssertTrue(recorder.engineIsBusy)
+        let expired = await recorder.waitForStartSlot(until: .now)
+        XCTAssertFalse(expired)
+        let blocked = await recorder.startCollectingBounded(
+            deadline: .now + .seconds(2), operations: ControlledAudioStart(released: true).operations
+        ) { XCTFail("Overlapping start committed"); return true }
+        XCTAssertEqual(blocked, .timedOut)
+        let waiting = Task { @MainActor in await recorder.waitForStartSlot(until: .now + .seconds(2)) }
+        waiting.cancel()
+        let cancelled = await waiting.value
+        XCTAssertFalse(cancelled)
+        gate.release.signal()
+        let available = await recorder.waitForStartSlot(until: .now + .seconds(2))
+        XCTAssertTrue(available)
+        await preparation.value
+        let next = ControlledAudioStart(released: true)
+        let result = await recorder.startCollectingBounded(
+            deadline: .now + .seconds(2), operations: next.operations
+        ) { true }
+        XCTAssertEqual(result, .started)
+    }
+
+    @MainActor
+    func testPressDuringValidationSkipsPreparation() async {
+        let recorder = AudioRecorder()
+        let gate = ControlledAudioStart()
+        let work = Task { @MainActor in
+            await recorder.prepareStoppedGraph(validate: {
+                gate.entered.fulfill()
+                return gate.release.wait(timeout: .now() + 3) == .success
+            }, prepare: { XCTFail("Cancelled preparation ran") })
+        }
+        await fulfillment(of: [gate.entered], timeout: 2)
+        work.cancel()
+        gate.release.signal()
+        await work.value
+        XCTAssertFalse(recorder.engineIsBusy)
+        await recorder.prepareStoppedGraph(validate: { false }, prepare: { XCTFail("Invalid route prepared") })
+        XCTAssertFalse(recorder.engineIsBusy)
+    }
+
     // MARK: - Deadline sanity
 
     func testTimeoutCoversWorstObservedStartsWithMargin() {

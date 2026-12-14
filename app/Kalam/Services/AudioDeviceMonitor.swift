@@ -200,7 +200,7 @@ final class AudioDeviceMonitor {
         }
     }
 
-    private static func deviceIsAlive(_ deviceID: AudioDeviceID) -> Bool? {
+    nonisolated static func deviceIsAlive(_ deviceID: AudioDeviceID) -> Bool? {
         var alive: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(
