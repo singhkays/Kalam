@@ -29,9 +29,16 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
 
     private func streamPostKeyUp(
         recorder: AudioRecorder,
-        segments: [(seconds: Double, amplitude: Float)]
+        segments: [(seconds: Double, amplitude: Float)],
+        waitForKeyUpSnapshot: Bool = false
     ) -> Task<Void, Never> {
         Task { [weak recorder] in
+            // The fresh tone-and-silence fixture publishes positive SNR after
+            // reading the ring. Earlier writes can change or block that snapshot.
+            while waitForKeyUpSnapshot && recorder?.lastPostRollSNR == 0 {
+                do { try await Task.sleep(for: .milliseconds(1)) }
+                catch { return }
+            }
             for segment in segments {
                 let stepSeconds = 0.02
                 let steps = max(1, Int((segment.seconds / stepSeconds).rounded()))
@@ -184,18 +191,22 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         let quietGen = quietRecorder.captureGeneration
         quietRecorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
         quietRecorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
-        let quietFeeder = streamPostKeyUp(recorder: quietRecorder, segments: [])
+        let quietFeeder = streamPostKeyUp(recorder: quietRecorder, segments: [], waitForKeyUpSnapshot: true)
         defer { quietFeeder.cancel() }
 
-        let quietStart = CFAbsoluteTimeGetCurrent()
+        let quietStart = ContinuousClock.now
         var quietSamples = await quietRecorder.stopWithEarlyExit(
             pinnedGeneration: quietGen,
             config: relaxedConfig,
             segmentEstimateMs: 2000
         )
-        let quietElapsedMs = (CFAbsoluteTimeGetCurrent() - quietStart) * 1000
+        let elapsed = quietStart.duration(to: .now)
         quietSamples.secureZero()
-        XCTAssertGreaterThanOrEqual(quietElapsedMs, 100)
+        let diagnostics = quietRecorder.lastPostRollDiagnostics
+        XCTAssertEqual(diagnostics.keyUpQuietMs, 100)
+        XCTAssertGreaterThanOrEqual(Float(diagnostics.keyUpSnrDb), relaxedConstants.trustSnrDb)
+        XCTAssertEqual(diagnostics.exitReason, .quietSettled)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(100))
     }
 
     func testResumedSpeechArrivingBeforeQuietGateClosesResetsCreditAndPreservesAudio() async {
