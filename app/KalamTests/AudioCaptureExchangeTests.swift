@@ -995,6 +995,39 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertNil(exchange.snapshotSamples(expectedGeneration: gen, range: 0..<1_000))
         XCTAssertNotNil(exchange.snapshotSamples(expectedGeneration: exchange.currentGeneration(), range: 0..<1_000))
     }
+
+    func testSinkPublishStereo16kHzReusesPrebuiltConverterAndDownmixesToMono() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        XCTAssertTrue(exchange.prebuildConverter(inputSampleRate: 16_000, inputChannelCount: 2))
+
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 2,
+            interleaved: false
+        )!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+        buffer.frameLength = 512
+        for frame in 0..<512 {
+            buffer.floatChannelData![0][frame] = 0.5
+            buffer.floatChannelData![1][frame] = 0.5
+        }
+
+        XCTAssertTrue(exchange.publish(
+            audioBufferList: buffer.audioBufferList,
+            frameCount: buffer.frameLength,
+            format: buffer.format
+        ))
+        let info = exchange.converterInfoForTesting
+        XCTAssertEqual(info?.sampleRate, 16_000)
+        XCTAssertEqual(info?.channelCount, 2)
+
+        var output = exchange.stopCapture() + exchange.drainConverterRemainder()
+        defer { output.secureZero() }
+        XCTAssertEqual(output.count, 512, accuracy: 8)
+        XCTAssertTrue(output.contains { abs($0 - 0.5) < 0.05 })
+    }
 }
 
 // MARK: - Helpers
