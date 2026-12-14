@@ -7,6 +7,7 @@ struct OnboardingDeckCards: View {
     let onAdvance: () -> Void
     let onBack: () -> Void
     let onRecover: (RuntimePreparationFailure) -> Void
+    var onEditSummaryRow: (OnboardingReadySummaryRow) -> Void = { _ in }
     let headingFocused: AccessibilityFocusState<Bool>.Binding
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// D1 welcome entrance: flips once per deck-window lifetime (onAppear).
@@ -484,11 +485,24 @@ struct OnboardingDeckCards: View {
             message: state.message(snapshot: snapshot, mode: controller.hotkeyConfiguration.activationMode)
         ) {
             VStack(alignment: .leading, spacing: 8) {
-                summaryRow("Microphone", value: snapshot.selectedMicrophoneName ?? "Default input",
-                           progress: snapshot.isAudioReady ? nil : progress)
-                summaryRow("Hotkey", value: snapshot.selectedHotkeyDisplay)
-                summaryRow("AI model", value: snapshot.selectedModelVersion.displayName,
-                           progress: snapshot.isAudioReady ? progress : nil)
+                summaryRow(
+                    "Microphone",
+                    value: snapshot.selectedMicrophoneName ?? "Default input",
+                    progress: snapshot.isAudioReady ? nil : progress,
+                    action: { onEditSummaryRow(.microphone) }
+                )
+                summaryRow(
+                    "Hotkey",
+                    value: snapshot.selectedHotkeyDisplay,
+                    action: { onEditSummaryRow(.hotkey) }
+                )
+                summaryRow(
+                    "AI model",
+                    value: snapshot.selectedModelVersion.displayName,
+                    detail: snapshot.modelLibraryURL.map { ($0.path as NSString).abbreviatingWithTildeInPath },
+                    progress: snapshot.isAudioReady ? progress : nil,
+                    action: { onEditSummaryRow(.model) }
+                )
             }
         } footer: {
             HStack {
@@ -534,31 +548,60 @@ struct OnboardingDeckCards: View {
         .onDisappear { preparationElapsed = .zero }
     }
 
-    private func summaryRow(_ title: String, value: String, progress: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(title)
-                    .font(SettingsFont.body(12.5, weight: 400))
-                    .foregroundStyle(OnboardingDeckTokens.ink)
-                Spacer()
-                Text(value)
-                    .font(SettingsFont.mono(10))
-                    .foregroundStyle(OnboardingDeckTokens.ink3)
-                    .lineLimit(1)
+    private func summaryRow(
+        _ title: String,
+        value: String,
+        detail: String? = nil,
+        progress: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(SettingsFont.body(12.5, weight: 400))
+                            .foregroundStyle(OnboardingDeckTokens.ink)
+                        if let detail {
+                            Text(detail)
+                                .font(SettingsFont.mono(9.5))
+                                .foregroundStyle(OnboardingDeckTokens.ink3)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    Spacer()
+                    Text(value)
+                        .font(SettingsFont.mono(10))
+                        .foregroundStyle(OnboardingDeckTokens.ink3)
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text("Change")
+                            .font(SettingsFont.body(11, weight: 500))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(OnboardingDeckTokens.accent)
+                }
+                if let progress {
+                    Text(progress)
+                        .font(SettingsFont.body(12.5, weight: 400))
+                        .foregroundStyle(OnboardingDeckTokens.ink2)
+                }
             }
-            if let progress {
-                Text(progress)
-                    .font(SettingsFont.body(12.5, weight: 400))
-                    .foregroundStyle(OnboardingDeckTokens.ink2)
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(OnboardingDeckTokens.tile)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(OnboardingDeckTokens.hair, lineWidth: 1)
             }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(11)
-        .background(OnboardingDeckTokens.tile)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(OnboardingDeckTokens.hair, lineWidth: 1)
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel([title, value, detail].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint("Change \(title.lowercased())")
     }
 
     private var microphoneTitle: String {

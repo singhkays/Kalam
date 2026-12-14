@@ -188,6 +188,44 @@ func nextDeckRoute(
     }
 }
 
+enum OnboardingReadySummaryRow: Equatable {
+    case microphone
+    case hotkey
+    case model
+
+    var destinationRoute: OnboardingDeckRoute {
+        switch self {
+        case .microphone: .microphoneSelection
+        case .hotkey: .hotkey
+        case .model: .modelFolder
+        }
+    }
+}
+
+func routeAfterAdvance(
+    from route: OnboardingDeckRoute,
+    snapshot: OnboardingStatusSnapshot,
+    reviewingFromReady: Bool
+) -> OnboardingDeckRoute {
+    if reviewingFromReady, route != .ready, !snapshot.hasIncompleteRequirements {
+        return .ready
+    }
+    return nextDeckRoute(after: route, snapshot: snapshot)
+}
+
+func routeAfterBack(
+    from route: OnboardingDeckRoute,
+    snapshot: OnboardingStatusSnapshot,
+    reviewingFromReady: Bool
+) -> OnboardingDeckRoute {
+    if reviewingFromReady, route != .ready {
+        return snapshot.hasIncompleteRequirements
+            ? firstIncompleteDeckRoute(for: snapshot)
+            : .ready
+    }
+    return previousDeckRoute(before: route, snapshot: snapshot)
+}
+
 func deckProgress(for snapshot: OnboardingStatusSnapshot) -> OnboardingDeckProgress {
     OnboardingDeckProgress(
         completedRequirements: snapshot.completedRequirements,
