@@ -3,6 +3,7 @@ import Foundation
 @preconcurrency import AVFoundation
 import CoreAudio
 import OSLog
+import os
 
 // MARK: - Secure Memory Zeroing
 extension Array where Element == Float {
@@ -239,19 +240,20 @@ final class AudioRecorder: @unchecked Sendable {
     var captureInputDeviceID: AudioDeviceID? { boundCaptureDeviceID }
 
     @MainActor
-    var captureEngineIsRunning: Bool { !isStartInFlight && engine.isRunning }
+    var captureEngineIsRunning: Bool { !engineIsBusy && engine.isRunning }
 
     private var preparedInputDeviceID: AudioDeviceID?
     private var preparedStateInvalidated = false
+    private var stoppedGeneration: Int?
 
     // Bounded-start flight state (main-thread freeze hardening). Lock-guarded.
     // While the active attempt owns the graph, the engineOpQueue owns
     // ALL engine access; main-thread callers (prepare, finishStop, refresh)
-    // must check `isStartInFlight` and defer instead of touching the engine.
+    // must check `engineIsBusy` and defer instead of touching the engine.
     private let startFlightLock = NSLock()
     private var activeStart: BoundedAudioStart?
 
-    /// Serial home for the off-main engine start. One block at a time; the
+    /// Serial home for engine start and stopped-graph preparation. One block at a time; the
     /// in-flight guard keeps main from entering concurrently, so engine state
     /// is never touched from two contexts at once.
     private let engineOpQueue = DispatchQueue(label: "singhkays.Kalam.audio.engineops", qos: .userInitiated)
@@ -340,6 +342,7 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func tearDownCurrentEngineAndConverter() {
+        stoppedGeneration = nil
         if engine.isRunning {
             engine.stop()
         }
@@ -494,6 +497,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// on an unchanged device ID and stays bound to a stale device.
     func invalidatePreparedState() {
         preparedStateInvalidated = true
+        stoppedGeneration = nil
     }
 
     /// K-49 lever (a): shrink the device-level HAL ring so less un-drained
@@ -617,17 +621,7 @@ final class AudioRecorder: @unchecked Sendable {
         }
 
         // Read the device bound to this graph on the same worker that starts it.
-        boundCaptureDeviceID = preparedInputDeviceID
-        if let audioUnit = engine.inputNode.audioUnit {
-            var device: AudioDeviceID = kAudioObjectUnknown
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            if AudioUnitGetProperty(audioUnit, kAudioOutputUnitProperty_CurrentDevice,
-                                    kAudioUnitScope_Global, 0, &device, &size) == noErr,
-               device != kAudioObjectUnknown {
-                boundCaptureDeviceID = device
-            }
-        }
-
+        boundCaptureDeviceID = currentInputDeviceID() ?? preparedInputDeviceID
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Started collecting audio samples") }
     }
 
@@ -635,6 +629,11 @@ final class AudioRecorder: @unchecked Sendable {
 
     /// The engine queue owns the graph until a start commits or finishes cleanup.
     var isStartInFlight: Bool { startFlightLock.withLock { activeStart != nil } }
+
+    @MainActor private var preparingForReuse = false
+    @MainActor private var preparationWaiters: [UUID: Task<Void, Never>] = [:]
+
+    @MainActor var engineIsBusy: Bool { preparingForReuse || isStartInFlight }
 
     private func releaseStart(_ attempt: BoundedAudioStart) {
         startFlightLock.withLock {
@@ -644,7 +643,23 @@ final class AudioRecorder: @unchecked Sendable {
 
     @MainActor
     func waitForStartSlot(until deadline: ContinuousClock.Instant) async -> Bool {
-        while isStartInFlight {
+        while engineIsBusy {
+            // A press can arrive inside prepare(). Wake on completion instead
+            // of adding a full abandoned-start poll interval to that press.
+            if preparingForReuse {
+                guard !Task.isCancelled, .now < deadline else { return false }
+                let id = UUID()
+                let timeout = Task<Void, Never> { try? await Task.sleep(until: deadline, clock: .continuous) }
+                preparationWaiters[id] = timeout
+                await withTaskCancellationHandler {
+                    await timeout.value
+                } onCancel: {
+                    timeout.cancel()
+                }
+                preparationWaiters[id] = nil
+                guard !Task.isCancelled, .now < deadline else { return false }
+                continue
+            }
             guard .now < deadline else { return false }
             do {
                 try await Task.sleep(for: .milliseconds(AudioStartPolicy.inFlightWaitPollMs))
@@ -689,7 +704,7 @@ final class AudioRecorder: @unchecked Sendable {
         commit: () -> Bool
     ) async -> AudioStartPolicy.Outcome {
         guard !Task.isCancelled else { return .superseded }
-        guard !isStartInFlight, .now < deadline else { return .timedOut }
+        guard !engineIsBusy, .now < deadline else { return .timedOut }
         let attempt = BoundedAudioStart()
         startFlightLock.withLock { activeStart = attempt }
         let operations = operations ?? StartOperations(
@@ -761,14 +776,65 @@ final class AudioRecorder: @unchecked Sendable {
 
     @MainActor
     private func stopEngineIfStillIdle(expectedGeneration: Int) {
-        guard !isStartInFlight, captureGeneration == expectedGeneration else { return }
+        guard !engineIsBusy, captureGeneration == expectedGeneration else { return }
         if engine.isRunning {
             let stopStart = ContinuousClock.now
             engine.stop()
+            stoppedGeneration = expectedGeneration
             let stopElapsed = stopStart.duration(to: .now).millisecondsDouble
             if KalamDiagnosticFlags.verboseAudio {
                 logger.debug("Audio engine stopped stopMs=\(Int(stopElapsed), privacy: .public)")
             }
+        }
+    }
+
+    private func currentInputDeviceID() -> AudioDeviceID? {
+        guard let unit = engine.inputNode.audioUnit else { return nil }
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                                   0, &device, &size) == noErr, device != kAudioObjectUnknown else { return nil }
+        return device
+    }
+
+    /// Reallocate render resources once for the graph stopped by this capture.
+    /// Never rebuild a graph, change device settings or start input here.
+    @MainActor
+    func prepareAfterDelivery(expectedGeneration: Int) async {
+        guard !Task.isCancelled, !engineIsBusy, stoppedGeneration == expectedGeneration,
+              captureGeneration == expectedGeneration, isPrepared, !preparedStateInvalidated,
+              let device = boundCaptureDeviceID, preparedInputDeviceID == device else { return }
+        stoppedGeneration = nil
+        await prepareStoppedGraph(validate: { [self] in
+            !engine.isRunning && AudioDeviceMonitor.deviceIsAlive(device) == true &&
+                currentInputDeviceID() == device &&
+                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        }, prepare: { [self] in engine.prepare() })
+    }
+
+    /// Once AVAudioEngine.prepare() begins it cannot be interrupted. Keep
+    /// exclusive ownership through its return even if the caller cancels.
+    @MainActor
+    func prepareStoppedGraph(validate: @escaping @Sendable () -> Bool,
+                             prepare: @escaping @Sendable () -> Void) async {
+        guard !Task.isCancelled, !engineIsBusy else { return }
+        preparingForReuse = true
+        defer {
+            preparingForReuse = false
+            for timeout in preparationWaiters.values { timeout.cancel() }
+        }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                engineOpQueue.async {
+                    defer { continuation.resume() }
+                    guard cancelled.withLock({ !$0 }), validate(),
+                          cancelled.withLock({ !$0 }) else { return }
+                    prepare()
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 
@@ -803,7 +869,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// empty WITHOUT touching the newer session's buffers or engine.
     @MainActor
     func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false) -> [Float] {
-        guard !isStartInFlight, captureGeneration == expectedGeneration else {
+        guard !engineIsBusy, captureGeneration == expectedGeneration else {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Stop superseded by a newer capture session; skipping teardown") }
             return []
         }

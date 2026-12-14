@@ -191,9 +191,16 @@ Stage timing logs one line per successful start (`Recording start latency …`, 
 timings only), gated by `LatencyTuningOptions.startStageTimingKey` and now appends a
 `transport=` classification (see `AudioTransportTag`) plus cross-leg
 `pttDownToFirstBufferMs` / `engineStartToFirstBufferMs` fields on the paired
-`Recording timing` line (`SessionTimingMarks`). The engine-start floor
-(~85-110 ms measured) is HAL spin-up and stays by design: the engine stops after each
-session so the macOS mic indicator turns off.
+`Recording timing` line (`SessionTimingMarks`). The engine stops after each session so the macOS mic indicator turns off.
+After a successful paste, including a successful retry of the latest held transcript,
+the runtime checks for pending or active capture on the main actor. The recorder
+reserves the stopped graph for its capture generation. On the serial engine queue
+it checks device liveness, binding and microphone authorization, then calls
+`AVAudioEngine.prepare()` without starting input. A new press cancels queued work.
+Once preparation begins it cannot be interrupted. A press then waits asynchronously
+for exclusive access within the existing start deadline. Completion wakes waiters
+immediately. Device changes cancel pending work and defer rebuilding until the graph
+is free. The next press still performs its normal readiness and permission checks.
 
 ## Model selection
 
