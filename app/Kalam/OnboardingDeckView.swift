@@ -29,6 +29,10 @@ struct OnboardingDeckView: View {
                         setRoute(failure == .model ? .modelFolder : .microphoneSelection, reviewing: true)
                         focusHeading()
                     },
+                    onEditSummaryRow: { row in
+                        setRoute(row.destinationRoute, reviewing: true)
+                        focusHeading()
+                    },
                     headingFocused: $headingFocused
                 )
             }
@@ -178,7 +182,7 @@ struct OnboardingDeckView: View {
 #endif
 
     private func advanceRoute() {
-        setRoute(nextDeckRoute(after: route, snapshot: controller.snapshot))
+        setRoute(routeAfterAdvance(from: route, snapshot: controller.snapshot, reviewingFromReady: reviewingStep))
         focusHeading()
     }
 
@@ -186,7 +190,8 @@ struct OnboardingDeckView: View {
         // Back skips satisfied gates (2026-08-22): the forward router holds
         // the model card open for first-run acknowledgment, so returning to
         // the naive predecessor would snapshot-advance straight back here.
-        setRoute(previousDeckRoute(before: route, snapshot: controller.snapshot), reviewing: route == .ready)
+        let destination = routeAfterBack(from: route, snapshot: controller.snapshot, reviewingFromReady: reviewingStep)
+        setRoute(destination, reviewing: route == .ready)
         focusHeading()
     }
 

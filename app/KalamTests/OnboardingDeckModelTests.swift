@@ -405,6 +405,62 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
         XCTAssertEqual(previousDeckRoute(before: .modelFolder, snapshot: snapshot), .microphoneSelection)
     }
 
+    func testReadySummaryRowsMapToEditableDestinations() {
+        XCTAssertEqual(OnboardingReadySummaryRow.microphone.destinationRoute, .microphoneSelection)
+        XCTAssertEqual(OnboardingReadySummaryRow.hotkey.destinationRoute, .hotkey)
+        XCTAssertEqual(OnboardingReadySummaryRow.model.destinationRoute, .modelFolder)
+    }
+
+    func testAdvanceAndBackReturnToReadyWhenReviewingFromReady() {
+        for mode in [false, true] {
+            let snapshot = makeSnapshot(
+                microphoneAuthorization: .authorized,
+                accessibilityTrusted: true,
+                hasPickedHotkey: true,
+                modelLibraryURL: carriedOverModelFixture.url,
+                selectedModelAvailability: carriedOverModelFixture.availability,
+                hasCompletedRequiredSetup: mode,
+                hasConfirmedModelLocation: true,
+                isAudioReady: true,
+                isASRReady: true
+            )
+
+            for route in [OnboardingDeckRoute.microphoneSelection, .hotkey, .modelFolder] {
+                XCTAssertEqual(
+                    routeAfterAdvance(from: route, snapshot: snapshot, reviewingFromReady: true),
+                    .ready
+                )
+                XCTAssertEqual(
+                    routeAfterBack(from: route, snapshot: snapshot, reviewingFromReady: true),
+                    .ready
+                )
+            }
+        }
+    }
+
+    func testReviewingFromReadyDoesNotReturnToReadyWhenRequirementBreaks() {
+        let brokenModel = makeSnapshot(
+            microphoneAuthorization: .authorized,
+            accessibilityTrusted: true,
+            hasPickedHotkey: true,
+            modelLibraryURL: nil,
+            selectedModelAvailability: .modelLibraryNotConfigured,
+            hasCompletedRequiredSetup: true,
+            hasConfirmedModelLocation: true,
+            isAudioReady: true,
+            isASRReady: false
+        )
+
+        XCTAssertEqual(
+            routeAfterBack(from: .modelFolder, snapshot: brokenModel, reviewingFromReady: true),
+            .modelFolder
+        )
+        XCTAssertEqual(
+            routeAfterAdvance(from: .modelFolder, snapshot: brokenModel, reviewingFromReady: true),
+            .modelFolder
+        )
+    }
+
     private func makeSnapshot(
         microphoneAuthorization: AVAuthorizationStatus = .notDetermined,
         accessibilityTrusted: Bool = false,
