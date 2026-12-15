@@ -362,15 +362,19 @@ struct EngineGetTheModelCard: View {
             }
             .padding(.top, 8)
             // Bug A: the collapsed disclosure button row reserves identical
-            // space for every version (hidden placeholder for the other models), so the
-            // well sits at the same Y for v2/Ultra/110M. Only the expanded grid
-            // (Ultra, explicit user toggle) reflows content below it.
-            EngineUltraLanguagesDisclosure(isExpanded: $showAllLanguages)
-                .padding(.top, 8)
-                .padding(.leading, 24)
-                .opacity(model.selectedDownloadVersion == .ultra ? 1 : 0)
-                .allowsHitTesting(model.selectedDownloadVersion == .ultra)
-                .accessibilityHidden(model.selectedDownloadVersion != .ultra)
+            // space for every version (hidden placeholder for English-only models), so the
+            // well sits at the same Y across all versions. Only the expanded grid
+            // (multilingual, explicit user toggle) reflows content below it.
+            let languages = model.selectedDownloadVersion.supportedLanguages
+            EngineLanguagesDisclosure(
+                languages: languages ?? ASRModelVersion.ultraSupportedLanguages,
+                isExpanded: $showAllLanguages
+            )
+            .padding(.top, 8)
+            .padding(.leading, 24)
+            .opacity(languages != nil ? 1 : 0)
+            .allowsHitTesting(languages != nil)
+            .accessibilityHidden(languages == nil)
             EngineCommandWell(command: model.downloadCommand)
                 .padding(.top, 10)
             step3ActionBar(primaryTitle: "Copy download command")
@@ -379,6 +383,9 @@ struct EngineGetTheModelCard: View {
                 .foregroundStyle(Color.kInk3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 6)
+        }
+        .onChange(of: model.selectedDownloadVersion) { _, _ in
+            showAllLanguages = false
         }
         // Bug A: selection-driven swaps (picker version, well text) apply
         // instantly — no implicit animation may drift the title row or the
@@ -553,9 +560,17 @@ struct EngineGetTheModelCard: View {
     // MARK: - Repo guard
 
     private var repoGuardTitle: String {
-        let last = model.modelFolder.lastPathComponent
-        if let version = ASRModelVersion.allCases.first(where: { $0.repositoryFolderName == last }) {
+        let standardized = model.modelFolder.standardizedFileURL
+        let last = standardized.lastPathComponent
+        let parent = standardized.deletingLastPathComponent().lastPathComponent
+        let twoComponents = parent.isEmpty ? last : "\(parent)/\(last)"
+        if let version = ASRModelVersion.allCases.first(where: {
+            $0.repositoryFolderName == twoComponents || $0.repositoryRootFolderName == last
+        }) {
             return "This folder is already the \(version.shortTitle) repo."
+        }
+        if let displayName = ModelSetupSupport.selectedModelRepoDisplayName(for: standardized) {
+            return "This folder is already the \(displayName) repo."
         }
         return "This folder is already a model repo."
     }
@@ -599,7 +614,7 @@ struct EngineGetTheModelCard: View {
     }
 
     private func useParentFolder() {
-        let parent = model.modelFolder.deletingLastPathComponent()
+        let parent = ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: model.modelFolder)
         Task {
             if await model.useParentModelFolder() {
                 revealInFinder(parent)

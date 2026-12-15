@@ -60,12 +60,27 @@ enum ModelSetupSupport {
 
     static func downloadCommand(for version: ASRModelVersion, libraryURL: URL?) -> String {
         let basePath = libraryURL?.standardizedFileURL.path ?? "<SELECTED_FOLDER>"
-        let destination = shellQuote("\(basePath)/\(version.repositoryFolderName)")
+        let destination = shellQuote("\(basePath)/\(version.repositoryRootFolderName)")
+        if let subPath = version.repository.subPath {
+            let includes = requiredModelFiles(for: version)
+                .map { name in
+                    if name.hasSuffix(".mlmodelc") {
+                        return "  --include \"\(subPath)/\(name)/*\" \\"
+                    }
+                    return "  --include \"\(subPath)/\(name)\" \\"
+                }
+                .joined(separator: "\n")
+            return """
+            hf download \(version.repository.remotePath) \\
+            \(includes)
+              --local-dir \(destination)
+            """
+        }
         let includes = version.requiredModelDirectoryNames
             .map { "  --include \"\($0)/*\" \\" }
             .joined(separator: "\n")
         return """
-        hf download \(version.repository.rawValue) \\
+        hf download \(version.repository.remotePath) \\
         \(includes)
           --include "*vocab.json" \\
           --local-dir \(destination)
@@ -93,21 +108,25 @@ enum ModelSetupSupport {
 
     // MARK: - Per-file manifest (v3 adoption, Task 6)
 
-    /// The exact file set FluidAudio's `AsrModels.modelsExist` validates, derived
-    /// from the same public source (`ModelNames.ASR`) so the UI can never
-    /// use a different manifest from the validator. The manifest includes the vocabulary.
+    /// The exact file set validated on disk, derived from FluidAudio's public
+    /// `ModelNames` definitions so the UI can never drift from the validator.
     static func requiredModelFiles(for version: ASRModelVersion) -> [String] {
-        let faVersion = version.fluidAudioVersion
-        var files: Set<String>
-        if faVersion == .ultra {
-            files = ModelNames.ASR.requiredModelsV3()
-        } else if faVersion.hasFusedEncoder {
-            files = ModelNames.ASR.requiredModelsFused
-        } else {
-            files = ModelNames.ASR.requiredModels
+        switch version.engineFamily {
+        case .parakeetTDT:
+            guard let faVersion = version.fluidAudioVersion else { return [] }
+            var files: Set<String>
+            if faVersion == .ultra {
+                files = ModelNames.ASR.requiredModelsV3()
+            } else if faVersion.hasFusedEncoder {
+                files = ModelNames.ASR.requiredModelsFused
+            } else {
+                files = ModelNames.ASR.requiredModels
+            }
+            files.insert(ModelNames.ASR.vocabularyFile)
+            return files.sorted()
+        case .cohereTranscribe:
+            return ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps.sorted()
         }
-        files.insert(ModelNames.ASR.vocabularyFile)
-        return files.sorted()
     }
 
     /// Inspect the same model directory the loader uses, inside the selected
@@ -150,8 +169,8 @@ enum ModelSetupSupport {
     }
 
     static func normalizedSelectedModel(in config: ModelsConfiguration) -> ModelsConfiguration {
-        // Keep the multilingual choice selected so setup can show its download command.
-        guard config.asrVersion != .ultra else { return config }
+        // Keep multilingual choices selected so setup can show their download command.
+        guard !config.asrVersion.isMultilingual else { return config }
         let installed = installedModelVersions(in: config)
         guard !installed.isEmpty else { return config }
         guard !config.availability(for: config.asrVersion).isInstalled, let firstInstalled = installed.first else {
@@ -176,11 +195,37 @@ enum ModelSetupSupport {
     }
 
     static func selectedModelRepoDisplayName(for currentURL: URL?) -> String? {
-        guard let folderName = currentURL?.standardizedFileURL.lastPathComponent else { return nil }
-        if folderName == Repo.parakeetV3.folderName {
-            return "Parakeet TDT v3"
+        matchedRepoInfo(for: currentURL)?.displayName
+    }
+
+    static func suggestedLibraryFolder(forRepoFolder url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let levels = matchedRepoInfo(for: standardized)?.levelsUp ?? 1
+        var result = standardized
+        for _ in 0..<levels {
+            result = result.deletingLastPathComponent()
         }
-        return ASRModelVersion.allCases.first { $0.repositoryFolderName == folderName }?.displayName
+        return result
+    }
+
+    private static func matchedRepoInfo(for currentURL: URL?) -> (displayName: String, levelsUp: Int)? {
+        guard let standardized = currentURL?.standardizedFileURL else { return nil }
+        let last = standardized.lastPathComponent
+        let parent = standardized.deletingLastPathComponent().lastPathComponent
+        let twoComponents = parent.isEmpty ? last : "\(parent)/\(last)"
+
+        for version in ASRModelVersion.allCases where version.repository.subPath != nil {
+            if version.repositoryFolderName == twoComponents {
+                return (version.displayName, 2)
+            }
+        }
+        if last == Repo.parakeetV3.folderName {
+            return ("Parakeet TDT v3", 1)
+        }
+        if let version = ASRModelVersion.allCases.first(where: { $0.repositoryRootFolderName == last }) {
+            return (version.displayName, 1)
+        }
+        return nil
     }
 
     @MainActor

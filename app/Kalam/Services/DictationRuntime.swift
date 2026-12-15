@@ -200,7 +200,7 @@ final class DictationRuntime {
     /// An older finalizer can finish with its own payload while a new attempt starts.
     @MainActor
     private final class Session {
-        static let earlyCaptureLimitSeconds = 30
+        static let earlyCaptureLimitSeconds = 60
         static let earlyCaptureLimitSamples = earlyCaptureLimitSeconds * 16_000
 
         let id = SessionID()
@@ -289,6 +289,7 @@ final class DictationRuntime {
     private var lifecycle: DictationState = .idle
     private var activeSession: Session?
     private var deliveryPreparation: Task<Void, Never>?
+    private var wakeWarmUpTask: Task<Void, Never>?
     private var pendingStart: Session?
     /// The audio graph can drain only one capture at a time. The drain is
     /// independent of transcription and can outlive the current lifecycle.
@@ -475,6 +476,8 @@ final class DictationRuntime {
         // Deliberately no engine.stop() here: the audio stack is the one thing
         // that can hang, and process death reclaims the mic indicator anyway.
         deliveryPreparation?.cancel()
+        wakeWarmUpTask?.cancel()
+        wakeWarmUpTask = nil
         cancelPendingStartIfActive(reason: "terminate")
         activeSession?.focusCaptureTask?.cancel()
         activeSession?.presentationTask?.cancel()
@@ -594,6 +597,9 @@ final class DictationRuntime {
         ui?.dictationReadinessChanged()
         isASRSetupIssue = status.isSetupIssue
         asrRecordingBlockMessage = status.recordingBlockMessage
+        if status.isReady, previousModel == .ready {
+            await asr.reWarmIfIdle(afterIdleSeconds: 15 * 60)
+        }
         if !status.isReady, isRecording, let session = activeSession,
            session.startedWhileLoading, session.processing?.model.selection == selection {
             abandonEarlyRecording(message: status.recordingBlockMessage)
@@ -703,6 +709,12 @@ final class DictationRuntime {
         // finishes the engine stop; refresh below invalidates + rebuilds idle).
         warmPool.setRecordingActive(false)
         refreshAudioInputAfterDeviceChange()
+        wakeWarmUpTask?.cancel()
+        wakeWarmUpTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, !self.isRecording, self.pendingStart == nil else { return }
+            await self.asr.reWarmIfIdle()
+        }
     }
 
     func handleHotkeyEvent(
@@ -728,6 +740,8 @@ final class DictationRuntime {
             switch event {
             case .start(let triggerMode):
                 deliveryPreparation?.cancel()
+                wakeWarmUpTask?.cancel()
+                wakeWarmUpTask = nil
                 if !isRecording { abandonEarlyRecording() }
                 pendingStart?.startTask?.cancel()
                 let session = Session(pressedAt: now, defaults: defaults)
@@ -827,8 +841,24 @@ final class DictationRuntime {
             return false
         }
         let selection = selectedASRModel()
-        let availability = await asr.recordingAvailability(for: selection)
+        var availability = await asr.recordingAvailability(for: selection)
         guard pendingStart === session, !Task.isCancelled else { return false }
+        if case .blocked = availability {
+            let config = ModelsConfiguration.load()
+            if config.asrSelection == selection, config.availability(for: selection.version).isInstalled {
+                availability = await asr.startOrJoinRecordingLoad(using: config)
+                guard pendingStart === session, !Task.isCancelled else { return false }
+                if case .loading = availability {
+                    requestedASRSelection = selection
+                    modelState = .preparing
+                    isASRSetupIssue = false
+                    asrRecordingBlockMessage = "Model loading..."
+                    Task { @MainActor [weak self] in
+                        await self?.prepareRuntimeIfPossible()
+                    }
+                }
+            }
+        }
         let recordingModel: ASRService.RecordingModel
         let startsWhileLoading: Bool
         switch availability {
@@ -964,7 +994,7 @@ final class DictationRuntime {
         if !startsWhileLoading {
             session.speculativeASR = SpeculativeASRSession(
                 generation: captureGeneration, capture: audio, preparation: audioPreparation,
-                asr: asr, recordingModel: processing.model
+                asr: asr, recordingModel: processing.model, asrOptions: processing.asrOptions
             )
         }
         session.speculativeASR?.watchRecording(
@@ -1609,7 +1639,8 @@ final class DictationRuntime {
                                 tailTranscript = try await self.asr.transcribe(
                                     samples: consume tailNorm,
                                     recordingModel: recordingModel,
-                                    reuse: tailReuse
+                                    reuse: tailReuse,
+                                    options: processing?.asrOptions ?? .default
                                 )
                             } else {
                                 tailTranscript = try await self.asr.transcribe(
@@ -1757,7 +1788,8 @@ final class DictationRuntime {
                         transcript = try await self.asr.transcribe(
                             samples: consume normalized,
                             recordingModel: recordingModel,
-                            reuse: fullReuse
+                            reuse: fullReuse,
+                            options: processing?.asrOptions ?? .default
                         )
                     } else {
                         transcript = try await self.asr.transcribe(
@@ -2477,7 +2509,8 @@ extension DictationRuntime {
             let isBluetooth = transportTag == "bluetooth"
             let speculative = SpeculativeASRSession(
                 generation: generation, capture: audio, preparation: audioPreparation,
-                asr: asr, recordingModel: recordingModel
+                asr: asr, recordingModel: recordingModel,
+                asrOptions: session.processing?.asrOptions ?? .default
             )
             session.speculativeASR = speculative
             speculative.watchRecording(

@@ -547,7 +547,7 @@ final class OnboardingFlowController: ObservableObject {
 
     func useParentFolderForSelectedRepo() {
         guard let currentURL = snapshot.modelLibraryURL?.standardizedFileURL else { return }
-        applyModelLibraryFolder(currentURL.deletingLastPathComponent())
+        applyModelLibraryFolder(ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: currentURL))
     }
 
     func openModelFolderInFinder() {

@@ -334,8 +334,8 @@ final class SettingsModelTests: XCTestCase {
     func testFixtureDistinguishesActiveInstalledAndIncompleteVersions() {
         let model = makeModel(InMemorySettingsStore.fixtureEngineMultipleIncomplete())
 
-        XCTAssertEqual(model.activeModelRows.map(\.version), [.v2, .ultra, .tdtCtc110m])
-        XCTAssertEqual(model.activeModelRows.map(\.status), [.active, .installed, .incomplete])
+        XCTAssertEqual(model.activeModelRows.map(\.version), [.v2, .ultra, .tdtCtc110m, .cohere2Nano])
+        XCTAssertEqual(model.activeModelRows.map(\.status), [.active, .installed, .incomplete, .missing])
     }
 
     func testIsModelVersionInstalledReflectsInstalled() {
@@ -543,14 +543,14 @@ final class SettingsModelTests: XCTestCase {
         let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()
         let model = makeModel(store)
 
-        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m])
+        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m, .cohere2Nano])
         XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
 
         store.testSetInstalledVersions([.ultra])
-        XCTAssertEqual(model.uninstalledModelVersions, [.v2, .tdtCtc110m])
+        XCTAssertEqual(model.uninstalledModelVersions, [.v2, .tdtCtc110m, .cohere2Nano])
         XCTAssertEqual(model.preferredAdditionalDownloadVersion, .v2)
 
-        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m])
+        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m, .cohere2Nano])
         XCTAssertTrue(model.uninstalledModelVersions.isEmpty)
         XCTAssertNil(model.preferredAdditionalDownloadVersion)
     }
@@ -587,6 +587,17 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertTrue(ASRModelVersion.ultraSupportedLanguages.contains("Ukrainian"))
     }
 
+    func testCohereSupportedLanguagesListHas14Languages() {
+        XCTAssertEqual(ASRModelVersion.cohereSupportedLanguages.count, 14)
+        XCTAssertEqual(Set(ASRModelVersion.cohereSupportedLanguages).count, 14)
+        XCTAssertEqual(ASRModelVersion.cohere2Nano.supportedLanguages?.count, 14)
+        XCTAssertTrue(ASRModelVersion.cohereSupportedLanguages.contains("Arabic"))
+        XCTAssertTrue(ASRModelVersion.cohereSupportedLanguages.contains("Chinese"))
+        XCTAssertTrue(ASRModelVersion.cohereSupportedLanguages.contains("Japanese"))
+        XCTAssertTrue(ASRModelVersion.cohereSupportedLanguages.contains("Korean"))
+        XCTAssertTrue(ASRModelVersion.cohereSupportedLanguages.contains("Vietnamese"))
+    }
+
     // MARK: - Option A EngineActiveCard unified peer model helpers
 
     func testEngineActiveCardUnifiedModeSingleInstalled() {
@@ -595,7 +606,7 @@ final class SettingsModelTests: XCTestCase {
 
         XCTAssertTrue(EngineActiveCard.isUnifiedModelsMode(rows: rows))
         XCTAssertEqual(EngineActiveCard.cardTitle(for: rows), "Models")
-        XCTAssertEqual(EngineActiveCard.headerStatus(for: rows).label, "1 of 3 on disk")
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: rows).label, "1 of 4 on disk")
         XCTAssertEqual(EngineActiveCard.installActionTitle(for: .missing, isExpanded: false), "Install…")
         XCTAssertEqual(EngineActiveCard.installActionTitle(for: .missing, isExpanded: true), "Close")
     }
@@ -605,14 +616,18 @@ final class SettingsModelTests: XCTestCase {
         let model = makeModel(store)
 
         XCTAssertTrue(EngineActiveCard.isUnifiedModelsMode(rows: model.activeModelRows))
-        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "v2 active · 2 of 3")
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "v2 active · 2 of 4")
 
-        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m])
+        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m, .cohere2Nano])
         store.testSetManifest(
             presentCount: ModelSetupSupport.requiredModelFiles(for: .tdtCtc110m).count,
             totalFor: .tdtCtc110m
         )
-        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "All 3 on disk")
+        store.testSetManifest(
+            presentCount: ModelSetupSupport.requiredModelFiles(for: .cohere2Nano).count,
+            totalFor: .cohere2Nano
+        )
+        XCTAssertEqual(EngineActiveCard.headerStatus(for: model.activeModelRows).label, "All 4 on disk")
     }
 
     func testEngineActiveCardUnifiedModeWithIncompletePeer() {

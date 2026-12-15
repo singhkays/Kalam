@@ -16,19 +16,57 @@ public struct TranscriptTiming: Sendable {
 /// Raw text and the separately timed recognizer inputs that produced it.
 public struct TranscriptInput: Sendable {
     public let text: String
-    fileprivate let segments: [(text: String, timings: [TranscriptTiming])]
+    fileprivate let segments: [(text: String, timings: [TranscriptTiming], trailingSeparator: String)]
 
     public init(text: String, timings: [TranscriptTiming] = []) {
         self.text = text
-        segments = [(text.trimmingCharacters(in: .whitespacesAndNewlines), timings)]
+        segments = [(text.trimmingCharacters(in: .whitespacesAndNewlines), timings, "")]
     }
 
     public init(chunks: [(text: String, timings: [TranscriptTiming])]) {
-        segments = chunks.compactMap { chunk in
+        let nonEmpty: [(text: String, timings: [TranscriptTiming])] = chunks.compactMap { chunk in
             let text = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : (text, chunk.timings)
         }
-        text = segments.map(\.text).joined(separator: " ")
+        var built: [(text: String, timings: [TranscriptTiming], trailingSeparator: String)] = []
+        built.reserveCapacity(nonEmpty.count)
+        for index in nonEmpty.indices {
+            let separator: String
+            if index + 1 < nonEmpty.count {
+                separator = Self.shouldJoinWithoutSpace(
+                    previous: nonEmpty[index].text,
+                    next: nonEmpty[index + 1].text
+                ) ? "" : " "
+            } else {
+                separator = ""
+            }
+            built.append((nonEmpty[index].text, nonEmpty[index].timings, separator))
+        }
+        segments = built
+        text = built.map { $0.text + $0.trailingSeparator }.joined()
+    }
+
+    private static func shouldJoinWithoutSpace(previous: String, next: String) -> Bool {
+        guard let last = previous.unicodeScalars.last,
+              let first = next.unicodeScalars.first else {
+            return false
+        }
+        return isSpacelessCJKScalar(last) && isSpacelessCJKScalar(first)
+    }
+
+    private static func isSpacelessCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x4E00...0x9FFF, // CJK Unified Ideographs
+             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+             0xF900...0xFAFF, // CJK Compatibility Ideographs
+             0x3040...0x309F, // Hiragana
+             0x30A0...0x30FF, // Katakana
+             0x3001...0x303F, // CJK Symbols & Punctuation (excludes 0x3000 ideographic space)
+             0xFF01...0xFFEF: // Halfwidth and Fullwidth Forms
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -46,7 +84,7 @@ struct TranscriptPauses {
         for segment in input.segments {
             let segmentOffsets = Self.alignedOffsets(in: segment.text, timings: segment.timings)
             offsets.append(contentsOf: segmentOffsets.lazy.map { baseOffset + $0 })
-            baseOffset += segment.text.utf16.count + 1
+            baseOffset += segment.text.utf16.count + segment.trailingSeparator.utf16.count
         }
     }
 

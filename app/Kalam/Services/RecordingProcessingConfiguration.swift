@@ -4,6 +4,7 @@ import KalamTextEngine
 /// The model and text pipeline captured when a recording commits.
 struct RecordingProcessingConfiguration: Sendable {
     let model: ASRService.RecordingModel
+    let asrOptions: ASRTranscriptionOptions
     let postProcessor: TranscriptPostProcessor
 
     @MainActor
@@ -13,8 +14,10 @@ struct RecordingProcessingConfiguration: Sendable {
         dictionaryEngine: CompiledReplacementEngine = CustomDictionaryManager.shared.currentCompiledEngine
     ) {
         self.model = model
+        let cleanupConfig = TextCleanupConfiguration.load(from: defaults)
+        asrOptions = ASRTranscriptionOptions(cleanupConfig: cleanupConfig)
         postProcessor = TranscriptPostProcessor(
-            cleanupConfig: TextCleanupConfiguration.load(from: defaults),
+            cleanupConfig: cleanupConfig,
             dictionaryEngine: dictionaryEngine,
             defaults: defaults
         )
