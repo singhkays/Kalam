@@ -13,7 +13,7 @@ final class ASRModelSelectionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: library) }
         let configuration = try makeConfiguration(.v2, in: library)
         let service = ASRService(loadModel: { _, _, _, config in
-            AsrManager(config: config)
+            ParakeetASRBackend(manager: AsrManager(config: config))
         }, warmUpHook: { _ in })
         try await service.initialize(using: configuration)
         guard case .ready(let model) = await service.recordingAvailability(for: configuration.asrSelection) else {
@@ -169,6 +169,104 @@ final class ASRModelSelectionTests: XCTestCase {
         XCTAssertEqual(pasted, ["call Alex at $5", "um call Jordan at five dollars"])
     }
 
+    func testInFlightCohereDictationFreezesTranscriptModeWithoutReloadingModel() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.cohere2Nano, in: library)
+
+        let suite = "KalamCohereFrozenOptions-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var cleanup = TextCleanupConfiguration.defaults
+        cleanup.enabled = true
+        cleanup.removeFillers = true
+        cleanup.grammarMode = .off
+        cleanup.save(to: defaults)
+        defaults.set(false, forKey: "internal.latency.speculativeAsrEnabled")
+        defaults.set(60, forKey: "internal.latency.postRollMinMs")
+        defaults.set(80, forKey: "internal.latency.postRollMaxMs")
+        defaults.set(false, forKey: "internal.latency.snrAwareEnabled")
+
+        let recorder = MockCohereBackend()
+        let loadCount = ExpectationCounter()
+        let service = ASRService(loadModel: { _, _, _, _ in
+            await loadCount.increment()
+            return recorder
+        }, warmUpHook: { _ in }, integrityVerifier: ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
+        try await service.initialize(using: config)
+        guard case .ready(let model) = await service.recordingAvailability(for: config.asrSelection) else {
+            return XCTFail("Expected ready Cohere recording model")
+        }
+
+        let element = AXUIElementCreateSystemWide()
+        let pid: pid_t = 6124
+        let board = NSPasteboard(name: NSPasteboard.Name("CohereFrozenOptions.\(UUID().uuidString)"))
+        var strategies = PasteService.PasteStrategies()
+        strategies.pasteboard = board
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.activeModifierFlags = { [] }
+        strategies.frontmostPID = { pid }
+        strategies.frontmostBundleID = { "com.example.SyntheticEditor" }
+        strategies.bundleIDForPID = { _ in "com.example.SyntheticEditor" }
+        strategies.axGetPid = { _ in pid }
+        strategies.getElementRole = { _ in kAXTextAreaRole as String }
+        strategies.getElementSubrole = { _ in nil }
+        strategies.resolveFocusedElement = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "SyntheticEditor", strategy: "test"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            .success(AccessibilityFocusedElementResolution(element: element, appName: "SyntheticEditor", strategy: "test"))
+        }
+        strategies.getElementValue = { _ in nil }
+        strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.postUnicodeText = { _ in true }
+        strategies.sleepMilliseconds = { ms in try await Task.sleep(for: .milliseconds(ms)) }
+
+        let runtime = DictationRuntime(
+            asr: service,
+            selectedASRModel: { config.asrSelection },
+            paster: PasteService(strategies: strategies),
+            defaults: defaults
+        )
+        runtime.frontmostPIDOverrideForTesting = { pid }
+        let destination = PasteService.Destination(pid: pid, name: "Editor", isAlive: { true })
+
+        _ = runtime.beginSyntheticRecordingForTesting(
+            recordingModel: model,
+            destination: destination,
+            targetElement: element,
+            transportTag: "builtin"
+        )
+        runtime.feedSyntheticBufferForTesting(try makeSpeechBuffer())
+
+        // Mutate removeFillers mid-recording: must NOT affect in-flight recording or trigger reload.
+        cleanup.removeFillers = false
+        cleanup.save(to: defaults)
+
+        let firstWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        await firstWork.value
+
+        // Next recording starts after edit and picks up .verbatim.
+        _ = runtime.beginSyntheticRecordingForTesting(
+            recordingModel: model,
+            destination: destination,
+            targetElement: element,
+            transportTag: "builtin"
+        )
+        runtime.feedSyntheticBufferForTesting(try makeSpeechBuffer())
+        let secondWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        await secondWork.value
+
+        let modes = await recorder.recordedOptions.map(\.cohereTranscriptMode)
+        let loads = await loadCount.value
+        XCTAssertEqual(modes, [.clean, .verbatim])
+        XCTAssertEqual(loads, 1, "Toggling removeFillers must not reload Cohere models")
+    }
+
     private func makeSpeechBuffer() throws -> AVAudioPCMBuffer {
         let format = try XCTUnwrap(AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false
@@ -192,7 +290,7 @@ final class ASRModelSelectionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: library) }
         let ready = try makeConfiguration(.v2, in: library)
         let service = ASRService(loadModel: { _, _, _, config in
-            AsrManager(config: config)
+            ParakeetASRBackend(manager: AsrManager(config: config))
         }, warmUpHook: { _ in })
         try await service.initialize(using: ready)
 
@@ -449,7 +547,7 @@ final class ASRModelSelectionTests: XCTestCase {
         let probe = ASRConfigurationProbe()
         let service = ASRService { _, _, version, config in
             await probe.record(version: version, config: config)
-            return AsrManager(config: config)
+            return ParakeetASRBackend(manager: AsrManager(config: config))
         }
 
         try await service.initialize(using: ultra)
@@ -559,7 +657,7 @@ final class ASRModelSelectionTests: XCTestCase {
         let started = ExpectationFlag()
         let cancelled = ExpectationFlag()
         let service = ASRService(
-            loadModel: { _, _, _, _ in AsrManager() },
+            loadModel: { _, _, _, _ in ParakeetASRBackend(manager: AsrManager()) },
             warmUpHook: { _ in
                 await started.mark()
                 while !Task.isCancelled {
@@ -590,6 +688,185 @@ final class ASRModelSelectionTests: XCTestCase {
             [46_400, 110_400, 240_000]
         )
     }
+
+    func testCohereBackendReceivesCleanModeWhenRemoveFillersEnabledAndVerbatimOtherwise() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        var config = try makeConfiguration(.cohere2Nano, in: library)
+
+        let recorder = MockCohereBackend()
+        let service = ASRService(loadModel: { _, _, _, _ in recorder }, warmUpHook: { _ in })
+
+        config.textCleanup.enabled = true
+        config.textCleanup.removeFillers = true
+        _ = try await service.transcribe(samples: [0.1, 0.2], using: config)
+
+        config.textCleanup.enabled = true
+        config.textCleanup.removeFillers = false
+        _ = try await service.transcribe(samples: [0.1, 0.2], using: config)
+
+        config.textCleanup.enabled = false
+        config.textCleanup.removeFillers = true
+        _ = try await service.transcribe(samples: [0.1, 0.2], using: config)
+
+        let recordedOptions = await recorder.recordedOptions
+        XCTAssertEqual(
+            recordedOptions.map(\.cohereTranscriptMode),
+            [.clean, .verbatim, .verbatim]
+        )
+    }
+
+    func testPrimeWindowReuseSkipsBackendWithoutBatchWindowReuseSupport() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.cohere2Nano, in: library)
+
+        let recorder = MockCohereBackend()
+        let service = ASRService(loadModel: { _, _, _, _ in recorder }, warmUpHook: { _ in })
+        try await service.initialize(using: config)
+
+        let context = BatchWindowReuseContext(maximumEntries: 4)
+        await service.primeWindowReuse(samples: [0.1, 0.2], context: context)
+        guard case .ready(let model) = await service.recordingAvailability(for: config.asrSelection) else {
+            return XCTFail("Expected ready Cohere recording model")
+        }
+        await service.primeWindowReuse(samples: [0.1, 0.2], context: context, recordingModel: model)
+
+        let calls = await recorder.recordedOptions.count
+        XCTAssertEqual(calls, 0, "primeWindowReuse must be a no-op for backends that do not support BatchWindowReuseContext")
+    }
+
+    func testASRTranscriptConvertsCohereWordTokenTimings() {
+        let timings = [
+            TokenTiming(token: "▁hello", tokenId: -1, startTime: 0.1, endTime: 0.4, confidence: 0.9),
+            TokenTiming(token: "▁world", tokenId: -1, startTime: 1.2, endTime: 1.5, confidence: 0.95),
+        ]
+        let transcript = ASRTranscript(text: "hello world", duration: 2.0, tokenTimings: timings)
+
+        XCTAssertEqual(transcript.timings.count, 2)
+        XCTAssertEqual(transcript.timings[0].piece, " hello")
+        XCTAssertEqual(transcript.timings[0].start, 0.1, accuracy: 0.001)
+        XCTAssertEqual(transcript.timings[0].end, 0.4, accuracy: 0.001)
+        XCTAssertEqual(transcript.timings[1].piece, " world")
+        XCTAssertEqual(transcript.timings[1].start, 1.2, accuracy: 0.001)
+        XCTAssertEqual(transcript.timings[1].end, 1.5, accuracy: 0.001)
+    }
+
+    func testDefaultWaitTimeoutMatchesModelFamily() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        let cohereConfig = try makeConfiguration(.cohere2Nano, in: library)
+        let parakeetV2Config = try makeConfiguration(.v2, in: library)
+        let ultraConfig = try makeConfiguration(.ultra, in: library)
+
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+
+        let cohereInit = Task { try await service.initialize(using: cohereConfig) }
+        try await loader.waitForStart(.cohere2Nano)
+        guard case .loading(let cohereModel) = await service.recordingAvailability(for: cohereConfig.asrSelection) else {
+            await loader.finish(.cohere2Nano, fails: true)
+            return XCTFail("Expected loading Cohere model")
+        }
+        XCTAssertEqual(cohereModel.defaultWaitTimeout, .seconds(60))
+        await loader.finish(.cohere2Nano, fails: false)
+        try await cohereInit.value
+
+        let v2Init = Task { try await service.initialize(using: parakeetV2Config) }
+        try await loader.waitForStart(.v2)
+        guard case .loading(let v2Model) = await service.recordingAvailability(for: parakeetV2Config.asrSelection) else {
+            await loader.finish(.v2, fails: true)
+            return XCTFail("Expected loading v2 model")
+        }
+        XCTAssertEqual(v2Model.defaultWaitTimeout, .seconds(30))
+        await loader.finish(.v2, fails: false)
+        try await v2Init.value
+
+        let ultraInit = Task { try await service.initialize(using: ultraConfig) }
+        try await loader.waitForStart(.ultra)
+        guard case .loading(let ultraModel) = await service.recordingAvailability(for: ultraConfig.asrSelection) else {
+            await loader.finish(.ultra, fails: true)
+            return XCTFail("Expected loading ultra model")
+        }
+        XCTAssertEqual(ultraModel.defaultWaitTimeout, .seconds(30))
+        await loader.finish(.ultra, fails: false)
+        try await ultraInit.value
+    }
+
+    func testStartOrJoinRecordingLoadStartsParallelLoadWhenInstalledAndBlocksWhenMissing() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        var missingConfig = ModelsConfiguration.defaults
+        missingConfig.asrVersion = .cohere2Nano
+        try missingConfig.setModelLibraryURL(library)
+
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+
+        let missingAvailability = await service.startOrJoinRecordingLoad(using: missingConfig)
+        guard case .blocked = missingAvailability else {
+            return XCTFail("Expected .blocked when model files are missing")
+        }
+        let startsAfterMissing = await loader.startCount
+        XCTAssertEqual(startsAfterMissing, 0)
+
+        let installedConfig = try makeConfiguration(.cohere2Nano, in: library)
+        let startedAvailability = await service.startOrJoinRecordingLoad(using: installedConfig)
+        guard case .loading(let model) = startedAvailability else {
+            return XCTFail("Expected .loading when installed model is not yet loaded")
+        }
+        try await loader.waitForStart(.cohere2Nano)
+
+        let joinedInit = Task { try await service.initialize(using: installedConfig) }
+        let waiting = Task { await model.waitUntilReady() }
+        await loader.finish(.cohere2Nano, fails: false)
+
+        try await joinedInit.value
+        let outcome = await waiting.value
+        XCTAssertEqual(outcome, .ready)
+        let totalStarts = await loader.startCount
+        XCTAssertEqual(totalStarts, 1, "Concurrent initialize must join the in-flight recording load")
+    }
+
+    func testStartOrJoinRecordingLoadDoesNotBypassCustomTrustBlock() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.cohere2Nano, in: library)
+
+        let suite = "KalamTrustBlock-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let modelDir = ASRModelVersion.cohere2Nano.directory(in: library)
+        XCTAssertTrue(verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: .cohere2Nano).isVerified)
+
+        // Tamper with a file after TOFU so initialize() records a trust/tamper block.
+        let encoderMIL = modelDir.appendingPathComponent("cohere_encoder_v3.mlmodelc/model.mil")
+        try Data("tampered program {}".utf8).write(to: encoderMIL)
+
+        let loader = ControlledModelLoader()
+        let service = ASRService(
+            loadModel: loader.load,
+            warmUpHook: { _ in },
+            integrityVerifier: verifier
+        )
+
+        do {
+            try await service.initialize(using: config)
+            XCTFail("Expected integrity mismatch error")
+        } catch {
+            // Expected tampered failure
+        }
+
+        let availability = await service.startOrJoinRecordingLoad(using: config)
+        guard case .blocked = availability else {
+            return XCTFail("startOrJoinRecordingLoad must stay .blocked after an integrity error")
+        }
+        let starts = await loader.startCount
+        XCTAssertEqual(starts, 0)
+    }
 }
 
 private actor ExpectationFlag {
@@ -609,10 +886,10 @@ private actor ExpectationFlag {
 
 private actor ControlledModelLoader {
     private(set) var startCount = 0
-    private var loads: [ASRModelVersion: CheckedContinuation<AsrManager, Error>] = [:]
+    private var loads: [ASRModelVersion: CheckedContinuation<any ASRBackend, Error>] = [:]
 
-    func load(_ directory: URL, _ library: URL, _ version: ASRModelVersion, _: ASRConfig) async throws -> AsrManager {
-        XCTAssertEqual(directory.deletingLastPathComponent().path, library.path)
+    func load(_ directory: URL, _ library: URL, _ version: ASRModelVersion, _: ASRConfig) async throws -> any ASRBackend {
+        XCTAssertTrue(directory.path.hasPrefix(library.path + "/"))
         startCount += 1
         return try await withCheckedThrowingContinuation { continuation in
             loads[version] = continuation
@@ -632,8 +909,26 @@ private actor ControlledModelLoader {
         if fails {
             load?.resume(throwing: CocoaError(.fileReadCorruptFile))
         } else {
-            load?.resume(returning: AsrManager())
+            load?.resume(returning: ParakeetASRBackend(manager: AsrManager()))
         }
+    }
+}
+
+private actor MockCohereBackend: ASRBackend {
+    nonisolated let supportsBatchWindowReuse = false
+    private(set) var recordedOptions: [ASRTranscriptionOptions] = []
+
+    func warmUp(ladderSeconds _: [Double]) async throws -> Int {
+        1
+    }
+
+    func transcribe(
+        pcm _: [Float],
+        reuse _: BatchWindowReuseContext?,
+        options: ASRTranscriptionOptions
+    ) async throws -> ASRTranscript {
+        recordedOptions.append(options)
+        return ASRTranscript(text: "ok")
     }
 }
 
@@ -642,5 +937,13 @@ private actor ASRConfigurationProbe {
 
     func record(version: ASRModelVersion, config: ASRConfig) {
         entries.append((version, config))
+    }
+}
+
+private actor ExpectationCounter {
+    private(set) var value = 0
+
+    func increment() {
+        value += 1
     }
 }

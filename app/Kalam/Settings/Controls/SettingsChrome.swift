@@ -148,6 +148,7 @@ extension ASRModelVersion {
         case .v2: return "Parakeet TDT v2"
         case .ultra: return "Parakeet Ultra"
         case .tdtCtc110m: return "Parakeet TDT-CTC 110M"
+        case .cohere2Nano: return "Cohere Transcribe 2.0 Nano"
         }
     }
 
@@ -156,6 +157,7 @@ extension ASRModelVersion {
         case .v2: return "Parakeet v2"
         case .ultra: return "Parakeet Ultra"
         case .tdtCtc110m: return "Parakeet 110m"
+        case .cohere2Nano: return "Cohere 2.0 Nano"
         }
     }
 
@@ -164,6 +166,7 @@ extension ASRModelVersion {
         case .v2: return "v2"
         case .ultra: return "Ultra"
         case .tdtCtc110m: return "110M"
+        case .cohere2Nano: return "Nano"
         }
     }
 
@@ -172,6 +175,7 @@ extension ASRModelVersion {
         case .v2: return "English only (default)"
         case .ultra: return "25 European languages"
         case .tdtCtc110m: return "English, smaller download"
+        case .cohere2Nano: return "14 global languages (auto-detect)"
         }
     }
 
@@ -180,6 +184,7 @@ extension ASRModelVersion {
         case .v2: return "English-only"
         case .ultra: return "Multilingual · 25 European languages"
         case .tdtCtc110m: return "Lightweight"
+        case .cohere2Nano: return "Multilingual · 14 global languages"
         }
     }
 }

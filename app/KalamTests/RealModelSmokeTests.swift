@@ -79,12 +79,13 @@ final class RealModelSmokeTests: XCTestCase {
         let (entered, publishEntered) = AsyncStream.makeStream(of: Void.self)
         let (resumeLoad, publishResume) = AsyncStream.makeStream(of: Void.self)
         let service = ASRService(loadModel: { directory, _, version, managerConfig in
-            if version == .ultra { return AsrManager(config: managerConfig) }
+            if version == .ultra { return ParakeetASRBackend(manager: AsrManager(config: managerConfig)) }
             publishEntered.yield(())
             publishEntered.finish()
             for await _ in resumeLoad { break }
-            let models = try await AsrModels.load(from: directory, version: version.fluidAudioVersion)
-            return AsrManager(config: managerConfig, models: models)
+            let fluidVersion = try XCTUnwrap(version.fluidAudioVersion)
+            let models = try await AsrModels.load(from: directory, version: fluidVersion)
+            return ParakeetASRBackend(manager: AsrManager(config: managerConfig, models: models))
         }, warmUpHook: { _ in }, integrityVerifier: integrityVerifier)
         let initialization = Task {
             defer { publishEntered.finish() }
@@ -185,7 +186,8 @@ final class RealModelSmokeTests: XCTestCase {
                 "No model folder at \(folder.path). Place models in <repo>/Models or set KALAM_MODEL_LIBRARY."
             )
         }
-        guard AsrModels.modelsExist(at: folder, version: version.fluidAudioVersion) else {
+        guard let fluidVersion = version.fluidAudioVersion,
+              AsrModels.modelsExist(at: folder, version: fluidVersion) else {
             throw XCTSkip("Incomplete model folder at \(folder.path).")
         }
         guard let fixture = Self.fixtureURL() else {
@@ -205,7 +207,8 @@ final class RealModelSmokeTests: XCTestCase {
         XCTAssertTrue(ModelHub.offlineMode, "ModelHub.offlineMode must be true (no network entitlement)")
 
         let loadStart = Date()
-        let models = try await AsrModels.load(from: folder, version: version.fluidAudioVersion)
+        let fluidVersion = try XCTUnwrap(version.fluidAudioVersion)
+        let models = try await AsrModels.load(from: folder, version: fluidVersion)
         let loadTime = Date().timeIntervalSince(loadStart)
 
         // Mirror ASRService.initialize's production config shape exactly.

@@ -2,12 +2,20 @@ import Foundation
 @preconcurrency import FluidAudio
 import KalamTextEngine
 
+// MARK: - ASR Engine Family
+
+public enum ASREngineFamily: Equatable, Sendable {
+    case parakeetTDT
+    case cohereTranscribe
+}
+
 // MARK: - ASR Model Version
 
 public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
     case v2 = "v2"
     case ultra
     case tdtCtc110m = "110m"
+    case cohere2Nano = "cohere-2.0-nano"
     
     public var id: String { rawValue }
     
@@ -19,6 +27,8 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
             return "Parakeet Ultra (Multilingual)"
         case .tdtCtc110m:
             return "Parakeet TDT-CTC 110M (Lightweight)"
+        case .cohere2Nano:
+            return "Cohere Transcribe 2.0 Nano (14 Languages)"
         }
     }
 
@@ -30,10 +40,21 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
             return "25 European languages"
         case .tdtCtc110m:
             return "Fastest • Lower memory usage • 3.6% WER"
+        case .cohere2Nano:
+            return "14 languages incl. Arabic, Chinese, Japanese, Korean, Vietnamese • Auto-detect"
+        }
+    }
+
+    public var engineFamily: ASREngineFamily {
+        switch self {
+        case .v2, .ultra, .tdtCtc110m:
+            return .parakeetTDT
+        case .cohere2Nano:
+            return .cohereTranscribe
         }
     }
     
-    public var fluidAudioVersion: AsrModelVersion {
+    public var fluidAudioVersion: AsrModelVersion? {
         switch self {
         case .v2:
             return .v2
@@ -41,6 +62,8 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
             return .ultra
         case .tdtCtc110m:
             return .tdtCtc110m
+        case .cohere2Nano:
+            return nil
         }
     }
     
@@ -49,6 +72,7 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         case .v2: return "~450 MB"
         case .ultra: return "~630 MB"
         case .tdtCtc110m: return "~220 MB"
+        case .cohere2Nano: return "~560 MB"
         }
     }
 
@@ -57,10 +81,15 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         case .v2: return .parakeetV2
         case .ultra: return .parakeetUltra
         case .tdtCtc110m: return .parakeetTdtCtc110m
+        case .cohere2Nano: return .cohereTranscribe2NanoCoreml
         }
     }
 
     var repositoryFolderName: String { repository.folderName }
+
+    var repositoryRootFolderName: String {
+        repositoryFolderName.split(separator: "/").first.map(String.init) ?? repositoryFolderName
+    }
 
     func directory(in library: URL) -> URL {
         library.appendingPathComponent(repositoryFolderName, isDirectory: true)
@@ -73,6 +102,28 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         "Romanian", "Slovak", "Slovenian", "Spanish", "Swedish", "Russian",
         "Ukrainian",
     ]
+
+    public static let cohereSupportedLanguages = [
+        "Arabic", "Chinese", "Dutch", "English", "French", "German",
+        "Greek", "Italian", "Japanese", "Korean", "Polish", "Portuguese",
+        "Spanish", "Vietnamese",
+    ]
+
+    public var supportedLanguages: [String]? {
+        switch self {
+        case .ultra: return Self.ultraSupportedLanguages
+        case .cohere2Nano: return Self.cohereSupportedLanguages
+        case .v2, .tdtCtc110m: return nil
+        }
+    }
+
+    public var isMultilingual: Bool {
+        supportedLanguages != nil
+    }
+
+    public var supportsBatchWindowReuse: Bool {
+        engineFamily == .parakeetTDT
+    }
 
     public var requiredModelDirectoryNames: [String] {
         switch self {
@@ -95,6 +146,12 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
                 "Preprocessor.mlmodelc",
                 "Decoder.mlmodelc",
                 "JointDecision.mlmodelc",
+            ]
+        case .cohere2Nano:
+            return [
+                ModelNames.CohereTranscribe.encoderV3CompiledFile,
+                ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile,
+                ModelNames.CohereTranscribe.alignmentHeadCompiledFile,
             ]
         }
     }
@@ -291,7 +348,12 @@ struct ModelsConfiguration: Equatable, Sendable {
                 return .modelLibraryNotConfigured
             }
 
-            let exists = AsrModels.modelsExist(at: expectedDirectory, version: version.fluidAudioVersion)
+            let exists: Bool
+            if let fluidVersion = version.fluidAudioVersion {
+                exists = AsrModels.modelsExist(at: expectedDirectory, version: fluidVersion)
+            } else {
+                exists = Self.cohereModelsExist(at: expectedDirectory, version: version)
+            }
             if !exists {
                 // v3 adoption Task 6: refine with per-file knowledge so a half-
                 // finished download reports which files are missing instead of a
@@ -304,6 +366,21 @@ struct ModelsConfiguration: Equatable, Sendable {
             }
 
             return .installed(path: expectedPath)
+        }
+    }
+
+    private static func cohereModelsExist(at directory: URL, version: ASRModelVersion) -> Bool {
+        let fm = FileManager.default
+        return ModelSetupSupport.requiredModelFiles(for: version).allSatisfy { name in
+            let itemURL = directory.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: itemURL.path, isDirectory: &isDir) else {
+                return false
+            }
+            if itemURL.pathExtension == "mlmodelc" {
+                return isDir.boolValue
+            }
+            return !isDir.boolValue
         }
     }
 

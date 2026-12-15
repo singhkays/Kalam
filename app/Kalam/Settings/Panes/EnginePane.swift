@@ -183,7 +183,8 @@ struct EngineCommandWell: View {
     }
 }
 
-struct EngineUltraLanguagesDisclosure: View {
+struct EngineLanguagesDisclosure: View {
+    let languages: [String]
     @Binding var isExpanded: Bool
 
     var body: some View {
@@ -194,18 +195,22 @@ struct EngineUltraLanguagesDisclosure: View {
                 HStack(spacing: 6) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
-                    Text("All 25 languages")
+                    Text("All \(languages.count) languages")
                         .font(SettingsFont.mono(11, weight: 600))
                 }
                 .foregroundStyle(Color.kInk3)
                 .padding(.vertical, 2)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isExpanded ? "All 25 languages, expanded" : "All 25 languages, collapsed")
+            .accessibilityLabel(
+                isExpanded
+                    ? "All \(languages.count) languages, expanded"
+                    : "All \(languages.count) languages, collapsed"
+            )
 
             if isExpanded {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 80), spacing: 6)], spacing: 6) {
-                    ForEach(ASRModelVersion.ultraSupportedLanguages, id: \.self) { language in
+                    ForEach(languages, id: \.self) { language in
                         Text(language)
                             .font(SettingsFont.mono(10.5))
                             .foregroundStyle(Color.kInk2)

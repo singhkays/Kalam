@@ -359,6 +359,10 @@ final class SpeculativeASRSession {
     private var windowReusePreviewCount = 0
     private var lastWindowReusePreviewSamples: Int?
 
+    #if DEBUG
+    var hasWindowReusePreviewRunnerForTesting: Bool { runWindowReusePreview != nil }
+    #endif
+
     init(
         generation: Int,
         capture: any SpeculativeASRCapture,
@@ -378,8 +382,22 @@ final class SpeculativeASRSession {
         capture: AudioRecorder,
         preparation: AudioPreparation,
         asr: ASRService,
-        recordingModel: ASRService.RecordingModel? = nil
+        recordingModel: ASRService.RecordingModel? = nil,
+        asrOptions: ASRTranscriptionOptions = .default
     ) {
+        let allowsWindowReuse = recordingModel?.selection.version.supportsBatchWindowReuse ?? true
+        let previewRunner: WindowReusePreview?
+        if allowsWindowReuse {
+            previewRunner = { samples, context in
+                if let recordingModel {
+                    await asr.primeWindowReuse(samples: samples, context: context, recordingModel: recordingModel)
+                } else {
+                    await asr.primeWindowReuse(samples: samples, context: context)
+                }
+            }
+        } else {
+            previewRunner = nil
+        }
         self.init(
             generation: generation,
             capture: capture,
@@ -387,17 +405,12 @@ final class SpeculativeASRSession {
                 if recordingModel != nil { return true }
                 return await asr.isReady
             },
-            runWindowReusePreview: { samples, context in
-                if let recordingModel {
-                    await asr.primeWindowReuse(samples: samples, context: context, recordingModel: recordingModel)
-                } else {
-                    await asr.primeWindowReuse(samples: samples, context: context)
-                }
-            },
+            runWindowReusePreview: previewRunner,
             decode: { samples, totalSnapshotCount, padMs, postProcessor in
                 await Self.decode(
                     samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
-                    postProcessor: postProcessor, preparation: preparation, asr: asr, recordingModel: recordingModel
+                    postProcessor: postProcessor, preparation: preparation, asr: asr,
+                    recordingModel: recordingModel, asrOptions: asrOptions
                 )
             }
         )
@@ -888,7 +901,8 @@ final class SpeculativeASRSession {
         postProcessor: TranscriptPostProcessor?,
         preparation: AudioPreparation,
         asr: ASRService,
-        recordingModel: ASRService.RecordingModel? = nil
+        recordingModel: ASRService.RecordingModel? = nil,
+        asrOptions: ASRTranscriptionOptions = .default
     ) async -> SpeculativeASRTaskResult {
         guard var prepared = await preparation.prepare(samples: consume samples, padMs: padMs) else {
             return .failedOrCancelled
@@ -909,7 +923,11 @@ final class SpeculativeASRSession {
         do {
             let transcript: ASRTranscript
             if let recordingModel {
-                transcript = try await asr.transcribe(samples: consume normalized, recordingModel: recordingModel)
+                transcript = try await asr.transcribe(
+                    samples: consume normalized,
+                    recordingModel: recordingModel,
+                    options: asrOptions
+                )
             } else {
                 transcript = try await asr.transcribe(samples: consume normalized)
             }

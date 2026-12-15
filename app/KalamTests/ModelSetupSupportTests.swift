@@ -465,27 +465,36 @@ final class ModelSetupSupportTests: XCTestCase {
 
     // MARK: - Per-file manifest (v3 adoption Task 6)
 
-    func testRequiredModelFilesMatchFluidAudioValidatorSource() {
+    func testRequiredModelFilesMatchFluidAudioValidatorSource() throws {
         // The manifest must be derived from the same ModelNames.ASR source the
         // FluidAudio validator uses — assert against the source itself, not
         // literals, so a FluidAudio upgrade that changes the required set fails
         // loudly here instead of silently lying in the UI.
         for version in ASRModelVersion.allCases {
             let files = ModelSetupSupport.requiredModelFiles(for: version)
-            let faVersion = version.fluidAudioVersion
+            switch version.engineFamily {
+            case .parakeetTDT:
+                let faVersion = try XCTUnwrap(version.fluidAudioVersion)
+                var expected: Set<String>
+                if faVersion == .ultra {
+                    expected = ModelNames.ASR.requiredModelsV3(precision: .int8)
+                } else if faVersion.hasFusedEncoder {
+                    expected = ModelNames.ASR.requiredModelsFused
+                } else {
+                    expected = ModelNames.ASR.requiredModels
+                }
+                expected.insert(ModelNames.ASR.vocabularyFile)
 
-            var expected: Set<String>
-            if faVersion == .ultra {
-                expected = ModelNames.ASR.requiredModelsV3(precision: .int8)
-            } else if faVersion.hasFusedEncoder {
-                expected = ModelNames.ASR.requiredModelsFused
-            } else {
-                expected = ModelNames.ASR.requiredModels
+                XCTAssertEqual(Set(files), expected, "\(version) manifest drifted from FluidAudio's required set")
+                XCTAssertTrue(files.contains(ModelNames.ASR.vocabularyFile), "\(version) manifest must include the vocab file")
+            case .cohereTranscribe:
+                XCTAssertNil(version.fluidAudioVersion)
+                XCTAssertEqual(
+                    Set(files),
+                    ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps,
+                    "\(version) manifest drifted from FluidAudio's Cohere required set"
+                )
             }
-            expected.insert(ModelNames.ASR.vocabularyFile)
-
-            XCTAssertEqual(Set(files), expected, "\(version) manifest drifted from FluidAudio's required set")
-            XCTAssertTrue(files.contains(ModelNames.ASR.vocabularyFile), "\(version) manifest must include the vocab file")
             XCTAssertFalse(files.isEmpty)
         }
     }
@@ -586,5 +595,98 @@ final class ModelSetupSupportTests: XCTestCase {
             ModelSetupSupport.downloadCommand(for: .ultra, libraryURL: nil)
                 .contains("<SELECTED_FOLDER>/parakeet-ultra")
         )
+    }
+
+    func testCohereDownloadCommandUsesSubfolderIncludesAndRootLocalDir() throws {
+        let folderURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CohereCommand-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folderURL) }
+
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(folderURL)
+
+        let command = ModelSetupSupport.downloadCommand(for: .cohere2Nano, config: config)
+
+        XCTAssertTrue(command.contains("hf download FluidInference/cohere-transcribe-2.0-nano-coreml"))
+        XCTAssertFalse(command.contains("cohere-transcribe-2.0-nano-coreml/q8"))
+        XCTAssertFalse(command.contains("cohere-transcribe-2.0-nano/q8"))
+        XCTAssertTrue(command.contains("--include \"q8/cohere_encoder_v3.mlmodelc/*\""))
+        XCTAssertTrue(command.contains("--include \"q8/cohere_decoder_cache_external_v4.mlmodelc/*\""))
+        XCTAssertTrue(command.contains("--include \"q8/cohere_alignment_head.mlmodelc/*\""))
+        XCTAssertTrue(command.contains("--include \"q8/vocab.json\""))
+        XCTAssertTrue(command.contains("--include \"q8/alignment_tokenizer.json\""))
+        XCTAssertTrue(command.contains("--local-dir '\(folderURL.path)/cohere-transcribe-2.0-nano'"))
+    }
+
+    func testCohereAvailabilityHandlesMissingPartialAndInstalledStates() throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CohereAvailability-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .cohere2Nano
+        try config.setModelLibraryURL(library)
+
+        let expectedDir = ASRModelVersion.cohere2Nano.directory(in: library)
+        XCTAssertEqual(config.availability(for: .cohere2Nano), .missingModelFolder(expectedPath: expectedDir.path))
+
+        let required = ModelSetupSupport.requiredModelFiles(for: .cohere2Nano)
+        XCTAssertEqual(required.count, 5)
+        try ModelLayoutFixture.write(Array(required.prefix(2)), to: expectedDir)
+
+        XCTAssertEqual(
+            config.availability(for: .cohere2Nano),
+            .partial(expectedPath: expectedDir.path, missing: Array(required.dropFirst(2)), total: 5)
+        )
+
+        try ModelLayoutFixture.write(required, to: expectedDir)
+        XCTAssertEqual(config.availability(for: .cohere2Nano), .installed(path: expectedDir.path))
+    }
+
+    func testCohereRepoGuardDetectsBothRootAndSubfolderPaths() {
+        let library = URL(fileURLWithPath: "/tmp/KalamModels", isDirectory: true)
+        let rootRepo = library.appendingPathComponent("cohere-transcribe-2.0-nano", isDirectory: true)
+        let subRepo = rootRepo.appendingPathComponent("q8", isDirectory: true)
+
+        XCTAssertEqual(
+            ModelSetupSupport.selectedModelRepoDisplayName(for: rootRepo),
+            ASRModelVersion.cohere2Nano.displayName
+        )
+        XCTAssertEqual(
+            ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: rootRepo),
+            library
+        )
+
+        XCTAssertEqual(
+            ModelSetupSupport.selectedModelRepoDisplayName(for: subRepo),
+            ASRModelVersion.cohere2Nano.displayName
+        )
+        XCTAssertEqual(
+            ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: subRepo),
+            library
+        )
+    }
+
+    func testNormalizedSelectedModelPreservesCohereWhenOnlyV2IsInstalled() throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CohereNormalize-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        try ModelLayoutFixture.write(
+            ModelSetupSupport.requiredModelFiles(for: .v2),
+            to: ASRModelVersion.v2.directory(in: library)
+        )
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = .cohere2Nano
+        try config.setModelLibraryURL(library)
+
+        let normalized = ModelSetupSupport.normalizedSelectedModel(in: config)
+        XCTAssertEqual(normalized.asrVersion, .cohere2Nano)
     }
 }

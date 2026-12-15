@@ -788,7 +788,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         let model = SettingsModel(store: makeBacking())
         XCTAssertEqual(model.activeSelection, .v2)
         if case .verified = model.engine {} else { XCTFail("Expected verified v2 engine") }
-        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m])
+        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m, .cohere2Nano])
         XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
 
         let ultraCommand = model.downloadCommand(for: .ultra)
@@ -796,5 +796,25 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(ultraCommand.contains("\(library.path)/parakeet-ultra"))
         XCTAssertEqual(model.activeSelection, .v2)
         XCTAssertEqual(ModelsConfiguration.load(from: suite).asrVersion, .v2)
+    }
+
+    func testUseParentModelFolderStepsUpTwoLevelsFromCohereSubfolder() async throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamCohereParent-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        let cohereDir = ASRModelVersion.cohere2Nano.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: .cohere2Nano), to: cohereDir)
+        defer { try? FileManager.default.removeItem(at: library) }
+
+        var config = ModelsConfiguration.load(from: suite)
+        config.asrVersion = .cohere2Nano
+        try config.setModelLibraryURL(cohereDir)
+        config.save(to: suite)
+
+        let backing = makeBacking()
+        let ok = await backing.useParentModelFolder()
+        XCTAssertTrue(ok)
+        XCTAssertEqual(backing.modelFolder.standardizedFileURL, library)
+        XCTAssertTrue(backing.isModelVersionInstalled(.cohere2Nano))
     }
 }

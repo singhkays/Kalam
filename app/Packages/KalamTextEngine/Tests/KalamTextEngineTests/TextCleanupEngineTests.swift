@@ -522,6 +522,34 @@ func correctionKeepsEarlierSpeechAcrossPause(cue: String) {
     #expect(TranscriptInput(chunks: [("", []), ("   ", [])]).text.isEmpty)
 }
 
+@Test func chunkJoinOmitsSpaceBetweenSpacelessCJKChunksOnly() {
+    let ja = TranscriptInput(chunks: [("  今日は ", []), ("", []), (" 晴れです  ", [])])
+    #expect(ja.text == "今日は晴れです")
+
+    let zh = TranscriptInput(chunks: [("你好，", []), ("世界！", [])])
+    #expect(zh.text == "你好，世界！")
+
+    let mixed = TranscriptInput(chunks: [("你好", []), ("world", []), ("こんにちは", [])])
+    #expect(mixed.text == "你好 world こんにちは")
+}
+
+@Test func chunkedCorrectionKeepsPauseOffsetsAlignedAfterSpacelessCJKJoin() {
+    let input = TranscriptInput(chunks: [
+        ("今日は", []),
+        ("晴れです", []),
+        ("keep the notes book Friday scratch that call Sam", timedPieces(
+            [" keep", " the", " notes", " book", " Friday", " scratch", " that", " call", " Sam"],
+            pauseBefore: [3]
+        ))
+    ])
+
+    #expect(input.text == "今日は晴れです keep the notes book Friday scratch that call Sam")
+    let result = TextCleanupEngine().clean(input, configuration: config())
+
+    #expect(result.text == "今日は晴れです keep the notes call Sam")
+    #expect(result.stats.backtrackEdits == 1)
+}
+
 @Test func chunkedCorrectionUsesAlignedPausesWithLocalClocks() {
     let input = TranscriptInput(chunks: [
         ("  save the café  ", timedPieces([" wrong", " text"], pauseBefore: [1])),

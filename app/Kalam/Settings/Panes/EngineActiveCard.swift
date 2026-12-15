@@ -214,8 +214,8 @@ struct EngineActiveCard: View {
                 .foregroundStyle(Color.kInk2)
                 .fixedSize(horizontal: false, vertical: true)
 
-                if row.version == .ultra {
-                    EngineUltraLanguagesDisclosure(isExpanded: $showAllLanguages)
+                if let languages = row.version.supportedLanguages {
+                    EngineLanguagesDisclosure(languages: languages, isExpanded: $showAllLanguages)
                         .padding(.top, 8)
                 }
 

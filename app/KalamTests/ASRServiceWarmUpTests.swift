@@ -97,7 +97,7 @@ final class ASRServiceWarmUpTests: XCTestCase {
         let started = WarmUpFlag()
         let cancelled = WarmUpFlag()
         let service = ASRService(
-            loadModel: { _, _, _, cfg in AsrManager(config: cfg) },
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
             warmUpHook: { _ in
                 await started.mark()
                 while !Task.isCancelled {
@@ -129,7 +129,7 @@ final class ASRServiceWarmUpTests: XCTestCase {
 
         let thermalFlag = WarmUpFlag()
         let thermalService = ASRService(
-            loadModel: { _, _, _, cfg in AsrManager(config: cfg) },
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
             warmUpHook: { _ in await thermalFlag.mark() },
             warmUpEnvironment: { (.serious, false) },
             integrityVerifier: makeIsolatedVerifier(suiteName: "WarmUpThermal.\(UUID().uuidString)")
@@ -141,7 +141,7 @@ final class ASRServiceWarmUpTests: XCTestCase {
 
         let lowPowerFlag = WarmUpFlag()
         let lowPowerService = ASRService(
-            loadModel: { _, _, _, cfg in AsrManager(config: cfg) },
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
             warmUpHook: { _ in await lowPowerFlag.mark() },
             warmUpEnvironment: { (.nominal, true) },
             integrityVerifier: makeIsolatedVerifier(suiteName: "WarmUpLPM.\(UUID().uuidString)")
@@ -153,7 +153,7 @@ final class ASRServiceWarmUpTests: XCTestCase {
 
         let nominalFlag = WarmUpFlag()
         let nominalService = ASRService(
-            loadModel: { _, _, _, cfg in AsrManager(config: cfg) },
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
             warmUpHook: { _ in await nominalFlag.mark() },
             warmUpEnvironment: { (.nominal, false) },
             integrityVerifier: makeIsolatedVerifier(suiteName: "WarmUpNominal.\(UUID().uuidString)")
@@ -162,6 +162,142 @@ final class ASRServiceWarmUpTests: XCTestCase {
         await nominalFlag.waitUntilTrue()
         let nominalRan = await nominalFlag.value
         XCTAssertTrue(nominalRan, "Nominal idle conditions must run warmup")
+    }
+
+    func testCohereWarmUpRunsAndPreemptsOnRecordingAvailability() async throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamCohereWarmUp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfig(.cohere2Nano, in: library)
+
+        let started = WarmUpFlag()
+        let cancelled = WarmUpFlag()
+        let backend = SuspendingWarmUpBackend(onStart: { await started.mark() }, onCancel: { await cancelled.mark() })
+        let service = ASRService(
+            loadModel: { _, _, _, _ in backend },
+            warmUpEnvironment: { (.nominal, false) },
+            integrityVerifier: makeIsolatedVerifier(suiteName: "WarmUpCohere.\(UUID().uuidString)")
+        )
+
+        try await service.initialize(using: config)
+        await started.waitUntilTrue()
+        let warmUpStarted = await started.value
+        XCTAssertTrue(warmUpStarted)
+
+        guard case .ready = await service.recordingAvailability(for: config.asrSelection) else {
+            return XCTFail("Expected .ready availability for Cohere")
+        }
+        await cancelled.waitUntilTrue()
+        let wasCancelled = await cancelled.value
+        XCTAssertTrue(wasCancelled, "Recording availability must preempt Cohere warmup")
+    }
+
+    func testReWarmIfIdleRunsAfterWakeAndRespectsIdleThresholdAndThermalPolicy() async throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KalamReWarm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfig(in: library)
+
+        let counter = WarmUpCounter()
+        let allowWarmUp = WarmUpEnvState()
+        let service = ASRService(
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
+            warmUpHook: { _ in await counter.increment() },
+            warmUpEnvironment: { allowWarmUp.current() },
+            integrityVerifier: makeIsolatedVerifier(suiteName: "ReWarm.\(UUID().uuidString)")
+        )
+
+        try await service.initialize(using: config)
+        await counter.waitUntil(atLeast: 1)
+
+        // With a recent lastActiveAt, a 15-minute idle threshold skips re-warm.
+        await service.reWarmIfIdle(afterIdleSeconds: 15 * 60)
+        try await Task.sleep(for: .milliseconds(40))
+        var count = await counter.value
+        XCTAssertEqual(count, 1)
+
+        // When lastActiveAt is older than the threshold, re-warm runs.
+        await service.setLastActiveForTesting(.now - .seconds(16 * 60))
+        await service.reWarmIfIdle(afterIdleSeconds: 15 * 60)
+        await counter.waitUntil(atLeast: 2)
+        count = await counter.value
+        XCTAssertEqual(count, 2)
+
+        // Serious thermal pressure skips wake re-warm (afterIdleSeconds: nil).
+        allowWarmUp.set(thermalState: .serious, lowPower: false)
+        await service.reWarmIfIdle()
+        try await Task.sleep(for: .milliseconds(40))
+        count = await counter.value
+        XCTAssertEqual(count, 2)
+
+        // Returning to nominal allows wake re-warm (afterIdleSeconds: nil).
+        allowWarmUp.set(thermalState: .nominal, lowPower: false)
+        await service.reWarmIfIdle()
+        await counter.waitUntil(atLeast: 3)
+        count = await counter.value
+        XCTAssertEqual(count, 3)
+    }
+}
+
+private final class WarmUpEnvState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var thermal: ProcessInfo.ThermalState = .nominal
+    private var lowPower = false
+
+    func set(thermalState: ProcessInfo.ThermalState, lowPower: Bool) {
+        lock.lock()
+        thermal = thermalState
+        self.lowPower = lowPower
+        lock.unlock()
+    }
+
+    func current() -> (ProcessInfo.ThermalState, Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (thermal, lowPower)
+    }
+}
+
+private actor WarmUpCounter {
+    private(set) var value = 0
+
+    func increment() {
+        value += 1
+    }
+
+    func waitUntil(atLeast target: Int) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while value < target && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+private final class SuspendingWarmUpBackend: ASRBackend {
+    let supportsBatchWindowReuse = false
+    private let onStart: @Sendable () async -> Void
+    private let onCancel: @Sendable () async -> Void
+
+    init(onStart: @escaping @Sendable () async -> Void, onCancel: @escaping @Sendable () async -> Void) {
+        self.onStart = onStart
+        self.onCancel = onCancel
+    }
+
+    func warmUp(ladderSeconds _: [Double]) async throws -> Int {
+        await onStart()
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        await onCancel()
+        throw CancellationError()
+    }
+
+    func transcribe(
+        pcm _: [Float],
+        reuse _: BatchWindowReuseContext?,
+        options _: ASRTranscriptionOptions
+    ) async throws -> ASRTranscript {
+        ASRTranscript(text: "")
     }
 }
 
@@ -181,9 +317,9 @@ private actor WarmUpFlag {
 }
 
 private actor WarmUpControlledLoader {
-    private var loads: [ASRModelVersion: CheckedContinuation<AsrManager, Error>] = [:]
+    private var loads: [ASRModelVersion: CheckedContinuation<any ASRBackend, Error>] = [:]
 
-    func load(_: URL, _: URL, _ version: ASRModelVersion, _ config: ASRConfig) async throws -> AsrManager {
+    func load(_: URL, _: URL, _ version: ASRModelVersion, _ config: ASRConfig) async throws -> any ASRBackend {
         try await withCheckedThrowingContinuation { continuation in
             loads[version] = continuation
         }
@@ -199,6 +335,6 @@ private actor WarmUpControlledLoader {
 
     func finish(_ version: ASRModelVersion) {
         let load = loads.removeValue(forKey: version)
-        load?.resume(returning: AsrManager())
+        load?.resume(returning: ParakeetASRBackend(manager: AsrManager()))
     }
 }

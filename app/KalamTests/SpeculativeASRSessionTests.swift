@@ -236,6 +236,36 @@ final class SpeculativeASRSessionTests: XCTestCase {
         XCTAssertNil(session.windowReuseContext(for: 300, startSampleOffset: committed))
     }
 
+    func testCohereRecordingModelDisablesWindowReusePreviewRunner() async throws {
+        let cohereSelection = ASRModelSelection(version: .cohere2Nano, library: nil, ultraAlternateChunking: false)
+        let cohereASR = ASRService(testingSelection: cohereSelection) { _, _ in ASRTranscript(text: "") }
+        guard case .ready(let cohereModel) = await cohereASR.recordingAvailability(for: cohereSelection) else {
+            return XCTFail("Expected ready Cohere testing model")
+        }
+        let cohereSession = SpeculativeASRSession(
+            generation: 1,
+            capture: AudioRecorder(),
+            preparation: AudioPreparation(),
+            asr: cohereASR,
+            recordingModel: cohereModel
+        )
+        XCTAssertFalse(cohereSession.hasWindowReusePreviewRunnerForTesting)
+
+        let parakeetSelection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let parakeetASR = ASRService(testingSelection: parakeetSelection) { _, _ in ASRTranscript(text: "") }
+        guard case .ready(let parakeetModel) = await parakeetASR.recordingAvailability(for: parakeetSelection) else {
+            return XCTFail("Expected ready Parakeet testing model")
+        }
+        let parakeetSession = SpeculativeASRSession(
+            generation: 2,
+            capture: AudioRecorder(),
+            preparation: AudioPreparation(),
+            asr: parakeetASR,
+            recordingModel: parakeetModel
+        )
+        XCTAssertTrue(parakeetSession.hasWindowReusePreviewRunnerForTesting)
+    }
+
     private var processor: TranscriptPostProcessor {
         TranscriptPostProcessor(
             cleanupConfig: .defaults,

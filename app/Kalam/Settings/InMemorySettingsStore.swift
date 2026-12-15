@@ -171,7 +171,10 @@ final class InMemorySettingsStore: SettingsBacking {
     }
 
     func useParentModelFolder() async -> Bool {
-        applyModelFolderForTesting(modelFolder.deletingLastPathComponent(), presence: .missing)
+        applyModelFolderForTesting(
+            ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: modelFolder),
+            presence: .missing
+        )
         return false
     }
 

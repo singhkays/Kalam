@@ -76,7 +76,7 @@ Core files:
 - `Services/SpeechQualityGuard.swift`
   - Rejects noise/near-silence clips before ASR (Parakeet hallucinates fillers on boosted room tone)
 - `Services/RecordingProcessingConfiguration.swift`
-  - Captures one frozen `RecordingModel` and `TranscriptPostProcessor` (cleanup configuration, ITN span limit, and compiled dictionary) when a recording commits so mid-recording edits apply on the next recording
+  - Captures one frozen `RecordingModel`, `ASRTranscriptionOptions` (such as Cohere `.clean`/`.verbatim` mode derived from filler removal), and `TranscriptPostProcessor` (cleanup configuration, ITN span limit, and compiled dictionary) when a recording commits so mid-recording edits apply on the next recording
 - `Services/TranscriptPostProcessor.swift`
   - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots (with frozen ITN span limit), off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
 - `Services/AudioDeviceMonitor.swift`
@@ -667,7 +667,7 @@ UserDefaults keys include:
 
 ## Model Setup
 
-Kalam requires Parakeet TDT models for on-device transcription. Models are loaded from a local folder you choose.
+Kalam supports Parakeet TDT models and Cohere Transcribe 2.0 Nano for on-device transcription. Models are loaded from a local folder you choose.
 
 ### Quick Setup
 
@@ -701,9 +701,15 @@ Kalam requires Parakeet TDT models for on-device transcription. Models are loade
      --include "Preprocessor.mlmodelc/*" "Encoder.mlmodelc/*" \
      "Decoder.mlmodelc/*" "JointDecisionv3.mlmodelc/*" "parakeet_vocab.json" \
      --local-dir ~/Models/FluidAudio/parakeet-ultra
+
+   # Cohere Transcribe 2.0 Nano - 14 global languages (auto-detect)
+   hf download FluidInference/cohere-transcribe-2.0-nano-coreml \
+     --include "q8/cohere_encoder_v3.mlmodelc/*" "q8/cohere_decoder_cache_external_v4.mlmodelc/*" \
+     "q8/cohere_alignment_head.mlmodelc/*" "q8/vocab.json" "q8/alignment_tokenizer.json" \
+     --local-dir ~/Models/FluidAudio/cohere-transcribe-2.0-nano
    ```
    
-   The `--local-dir` path must name the model’s subfolder inside the library you chose in Step 1.
+   The `--local-dir` path must name the model’s root folder inside the library you chose in Step 1 (Cohere Transcribe 2.0 Nano places its files under `cohere-transcribe-2.0-nano/q8/`).
 
 4. **Select the model** (Settings → The engine → Step 3)
 
@@ -713,18 +719,32 @@ Kalam itself has no outgoing-network entitlement and processes dictation locally
 
 Saved Parakeet TDT v3 selections migrate to Parakeet Ultra. Kalam keeps the selected library and any v3 files in it. If Ultra is missing, use the setup command in **Settings → The engine** to add the `parakeet-ultra` folder to that library.
 
+### Engine Backends & Cohere Behavior
+
+`Services/ASRService.swift` abstracts engine inference behind `ASRBackend` (`ParakeetASRBackend` via `AsrManager`, and `CohereASRBackend` via `CoherePipeline`).
+
+- **Parakeet (v2, Ultra, 110M):** Uses `AsrManager`, optional `BatchWindowReuseContext` mid-hold preview reuse, and multifunction encoder ladder warmup when present.
+- **Cohere Transcribe 2.0 Nano (`cohere-2.0-nano`):** Uses `CoherePipeline.loadModels(model: .transcribe2Nano, wordTimestamps: true)` and `transcribeLong` with `language: nil` (automatic language detection across 14 languages), `.pauseAligned(maxSeconds: 20)` chunking on >35 s audio, and `transcriptMode: .clean` when Kalam's filler removal is active (`textCleanup.enabled && textCleanup.removeFillers`), or `.verbatim` otherwise. Window-reuse preview priming is skipped because `CoherePipeline` pads to a fixed 35 s encoder window.
+
 ### Required Files
 
-Each model folder must contain:
+Each Parakeet model folder must contain:
 - `Preprocessor.mlmodelc/`
 - `Encoder.mlmodelc/` (the 110M model has a fused encoder)
 - `Decoder.mlmodelc/`
 - `JointDecision.mlmodelc/` for v2 and 110M, or `JointDecisionv3.mlmodelc/` for Ultra
 - `parakeet_vocab.json`
 
+The Cohere Transcribe 2.0 Nano folder (`cohere-transcribe-2.0-nano/q8/`) must contain:
+- `cohere_encoder_v3.mlmodelc/`
+- `cohere_decoder_cache_external_v4.mlmodelc/`
+- `cohere_alignment_head.mlmodelc/`
+- `vocab.json`
+- `alignment_tokenizer.json`
+
 ### Why Not the Full Repo?
 
-The `--include` flag downloads the required files. Plan on about 450 MB for v2, 630 MB for Ultra, or 220 MB for 110M.
+The `--include` flag downloads the required files. Plan on about 450 MB for v2, 630 MB for Ultra, 220 MB for 110M, or 560 MB for Cohere Transcribe 2.0 Nano.
 
 ## Dependencies
 

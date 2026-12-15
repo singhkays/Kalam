@@ -174,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                 self.modelsConfigCoalesceTask?.cancel()
                 let run = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return }
                     // Refresh first so the UI reflects the new config immediately
                     // (availability is a fast disk check); ASR prep runs in the

@@ -460,7 +460,7 @@ final class LiveSettingsBacking: SettingsBacking {
     }
 
     func useParentModelFolder() async -> Bool {
-        let parent = modelFolder.deletingLastPathComponent()
+        let parent = ModelSetupSupport.suggestedLibraryFolder(forRepoFolder: modelFolder)
         let config = ModelsConfiguration.load(from: defaults)
         do {
             let updated = try ModelSetupSupport.applyingModelLibraryFolder(parent, to: config)

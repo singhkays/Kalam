@@ -212,7 +212,7 @@ final class ModelIntegrityTests: XCTestCase {
         customConfig.asrVersion = version
         try customConfig.setModelLibraryURL(customLibrary)
         let service = ASRService(
-            loadModel: { _, _, _, config in AsrManager(config: config) },
+            loadModel: { _, _, _, config in ParakeetASRBackend(manager: AsrManager(config: config)) },
             warmUpHook: { _ in },
             integrityVerifier: verifier
         )
@@ -346,6 +346,37 @@ final class ModelIntegrityTests: XCTestCase {
             return XCTFail("Expected .cache symlink to be flagged as tampered")
         }
         XCTAssertTrue(paths.contains(".cache"))
+    }
+
+    func testCohereSubfolderTOFUVerificationAndTamperDetection() throws {
+        let library = try makeTempLibrary()
+        let version: ASRModelVersion = .cohere2Nano
+        let modelDir = version.directory(in: library)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: modelDir)
+
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        let initial = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(let provenance, _, let fileCount, let fast) = initial else {
+            return XCTFail("Expected Cohere TOFU verification to succeed, got \(initial)")
+        }
+        XCTAssertEqual(provenance, .customLocalVariant)
+        XCTAssertFalse(fast)
+        XCTAssertGreaterThan(fileCount, 0)
+
+        let fastFollowUp = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .verified(_, _, _, let isFast) = fastFollowUp else {
+            return XCTFail("Expected fast verification on second check, got \(fastFollowUp)")
+        }
+        XCTAssertTrue(isFast)
+
+        let decoderMIL = modelDir.appendingPathComponent("cohere_decoder_cache_external_v4.mlmodelc/model.mil")
+        try Data("tampered cohere {}".utf8).write(to: decoderMIL)
+
+        let tampered = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        guard case .tampered(_, let mismatched) = tampered else {
+            return XCTFail("Expected tampered status after modifying Cohere decoder, got \(tampered)")
+        }
+        XCTAssertTrue(mismatched.contains("cohere_decoder_cache_external_v4.mlmodelc/model.mil"))
     }
 
     private func makeTempLibrary() throws -> URL {

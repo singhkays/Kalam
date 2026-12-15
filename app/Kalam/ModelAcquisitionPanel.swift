@@ -29,10 +29,8 @@ struct ModelAcquisitionPanel: View {
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: selectedVersion) { _, newValue in
-            if newValue != .ultra {
-                showAllLanguages = false
-            }
+        .onChange(of: selectedVersion) { _, _ in
+            showAllLanguages = false
         }
     }
 
@@ -147,9 +145,9 @@ struct ModelAcquisitionPanel: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
-                    if selectedVersion == .ultra {
-                        DisclosureGroup("All 25 languages", isExpanded: $showAllLanguages) {
-                            Text(ASRModelVersion.ultraSupportedLanguages.joined(separator: ", "))
+                    if let languages = selectedVersion.supportedLanguages {
+                        DisclosureGroup("All \(languages.count) languages", isExpanded: $showAllLanguages) {
+                            Text(languages.joined(separator: ", "))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
