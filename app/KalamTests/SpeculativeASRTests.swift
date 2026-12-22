@@ -698,6 +698,17 @@ final class SpeculativeASRTests: XCTestCase {
             ),
             .notClick(.missingPostQuiet)
         )
+
+        // 11. Sustained plateau (> 3 ms at >= 50% peak, e.g. final stop-consonant aspiration burst) -> .sustainedPlateau
+        // Two 0.042/0.036 spikes 3.5 ms apart inside a 4 ms cluster pass crest and 4 ms core but fail half-peak span.
+        var plateauSuffix = sine(amplitude: 0.001, seconds: 0.060)
+        plateauSuffix[160] = 0.042
+        plateauSuffix[216] = 0.036 // 56 samples = 3.5 ms > 3.0 ms maxHalfPeakSpanMs
+        let plateauClip = preQuiet + plateauSuffix
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: plateauClip, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.sustainedPlateau)
+        )
     }
 
     func testShouldTriggerImmediateKeyUpOverlapCoversCleanReleaseClickGatingAndGuards() {
@@ -759,6 +770,37 @@ final class SpeculativeASRTests: XCTestCase {
             uncommittedSamples: 32_000,
             ringSamples: trailingClickRing,
             ringAnalysis: clickAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: false
+        ))
+
+        // 6. Steady attenuated soft ending (-42 dBFS across ring, -60 dBFS quiet floor, -10 dBFS sessionPeakDb) -> blocked at t=0
+        // 60 ms quiet leaves 2 full 20 ms quiet windows after 16 ms remainder trim so p05 = -60 dBFS (qthr = -55 dBFS).
+        let softEndingRing = sine(amplitude: 0.001, seconds: 0.06) + sine(amplitude: 0.0112, seconds: 0.196)
+        let softEndingAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: softEndingRing, sampleRate: 16_000, sessionPeakDb: -10)
+        XCTAssertEqual(softEndingAnalysis.trailingQuietMs, 0)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: softEndingRing,
+            ringAnalysis: softEndingAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -10,
+            isBluetooth: false
+        ))
+
+        // 7. Falling 20 ms window still actively above quietThreshold at t=0 (trailingQuietMs == 0, tail10 = -41 dBFS > qthr -55 dBFS) -> blocked at t=0
+        let fallingActiveRing = sine(amplitude: 0.001, seconds: 0.06)
+            + sine(amplitude: 0.20, seconds: 0.176)
+            + sine(amplitude: 0.0125, seconds: 0.020) // -41 dBFS, >= 12 dB drop from -17 dBFS but still active above -55 dBFS qthr
+        let fallingActiveAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: fallingActiveRing, sampleRate: 16_000, sessionPeakDb: -12)
+        XCTAssertEqual(fallingActiveAnalysis.trailingQuietMs, 0)
+        XCTAssertGreaterThanOrEqual(fallingActiveAnalysis.trailingEnergyDropDb, 12)
+        XCTAssertLessThanOrEqual(fallingActiveAnalysis.lastWindowDb, -40)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: fallingActiveRing,
+            ringAnalysis: fallingActiveAnalysis,
             trustSnrDb: 12,
             sessionPeakDb: -12,
             isBluetooth: false

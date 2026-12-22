@@ -60,11 +60,22 @@ enum KeyUpClickClassifier {
     /// Minimum local 20 ms crest factor (peak / rms_20ms in dB): sharp mechanical
     /// impacts exceed ~9-18 dB, whereas flat tones and steady consonants sit at 3-6 dB.
     static let minCrestFactorDb: Float = 7.5
-    /// Core window width around the peak frame (6 ms = 3 x 2 ms frames) for energy concentration.
-    static let coreWindowMs = 6
+    /// Fine sub-frame width (1 ms = 16 samples @ 16 kHz) for phase-invariant core
+    /// energy concentration analysis across 2 ms frame boundaries.
+    static let coreSubFrameMs = 1
+    /// Core window width around the peak sub-frame (4 ms = 4 x 1 ms sub-frames)
+    /// for energy concentration (rejects spread stop-consonant aspiration tails).
+    static let coreWindowMs = 4
     /// Minimum fraction of excess impulse energy concentrated inside `coreWindowMs`
-    /// containing the peak frame (rejects flat 10-18 ms speech/consonant bursts).
+    /// containing the peak sub-frame (rejects flat/aspirated 6-18 ms consonant bursts).
     static let minCoreEnergyRatio: Float = 0.75
+    /// Amplitude fraction of peak defining the impulse's high-amplitude plateau.
+    static let halfPeakAmplitudeRatio: Float = 0.5
+    /// Maximum sample-exact span (ms) between the first and last sample at or above
+    /// `halfPeakAmplitudeRatio * peak`. Exponential switch ring-downs up to tau ~ 4 ms
+    /// fall below 50% within <= 2.8 ms, while final stop-consonant aspiration bursts
+    /// (/t/, /k/) sustain 3.6-6+ ms plateaus.
+    static let maxHalfPeakSpanMs: Float = 3.0
 
     enum RejectionReason: String, Equatable, Sendable {
         case invalidBounds
@@ -75,6 +86,7 @@ enum KeyUpClickClassifier {
         case missingPostQuiet
         case crestTooLow
         case energyTooSpread
+        case sustainedPlateau
     }
 
     enum Verdict: Equatable, Sendable {
@@ -271,12 +283,8 @@ enum KeyUpClickClassifier {
             guard let base = buffer.baseAddress else { return .notClick(.invalidBounds) }
 
             let frameCount = (regionCount + frameSamples - 1) / frameSamples
-            var frameMeanSq = [Float]()
-            frameMeanSq.reserveCapacity(frameCount)
-
             var overallPeak: Float = 0
             var overallPeakIndex = regionStart
-            var peakFrameIndex = 0
             var firstElevated: Int?
             var lastElevated: Int?
 
@@ -284,12 +292,10 @@ enum KeyUpClickClassifier {
                 let start = regionStart + frameIdx * frameSamples
                 let end = min(buffer.count, start + frameSamples)
                 let stats = scanFrame(base: base, start: start, end: end)
-                frameMeanSq.append(stats.meanSq)
 
                 if stats.peak > overallPeak {
                     overallPeak = stats.peak
                     overallPeakIndex = stats.peakIndex
-                    peakFrameIndex = frameIdx
                 }
                 if overallPeak > maxClickPeakAmplitude {
                     return .notClick(.peakTooHigh)
@@ -350,28 +356,40 @@ enum KeyUpClickClassifier {
             }
 
             // Excess impulse energy must be tightly concentrated within a narrow
-            // 6 ms core containing the peak frame (rejects flat 10-18 ms bursts).
+            // 4 ms core (1 ms sub-frames, phase-invariant across 2 ms grid boundaries)
+            // containing the peak sub-frame (rejects stop-consonant aspiration tails).
             let floorPower: Float = floorDb <= -100 ? 0 : powf(10.0, floorDb / 10.0)
-            let coreFrames = max(1, coreWindowMs / frameMs)
-            if spanFrames > coreFrames {
+            let subFrameSamples = max(1, (sampleRate * coreSubFrameMs) / 1000)
+            let elevatedSampleCount = max(1, elevatedEndSample - elevatedStartSample)
+            let subFrameCount = (elevatedSampleCount + subFrameSamples - 1) / subFrameSamples
+            let coreSubFrames = max(1, coreWindowMs / coreSubFrameMs)
+            if subFrameCount > coreSubFrames {
+                var subMeanSq = [Float]()
+                subMeanSq.reserveCapacity(subFrameCount)
                 var totalExcess: Float = 0
-                for idx in first...last {
-                    totalExcess += max(0, frameMeanSq[idx] - floorPower)
+                var totalRaw: Float = 0
+                for idx in 0..<subFrameCount {
+                    let s = elevatedStartSample + idx * subFrameSamples
+                    let e = min(elevatedEndSample, s + subFrameSamples)
+                    let subStats = scanFrame(base: base, start: s, end: e)
+                    subMeanSq.append(subStats.meanSq)
+                    totalExcess += max(0, subStats.meanSq - floorPower)
+                    totalRaw += subStats.meanSq
                 }
                 let useRaw = totalExcess <= 1e-12
-                let totalEnergy: Float = useRaw
-                    ? (first...last).reduce(0) { $0 + frameMeanSq[$1] }
-                    : totalExcess
+                let totalEnergy = useRaw ? totalRaw : totalExcess
                 guard totalEnergy > 0 else { return .notClick(.energyTooSpread) }
 
-                let minWindowStart = max(first, peakFrameIndex - coreFrames + 1)
-                let maxWindowStart = min(peakFrameIndex, last - coreFrames + 1)
+                let rawPeakSub = (overallPeakIndex - elevatedStartSample) / subFrameSamples
+                let peakSub = max(0, min(subFrameCount - 1, rawPeakSub))
+                let minWindowStart = max(0, peakSub - coreSubFrames + 1)
+                let maxWindowStart = min(peakSub, subFrameCount - coreSubFrames)
                 var bestCoreEnergy: Float = 0
                 if minWindowStart <= maxWindowStart {
                     for wStart in minWindowStart...maxWindowStart {
                         var sum: Float = 0
-                        for idx in wStart..<(wStart + coreFrames) {
-                            sum += useRaw ? frameMeanSq[idx] : max(0, frameMeanSq[idx] - floorPower)
+                        for idx in wStart..<(wStart + coreSubFrames) {
+                            sum += useRaw ? subMeanSq[idx] : max(0, subMeanSq[idx] - floorPower)
                         }
                         if sum > bestCoreEnergy { bestCoreEnergy = sum }
                     }
@@ -380,6 +398,27 @@ enum KeyUpClickClassifier {
                 guard coreRatio >= minCoreEnergyRatio else {
                     return .notClick(.energyTooSpread)
                 }
+            }
+
+            // Sample-exact half-amplitude plateau bound: mechanical switch impacts
+            // peak instantaneously and decay exponentially (< 3 ms above 50% peak),
+            // whereas final stop-consonant bursts (/t/, /k/) sustain 3.6-6+ ms plateaus.
+            let halfPeakThreshold = overallPeak * halfPeakAmplitudeRatio
+            var firstHalfPeakIndex = overallPeakIndex
+            var lastHalfPeakIndex = overallPeakIndex
+            var foundHalfPeak = false
+            for i in elevatedStartSample..<elevatedEndSample {
+                if abs(base[i]) >= halfPeakThreshold {
+                    if !foundHalfPeak {
+                        firstHalfPeakIndex = i
+                        foundHalfPeak = true
+                    }
+                    lastHalfPeakIndex = i
+                }
+            }
+            let maxHalfPeakSpanSamples = max(1, Int((Float(sampleRate) * maxHalfPeakSpanMs / 1000.0).rounded()))
+            guard (lastHalfPeakIndex - firstHalfPeakIndex) <= maxHalfPeakSpanSamples else {
+                return .notClick(.sustainedPlateau)
             }
 
             let peakDb = overallPeak > 0 ? Int((20.0 * log10(Double(overallPeak))).rounded()) : -120
@@ -550,14 +589,9 @@ enum SpeculativeASRPolicy {
               (minCapturedSamples...maxSpeculativeSamples).contains(uncommittedSamples) else {
             return false
         }
-        if ringAnalysis.snrDb >= trustSnrDb {
-            if ringAnalysis.trailingQuietMs >= postKeyUpMinTrailingQuietMs {
-                return true
-            }
-            if ringAnalysis.trailingEnergyDropDb >= postKeyUpFallingDropDb,
-               ringAnalysis.lastWindowDb <= postKeyUpFallingCeilingDb {
-                return true
-            }
+        if ringAnalysis.snrDb >= trustSnrDb,
+           ringAnalysis.trailingQuietMs >= postKeyUpMinTrailingQuietMs {
+            return true
         }
         guard !ringSamples.isEmpty, sampleRate > 0 else { return false }
 
@@ -572,24 +606,28 @@ enum SpeculativeASRPolicy {
         guard !energiesDb.isEmpty else { return false }
         let floorDb = SilenceTrimmer.percentile(energiesDb, p: 0.05)
         let quietThreshold = min(floorDb + floorMarginDb, absoluteCapDb)
+        // Measure trailing drop against the ring-local peak ONLY (never stale
+        // `sessionPeakDb` from seconds earlier, which is already reflected in
+        // `ringAnalysis.snrDb`) so steady attenuated soft endings do not
+        // masquerade as a sharp drop into quiet.
         let ringPriorPeakDb = energiesDb.count > 1 ? (energiesDb.dropLast().max() ?? -120) : (energiesDb.last ?? -120)
-        let priorPeakDb = max(ringPriorPeakDb, sessionPeakDb ?? -120)
 
         // Check trailing 10 ms sub-window for clean immediate releases (where speech
         // finished 10-19 ms before key-up, or a continuous final word filled the
         // 256 ms ring so p05 had not yet seen two full 20 ms quiet windows).
+        // Require BOTH a sharp ring-local drop (`>= requiredDropDb`) AND quietness
+        // at or below both `quietThreshold` and `postKeyUpFallingCeilingDb` (-40 dBFS)
+        // so brief stop-closure dips and soft ongoing speech wait for post-roll.
         let subSamples = max(1, (sampleRate * immediateKeyUpTrailingSubwindowMs) / 1000)
         if ringSamples.count >= subSamples {
             let tailStart = ringSamples.count - subSamples
             let (tailDb, tailPeak) = sliceEnergyDbAndPeak(in: ringSamples, range: tailStart..<ringSamples.count)
-            if tailPeak <= suffixPeakQuietCeiling {
-                if ringAnalysis.snrDb >= trustSnrDb && tailDb <= quietThreshold {
-                    return true
-                }
-                let requiredDropDb = max(trustSnrDb, postKeyUpFallingDropDb)
-                if (priorPeakDb - tailDb) >= requiredDropDb && tailDb <= postKeyUpFallingCeilingDb {
-                    return true
-                }
+            let requiredDropDb = max(trustSnrDb, postKeyUpFallingDropDb)
+            if tailPeak <= suffixPeakQuietCeiling,
+               tailDb <= quietThreshold,
+               tailDb <= postKeyUpFallingCeilingDb,
+               (ringPriorPeakDb - tailDb) >= requiredDropDb {
+                return true
             }
         }
 
@@ -1297,6 +1335,7 @@ final class SpeculativeASRSession {
                     continue
                 }
                 defer { snapshot.samples.secureZero() }
+                let isInitialKeyUpSnapshot = (lastAnalyzedCallbacks == nil)
                 lastAnalyzedCallbacks = snapshot.callbackCount
                 let count = snapshot.capturedSampleCount
 
@@ -1347,15 +1386,16 @@ final class SpeculativeASRSession {
                     self.lastDiagnosticReason = .noTriggerTooLong
                     return
                 }
-                let immediateOverlapAllowed = SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
-                    uncommittedSamples: uncommitted,
-                    ringSamples: snapshot.samples,
-                    ringAnalysis: analysis,
-                    trustSnrDb: snrConstants.trustSnrDb,
-                    floorMarginDb: snrConstants.floorMarginDb,
-                    sessionPeakDb: snapshot.sessionPeakDb,
-                    isBluetooth: isBluetooth
-                )
+                let immediateOverlapAllowed = isInitialKeyUpSnapshot &&
+                    SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+                        uncommittedSamples: uncommitted,
+                        ringSamples: snapshot.samples,
+                        ringAnalysis: analysis,
+                        trustSnrDb: snrConstants.trustSnrDb,
+                        floorMarginDb: snrConstants.floorMarginDb,
+                        sessionPeakDb: snapshot.sessionPeakDb,
+                        isBluetooth: isBluetooth
+                    )
                 let triggerSource: TriggerSource
                 if immediateOverlapAllowed {
                     triggerSource = .immediateKeyUpOverlap

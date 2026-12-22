@@ -64,6 +64,65 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         }
     }
 
+    /// Broadband damped mechanical click (filtered noise impulse * exp(-t/tau))
+    /// to verify the click classifier does not overfit to pure-tone carriers.
+    private func broadbandMechanicalClick(
+        peak: Float = 0.038,
+        durationMs: Int = 12,
+        decayTauMs: Float = 2.5,
+        floorAmplitude: Float = 0.001,
+        seed: UInt32 = 55,
+        sampleRate: Int = 16_000
+    ) -> [Float] {
+        let count = (sampleRate * durationMs) / 1000
+        let rateF = Float(sampleRate)
+        let tauSamples = max(1, (rateF * decayTauMs) / 1000.0)
+        var rng = seed
+        var raw = [Float](repeating: 0, count: count)
+        var maxVal: Float = 0
+        for idx in 0..<count {
+            rng = rng &* 1_664_525 &+ 1_013_904_223
+            let unit = Float(rng >> 8) / 8_388_608.0 - 1.0
+            let v = unit * exp(-Float(idx) / tauSamples)
+            raw[idx] = v
+            maxVal = max(maxVal, abs(v))
+        }
+        let scale = maxVal > 0 ? peak / maxVal : 0
+        return (0..<count).map { idx in
+            let floor = floorAmplitude * sin(2 * Float.pi * 220 * Float(idx) / rateF)
+            return raw[idx] * scale + floor
+        }
+    }
+
+    /// Deterministic stop-consonant aspiration burst modeled directly on measured
+    /// 2 ms frame peak envelopes (e.g. final /t/, /k/ releases with 6-8 ms plateaus).
+    private func stopConsonantPlateauBurst(
+        framePeaks: [Float],
+        seed: UInt32 = 1_337,
+        sampleRate: Int = 16_000
+    ) -> [Float] {
+        let frameSamples = max(1, (sampleRate * 2) / 1000)
+        var rng = seed
+        var out: [Float] = []
+        out.reserveCapacity(framePeaks.count * frameSamples)
+        for peak in framePeaks {
+            var frame = [Float](repeating: 0, count: frameSamples)
+            var frameMax: Float = 0
+            for i in 0..<frameSamples {
+                rng = rng &* 1_664_525 &+ 1_013_904_223
+                let u = Float(rng >> 8) / 8_388_608.0 - 1.0
+                let shaped = copysignf(u * u, u)
+                frame[i] = shaped
+                frameMax = max(frameMax, abs(shaped))
+            }
+            let scale = frameMax > 0 ? peak / frameMax : 0
+            for v in frame {
+                out.append(v * scale)
+            }
+        }
+        return out
+    }
+
     private func makeBuffer(from samples: [Float], sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!
@@ -1049,6 +1108,259 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         XCTAssertTrue(pasted.isEmpty)
         XCTAssertNil(runtime.heldTranscriptForTesting)
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.outcome, .cancelled)
+    }
+
+    // MARK: - 7. Stop-Consonant Aspiration Plateaus vs Mechanical Clicks & Soft-Ending/Stop-Closure Guards
+
+    /// Regression test for Issue 1: real final stop-consonant releases (/t/, /k/) with 6-8 ms
+    /// aspiration plateaus modeled directly on `say-fred` ("locked"), `say-kathy` ("desk"),
+    /// and `neg-not` ("not") must NEVER classify as isolated mechanical clicks (neither in
+    /// post-roll suffixes nor at the trailing edge of the key-up ring), while varied realistic
+    /// mechanical clicks across tau = 1.5..4.0 ms, -34..-24 dBFS, broadband carriers, and
+    /// sub-frame phase offsets must still reuse cleanly.
+    func testStopConsonantAspirationPlateausModeledOnRealFinalStopsAreNeverClassifiedAsClicks() {
+        let baseQuiet = sine(amplitude: 0.001, seconds: 0.12)
+            + sine(amplitude: 0.35, seconds: 0.50)
+            + sine(amplitude: 0.001, seconds: 0.06)
+        let snap = baseQuiet.count
+
+        let stopCases: [(name: String, framePeaks: [Float])] = [
+            ("say-fred ('locked')", [0.015, 0.042, 0.034, 0.024, 0.011, 0.012]),
+            ("say-kathy ('desk')", [0.045, 0.050, 0.057, 0.046, 0.016, 0.015]),
+            ("neg-not ('not')", [0.043, 0.038, 0.028, 0.010, 0.013, 0.013]),
+        ]
+
+        for stopCase in stopCases {
+            let burst = stopConsonantPlateauBurst(framePeaks: stopCase.framePeaks)
+            let drainedSuffix = baseQuiet
+                + sine(amplitude: 0.001, seconds: 0.010)
+                + burst
+                + sine(amplitude: 0.001, seconds: 0.080)
+            XCTAssertFalse(
+                SpeculativeASRPolicy.canReuse(
+                    snapshotSampleCount: snap,
+                    finalSamples: drainedSuffix,
+                    floorMarginDb: 5
+                ),
+                "\(stopCase.name) 12 ms stop-consonant aspiration plateau must NEVER trigger click reuse bypass"
+            )
+
+            // Also verify trailing key-up ring click classifier rejects the stop burst
+            let ringWithStop = sine(amplitude: 0.35, seconds: 0.18)
+                + sine(amplitude: 0.001, seconds: 0.040)
+                + burst
+                + sine(amplitude: 0.001, seconds: 0.006)
+            XCTAssertFalse(
+                KeyUpClickClassifier.isTrailingMechanicalClickAtKeyUp(
+                    in: ringWithStop,
+                    floorDb: -60,
+                    quietThresholdDb: -55
+                ),
+                "\(stopCase.name) stop-consonant plateau must NEVER classify as a trailing key-up ring click"
+            )
+        }
+
+        // Positive safety: varied realistic mechanical clicks across decay constants, peaks,
+        // broadband switch noise, and sub-frame phase offsets must still classify as clicks.
+        for tau: Float in [1.5, 2.0, 2.5, 3.0, 3.5, 4.0] {
+            for phaseSamples in [0, 8, 16, 24] {
+                let durMs = tau >= 3.5 ? 14 : 10
+                let click = mechanicalKeyUpClick(peak: 0.038, durationMs: durMs, decayTauMs: tau, floorAmplitude: 0.001)
+                let drained = baseQuiet
+                    + sineSamples(amplitude: 0.001, count: 160 + phaseSamples)
+                    + click
+                    + sine(amplitude: 0.001, seconds: 0.080)
+                XCTAssertTrue(
+                    SpeculativeASRPolicy.canReuse(snapshotSampleCount: snap, finalSamples: drained, floorMarginDb: 5),
+                    "Realistic mechanical click (tau=\(tau)ms, phase=\(phaseSamples)) must still reuse"
+                )
+            }
+        }
+        for peak: Float in [0.020, 0.038, 0.063] {
+            let bbClick = broadbandMechanicalClick(peak: peak, durationMs: 12, decayTauMs: 2.5, floorAmplitude: 0.001)
+            let drained = baseQuiet
+                + sine(amplitude: 0.001, seconds: 0.010)
+                + bbClick
+                + sine(amplitude: 0.001, seconds: 0.080)
+            XCTAssertTrue(
+                SpeculativeASRPolicy.canReuse(snapshotSampleCount: snap, finalSamples: drained, floorMarginDb: 5),
+                "Broadband damped click (peak=\(peak)) must still classify as mechanical click"
+            )
+        }
+    }
+
+    /// Regression test for Issue 2: attenuated soft endings (-20 dB speech ongoing at -42..-52 dBFS)
+    /// and stop-closure dips (at t=0 or mid-post-roll) must NOT prematurely trigger immediate overlap
+    /// and waste an ANE decode; instead `watchPostRoll` waits until speech settles into quiet and hits in 1 call.
+    func testSoftEndingAndStopClosureDoNotPrematurelyTriggerImmediateKeyUpOverlap() async {
+        // Case A: Soft-ending (-20 dB attenuated final word ongoing at -42 dBFS with loud sessionPeakDb = -10)
+        // Modeled on fleurs-35298554 / fleurs-18089255 / anchor-quilter.
+        let floorQuiet = sine(amplitude: 0.001, seconds: 0.12) // -60 dBFS room floor
+        let softSpeechT0 = floorQuiet
+            + sine(amplitude: 0.35, seconds: 0.30)             // earlier normal speech (-12 dBFS)
+            + sine(amplitude: 0.0112, seconds: 0.060)          // early soft syllable (scrolls off front at t=16/32)
+            + sine(amplitude: 0.001, seconds: 0.060)           // inter-word gap kept inside ring across t=0..32 -> p05 = -60 dBFS (qthr = -55 dBFS)
+            + sine(amplitude: 0.0112, seconds: 0.136)          // ongoing -42 dBFS soft ending active through key-up (tQ = 0)
+        let softSpeechT16 = softSpeechT0 + sine(amplitude: 0.010, seconds: 0.016)
+        let softSpeechT32 = softSpeechT16 + sine(amplitude: 0.001, seconds: 0.024) // now >= 20 ms quiet!
+        let softDrained = softSpeechT32 + sine(amplitude: 0.001, seconds: 0.080)
+
+        let softRingT0 = Array(softSpeechT0.suffix(4_096))
+        let softAnalysisT0 = PostRollDecision.analyzeRingAtKeyUp(
+            samples: softRingT0, sampleRate: 16_000, floorMarginDb: 5, sessionPeakDb: -10
+        )
+        XCTAssertEqual(softAnalysisT0.trailingQuietMs, 0)
+        XCTAssertFalse(
+            SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+                uncommittedSamples: softSpeechT0.count,
+                ringSamples: softRingT0,
+                ringAnalysis: softAnalysisT0,
+                trustSnrDb: 12,
+                floorMarginDb: 5,
+                sessionPeakDb: -10,
+                isBluetooth: false
+            ),
+            "Ongoing -42 dBFS soft ending must NOT trigger t=0 overlap via stale sessionPeakDb"
+        )
+
+        // End-to-end session check for Case A: must skip t=0/t=16 and hit cleanly at t=32 in 1 decode
+        let softCapture = ScriptedRingCapture(
+            generation: 1,
+            initial: .init(pcm: softSpeechT0, sessionPeakDb: -10),
+            callbacks: [
+                .init(pcm: softSpeechT16, sessionPeakDb: -10),
+                .init(pcm: softSpeechT32, sessionPeakDb: -10),
+            ]
+        )
+        let softDecoded = expectation(description: "soft ending triggers once quiet settles")
+        var softDecodeCount = 0
+        var softSnapshotCount = 0
+        let softSession = SpeculativeASRSession(
+            generation: 1,
+            capture: softCapture,
+            isReady: { true },
+            decode: { [weak self] samples, count, padMs, _ in
+                var pcm = consume samples
+                defer { pcm.secureZero() }
+                softDecodeCount += 1
+                softSnapshotCount = count
+                softDecoded.fulfill()
+                guard let self else { return .failedOrCancelled }
+                return .transcribed(self.makeOutcome(snapshotCount: count, padMs: padMs, text: "soft ending ok"))
+            }
+        )
+        defer { softSession.cancel() }
+
+        softSession.handoff(expectedGeneration: 1)
+        softSession.watchPostRoll(
+            enabled: true,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: .init(),
+            keyUpStartedAt: .now - .milliseconds(20), // allow post-roll path once 20 ms quiet arrives
+            postProcessor: processor,
+            isCurrent: { true }
+        )
+        await fulfillment(of: [softDecoded], timeout: 2)
+        XCTAssertEqual(softDecodeCount, 1)
+        XCTAssertEqual(softSnapshotCount, softSpeechT32.count, "Must wait until soft ending finishes instead of snapshotting at t=0")
+
+        var softFinal = await softSession.finishCapture(after: Task { CapturedPCM(softDrained) }).take()
+        defer { softFinal.secureZero() }
+        let softResult = await softSession.tailResult(finalSamples: softFinal, padMs: 300, floorMarginDb: 5)
+        guard case .transcribed(let softOutcome) = softResult else {
+            return XCTFail("Soft ending decode after waiting for quiet must reuse cleanly")
+        }
+        XCTAssertEqual(softOutcome.text, "soft ending ok")
+        XCTAssertEqual(softSession.lastDiagnosticReason, .hit)
+
+        // Case B: Stop-closure 10 ms dip at t=0 (modeled on fleurs-62034951: ring floor -43 dBFS,
+        // qthr -38 dBFS, ring prior peak -33 dBFS, brief 10 ms dip to -42.5 dBFS < 12 dB ring drop).
+        let stopClosureT0 = floorQuiet
+            + sine(amplitude: 0.35, seconds: 0.30)
+            + sine(amplitude: 0.010, seconds: 0.060) // 2 full 20 ms windows at -43 dBFS (sets p05 = -43, qthr = -38)
+            + sine(amplitude: 0.031, seconds: 0.186) // -33 dBFS active speech
+            + sine(amplitude: 0.0105, seconds: 0.010) // 10 ms closure dip at -42.5 dBFS (rpk-tail = 9.5 dB < 12 dB)
+        let stopRingT0 = Array(stopClosureT0.suffix(4_096))
+        let stopAnalysisT0 = PostRollDecision.analyzeRingAtKeyUp(
+            samples: stopRingT0, sampleRate: 16_000, floorMarginDb: 5, sessionPeakDb: -10
+        )
+        XCTAssertEqual(stopAnalysisT0.trailingQuietMs, 0)
+        XCTAssertFalse(
+            SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+                uncommittedSamples: stopClosureT0.count,
+                ringSamples: stopRingT0,
+                ringAnalysis: stopAnalysisT0,
+                trustSnrDb: 12,
+                floorMarginDb: 5,
+                sessionPeakDb: -10,
+                isBluetooth: false
+            ),
+            "Brief 10 ms stop-closure dip (< 12 dB ring-local drop) must NOT trigger immediate t=0 overlap"
+        )
+
+        // Case C: Stop-closure mid-post-roll 10 ms dip at t > 0 (modeled on fleurs-18089255):
+        // Active speech at t=0 (-24 dBFS), decaying at t=16ms (20 ms window -34 dBFS, trailing 10 ms -42.5 dBFS > qthr -43.3),
+        // followed by trailing burst (-44 dBFS) before clean quiet at t=32ms.
+        let midClosureT0 = floorQuiet
+            + sine(amplitude: 0.35, seconds: 0.30)
+            + sine(amplitude: 0.090, seconds: 0.060)  // early speech (scrolls off front at t=16/32)
+            + sine(amplitude: 0.0055, seconds: 0.060) // 2+ full 20 ms windows at -48 dBFS kept inside ring -> qthr = -43 dBFS
+            + sine(amplitude: 0.090, seconds: 0.136)  // -24 dBFS active speech at t=0
+        let midClosureT16 = midClosureT0
+            + sine(amplitude: 0.040, seconds: 0.006)
+            + sine(amplitude: 0.0105, seconds: 0.010) // 10 ms dip to -42.5 dBFS while l20 ~ -34 dBFS
+        let midClosureT32 = midClosureT16
+            + sine(amplitude: 0.015, seconds: 0.010)  // remaining trailing stop energy
+            + sine(amplitude: 0.001, seconds: 0.024)  // clean >= 20 ms quiet
+        let midDrained = midClosureT32 + sine(amplitude: 0.001, seconds: 0.080)
+
+        let midCapture = ScriptedRingCapture(
+            generation: 2,
+            initial: .init(pcm: midClosureT0, sessionPeakDb: -10),
+            callbacks: [
+                .init(pcm: midClosureT16, sessionPeakDb: -10),
+                .init(pcm: midClosureT32, sessionPeakDb: -10),
+            ]
+        )
+        let midDecoded = expectation(description: "mid-post-roll stop closure waits for full 20 ms quiet")
+        var midSnapshotCount = 0
+        let midSession = SpeculativeASRSession(
+            generation: 2,
+            capture: midCapture,
+            isReady: { true },
+            decode: { [weak self] samples, count, padMs, _ in
+                var pcm = consume samples
+                defer { pcm.secureZero() }
+                midSnapshotCount = count
+                midDecoded.fulfill()
+                guard let self else { return .failedOrCancelled }
+                return .transcribed(self.makeOutcome(snapshotCount: count, padMs: padMs, text: "mid closure ok"))
+            }
+        )
+        defer { midSession.cancel() }
+
+        midSession.handoff(expectedGeneration: 2)
+        midSession.watchPostRoll(
+            enabled: true,
+            isBluetooth: false,
+            padMs: 300,
+            snrConstants: .init(),
+            keyUpStartedAt: .now - .milliseconds(20),
+            postProcessor: processor,
+            isCurrent: { true }
+        )
+        await fulfillment(of: [midDecoded], timeout: 2)
+        XCTAssertEqual(midSnapshotCount, midClosureT32.count, "Must not misfire on mid-post-roll 10 ms dip before stop burst completes")
+
+        var midFinal = await midSession.finishCapture(after: Task { CapturedPCM(midDrained) }).take()
+        defer { midFinal.secureZero() }
+        let midResult = await midSession.tailResult(finalSamples: midFinal, padMs: 300, floorMarginDb: 5)
+        guard case .transcribed(let midOutcome) = midResult else {
+            return XCTFail("Waiting for full 20 ms quiet after stop closure must yield a 1-call hit")
+        }
+        XCTAssertEqual(midOutcome.text, "mid closure ok")
+        XCTAssertEqual(midSession.lastDiagnosticReason, .hit)
     }
 
     // MARK: - Test Doubles
