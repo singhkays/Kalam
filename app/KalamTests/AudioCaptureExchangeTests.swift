@@ -1028,6 +1028,111 @@ final class AudioCaptureExchangeTests: XCTestCase {
         XCTAssertEqual(output.count, 512, accuracy: 8)
         XCTAssertTrue(output.contains { abs($0 - 0.5) < 0.05 })
     }
+
+    func testPrebuildConverterReplaceIfIdleSwapsStale48kConverterTo16kBeforeFirstCallbackOnly() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        XCTAssertTrue(exchange.prebuildConverter(inputSampleRate: 48_000, inputChannelCount: 2))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 48_000)
+
+        // Default behavior keeps existing converter.
+        XCTAssertFalse(exchange.prebuildConverter(inputSampleRate: 16_000, inputChannelCount: 2))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 48_000)
+
+        // With replaceIfIdle == true and callbackCount == 0, stale 48 kHz converter is replaced.
+        XCTAssertTrue(exchange.prebuildConverter(inputSampleRate: 16_000, inputChannelCount: 2, replaceIfIdle: true))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 16_000)
+        XCTAssertEqual(exchange.converterInfoForTesting?.channelCount, 2)
+
+        // Once audio callbacks have arrived, replaceIfIdle must not disturb the active stream.
+        let buf16 = makeSyntheticBuffer(sampleRate: 16_000, channels: 2, frames: 256)
+        XCTAssertTrue(exchange.publish(buf16))
+        XCTAssertFalse(exchange.prebuildConverter(inputSampleRate: 48_000, inputChannelCount: 1, replaceIfIdle: true))
+        XCTAssertEqual(exchange.converterInfoForTesting?.sampleRate, 16_000)
+        XCTAssertEqual(exchange.converterInfoForTesting?.channelCount, 2)
+    }
+
+    func testResetForFormatRebuildWipesCorruptedPreRebuildAudioAndPreservesGeneration() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let generation = exchange.currentGeneration()
+
+        // Simulate corrupted initial audio tagged with stale 48 kHz format before post-start rebuild.
+        let stale48Format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
+        let staleBuf = AVAudioPCMBuffer(pcmFormat: stale48Format, frameCapacity: 256)!
+        staleBuf.frameLength = 256
+        for f in 0..<256 {
+            staleBuf.floatChannelData![0][f] = 0.25
+            staleBuf.floatChannelData![1][f] = 0.25
+        }
+        XCTAssertTrue(exchange.prebuildConverter(inputSampleRate: 48_000, inputChannelCount: 2, replaceIfIdle: true))
+        for _ in 0..<10 {
+            XCTAssertTrue(exchange.publish(audioBufferList: staleBuf.audioBufferList, frameCount: 256, format: stale48Format))
+        }
+        XCTAssertGreaterThan(exchange.capturedSampleCount(expectedGeneration: generation), 0)
+
+        // Rebuild wipes stale samples & converter while preserving the session generation.
+        exchange.resetForFormatRebuild(maxSamples: nil)
+        XCTAssertEqual(exchange.currentGeneration(), generation)
+        XCTAssertEqual(exchange.capturedSampleCount(expectedGeneration: generation), 0)
+        XCTAssertNil(exchange.converterInfoForTesting)
+        XCTAssertEqual(exchange.stats().callbacks, 0)
+
+        // Now deliver 616 x 256-frame blocks at 16 kHz stereo (Shadow v3 row 31 count: 157,696 frames).
+        let format16 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: false)!
+        let buf16 = AVAudioPCMBuffer(pcmFormat: format16, frameCapacity: 256)!
+        buf16.frameLength = 256
+        for f in 0..<256 {
+            buf16.floatChannelData![0][f] = 0.4
+            buf16.floatChannelData![1][f] = 0.4
+        }
+        XCTAssertTrue(exchange.prebuildConverter(inputSampleRate: 16_000, inputChannelCount: 2, replaceIfIdle: true))
+        for _ in 0..<616 {
+            XCTAssertTrue(exchange.publish(audioBufferList: buf16.audioBufferList, frameCount: 256, format: format16))
+        }
+        var output = exchange.stopCapture(expectedGeneration: generation) + exchange.drainConverterRemainder(expectedGeneration: generation)
+        defer { output.secureZero() }
+        XCTAssertEqual(output.count, 616 * 256, "16 kHz stereo capture must retain all 157,696 frames (not 3x downsampled 52,565)")
+    }
+
+    func testSinkPublishRejectsMismatchedAudioBufferListPlaneCountAndClampsAvailableFrames() {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+
+        // Stereo non-interleaved AudioBufferList (2 planes) tagged with a mono format (1 plane) must be rejected.
+        let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: false)!
+        let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let stereoBuffer = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: 256)!
+        stereoBuffer.frameLength = 256
+        for f in 0..<256 {
+            stereoBuffer.floatChannelData![0][f] = 0.5
+            stereoBuffer.floatChannelData![1][f] = 0.5
+        }
+
+        let beforeDropped = exchange.stats().dropped
+        XCTAssertFalse(exchange.publish(
+            audioBufferList: stereoBuffer.audioBufferList,
+            frameCount: 256,
+            format: monoFormat
+        ))
+        XCTAssertEqual(exchange.stats().dropped, beforeDropped + 1)
+        XCTAssertEqual(exchange.capturedSampleCount(expectedGeneration: exchange.currentGeneration()), 0)
+
+        // Truncated mDataByteSize (128 frames available while frameCount claims 256) must clamp to 128 frames.
+        let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: 256)!
+        monoBuffer.frameLength = 128
+        for f in 0..<128 {
+            monoBuffer.floatChannelData![0][f] = 0.3
+        }
+        XCTAssertTrue(exchange.publish(
+            audioBufferList: monoBuffer.audioBufferList,
+            frameCount: 256,
+            format: monoFormat
+        ))
+        var captured = exchange.stopCapture()
+        defer { captured.secureZero() }
+        XCTAssertEqual(captured.count, 128)
+    }
 }
 
 // MARK: - Helpers

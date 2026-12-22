@@ -65,6 +65,147 @@ enum AudioRecorderError: LocalizedError {
     }
 }
 
+/// Immutable, framework-light capture format signature for headless-testable
+/// format-agreement checks across prepare, warm-pool adoption, and post-start.
+struct AudioFormatSignature: Sendable, Equatable {
+    let sampleRate: Double
+    let channelCount: AVAudioChannelCount
+    let commonFormat: AVAudioCommonFormat
+    let isInterleaved: Bool
+
+    init(
+        sampleRate: Double,
+        channelCount: AVAudioChannelCount,
+        commonFormat: AVAudioCommonFormat = .pcmFormatFloat32,
+        isInterleaved: Bool = false
+    ) {
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+        self.commonFormat = commonFormat
+        self.isInterleaved = isInterleaved
+    }
+
+    init(_ format: AVAudioFormat) {
+        self.init(
+            sampleRate: format.sampleRate,
+            channelCount: format.channelCount,
+            commonFormat: format.commonFormat,
+            isInterleaved: format.isInterleaved
+        )
+    }
+
+    var isValid: Bool {
+        sampleRate.isFinite && sampleRate > 0 && channelCount > 0
+    }
+
+    var isDirectTargetFormat: Bool {
+        abs(sampleRate - 16_000) < 1.0 && channelCount == 1 && !isInterleaved && commonFormat == .pcmFormatFloat32
+    }
+
+    func matchesSampleRate(_ rate: Double) -> Bool {
+        rate.isFinite && rate > 0 && abs(sampleRate - rate) < 1.0
+    }
+
+    func matchesRateAndChannels(sampleRate: Double, channelCount: AVAudioChannelCount) -> Bool {
+        matchesSampleRate(sampleRate) && self.channelCount == channelCount
+    }
+
+    func matchesRateAndChannels(_ other: AudioFormatSignature) -> Bool {
+        matchesRateAndChannels(sampleRate: other.sampleRate, channelCount: other.channelCount)
+    }
+}
+
+/// Pure validation rules for live capture format agreement and warm-pool spare
+/// adoption. Headless-testable without live CoreAudio hardware.
+enum AudioCaptureFormatValidation {
+    enum MismatchReason: String, Sendable, Equatable {
+        case invalidLiveInputFormat
+        case attachedSinkDivergedFromInputBus
+        case outputBusDivergedFromInputBus
+        case hardwareSampleRateDiverged
+        case converterDivergedFromSink
+        case boundDeviceDiverged
+    }
+
+    /// Validates that an attached sink/tap format, live engine input/output bus
+    /// formats, bound CoreAudio hardware sample rate, converter format, and bound
+    /// device ID all agree. Returns `nil` when consistent, or the first mismatch.
+    static func validateLiveCapture(
+        attachedFormat: AudioFormatSignature?,
+        liveInputBusFormat: AudioFormatSignature,
+        liveOutputBusFormat: AudioFormatSignature?,
+        hardwareNominalSampleRate: Double?,
+        converterFormat: (sampleRate: Double, channelCount: AVAudioChannelCount)?,
+        expectedDeviceID: AudioDeviceID?,
+        liveBoundDeviceID: AudioDeviceID?
+    ) -> MismatchReason? {
+        guard liveInputBusFormat.isValid else {
+            return .invalidLiveInputFormat
+        }
+        if let expectedDeviceID, let liveBoundDeviceID, expectedDeviceID != liveBoundDeviceID {
+            return .boundDeviceDiverged
+        }
+        if let hardwareNominalSampleRate, hardwareNominalSampleRate.isFinite, hardwareNominalSampleRate > 0,
+           !liveInputBusFormat.matchesSampleRate(hardwareNominalSampleRate) {
+            return .hardwareSampleRateDiverged
+        }
+        if let attachedFormat {
+            guard attachedFormat.isValid,
+                  attachedFormat.matchesRateAndChannels(liveInputBusFormat),
+                  attachedFormat.commonFormat == liveInputBusFormat.commonFormat,
+                  attachedFormat.isInterleaved == liveInputBusFormat.isInterleaved else {
+                return .attachedSinkDivergedFromInputBus
+            }
+            if let liveOutputBusFormat, liveOutputBusFormat.isValid,
+               !liveOutputBusFormat.matchesRateAndChannels(attachedFormat) {
+                return .outputBusDivergedFromInputBus
+            }
+            if !attachedFormat.isDirectTargetFormat, let converterFormat {
+                if !attachedFormat.matchesRateAndChannels(
+                    sampleRate: converterFormat.sampleRate,
+                    channelCount: converterFormat.channelCount
+                ) {
+                    return .converterDivergedFromSink
+                }
+            }
+        } else if let liveOutputBusFormat, liveOutputBusFormat.isValid,
+                  !liveOutputBusFormat.matchesRateAndChannels(liveInputBusFormat) {
+            return .outputBusDivergedFromInputBus
+        }
+        return nil
+    }
+
+    /// Validates whether a warm-pool spare graph still matches the target device
+    /// and live hardware/bus format before adoption.
+    static func canAdoptWarmGraph(
+        preferredDeviceID: AudioDeviceID?,
+        graphBoundDeviceID: AudioDeviceID?,
+        liveInputBusFormat: AudioFormatSignature?,
+        hardwareNominalSampleRate: Double?,
+        converterSampleRate: Double,
+        converterChannelCount: AVAudioChannelCount
+    ) -> Bool {
+        if let preferredDeviceID, let graphBoundDeviceID, preferredDeviceID != graphBoundDeviceID {
+            return false
+        }
+        if let liveInputBusFormat {
+            guard liveInputBusFormat.isValid else { return false }
+            if let hardwareNominalSampleRate, hardwareNominalSampleRate.isFinite, hardwareNominalSampleRate > 0,
+               !liveInputBusFormat.matchesSampleRate(hardwareNominalSampleRate) {
+                return false
+            }
+            if converterSampleRate > 0 && converterChannelCount > 0,
+               !liveInputBusFormat.matchesRateAndChannels(
+                   sampleRate: converterSampleRate,
+                   channelCount: converterChannelCount
+               ) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 /// Decides whether `prepare()` must rebuild the audio graph. Extracted from
 /// `AudioRecorder.prepare` so the early-return logic is headless-testable
 /// (microphone recovery after sleep or device change; the test host cannot touch `engine.inputNode`).
@@ -73,9 +214,48 @@ enum AudioPrepareDecision {
         isPrepared: Bool,
         lastDeviceID: AudioDeviceID?,
         preferredDeviceID: AudioDeviceID?,
-        invalidated: Bool
+        invalidated: Bool,
+        lastBoundDeviceID: AudioDeviceID? = nil,
+        currentExpectedBoundDeviceID: AudioDeviceID? = nil,
+        liveBoundDeviceID: AudioDeviceID? = nil,
+        attachedFormat: AudioFormatSignature? = nil,
+        currentInputFormat: AudioFormatSignature? = nil,
+        currentOutputFormat: AudioFormatSignature? = nil,
+        hardwareNominalSampleRate: Double? = nil
     ) -> Bool {
-        !(isPrepared && lastDeviceID == preferredDeviceID && !invalidated)
+        guard isPrepared, lastDeviceID == preferredDeviceID, !invalidated else {
+            return true
+        }
+        if let lastBoundDeviceID, let currentExpectedBoundDeviceID,
+           lastBoundDeviceID != currentExpectedBoundDeviceID {
+            return true
+        }
+        if let lastBoundDeviceID, let liveBoundDeviceID,
+           lastBoundDeviceID != liveBoundDeviceID {
+            return true
+        }
+        if let currentInputFormat {
+            guard currentInputFormat.isValid else { return true }
+            if let attachedFormat,
+               !(attachedFormat.matchesRateAndChannels(currentInputFormat)
+                 && attachedFormat.commonFormat == currentInputFormat.commonFormat
+                 && attachedFormat.isInterleaved == currentInputFormat.isInterleaved) {
+                return true
+            }
+            if let attachedFormat, let currentOutputFormat, currentOutputFormat.isValid,
+               !currentOutputFormat.matchesRateAndChannels(attachedFormat) {
+                return true
+            }
+            if let hardwareNominalSampleRate, hardwareNominalSampleRate.isFinite, hardwareNominalSampleRate > 0,
+               !currentInputFormat.matchesSampleRate(hardwareNominalSampleRate) {
+                return true
+            }
+        } else if let attachedFormat, let hardwareNominalSampleRate,
+                  hardwareNominalSampleRate.isFinite, hardwareNominalSampleRate > 0,
+                  !attachedFormat.matchesSampleRate(hardwareNominalSampleRate) {
+            return true
+        }
+        return false
     }
 }
 
@@ -234,6 +414,8 @@ final class AudioRecorder: @unchecked Sendable {
     private var isPrepared = false
     private var tapInstalled = false
     private var sinkNode: AVAudioSinkNode?
+    private var attachedSinkFormat: AudioFormatSignature?
+    private var attachedTapFormat: AudioFormatSignature?
     private var boundCaptureDeviceID: AudioDeviceID?
 
     @MainActor
@@ -243,7 +425,13 @@ final class AudioRecorder: @unchecked Sendable {
     var captureEngineIsRunning: Bool { !engineIsBusy && engine.isRunning }
 
     private var preparedInputDeviceID: AudioDeviceID?
-    private var preparedStateInvalidated = false
+    private var preparedBoundDeviceID: AudioDeviceID?
+    private var hasBoundInputNode = false
+    private let preparedInvalidationLock = OSAllocatedUnfairLock(initialState: false)
+    private var preparedStateInvalidated: Bool {
+        get { preparedInvalidationLock.withLock { $0 } }
+        set { preparedInvalidationLock.withLock { $0 = newValue } }
+    }
     private var stoppedGeneration: Int?
 
     // Bounded-start flight state (main-thread freeze hardening). Lock-guarded.
@@ -335,18 +523,25 @@ final class AudioRecorder: @unchecked Sendable {
             engine.detach(sink)
             sinkNode = nil
         }
+        attachedSinkFormat = nil
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
+        attachedTapFormat = nil
     }
 
-    private func tearDownCurrentEngineAndConverter() {
+    private func tearDownCurrentEngineAndConverter(replaceEngine: Bool = false) {
         stoppedGeneration = nil
         if engine.isRunning {
             engine.stop()
         }
         detachCaptureTapOrSink()
+        hasBoundInputNode = false
+        preparedBoundDeviceID = nil
+        if replaceEngine {
+            engine = AVAudioEngine()
+        }
         exchange.withExclusiveAccess { state in
             state.converter = nil
             state.converterInputSampleRate = 0
@@ -362,13 +557,38 @@ final class AudioRecorder: @unchecked Sendable {
         // Track 2A: steady-state same-device presses reuse the already-prepared
         // graph (preserving attached AVAudioSinkNode + prebuilt AVAudioConverter)
         // without consuming the warm pool spare or scheduling a background
-        // CoreAudio rebuild on every session. The pool spare is reserved for
-        // first prepare, device switches, sleep/wake, or invalidations.
+        // CoreAudio rebuild on every session. Reconfigure immediately if the
+        // bound device, default input, attached sink format, or hardware nominal
+        // sample rate drifted since the graph was prepared.
+        let expectedBoundDeviceID: AudioDeviceID? = {
+            if let preferredInputDeviceID { return preferredInputDeviceID }
+            guard hasBoundInputNode else { return nil }
+            let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
+            return (status == noErr && def != kAudioObjectUnknown) ? def : nil
+        }()
+        let liveBoundDeviceID: AudioDeviceID? = (isPrepared && hasBoundInputNode) ? currentInputDeviceID() : nil
+        let currentInputFormat: AudioFormatSignature? = (isPrepared && hasBoundInputNode)
+            ? AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+            : nil
+        let currentOutputFormat: AudioFormatSignature? = (isPrepared && hasBoundInputNode)
+            ? AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
+            : nil
+        let currentHardwareRate: Double? = (isPrepared && hasBoundInputNode)
+            ? (liveBoundDeviceID ?? expectedBoundDeviceID).flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
+            : nil
+
         if !AudioPrepareDecision.shouldReconfigure(
             isPrepared: isPrepared,
             lastDeviceID: preparedInputDeviceID,
             preferredDeviceID: preferredInputDeviceID,
-            invalidated: preparedStateInvalidated
+            invalidated: preparedStateInvalidated,
+            lastBoundDeviceID: preparedBoundDeviceID,
+            currentExpectedBoundDeviceID: expectedBoundDeviceID,
+            liveBoundDeviceID: liveBoundDeviceID,
+            attachedFormat: attachedSinkFormat ?? attachedTapFormat,
+            currentInputFormat: currentInputFormat,
+            currentOutputFormat: currentOutputFormat,
+            hardwareNominalSampleRate: currentHardwareRate
         ) {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
             return
@@ -379,21 +599,61 @@ final class AudioRecorder: @unchecked Sendable {
         if let pool = warmPool {
             let uid = preferredUID ?? pool.resolveUID(for: preferredInputDeviceID)
             if let graph = pool.takeIfFresh(for: uid) {
-                tearDownCurrentEngineAndConverter()
-                engine = graph.engine
-                if let converter = graph.converter {
-                    exchange.installPrebuiltConverter(
-                        converter,
-                        inputSampleRate: graph.converterInputSampleRate,
-                        inputChannelCount: graph.converterInputChannelCount
-                    )
+                let isHardwareGraph = graph.inspectsLiveHardware
+                let graphLiveBoundID: AudioDeviceID?
+                let graphLiveFormat: AudioFormatSignature?
+                let graphHardwareRate: Double?
+                let targetBoundID: AudioDeviceID?
+                if isHardwareGraph {
+                    graphLiveBoundID = Self.currentInputDeviceID(of: graph.engine) ?? graph.boundDeviceID
+                    graphLiveFormat = AudioFormatSignature(graph.engine.inputNode.inputFormat(forBus: 0))
+                    graphHardwareRate = graphLiveBoundID.flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
+                    if let preferredInputDeviceID {
+                        targetBoundID = preferredInputDeviceID
+                    } else {
+                        let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
+                        targetBoundID = (status == noErr && def != kAudioObjectUnknown) ? def : nil
+                    }
+                } else {
+                    graphLiveBoundID = graph.boundDeviceID
+                    graphLiveFormat = graph.inputFormat
+                    graphHardwareRate = nil
+                    targetBoundID = preferredInputDeviceID
                 }
-                isPrepared = true
-                preparedInputDeviceID = preferredInputDeviceID
-                preparedStateInvalidated = false
-                timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: preferredInputDeviceID))
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph") }
-                return
+
+                if AudioCaptureFormatValidation.canAdoptWarmGraph(
+                    preferredDeviceID: targetBoundID,
+                    graphBoundDeviceID: graphLiveBoundID,
+                    liveInputBusFormat: graphLiveFormat,
+                    hardwareNominalSampleRate: graphHardwareRate,
+                    converterSampleRate: graph.converterInputSampleRate,
+                    converterChannelCount: graph.converterInputChannelCount
+                ) {
+                    tearDownCurrentEngineAndConverter()
+                    engine = graph.engine
+                    hasBoundInputNode = isHardwareGraph
+                    preparedBoundDeviceID = graphLiveBoundID
+                    if let converter = graph.converter {
+                        exchange.installPrebuiltConverter(
+                            converter,
+                            inputSampleRate: graph.converterInputSampleRate,
+                            inputChannelCount: graph.converterInputChannelCount
+                        )
+                    }
+                    isPrepared = true
+                    preparedInputDeviceID = preferredInputDeviceID
+                    preparedStateInvalidated = false
+                    timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: preferredInputDeviceID ?? graphLiveBoundID))
+                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph") }
+                    return
+                } else {
+                    logger.warning(
+                        "Rejected stale warm pool graph converterRate=\(Int(graph.converterInputSampleRate), privacy: .public) liveInputRate=\(Int(graphLiveFormat?.sampleRate ?? 0), privacy: .public) hardwareRate=\(Int(graphHardwareRate ?? 0), privacy: .public)"
+                    )
+                    if graph.engine.isRunning {
+                        graph.engine.stop()
+                    }
+                }
             }
         }
         preparedStateInvalidated = false
@@ -407,12 +667,15 @@ final class AudioRecorder: @unchecked Sendable {
             throw AudioRecorderError.micPermissionDenied
         }
 
-        tearDownCurrentEngineAndConverter()
+        // Replace AVAudioEngine on full reconfigure so prior device AUHAL
+        // output-bus formats cannot linger across 48 kHz <-> 16 kHz switches.
+        tearDownCurrentEngineAndConverter(replaceEngine: true)
         
         // Log current default input device details (to confirm e.g. Logitech C920)
         AudioDeviceDebug.logDefaultInputDeviceSummary()
         
         let input = engine.inputNode
+        var resolvedDefaultDeviceID: AudioDeviceID?
         if let preferredInputDeviceID, let audioUnit = input.audioUnit {
             var id = preferredInputDeviceID
             let status = AudioUnitSetProperty(
@@ -432,32 +695,39 @@ final class AudioRecorder: @unchecked Sendable {
                     )
                 )
             }
+        } else if preferredInputDeviceID == nil {
+            // Best-effort bind to the physical default input device so macOS
+            // does not wrap a 16 kHz USB mic inside a 48 kHz CADefaultDeviceAggregate.
+            let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
+            if qStatus == noErr, def != kAudioObjectUnknown {
+                resolvedDefaultDeviceID = def
+                if let audioUnit = input.audioUnit {
+                    var id = def
+                    let bindStatus = AudioUnitSetProperty(
+                        audioUnit,
+                        kAudioOutputUnitProperty_CurrentDevice,
+                        kAudioUnitScope_Global,
+                        0,
+                        &id,
+                        UInt32(MemoryLayout<AudioDeviceID>.size)
+                    )
+                    if bindStatus != noErr, KalamDiagnosticFlags.verboseAudio {
+                        logger.debug("Default input explicit bind skipped osStatus=\(Int(bindStatus), privacy: .public)")
+                    }
+                }
+            }
         }
 
         // K-49 lever (a): best-effort device-ring shrink on whichever device
         // the graph is bound to (preferred or system default input).
         let boundDeviceID: AudioDeviceID?
-        if preferredInputDeviceID != nil {
-            var bound = AudioDeviceID(0)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioOutputUnitProperty_CurrentDevice,
-                mScope: kAudioUnitScope_Global,
-                mElement: 0)
-            let inputAU = input.audioUnit
-            let qStatus = inputAU.map {
-                AudioUnitGetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bound, &size)
-            }
-            boundDeviceID = (qStatus == noErr) ? bound : nil
-            if boundDeviceID == nil {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bound-device query failed osStatus=\(qStatus.map { Int($0) } ?? -1, privacy: .public)") }
-            }
+        if let currentBound = currentInputDeviceID() {
+            boundDeviceID = currentBound
+        } else if let resolvedDefaultDeviceID {
+            boundDeviceID = resolvedDefaultDeviceID
         } else {
-            let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
-            boundDeviceID = (qStatus == noErr) ? def : nil
-            if boundDeviceID == nil {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: default-input query failed osStatus=\(Int(qStatus), privacy: .public)") }
-            }
+            boundDeviceID = nil
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bound-device query failed") }
         }
         // Task 0: classify the bound device's transport once per graph build
         // (built-in / usb / bluetooth) so baseline logs are route-filterable.
@@ -486,9 +756,15 @@ final class AudioRecorder: @unchecked Sendable {
         
         // Prepare engine but don't start it yet - we'll start it when recording begins
         engine.prepare()
+        let postPrepareFormat = input.inputFormat(forBus: 0)
+        guard postPrepareFormat.channelCount > 0, postPrepareFormat.sampleRate > 0 else {
+            throw AudioRecorderError.invalidInputFormat
+        }
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine prepared tapBufferSize=\(self.tapBufferSizeFrames, privacy: .public)") }
+        hasBoundInputNode = true
         isPrepared = true
         preparedInputDeviceID = preferredInputDeviceID
+        preparedBoundDeviceID = boundDeviceID
     }
 
     /// Forces the next `prepare()` call to fully rebuild the audio graph
@@ -522,6 +798,8 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     var isPreparedStateInvalidatedForTesting: Bool { preparedStateInvalidated }
+    var attachedSinkFormatForTesting: AudioFormatSignature? { attachedSinkFormat }
+    var preparedBoundDeviceIDForTesting: AudioDeviceID? { preparedBoundDeviceID }
 
     @discardableResult
     func attachSinkNodeForTesting() -> Bool {
@@ -530,9 +808,30 @@ final class AudioRecorder: @unchecked Sendable {
     
     @discardableResult
     private func attachSinkNodeIfPossible() -> Bool {
-        if sinkNode != nil { return true }
         let sinkFormat = engine.inputNode.inputFormat(forBus: 0)
-        guard sinkFormat.sampleRate > 0, sinkFormat.channelCount > 0 else { return false }
+        let sinkSignature = AudioFormatSignature(sinkFormat)
+        guard sinkSignature.isValid else { return false }
+
+        if sinkNode != nil {
+            let outputSignature = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
+            let mismatch = AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: attachedSinkFormat,
+                liveInputBusFormat: sinkSignature,
+                liveOutputBusFormat: outputSignature,
+                hardwareNominalSampleRate: currentInputDeviceID().flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) },
+                converterFormat: exchange.converterFormatInfo,
+                expectedDeviceID: preparedInputDeviceID,
+                liveBoundDeviceID: currentInputDeviceID()
+            )
+            if mismatch == nil {
+                return true
+            }
+            logger.warning(
+                "Detaching stale AVAudioSinkNode before start attachedRate=\(Int(self.attachedSinkFormat?.sampleRate ?? 0), privacy: .public) liveInputRate=\(Int(sinkSignature.sampleRate), privacy: .public) liveOutputRate=\(Int(outputSignature.sampleRate), privacy: .public)"
+            )
+            detachCaptureTapOrSink()
+            exchange.clearConverterIfIdle()
+        }
 
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Attaching AVAudioSinkNode sampleRate=\(sinkFormat.sampleRate, privacy: .public) channels=\(sinkFormat.channelCount, privacy: .public)")
@@ -544,10 +843,12 @@ final class AudioRecorder: @unchecked Sendable {
         engine.attach(sink)
         engine.connect(engine.inputNode, to: sink, format: sinkFormat)
         sinkNode = sink
+        attachedSinkFormat = sinkSignature
 
         let prebuilt = exchange.prebuildConverter(
             inputSampleRate: sinkFormat.sampleRate,
-            inputChannelCount: sinkFormat.channelCount
+            inputChannelCount: sinkFormat.channelCount,
+            replaceIfIdle: true
         )
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(sinkFormat.sampleRate, privacy: .public)")
@@ -558,7 +859,8 @@ final class AudioRecorder: @unchecked Sendable {
     private func installFallbackTapIfNeeded() {
         guard sinkNode == nil, !tapInstalled else { return }
         let tapFormat = engine.inputNode.inputFormat(forBus: 0)
-        guard tapFormat.sampleRate > 0, tapFormat.channelCount > 0 else { return }
+        let tapSignature = AudioFormatSignature(tapFormat)
+        guard tapSignature.isValid else { return }
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Installing fallback tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)")
         }
@@ -566,14 +868,93 @@ final class AudioRecorder: @unchecked Sendable {
             self?.process(buffer: buffer)
         }
         tapInstalled = true
+        attachedTapFormat = tapSignature
 
         let prebuilt = exchange.prebuildConverter(
             inputSampleRate: tapFormat.sampleRate,
-            inputChannelCount: tapFormat.channelCount
+            inputChannelCount: tapFormat.channelCount,
+            replaceIfIdle: true
         )
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(tapFormat.sampleRate, privacy: .public)")
         }
+    }
+
+    struct LiveFormatProbeSnapshot: Sendable {
+        let attachedFormat: AudioFormatSignature?
+        let liveInputBusFormat: AudioFormatSignature
+        let liveOutputBusFormat: AudioFormatSignature?
+        let hardwareNominalSampleRate: Double?
+        let converterFormat: (sampleRate: Double, channelCount: AVAudioChannelCount)?
+        let expectedDeviceID: AudioDeviceID?
+        let liveBoundDeviceID: AudioDeviceID?
+    }
+
+    struct LiveFormatRecoveryOperations {
+        let probe: () -> LiveFormatProbeSnapshot
+        let rebuildAndRestart: (_ reason: AudioCaptureFormatValidation.MismatchReason) throws -> Void
+        let abortOnPersistentMismatch: () -> Void
+    }
+
+    /// Validates post-start capture format consistency and performs a single
+    /// stop → detach → rebuild → restart recovery when the live bus/hardware
+    /// format diverges from the closed-over sink or converter format.
+    func validateLiveCaptureOrRebuild(using operations: LiveFormatRecoveryOperations) throws {
+        let initial = operations.probe()
+        guard let mismatch = AudioCaptureFormatValidation.validateLiveCapture(
+            attachedFormat: initial.attachedFormat,
+            liveInputBusFormat: initial.liveInputBusFormat,
+            liveOutputBusFormat: initial.liveOutputBusFormat,
+            hardwareNominalSampleRate: initial.hardwareNominalSampleRate,
+            converterFormat: initial.converterFormat,
+            expectedDeviceID: initial.expectedDeviceID,
+            liveBoundDeviceID: initial.liveBoundDeviceID
+        ) else {
+            return
+        }
+
+        logger.warning(
+            "Post-start format mismatch; rebuilding capture graph attachedRate=\(Int(initial.attachedFormat?.sampleRate ?? 0), privacy: .public) liveInputRate=\(Int(initial.liveInputBusFormat.sampleRate), privacy: .public) liveOutputRate=\(Int(initial.liveOutputBusFormat?.sampleRate ?? 0), privacy: .public) hardwareRate=\(Int(initial.hardwareNominalSampleRate ?? 0), privacy: .public) attachedChannels=\(Int(initial.attachedFormat?.channelCount ?? 0), privacy: .public) liveChannels=\(Int(initial.liveInputBusFormat.channelCount), privacy: .public)"
+        )
+        do {
+            try operations.rebuildAndRestart(mismatch)
+        } catch {
+            operations.abortOnPersistentMismatch()
+            throw error
+        }
+
+        let rechecked = operations.probe()
+        if AudioCaptureFormatValidation.validateLiveCapture(
+            attachedFormat: rechecked.attachedFormat,
+            liveInputBusFormat: rechecked.liveInputBusFormat,
+            liveOutputBusFormat: rechecked.liveOutputBusFormat,
+            hardwareNominalSampleRate: rechecked.hardwareNominalSampleRate,
+            converterFormat: rechecked.converterFormat,
+            expectedDeviceID: rechecked.expectedDeviceID,
+            liveBoundDeviceID: rechecked.liveBoundDeviceID
+        ) != nil {
+            logger.warning(
+                "Post-start format mismatch persisted after rebuild; aborting capture attachedRate=\(Int(rechecked.attachedFormat?.sampleRate ?? 0), privacy: .public) liveInputRate=\(Int(rechecked.liveInputBusFormat.sampleRate), privacy: .public) hardwareRate=\(Int(rechecked.hardwareNominalSampleRate ?? 0), privacy: .public)"
+            )
+            operations.abortOnPersistentMismatch()
+            throw AudioRecorderError.invalidInputFormat
+        }
+    }
+
+    private func probeLiveCaptureFormat() -> LiveFormatProbeSnapshot {
+        let liveBoundID = currentInputDeviceID()
+        let liveInput = AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+        let liveOutput = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
+        let hardwareRate = liveBoundID.flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
+        return LiveFormatProbeSnapshot(
+            attachedFormat: attachedSinkFormat ?? attachedTapFormat,
+            liveInputBusFormat: liveInput,
+            liveOutputBusFormat: liveOutput,
+            hardwareNominalSampleRate: hardwareRate,
+            converterFormat: exchange.converterFormatInfo,
+            expectedDeviceID: preparedInputDeviceID,
+            liveBoundDeviceID: liveBoundID
+        )
     }
 
     private func startCollecting(maxSamples: Int?) throws {
@@ -584,10 +965,11 @@ final class AudioRecorder: @unchecked Sendable {
         timingMarks.beginSession()
 
         // Prefer AVAudioSinkNode over installTap to receive true HAL render slices
-        // (~10 ms) instead of ~90 ms coalesced tap bursts.
-        if sinkNode == nil && !tapInstalled {
+        // (~10 ms) instead of ~90 ms coalesced tap bursts. Always verify an
+        // already-attached sink still matches the current input bus format.
+        if !tapInstalled {
             if !attachSinkNodeIfPossible(), KalamDiagnosticFlags.verboseAudio {
-                logger.debug("Deferring sink attach: output format not yet valid")
+                logger.debug("Deferring sink attach: input format not yet valid")
             }
         }
 
@@ -615,9 +997,6 @@ final class AudioRecorder: @unchecked Sendable {
                 }
             }
         }
-        // Single success point covers primary start, recovery re-start and an
-        // already-running engine alike; latest-wins semantics in the marks box.
-        timingMarks.markEngineStart()
 
         if sinkNode == nil && !tapInstalled {
             if !attachSinkNodeIfPossible() {
@@ -625,8 +1004,57 @@ final class AudioRecorder: @unchecked Sendable {
             }
         }
 
+        // Validate that the started graph's live input/output bus formats,
+        // bound hardware nominal rate, closed-over sink format, and converter
+        // all agree. If the HAL settled to a different format (e.g. 48 kHz ->
+        // 16 kHz across built-in <-> USB switches), rebuild once before
+        // committing the session so capture can never run a mismatched resampler.
+        try validateLiveCaptureOrRebuild(using: LiveFormatRecoveryOperations(
+            probe: { [self] in probeLiveCaptureFormat() },
+            rebuildAndRestart: { [self] reason in
+                if engine.isRunning {
+                    engine.stop()
+                }
+                detachCaptureTapOrSink()
+                exchange.resetForFormatRebuild(maxSamples: maxSamples)
+                timingMarks.beginSession()
+                switch reason {
+                case .boundDeviceDiverged, .hardwareSampleRateDiverged, .invalidLiveInputFormat:
+                    invalidatePreparedState()
+                    try prepare(preferredInputDeviceID: preparedInputDeviceID)
+                case .attachedSinkDivergedFromInputBus, .outputBusDivergedFromInputBus, .converterDivergedFromSink:
+                    break
+                }
+                if !attachSinkNodeIfPossible() {
+                    installFallbackTapIfNeeded()
+                }
+                engine.prepare()
+                do {
+                    try engine.start()
+                } catch {
+                    throw AudioRecorderError.engineStartFailed(error)
+                }
+            },
+            abortOnPersistentMismatch: { [self] in
+                if engine.isRunning {
+                    engine.stop()
+                }
+                detachCaptureTapOrSink()
+                exchange.discardCapture(expectedGeneration: captureGeneration)
+                invalidatePreparedState()
+            }
+        ))
+
+        // Single success point covers primary start, recovery re-start and an
+        // already-running engine alike; latest-wins semantics in the marks box.
+        timingMarks.markEngineStart()
+
         // Read the device bound to this graph on the same worker that starts it.
-        boundCaptureDeviceID = currentInputDeviceID() ?? preparedInputDeviceID
+        let liveDeviceID = currentInputDeviceID()
+        boundCaptureDeviceID = liveDeviceID ?? preparedInputDeviceID
+        if let liveDeviceID {
+            preparedBoundDeviceID = liveDeviceID
+        }
         if KalamDiagnosticFlags.verboseAudio { logger.debug("Started collecting audio samples") }
     }
 
@@ -793,13 +1221,17 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
-    private func currentInputDeviceID() -> AudioDeviceID? {
+    private static func currentInputDeviceID(of engine: AVAudioEngine) -> AudioDeviceID? {
         guard let unit = engine.inputNode.audioUnit else { return nil }
         var device = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
                                    0, &device, &size) == noErr, device != kAudioObjectUnknown else { return nil }
         return device
+    }
+
+    private func currentInputDeviceID() -> AudioDeviceID? {
+        Self.currentInputDeviceID(of: engine)
     }
 
     /// Reallocate render resources once for the graph stopped by this capture.
@@ -811,9 +1243,27 @@ final class AudioRecorder: @unchecked Sendable {
               let device = boundCaptureDeviceID, preparedInputDeviceID == device else { return }
         stoppedGeneration = nil
         await prepareStoppedGraph(validate: { [self] in
-            !engine.isRunning && AudioDeviceMonitor.deviceIsAlive(device) == true &&
-                currentInputDeviceID() == device &&
-                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            guard !engine.isRunning,
+                  AudioDeviceMonitor.deviceIsAlive(device) == true,
+                  currentInputDeviceID() == device,
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
+            if let attached = attachedSinkFormat ?? attachedTapFormat {
+                let liveInput = AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+                let liveOutput = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
+                let hardwareRate = AudioDeviceDebug.nominalSampleRate(for: device)
+                if AudioCaptureFormatValidation.validateLiveCapture(
+                    attachedFormat: attached,
+                    liveInputBusFormat: liveInput,
+                    liveOutputBusFormat: liveOutput,
+                    hardwareNominalSampleRate: hardwareRate,
+                    converterFormat: exchange.converterFormatInfo,
+                    expectedDeviceID: device,
+                    liveBoundDeviceID: device
+                ) != nil {
+                    return false
+                }
+            }
+            return true
         }, prepare: { [self] in engine.prepare() })
     }
 

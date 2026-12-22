@@ -327,6 +327,29 @@ enum AudioDeviceDebug {
         try? getCFString(id, selector: kAudioDevicePropertyDeviceUID)
     }
 
+    /// Reads the device's current CoreAudio nominal sample rate, preferring input
+    /// scope and falling back to global scope for aggregate/virtual devices.
+    static func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
+        guard deviceID != kAudioObjectUnknown else { return nil }
+        if let rate: Double = try? getScalar(
+            deviceID,
+            selector: kAudioDevicePropertyNominalSampleRate,
+            scope: kAudioDevicePropertyScopeInput,
+            initial: 0
+        ), rate.isFinite, rate > 0 {
+            return rate
+        }
+        if let rate: Double = try? getScalar(
+            deviceID,
+            selector: kAudioDevicePropertyNominalSampleRate,
+            scope: kAudioObjectPropertyScopeGlobal,
+            initial: 0
+        ), rate.isFinite, rate > 0 {
+            return rate
+        }
+        return nil
+    }
+
     /// Resolves a device UID to its current `AudioDeviceID`; nil when macOS no
     /// longer knows such a device (translate fails or yields the null object).
     static func deviceID(forUID uid: String) -> AudioDeviceID? {
