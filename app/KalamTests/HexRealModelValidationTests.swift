@@ -4,17 +4,15 @@ import XCTest
 @testable import Kalam_test
 
 /// End-to-end validation against the real `HexCleanupTagger-3-macos.zip` Core ML model when
-/// provisioned locally (auto-skips on CI / machines without the archive).
+/// `KALAM_HEX_MODEL_ZIP` points to the archive (auto-skips on CI / machines without the env var).
 final class HexRealModelValidationTests: XCTestCase {
-    private static let knownLocalArchivePaths = [
-        "/Users/k/.codex/visualizations/2026/12/18/01a286b9-de15-73e3-acd1-536204ee59f5/research44/HexCleanupTagger-3-macos.zip",
-    ]
-
     private func locateRealArchive() -> URL? {
-        for path in Self.knownLocalArchivePaths where FileManager.default.fileExists(atPath: path) {
-            return URL(fileURLWithPath: path)
+        guard let path = ProcessInfo.processInfo.environment["KALAM_HEX_MODEL_ZIP"],
+              !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
+            return nil
         }
-        return nil
+        return URL(fileURLWithPath: path)
     }
 
     func testRealCoreMLModelPinnedVerificationCachingAndHybridQuality() async throws {

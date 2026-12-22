@@ -86,7 +86,7 @@ struct CleanupPane: View {
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: false)
 
-                if model.hexCleanupEnabled || !model.hexCleanupModelStatus.isVerified {
+                if !model.hexCleanupModelStatus.isVerified {
                     CommandCopyRow(
                         buttonTitle: "Copy Hex install command",
                         copiedTitle: "Copied",
@@ -179,7 +179,7 @@ struct CleanupPane: View {
     private var grammarDetail: String {
         guard model.cleanupEnabled else { return "Skipped while cleanup is off." }
         if model.hexCleanupEnabled && model.hexCleanupModelStatus.isVerified {
-            return "Skipped while Hex smart cleanup is active."
+            return "Skipped while Hex smart cleanup is active (still used on fallback or non-English)."
         }
         return "Skipped past about 400 words."
     }

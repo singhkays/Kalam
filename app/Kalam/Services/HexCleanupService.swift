@@ -46,7 +46,7 @@ actor HexCleanupService {
     }
 
     func warmUpIfEnabled(cleanupConfig: TextCleanupConfiguration, libraryURL: URL?) {
-        guard cleanupConfig.enabled, cleanupConfig.hexCleanupEnabled, let libraryURL else {
+        guard !Task.isCancelled, cleanupConfig.enabled, cleanupConfig.hexCleanupEnabled, let libraryURL else {
             return
         }
         let status = HexCleanupModelSupport.verify(
@@ -54,6 +54,7 @@ actor HexCleanupService {
             forceFullHash: false,
             verifier: verifier
         )
+        guard !Task.isCancelled else { return }
         guard case .verified(let digest) = status else {
             loaded = nil
             return
@@ -83,16 +84,16 @@ actor HexCleanupService {
         }
 
         let modelDir = HexCleanupModelSupport.directory(in: libraryURL)
-        let wasLoaded = loaded != nil
-            && loaded?.directoryPath == modelDir.standardizedFileURL.path
-            && loaded?.manifestDigest == digest
-        let budget = CleanupV3Budget.forText(text, loaded: wasLoaded).duration
-        let budgetMs = Int64(max(1, (budget * 1_000).rounded()))
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(budgetMs))
         let started = ContinuousClock.now
 
         do {
             let state = try ensureLoaded(modelDirectory: modelDir, libraryURL: libraryURL, manifestDigest: digest)
+            guard !Task.isCancelled else { return nil }
+            // Compute the inference deadline AFTER model load/compile so a cold first dictation
+            // is not prematurely rejected before line 1 begins scoring.
+            let budget = CleanupV3Budget.forText(text, loaded: true).duration
+            let budgetMs = Int64(max(1, (budget * 1_000).rounded()))
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(budgetMs))
             let result = try CleanupV3Pipeline.cleanText(
                 text,
                 asr: .parakeet,
@@ -100,6 +101,7 @@ actor HexCleanupService {
                 protectedTerms: protectedTerms,
                 deadline: deadline
             ) { words, asr, casual, lineDeadline in
+                try Task.checkCancellation()
                 let logits = try CleanupV3Pipeline.scoreWords(
                     words,
                     tokenizer: state.tokenizer,
@@ -108,7 +110,8 @@ actor HexCleanupService {
                     casual: casual,
                     deadline: lineDeadline
                 ) { inputIDs in
-                    try Self.runCoreML(model: state.model, inputIDs: inputIDs)
+                    try Task.checkCancellation()
+                    return try Self.runCoreML(model: state.model, inputIDs: inputIDs)
                 }
                 return (logits, state.config)
             }
@@ -141,7 +144,7 @@ actor HexCleanupService {
         }
 
         let started = ContinuousClock.now
-        let (config, tokenizer, compiledURL) = try ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
+        let (config, tokenizer, mlpackageURL, initialCompiledURL) = try ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
             let runtimeData = try Data(contentsOf: modelDirectory.appendingPathComponent("runtime.json"))
             let config = try CleanupV3Config.parse(runtimeData)
             let tokenizerData = try Data(contentsOf: modelDirectory.appendingPathComponent("tokenizer.json"))
@@ -153,11 +156,12 @@ actor HexCleanupService {
                 }
             }
 
+            let pkgURL = modelDirectory.appendingPathComponent("CleanupTaggerV3.mlpackage")
             let compiledURL = try cachedOrCompiledModelURL(
-                mlpackageURL: modelDirectory.appendingPathComponent("CleanupTaggerV3.mlpackage"),
+                mlpackageURL: pkgURL,
                 manifestDigest: manifestDigest
             )
-            return (config, tokenizer, compiledURL)
+            return (config, tokenizer, pkgURL, compiledURL)
         }
 
         let configuration = MLModelConfiguration()
@@ -165,7 +169,17 @@ actor HexCleanupService {
         // GPU/ANE versus 100% on CPU_ONLY. This is a correctness lock, not a preference.
         configuration.computeUnits = .cpuOnly
 
-        let model = try MLModel(contentsOf: compiledURL, configuration: configuration)
+        let model: MLModel
+        do {
+            model = try MLModel(contentsOf: initialCompiledURL, configuration: configuration)
+        } catch {
+            // Self-heal if a crash or interrupted copy left a corrupt cached .mlmodelc.
+            try? FileManager.default.removeItem(at: initialCompiledURL)
+            let rebuiltURL = try ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
+                try cachedOrCompiledModelURL(mlpackageURL: mlpackageURL, manifestDigest: manifestDigest)
+            }
+            model = try MLModel(contentsOf: rebuiltURL, configuration: configuration)
+        }
         let warmWords = CleanupV3Atoms(CleanupV3Pipeline.warmUpLine).modelWords()
         _ = try CleanupV3Pipeline.scoreWords(
             warmWords,

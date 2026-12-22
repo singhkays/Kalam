@@ -241,6 +241,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -392,6 +399,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let started = ContinuousClock.now
         return withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -608,6 +622,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -659,6 +680,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let started = ContinuousClock.now
         return withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -752,7 +780,6 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         var items: [FileMetadata] = []
         for case let fileURL as URL in enumerator {
             let filename = fileURL.lastPathComponent
-            if Self.ignoredFilenames.contains(filename) { continue }
             let values = try fileURL.resourceValues(forKeys: Set(keys))
             let fullPath = fileURL.standardizedFileURL.path
             let relPath = fullPath.hasPrefix(rootPrefix)
@@ -760,6 +787,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 : filename
             if values.isSymbolicLink == true {
                 throw EnumerationError.symlinkDetected(relativePath: relPath.isEmpty ? filename : relPath)
+            }
+            if Self.ignoredFilenames.contains(filename) {
+                if values.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
             }
             if values.isDirectory == true, Self.ignoredDirectoryNames.contains(filename) {
                 enumerator.skipDescendants()

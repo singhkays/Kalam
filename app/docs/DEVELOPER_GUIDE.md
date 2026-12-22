@@ -144,9 +144,8 @@ Current ordering in code:
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
 3. `ValidationGate` verifies raw vs. cleanup output (with the `backtrackEdits > 0` exemption).
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection).
-5. Custom dictionary replacements (`CustomDictionaryManager`) apply last.
-4. `CustomDictionaryManager.apply(...)`
-5. paste
+5. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`) apply last.
+6. Paste into the frontmost app (`PasteService`).
 
 ## Recording Start Latency
 

@@ -71,6 +71,14 @@ import Testing
         backtrackEdits: 0
     )
     #expect(r3.text == "Dr. smith met Mr. jones. github.com/singhkays/Kalam is open.")
+
+    let r4 = engine.applyPostHexFormatting(
+        "10. logs\n11. bugs",
+        originalInput: TranscriptInput(text: "10. logs\n11. bugs"),
+        configuration: config,
+        backtrackEdits: 0
+    )
+    #expect(r4.text == "10. logs\n11. bugs")
 }
 
 @Test func hybridPipelineSkipsHexOnGermanAndFailsOpenOnInvalidOutputs() async {

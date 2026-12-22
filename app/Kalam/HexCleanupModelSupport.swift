@@ -92,12 +92,14 @@ enum HexCleanupModelSupport {
         let destination = ModelSetupSupport.shellQuote(basePath)
         let zipName = "HexCleanupTagger-3-macos.zip"
         return """
-        TMP_ZIP="$(mktemp -t \(zipName).XXXXXX)" && \\
-        curl -fL \(ModelSetupSupport.shellQuote(releaseURL)) -o "$TMP_ZIP" && \\
-        echo "\(archiveSHA256)  $TMP_ZIP" | shasum -a 256 -c - && \\
-        mkdir -p \(destination) && \\
-        unzip -o "$TMP_ZIP" -d \(destination) && \\
-        rm -f "$TMP_ZIP"
+        (
+          TMP_ZIP="$(mktemp -t \(zipName).XXXXXX)" && \\
+          trap 'rm -f "$TMP_ZIP"' EXIT && \\
+          curl -fL \(ModelSetupSupport.shellQuote(releaseURL)) -o "$TMP_ZIP" && \\
+          echo "\(archiveSHA256)  $TMP_ZIP" | shasum -a 256 -c - && \\
+          mkdir -p \(destination) && \\
+          unzip -o "$TMP_ZIP" -d \(destination)
+        )
         """
     }
 

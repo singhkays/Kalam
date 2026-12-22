@@ -43,7 +43,9 @@ struct TranscriptPostProcessor: Sendable {
         self.isEnglishOnlyModel = isEnglishOnlyModel
         self.protectedTerms = dictionaryEngine.rules
             .filter(\.entry.isEnabled)
-            .flatMap { [$0.entry.trigger, $0.entry.replacement] }
+            // Place canonical replacement before trigger so CompoundVocabulary's first-write-wins
+            // table preserves the user's preferred form (not the spoken trigger).
+            .flatMap { [$0.entry.replacement, $0.entry.trigger] }
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {

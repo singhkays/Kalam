@@ -11,6 +11,8 @@ import Testing
 
 @Test func languageGateBlocksGermanSpanishFrenchOnMultilingualModels() {
     #expect(!HexLanguageGate.isEligible("Hallo, wir sollten das Meeting morgen um drei Uhr nachmittags planen.", isEnglishOnlyModel: false))
+    #expect(!HexLanguageGate.isEligible("um 3", isEnglishOnlyModel: false))
+    #expect(!HexLanguageGate.isEligible("um gato", isEnglishOnlyModel: false))
     #expect(!HexLanguageGate.isEligible("Hola, buenos días. Quiero enviar este correo electrónico mañana.", isEnglishOnlyModel: false))
     #expect(!HexLanguageGate.isEligible("Bonjour, je voudrais envoyer ce message demain matin à neuf heures.", isEnglishOnlyModel: false))
 }

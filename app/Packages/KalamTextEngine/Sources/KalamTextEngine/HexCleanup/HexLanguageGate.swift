@@ -32,7 +32,15 @@ public enum HexLanguageGate {
         // Strip leading hesitation fillers ("um") because they collide with Portuguese/Indonesian
         // words on short or brand-containing English phrases (e.g. "Um, please open kalam app today.").
         // Mid-sentence words (such as German "um" = "at") remain untouched.
-        let recognitionText = stripLeadingFillers(from: trimmed)
+        // Only strip when at least one alphabetic word remains; never strip "um" from "um 3".
+        let stripped = stripLeadingFillers(from: trimmed)
+        let strippedHasLetter = stripped.unicodeScalars.contains(where: \.properties.isAlphabetic)
+        let didStrip = stripped != trimmed
+        if didStrip && !strippedHasLetter {
+            // Cannot disambiguate e.g. German "um 3" ("at 3") from English "um 3".
+            return false
+        }
+        let recognitionText = didStrip ? stripped : trimmed
 
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(recognitionText)
@@ -41,6 +49,11 @@ public enum HexLanguageGate {
         let dominant = recognizer.dominantLanguage
 
         if wordCount < shortUtteranceWordLimit {
+            // If we stripped a leading "um" from a 2-word phrase (e.g. "um gato" vs "Um, hello."),
+            // require that the remaining token is not classified as non-English with moderate confidence.
+            if didStrip {
+                return dominant == .english || englishScore >= 0.40
+            }
             if let dominant,
                dominant != .english,
                (hypotheses[dominant] ?? 0) >= shortNonEnglishConfidenceFloor,

@@ -185,25 +185,27 @@ public struct TextCleanupEngine: Sendable {
         var chars = Array(text)
         var edits = 0
         var atSentenceStart = true
+        var utf16Offset = 0
         var i = 0
 
         while i < chars.count {
             let ch = chars[i]
             if atSentenceStart {
                 if ch.isWhitespace {
+                    utf16Offset += String(ch).utf16.count
                     i += 1
                     continue
                 }
                 if ch.isLowercase {
                     // Identify the full whitespace-delimited token starting here.
                     var tokenEnd = i
+                    var tokenUTF16Len = 0
                     while tokenEnd < chars.count && !chars[tokenEnd].isWhitespace {
+                        tokenUTF16Len += String(chars[tokenEnd]).utf16.count
                         tokenEnd += 1
                     }
                     let token = String(chars[i..<tokenEnd])
-                    let utf16Start = String(chars[..<i]).utf16.count
-                    let utf16Len = token.utf16.count
-                    let tokenRange = NSRange(location: utf16Start, length: utf16Len)
+                    let tokenRange = NSRange(location: utf16Offset, length: tokenUTF16Len)
                     let inLink = links.contains { NSIntersectionRange($0, tokenRange).length > 0 }
                     let isMixedOrProtected = token.contains(where: { $0.isUppercase || $0.isNumber })
                         || token.contains("@") || token.contains("/") || token.contains("_")
@@ -223,15 +225,14 @@ public struct TextCleanupEngine: Sendable {
                 if ch == "\n" {
                     atSentenceStart = true
                 } else if i + 1 < chars.count && chars[i + 1].isWhitespace {
-                    // Do not treat numbered list markers ("1.") or common abbreviations ("Dr.") as sentence endings.
-                    let isListMarker = ch == "." && i > 0 && chars[i - 1].isNumber
-                        && (i == 1 || chars[i - 2].isWhitespace)
+                    // Do not treat numbered list markers ("1.", "10.") or common abbreviations ("Dr.") as sentence endings.
+                    var wordStart = i
+                    while wordStart > 0 && !chars[wordStart - 1].isWhitespace {
+                        wordStart -= 1
+                    }
+                    let isListMarker = ch == "." && wordStart < i && chars[wordStart..<i].allSatisfy(\.isNumber)
                     var isAbbreviation = false
-                    if ch == "." && i > 0 && !isListMarker {
-                        var wordStart = i
-                        while wordStart > 0 && !chars[wordStart - 1].isWhitespace {
-                            wordStart -= 1
-                        }
+                    if ch == "." && wordStart < i && !isListMarker {
                         let word = String(chars[wordStart..<i]).lowercased()
                         isAbbreviation = Self.nonTerminalAbbreviations.contains(word)
                     }
@@ -240,6 +241,7 @@ public struct TextCleanupEngine: Sendable {
                     }
                 }
             }
+            utf16Offset += String(chars[i]).utf16.count
             i += 1
         }
 

@@ -302,11 +302,10 @@ final class LiveSettingsBacking: SettingsBacking {
     func verifyHexCleanupModel() async {
         let libraryURL = loadedConfig().modelLibraryURL
         let verifier = integrityVerifier
-        let status = await Task.detached(priority: .userInitiated) {
+        _ = await Task.detached(priority: .userInitiated) {
             HexCleanupModelSupport.verify(libraryURL: libraryURL, forceFullHash: true, verifier: verifier)
         }.value
-        hexStatusCache = (libraryURL?.path, status)
-        ping()
+        // Observer for `.modelIntegrityDidChange` clears all derived caches and pings UI.
         NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
     }
 
