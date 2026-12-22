@@ -109,7 +109,7 @@ enum KeyCombination: String {
         case .controlShift:
             return (.space, false, true, false, true)
         case .notSpecified:
-            return (.d, true, true, false, false)
+            return (.space, false, false, true, false)
         }
     }
     
@@ -118,7 +118,7 @@ enum KeyCombination: String {
     /// (the residue `apply(.fn)` wrote) migrates to the app default.
     static func from(key: PTTHotkeyKey, command: Bool, shift: Bool, option: Bool, control: Bool) -> KeyCombination {
         if key == .f12 && !command && !shift && !option && !control {
-            return .shiftCommand
+            return .rightOption
         }
 
         // Check for specific combinations
@@ -268,11 +268,11 @@ enum PTTHotkeyKey: String, CaseIterable {
 struct PTTHotkeyConfiguration: Equatable {
     static let defaults = PTTHotkeyConfiguration(
         activationMode: .holdOrToggle,
-        keyCombination: .shiftCommand,
-        key: .d,
-        command: true,
-        shift: true,
-        option: false,
+        keyCombination: .rightOption,
+        key: .space,
+        command: false,
+        shift: false,
+        option: true,
         control: false
     )
 

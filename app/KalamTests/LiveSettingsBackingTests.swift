@@ -236,6 +236,20 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(reloaded.removeFillers)
     }
 
+    func testDefaultHotkeyIsRightOptionAndPreservesSavedShiftCommand() {
+        let fresh = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(fresh.keyCombination, .rightOption)
+        XCTAssertEqual(fresh.displayString, "Right ⌥")
+
+        var explicitShiftCommand = PTTHotkeyConfiguration.defaults
+        explicitShiftCommand.apply(keyCombination: .shiftCommand)
+        explicitShiftCommand.save(to: suite)
+
+        let reloaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(reloaded.keyCombination, .shiftCommand)
+        XCTAssertEqual(reloaded.displayString, "⇧ + ⌘")
+    }
+
     // MARK: - Dictionary
 
     func testOpeningSettingsKeepsValidEmptyDictionaryBytes() throws {
