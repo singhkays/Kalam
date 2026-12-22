@@ -17,6 +17,7 @@ public struct TextCleanupStats: Equatable, Sendable {
     public var grammarAttempted: Bool = false
     public var grammarTimedOut: Bool = false
     public var grammarSkippedForLength: Bool = false
+    public var hexCleanupApplied: Bool = false
 
     public var totalEdits: Int {
         fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits + grammarEdits
@@ -113,6 +114,136 @@ public struct TextCleanupEngine: Sendable {
         let elapsed = started.duration(to: now()).components
         stats.durationMs = Double(elapsed.seconds) * 1_000.0 + Double(elapsed.attoseconds) / 1e15
         return TextCleanupResult(text: out, stats: stats)
+    }
+
+    /// Stage 1 of the hybrid Hex pipeline: pause-aware deterministic backtrack cues.
+    public func applyBacktrackStage(
+        _ transcript: TranscriptInput,
+        configuration: TextCleanupConfiguration
+    ) -> (text: String, backtrackEdits: Int) {
+        let input = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard configuration.enabled, configuration.backtrack, !input.isEmpty else {
+            return (input, 0)
+        }
+        var pauses = TranscriptPauses(alignedTo: transcript, enabled: true)
+        return applyBacktrack(in: input, pauses: &pauses)
+    }
+
+    /// Stage 3 of the hybrid Hex pipeline: deterministic list formatting, punctuation/spacing,
+    /// leading sentence capitalization after filler/backtrack deletion, and question repair.
+    public func applyPostHexFormatting(
+        _ text: String,
+        originalInput: TranscriptInput,
+        configuration: TextCleanupConfiguration,
+        backtrackEdits: Int,
+        startedAt: ContinuousClock.Instant = .now
+    ) -> TextCleanupResult {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var stats = TextCleanupStats()
+        stats.backtrackEdits = backtrackEdits
+        stats.hexCleanupApplied = true
+
+        if configuration.listFormatting {
+            let (updated, count) = formatNumberedList(in: out)
+            out = updated
+            stats.listItemsFormatted = count
+        }
+
+        if configuration.punctuation {
+            let (updated, count) = normalizePunctuation(in: out)
+            out = updated
+            stats.punctuationEdits += count
+
+            let (capitalized, capCount) = normalizeLeadingSentenceCapitalization(in: out)
+            out = capitalized
+            stats.punctuationEdits += capCount
+
+            let polished = EnglishSentencePolish.afterHex(out, input: originalInput)
+            if polished != out {
+                out = polished
+                stats.punctuationEdits += 1
+            }
+        }
+
+        out = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.isEmpty {
+            out = originalInput.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            stats.hexCleanupApplied = false
+        }
+
+        let elapsed = startedAt.duration(to: .now).components
+        stats.durationMs = Double(elapsed.seconds) * 1_000.0 + Double(elapsed.attoseconds) / 1e15
+        return TextCleanupResult(text: out, stats: stats)
+    }
+
+    /// Capitalizes a lowercase first letter at utterance start or immediately after a sentence
+    /// terminator / newline while preserving list items (`1. logs`), ALL CAPS, URLs/emails,
+    /// and mixed-case branded identifiers (`iPad`, `eBay`, `macOS`).
+    func normalizeLeadingSentenceCapitalization(in text: String) -> (String, Int) {
+        guard !text.isEmpty else { return (text, 0) }
+        let links = Self.linkRanges(in: text)
+        var chars = Array(text)
+        var edits = 0
+        var atSentenceStart = true
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if atSentenceStart {
+                if ch.isWhitespace {
+                    i += 1
+                    continue
+                }
+                if ch.isLowercase {
+                    // Identify the full whitespace-delimited token starting here.
+                    var tokenEnd = i
+                    while tokenEnd < chars.count && !chars[tokenEnd].isWhitespace {
+                        tokenEnd += 1
+                    }
+                    let token = String(chars[i..<tokenEnd])
+                    let utf16Start = String(chars[..<i]).utf16.count
+                    let utf16Len = token.utf16.count
+                    let tokenRange = NSRange(location: utf16Start, length: utf16Len)
+                    let inLink = links.contains { NSIntersectionRange($0, tokenRange).length > 0 }
+                    let isMixedOrProtected = token.contains(where: { $0.isUppercase || $0.isNumber })
+                        || token.contains("@") || token.contains("/") || token.contains("_")
+                        || token.dropLast().contains(".")
+                    if !inLink && !isMixedOrProtected {
+                        let upper = String(ch).uppercased()
+                        if upper.count == 1, let upperChar = upper.first {
+                            chars[i] = upperChar
+                            edits += 1
+                        }
+                    }
+                }
+                atSentenceStart = false
+            }
+
+            if ch == "\n" || ch == "." || ch == "?" || ch == "!" {
+                if ch == "\n" {
+                    atSentenceStart = true
+                } else if i + 1 < chars.count && chars[i + 1].isWhitespace {
+                    // Do not treat numbered list markers ("1.") or common abbreviations ("Dr.") as sentence endings.
+                    let isListMarker = ch == "." && i > 0 && chars[i - 1].isNumber
+                        && (i == 1 || chars[i - 2].isWhitespace)
+                    var isAbbreviation = false
+                    if ch == "." && i > 0 && !isListMarker {
+                        var wordStart = i
+                        while wordStart > 0 && !chars[wordStart - 1].isWhitespace {
+                            wordStart -= 1
+                        }
+                        let word = String(chars[wordStart..<i]).lowercased()
+                        isAbbreviation = Self.nonTerminalAbbreviations.contains(word)
+                    }
+                    if !isListMarker && !isAbbreviation {
+                        atSentenceStart = true
+                    }
+                }
+            }
+            i += 1
+        }
+
+        return (edits == 0 ? text : String(chars), edits)
     }
 
     private func removeFillers(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
@@ -651,5 +782,8 @@ public struct TextCleanupEngine: Sendable {
     private static let spaceAroundNewlinePattern = try! NSRegularExpression(pattern: "[\\t ]*\\n[\\t ]*", options: [])
 
     private static let clauseBoundaryCharacters: Set<Character> = [".", "!", "?", ";", "\n"]
+    private static let nonTerminalAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e"
+    ]
     private static let listTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;:.!-"))
 }

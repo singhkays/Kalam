@@ -14,7 +14,8 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         listFormatting: true,
         punctuation: true,
         grammarMode: .light,
-        grammarTimeoutMs: 100
+        grammarTimeoutMs: 100,
+        hexCleanupEnabled: false
     )
 
     public var enabled: Bool
@@ -24,6 +25,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
     public var punctuation: Bool
     public var grammarMode: TextCleanupGrammarMode
     public var grammarTimeoutMs: Int
+    public var hexCleanupEnabled: Bool
 
     public init(
         enabled: Bool,
@@ -32,7 +34,8 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         listFormatting: Bool,
         punctuation: Bool,
         grammarMode: TextCleanupGrammarMode,
-        grammarTimeoutMs: Int
+        grammarTimeoutMs: Int,
+        hexCleanupEnabled: Bool = false
     ) {
         self.enabled = enabled
         self.removeFillers = removeFillers
@@ -41,6 +44,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         self.punctuation = punctuation
         self.grammarMode = grammarMode
         self.grammarTimeoutMs = grammarTimeoutMs
+        self.hexCleanupEnabled = hexCleanupEnabled
     }
 
     public var boundedGrammarTimeoutMs: Int {
@@ -55,6 +59,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         static let punctuation = "textCleanup.punctuation"
         static let grammarMode = "textCleanup.grammarMode"
         static let grammarTimeoutMs = "textCleanup.grammarTimeoutMs"
+        static let hexCleanupEnabled = "textCleanup.hexCleanupEnabled"
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> TextCleanupConfiguration {
@@ -68,7 +73,8 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
             listFormatting: bool(forKey: Keys.listFormatting, defaults: defaults, fallback: Self.defaults.listFormatting),
             punctuation: bool(forKey: Keys.punctuation, defaults: defaults, fallback: Self.defaults.punctuation),
             grammarMode: mode,
-            grammarTimeoutMs: int(forKey: Keys.grammarTimeoutMs, defaults: defaults, fallback: Self.defaults.grammarTimeoutMs)
+            grammarTimeoutMs: int(forKey: Keys.grammarTimeoutMs, defaults: defaults, fallback: Self.defaults.grammarTimeoutMs),
+            hexCleanupEnabled: bool(forKey: Keys.hexCleanupEnabled, defaults: defaults, fallback: Self.defaults.hexCleanupEnabled)
         )
     }
 
@@ -80,6 +86,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         defaults.set(punctuation, forKey: Keys.punctuation)
         defaults.set(grammarMode.rawValue, forKey: Keys.grammarMode)
         defaults.set(boundedGrammarTimeoutMs, forKey: Keys.grammarTimeoutMs)
+        defaults.set(hexCleanupEnabled, forKey: Keys.hexCleanupEnabled)
     }
 
     private static func bool(forKey key: String, defaults: UserDefaults, fallback: Bool) -> Bool {
