@@ -568,6 +568,281 @@ final class SpeculativeASRTests: XCTestCase {
             return XCTFail("Expected floor rejection for sustained -33.5 dBFS burst")
         }
     }
+
+    private func dampedImpulse(
+        peak: Float = 0.038,
+        durationMs: Int = 10,
+        decayTauMs: Float = 2.0,
+        floorAmplitude: Float = 0.001,
+        sampleRate: Int = 16_000
+    ) -> [Float] {
+        let count = (sampleRate * durationMs) / 1000
+        let rateF = Float(sampleRate)
+        let tauSamples = max(1, (rateF * decayTauMs) / 1000.0)
+        return (0..<count).map { idx in
+            let env = exp(-Float(idx) / tauSamples)
+            let click = peak * env * cos(2 * Float.pi * 2_400 * Float(idx) / rateF)
+            let floor = floorAmplitude * sin(2 * Float.pi * 220 * Float(idx) / rateF)
+            return click + floor
+        }
+    }
+
+    func testKeyUpClickClassifierVerdictsAndRejectionReasons() {
+        let floorDb: Float = -60
+        let quietThresholdDb: Float = -55
+        let preQuiet = sine(amplitude: 0.001, seconds: 0.030)
+        let postQuiet = sine(amplitude: 0.001, seconds: 0.040)
+
+        // 1. Isolated -28.4 dBFS mechanical click -> .isolatedMechanicalClick
+        let validClick = preQuiet
+            + sine(amplitude: 0.001, seconds: 0.010)
+            + dampedImpulse(peak: 0.038, durationMs: 10, decayTauMs: 2.0)
+            + postQuiet
+        if case .isolatedMechanicalClick(let spanMs, let peakDb, let crestDb) = KeyUpClickClassifier.classifySuffix(
+            in: validClick,
+            suffixStart: preQuiet.count,
+            floorDb: floorDb,
+            quietThresholdDb: quietThresholdDb
+        ) {
+            XCTAssertLessThanOrEqual(spanMs, KeyUpClickClassifier.maxImpulseSpanMs)
+            XCTAssertLessThanOrEqual(peakDb, -22)
+            XCTAssertGreaterThanOrEqual(crestDb, 8)
+        } else {
+            XCTFail("Expected isolatedMechanicalClick for realistic -28.4 dBFS damped impulse")
+        }
+
+        // 2. Invalid bounds
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: validClick, suffixStart: 0, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.invalidBounds)
+        )
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: validClick, suffixStart: validClick.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.invalidBounds)
+        )
+
+        // 3. No elevated energy
+        let allQuiet = preQuiet + postQuiet
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: allQuiet, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.noElevatedEnergy)
+        )
+
+        // 4. Peak too high (> 0.085, e.g. -20 dBFS loud speech impulse)
+        let loudImpulse = preQuiet + dampedImpulse(peak: 0.12, durationMs: 8, decayTauMs: 2.0) + postQuiet
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: loudImpulse, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.peakTooHigh)
+        )
+
+        // 5. Duration too long (>= 20 ms elevated span)
+        let longBurst = preQuiet + sine(amplitude: 0.035, seconds: 0.024) + postQuiet
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: longBurst, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.durationTooLong)
+        )
+
+        // 6. Missing pre-quiet (decaying syllable continuous across cutoff boundary)
+        let continuousSpeech = sine(amplitude: 0.04, seconds: 0.030)
+        let continuousEdge = continuousSpeech + dampedImpulse(peak: 0.036, durationMs: 8, decayTauMs: 2.0) + postQuiet
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: continuousEdge, suffixStart: continuousSpeech.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.missingPreQuiet)
+        )
+
+        // 7. Missing post-quiet (< 20 ms quiet after impulse)
+        let shortTail = preQuiet + dampedImpulse(peak: 0.038, durationMs: 8, decayTauMs: 2.0) + sine(amplitude: 0.001, seconds: 0.010)
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: shortTail, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.missingPostQuiet)
+        )
+
+        // 8. Crest too low (flat 12 ms sine burst -> crest ~5.2 dB < 7.5 dB)
+        let flat12ms = preQuiet + sine(amplitude: 0.038, seconds: 0.012) + postQuiet
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: flat12ms, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.crestTooLow)
+        )
+
+        // 9. Energy too spread (two 2 ms spikes 14 ms apart -> passes crest via narrow total energy, fails 6 ms core >= 75%)
+        var spreadSuffix = sine(amplitude: 0.001, seconds: 0.060)
+        for offset in 0..<4 {
+            spreadSuffix[160 + offset] = 0.042
+            spreadSuffix[384 + offset] = 0.038
+        }
+        let spreadClip = preQuiet + spreadSuffix
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: spreadClip, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.energyTooSpread)
+        )
+
+        // 10. Trailing key-up ring click accepts >= 10 ms pre-quiet + >= 4 ms post-quiet and rejects rising end
+        let ringWithClick = sine(amplitude: 0.35, seconds: 0.200)
+            + sine(amplitude: 0.001, seconds: 0.020)
+            + dampedImpulse(peak: 0.036, durationMs: 8, decayTauMs: 1.8)
+            + sine(amplitude: 0.001, seconds: 0.006)
+        XCTAssertTrue(KeyUpClickClassifier.isTrailingMechanicalClickAtKeyUp(
+            in: ringWithClick,
+            floorDb: floorDb,
+            quietThresholdDb: quietThresholdDb
+        ))
+
+        let ringRisingAtEnd = sine(amplitude: 0.35, seconds: 0.200)
+            + sine(amplitude: 0.001, seconds: 0.020)
+            + dampedImpulse(peak: 0.036, durationMs: 6, decayTauMs: 1.8)
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifyTrailingKeyUpRingClick(
+                in: ringRisingAtEnd,
+                floorDb: floorDb,
+                quietThresholdDb: quietThresholdDb
+            ),
+            .notClick(.missingPostQuiet)
+        )
+
+        // 11. Sustained plateau (> 3 ms at >= 50% peak, e.g. final stop-consonant aspiration burst) -> .sustainedPlateau
+        // Two 0.042/0.036 spikes 3.5 ms apart inside a 4 ms cluster pass crest and 4 ms core but fail half-peak span.
+        var plateauSuffix = sine(amplitude: 0.001, seconds: 0.060)
+        plateauSuffix[160] = 0.042
+        plateauSuffix[216] = 0.036 // 56 samples = 3.5 ms > 3.0 ms maxHalfPeakSpanMs
+        let plateauClip = preQuiet + plateauSuffix
+        XCTAssertEqual(
+            KeyUpClickClassifier.classifySuffix(in: plateauClip, suffixStart: preQuiet.count, floorDb: floorDb, quietThresholdDb: quietThresholdDb),
+            .notClick(.sustainedPlateau)
+        )
+    }
+
+    func testShouldTriggerImmediateKeyUpOverlapCoversCleanReleaseClickGatingAndGuards() {
+        // 1. Continuous final word + 12 ms clean quiet tail -> triggers even though 20 ms trailingQuietMs == 0
+        let clean12msRing = sine(amplitude: 0.35, seconds: 0.244) + sine(amplitude: 0.001, seconds: 0.012)
+        let clean12msAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: clean12msRing, sampleRate: 16_000, sessionPeakDb: -12)
+        XCTAssertEqual(clean12msAnalysis.trailingQuietMs, 0)
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: clean12msRing,
+            ringAnalysis: clean12msAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: false
+        ))
+
+        // 2. Active mid-word speech right at key-up -> blocked
+        let activeRing = sine(amplitude: 0.001, seconds: 0.06) + sine(amplitude: 0.35, seconds: 0.196)
+        let activeAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: activeRing, sampleRate: 16_000, sessionPeakDb: -12)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: activeRing,
+            ringAnalysis: activeAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: false
+        ))
+
+        // 3. Noisy room (-31 dBFS floor, -22 dBFS speech -> SNR < 12 dB) -> blocked
+        let noisyRing = sine(amplitude: 0.11, seconds: 0.15) + sine(amplitude: 0.04, seconds: 0.106)
+        let noisyAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: noisyRing, sampleRate: 16_000, sessionPeakDb: -22)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: noisyRing,
+            ringAnalysis: noisyAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -22,
+            isBluetooth: false
+        ))
+
+        // 4. Bluetooth always blocked from immediate overlap
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: clean12msRing,
+            ringAnalysis: PostRollDecision.KeyUpRingAnalysis(snrDb: 24, trailingQuietMs: 60),
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: true
+        ))
+
+        // 5. Trailing mechanical key-up click in trusted ring -> allowed
+        let trailingClickRing = sine(amplitude: 0.001, seconds: 0.04)
+            + sine(amplitude: 0.35, seconds: 0.17)
+            + sine(amplitude: 0.001, seconds: 0.032)
+            + dampedImpulse(peak: 0.036, durationMs: 8, decayTauMs: 1.8)
+            + sine(amplitude: 0.001, seconds: 0.006)
+        let clickAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: trailingClickRing, sampleRate: 16_000, sessionPeakDb: -12)
+        XCTAssertTrue(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: trailingClickRing,
+            ringAnalysis: clickAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: false
+        ))
+
+        // 6. Steady attenuated soft ending (-42 dBFS across ring, -60 dBFS quiet floor, -10 dBFS sessionPeakDb) -> blocked at t=0
+        // 60 ms quiet leaves 2 full 20 ms quiet windows after 16 ms remainder trim so p05 = -60 dBFS (qthr = -55 dBFS).
+        let softEndingRing = sine(amplitude: 0.001, seconds: 0.06) + sine(amplitude: 0.0112, seconds: 0.196)
+        let softEndingAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: softEndingRing, sampleRate: 16_000, sessionPeakDb: -10)
+        XCTAssertEqual(softEndingAnalysis.trailingQuietMs, 0)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: softEndingRing,
+            ringAnalysis: softEndingAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -10,
+            isBluetooth: false
+        ))
+
+        // 7. Falling 20 ms window still actively above quietThreshold at t=0 (trailingQuietMs == 0, tail10 = -41 dBFS > qthr -55 dBFS) -> blocked at t=0
+        let fallingActiveRing = sine(amplitude: 0.001, seconds: 0.06)
+            + sine(amplitude: 0.20, seconds: 0.176)
+            + sine(amplitude: 0.0125, seconds: 0.020) // -41 dBFS, >= 12 dB drop from -17 dBFS but still active above -55 dBFS qthr
+        let fallingActiveAnalysis = PostRollDecision.analyzeRingAtKeyUp(samples: fallingActiveRing, sampleRate: 16_000, sessionPeakDb: -12)
+        XCTAssertEqual(fallingActiveAnalysis.trailingQuietMs, 0)
+        XCTAssertGreaterThanOrEqual(fallingActiveAnalysis.trailingEnergyDropDb, 12)
+        XCTAssertLessThanOrEqual(fallingActiveAnalysis.lastWindowDb, -40)
+        XCTAssertFalse(SpeculativeASRPolicy.shouldTriggerImmediateKeyUpOverlap(
+            uncommittedSamples: 32_000,
+            ringSamples: fallingActiveRing,
+            ringAnalysis: fallingActiveAnalysis,
+            trustSnrDb: 12,
+            sessionPeakDb: -12,
+            isBluetooth: false
+        ))
+    }
+
+    func testEvaluateMidHoldPostSnapshotDistinguishesQuietTransientBlipSustainedAndLoudPeak() {
+        let baseRing = sine(amplitude: 0.35, seconds: 0.15) + sine(amplitude: 0.0079, seconds: 0.106) // -45 dBFS floor
+
+        // 1. Quiet room tone (including +3.5 dB mild jitter within floorMarginDb=5) -> .quiet
+        let quietRing = baseRing + sine(amplitude: 0.0118, seconds: 0.040)
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(ringSamples: Array(quietRing.suffix(4_096)), postSnapshotCount: 640),
+            .quiet
+        )
+
+        // 2. Brief (< 20 ms) mechanical click or partial-window blip -> .parkedTransientBlip
+        let blipRing = baseRing + dampedImpulse(peak: 0.038, durationMs: 8, decayTauMs: 2.0, floorAmplitude: 0.0079)
+        XCTAssertEqual(
+            SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(ringSamples: Array(blipRing.suffix(4_096)), postSnapshotCount: 128),
+            .parkedTransientBlip
+        )
+
+        // 3. Sustained (>= 20 ms) non-loud speech -> .cancelSustainedSpeech
+        let softSpeechRing = baseRing + sine(amplitude: 0.035, seconds: 0.030)
+        guard case .cancelSustainedSpeech = SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
+            ringSamples: Array(softSpeechRing.suffix(4_096)),
+            postSnapshotCount: 480
+        ) else {
+            return XCTFail("Expected .cancelSustainedSpeech for 30 ms soft speech")
+        }
+
+        // 4. Loud peak (> 0.085) -> .cancelPeak
+        let loudRing = baseRing + sine(amplitude: 0.25, seconds: 0.020)
+        guard case .cancelPeak(let peakDb) = SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
+            ringSamples: Array(loudRing.suffix(4_096)),
+            postSnapshotCount: 320
+        ) else {
+            return XCTFail("Expected .cancelPeak for 0.25 loud speech")
+        }
+        XCTAssertGreaterThan(peakDb, -15)
+    }
 }
 
 @MainActor
