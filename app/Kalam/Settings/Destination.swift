@@ -46,7 +46,7 @@ enum Destination: String, CaseIterable, Hashable, Identifiable {
         switch self {
         case .beingHeard: "Microphone · behavior"
         case .trigger: "Hotkey · modes"
-        case .cleanup: "Filler · lists · grammar"
+        case .cleanup: "Filler · lists · Hex"
         case .dictionary: "Replacement rules"
         case .engine: "Recognition model"
         case .updates: "Version · release"

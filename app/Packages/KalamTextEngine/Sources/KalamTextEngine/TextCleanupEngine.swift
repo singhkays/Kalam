@@ -1,26 +1,18 @@
 import Foundation
 import NaturalLanguage
 
-#if canImport(AppKit)
-import AppKit
-#endif
-
 public struct TextCleanupStats: Equatable, Sendable {
     public var fillerRemovals: Int = 0
     public var backtrackEdits: Int = 0
     public var listItemsFormatted: Int = 0
     public var punctuationEdits: Int = 0
-    public var grammarEdits: Int = 0
 
     public var durationMs: Double = 0
 
-    public var grammarAttempted: Bool = false
-    public var grammarTimedOut: Bool = false
-    public var grammarSkippedForLength: Bool = false
     public var hexCleanupApplied: Bool = false
 
     public var totalEdits: Int {
-        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits + grammarEdits
+        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits
     }
 
     public init() {}
@@ -87,23 +79,6 @@ public struct TextCleanupEngine: Sendable {
             let (updated, count) = normalizePunctuation(in: out)
             out = updated
             stats.punctuationEdits = count
-        }
-
-        if configuration.grammarMode != .off {
-            stats.grammarAttempted = true
-            #if canImport(AppKit)
-            if out.count > Self.maxGrammarInputCharacters {
-                stats.grammarSkippedForLength = true
-            } else {
-                let deadline = now().advanced(by: .milliseconds(configuration.boundedGrammarTimeoutMs))
-                let grammarResult = runGrammar(text: out, mode: configuration.grammarMode, deadline: deadline, now: now)
-                stats.grammarTimedOut = grammarResult.timedOut
-                if !grammarResult.timedOut {
-                    out = grammarResult.text
-                    stats.grammarEdits = grammarResult.edits
-                }
-            }
-            #endif
         }
 
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -502,158 +477,6 @@ public struct TextCleanupEngine: Sendable {
             links[index].location += delta
         }
     }
-
-    // MARK: - Grammar pass (AppKit-only)
-
-#if canImport(AppKit)
-
-    private func runGrammar(
-        text: String,
-        mode: TextCleanupGrammarMode,
-        deadline: ContinuousClock.Instant,
-        now: @Sendable () -> ContinuousClock.Instant
-    ) -> (text: String, edits: Int, timedOut: Bool) {
-        let checker = NSSpellChecker.shared
-        let docTag = NSSpellChecker.uniqueSpellDocumentTag()
-        let language = Locale.current.identifier
-        defer { checker.closeSpellDocument(withTag: docTag) }
-
-        var out = text
-        var edits = 0
-
-        var links = Self.linkRanges(in: out)
-        let correctionCap = mode == .light ? 12 : 28
-        let passCap = mode == .light ? 1 : 2
-
-        for _ in 0..<passCap {
-            if now() >= deadline {
-                return (text, 0, true)
-            }
-            var location = 0
-            while location < (out as NSString).length, edits < correctionCap {
-                if now() >= deadline {
-                    return (text, 0, true)
-                }
-                let misspelledRange = checker.checkSpelling(
-                    of: out, startingAt: location, language: nil, wrap: false,
-                    inSpellDocumentWithTag: docTag, wordCount: nil
-                )
-                guard misspelledRange.location != NSNotFound else { break }
-
-                let nsOut = out as NSString
-                let originalWord = nsOut.substring(with: misspelledRange)
-                if Self.isProtectedTerm(originalWord) ||
-                    links.contains(where: { NSIntersectionRange($0, misspelledRange).length > 0 }) {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                let replacement = checker.correction(
-                    forWordRange: misspelledRange,
-                    in: out,
-                    language: language,
-                    inSpellDocumentWithTag: docTag
-                ) ?? checker.guesses(
-                    forWordRange: misspelledRange,
-                    in: out,
-                    language: language,
-                    inSpellDocumentWithTag: docTag
-                )?.first
-
-                guard let replacement else {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                if replacement.caseInsensitiveCompare(originalWord) == .orderedSame {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                out = nsOut.replacingCharacters(in: misspelledRange, with: replacement)
-                edits += 1
-                let replacementLength = replacement.utf16.count
-                Self.shiftLinkRanges(&links, after: misspelledRange, replacementLength: replacementLength)
-                location = misspelledRange.location + replacementLength
-            }
-        }
-
-        if now() >= deadline {
-            return (text, 0, true)
-        }
-        let punctuationResult = normalizePunctuation(in: out)
-        out = punctuationResult.0
-        edits += punctuationResult.1
-
-        if mode == .full {
-            if now() >= deadline {
-                return (text, 0, true)
-            }
-            let sentenceResult = normalizeSentenceStarts(in: out)
-            out = sentenceResult.0
-            edits += sentenceResult.1
-        }
-
-        return (out, edits, false)
-    }
-
-    func normalizeSentenceStarts(in text: String) -> (String, Int) {
-        guard !text.isEmpty else { return (text, 0) }
-
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
-
-        var output = text
-        var editCount = 0
-        var offset = 0
-        let links = Self.linkRanges(in: text)
-
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let sentence = text[range]
-            guard let letterIndex = sentence.firstIndex(where: { $0.isLetter }) else { return true }
-            let ch = sentence[letterIndex]
-            guard ch.isLowercase else { return true }
-
-            let originalRange = NSRange(letterIndex..<text.index(after: letterIndex), in: text)
-            guard !links.contains(where: { NSIntersectionRange($0, originalRange).length > 0 }) else { return true }
-            let replaceRange = NSRange(location: originalRange.location + offset, length: originalRange.length)
-
-            let nsOutput = output as NSString
-            let replacement = String(ch).uppercased()
-            output = nsOutput.replacingCharacters(in: replaceRange, with: replacement)
-            editCount += 1
-            offset += replacement.utf16.count - originalRange.length
-            return true
-        }
-
-        return (output, editCount)
-    }
-
-    /// True when the token must never be rewritten by the grammar pass:
-    /// numbers, URLs/paths, all-caps acronyms, and mixed-case words (brands, APIKeys).
-    /// Internal (not private) so headless tests can pin the rules.
-    static func isProtectedTerm(_ token: String) -> Bool {
-        if token.count <= 1 { return false }
-        if token.contains(where: { $0.isNumber }) { return true }
-        if token.contains("@") || token.contains("/") || token.contains("_") || token.contains(".") { return true }
-
-        let letters = token.filter { $0.isLetter }
-        if letters.count >= 2 && letters.allSatisfy({ $0.isUppercase }) {
-            return true
-        }
-
-        var sawUpper = false
-        var sawLower = false
-        for ch in letters {
-            if ch.isUppercase { sawUpper = true }
-            if ch.isLowercase { sawLower = true }
-        }
-        return sawUpper && sawLower
-    }
-
-    private static let maxGrammarInputCharacters = 1200
-
-#endif
 
     private func listAwareBacktrackStart(before index: String.Index, clauseStart: String.Index, in text: String) -> String.Index? {
         guard clauseStart < index else { return nil }

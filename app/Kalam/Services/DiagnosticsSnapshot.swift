@@ -55,7 +55,6 @@ enum DiagnosticsSnapshot {
             "handleBacktracks=\(model.handleBacktracks)",
             "formatLists=\(model.formatLists)",
             "normalizePunctuation=\(model.normalizePunctuation)",
-            "grammarPass=\(model.grammarPass.rawValue)",
             "itnEnabled=\(model.cleanupEnabled)",
             "itnAvailable=\(NemoTextProcessing.isAvailable)",
             "itnVersion=\(NemoTextProcessing.version ?? "unknown")",

@@ -1,11 +1,5 @@
 import Foundation
 
-public enum TextCleanupGrammarMode: String, Codable, Sendable {
-    case off
-    case light
-    case full
-}
-
 public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
     public static let defaults = TextCleanupConfiguration(
         enabled: true,
@@ -13,8 +7,6 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         backtrack: true,
         listFormatting: true,
         punctuation: true,
-        grammarMode: .light,
-        grammarTimeoutMs: 100,
         hexCleanupEnabled: false
     )
 
@@ -23,8 +15,6 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
     public var backtrack: Bool
     public var listFormatting: Bool
     public var punctuation: Bool
-    public var grammarMode: TextCleanupGrammarMode
-    public var grammarTimeoutMs: Int
     public var hexCleanupEnabled: Bool
 
     public init(
@@ -33,8 +23,6 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         backtrack: Bool,
         listFormatting: Bool,
         punctuation: Bool,
-        grammarMode: TextCleanupGrammarMode,
-        grammarTimeoutMs: Int,
         hexCleanupEnabled: Bool = false
     ) {
         self.enabled = enabled
@@ -42,13 +30,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         self.backtrack = backtrack
         self.listFormatting = listFormatting
         self.punctuation = punctuation
-        self.grammarMode = grammarMode
-        self.grammarTimeoutMs = grammarTimeoutMs
         self.hexCleanupEnabled = hexCleanupEnabled
-    }
-
-    public var boundedGrammarTimeoutMs: Int {
-        min(400, max(25, grammarTimeoutMs))
     }
 
     private enum Keys {
@@ -57,23 +39,16 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         static let backtrack = "textCleanup.backtrack"
         static let listFormatting = "textCleanup.listFormatting"
         static let punctuation = "textCleanup.punctuation"
-        static let grammarMode = "textCleanup.grammarMode"
-        static let grammarTimeoutMs = "textCleanup.grammarTimeoutMs"
         static let hexCleanupEnabled = "textCleanup.hexCleanupEnabled"
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> TextCleanupConfiguration {
-        let modeRaw = defaults.string(forKey: Keys.grammarMode)
-        let mode = modeRaw.flatMap(TextCleanupGrammarMode.init(rawValue:)) ?? Self.defaults.grammarMode
-
-        return TextCleanupConfiguration(
+        TextCleanupConfiguration(
             enabled: bool(forKey: Keys.enabled, defaults: defaults, fallback: Self.defaults.enabled),
             removeFillers: bool(forKey: Keys.removeFillers, defaults: defaults, fallback: Self.defaults.removeFillers),
             backtrack: bool(forKey: Keys.backtrack, defaults: defaults, fallback: Self.defaults.backtrack),
             listFormatting: bool(forKey: Keys.listFormatting, defaults: defaults, fallback: Self.defaults.listFormatting),
             punctuation: bool(forKey: Keys.punctuation, defaults: defaults, fallback: Self.defaults.punctuation),
-            grammarMode: mode,
-            grammarTimeoutMs: int(forKey: Keys.grammarTimeoutMs, defaults: defaults, fallback: Self.defaults.grammarTimeoutMs),
             hexCleanupEnabled: bool(forKey: Keys.hexCleanupEnabled, defaults: defaults, fallback: Self.defaults.hexCleanupEnabled)
         )
     }
@@ -84,18 +59,11 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         defaults.set(backtrack, forKey: Keys.backtrack)
         defaults.set(listFormatting, forKey: Keys.listFormatting)
         defaults.set(punctuation, forKey: Keys.punctuation)
-        defaults.set(grammarMode.rawValue, forKey: Keys.grammarMode)
-        defaults.set(boundedGrammarTimeoutMs, forKey: Keys.grammarTimeoutMs)
         defaults.set(hexCleanupEnabled, forKey: Keys.hexCleanupEnabled)
     }
 
     private static func bool(forKey key: String, defaults: UserDefaults, fallback: Bool) -> Bool {
         guard defaults.object(forKey: key) != nil else { return fallback }
         return defaults.bool(forKey: key)
-    }
-
-    private static func int(forKey key: String, defaults: UserDefaults, fallback: Int) -> Int {
-        guard defaults.object(forKey: key) != nil else { return fallback }
-        return defaults.integer(forKey: key)
     }
 }

@@ -329,25 +329,6 @@ final class LiveSettingsBacking: SettingsBacking {
         set { saveCleanup { $0.punctuation = newValue } }
     }
 
-    var grammarPass: GrammarPass {
-        get {
-            switch cleanup.grammarMode {
-            case .off: return .off
-            case .light: return .light
-            case .full: return .full
-            }
-        }
-        set {
-            saveCleanup {
-                switch newValue {
-                case .off: $0.grammarMode = .off
-                case .light: $0.grammarMode = .light
-                case .full: $0.grammarMode = .full
-                }
-            }
-        }
-    }
-
     private func saveCleanup(_ mutate: (inout TextCleanupConfiguration) -> Void) {
         var config = TextCleanupConfiguration.load(from: defaults)
         mutate(&config)

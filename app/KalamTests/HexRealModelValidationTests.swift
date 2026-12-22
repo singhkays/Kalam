@@ -51,7 +51,6 @@ final class HexRealModelValidationTests: XCTestCase {
         let service = HexCleanupService(cacheRoot: cacheDir, verifier: verifier)
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
-        config.grammarMode = .off
 
         // 1. Cold load + cache compiled .mlmodelc inside cacheDir (never leaks temp dir).
         let first = await service.clean("Um, hello there.", protectedTerms: [], libraryURL: libraryDir)

@@ -147,8 +147,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
 
     func testSpokenTimeAndSpanCollisionsThroughFullPipeline() throws {
         try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
-        var config = TextCleanupConfiguration.defaults
-        config.grammarMode = .off // Keep the system spellchecker from rewriting the ITN fixtures.
+        let config = TextCleanupConfiguration.defaults
         let processor = makeProcessor(config: config)
         let cases = [
             ("At ten thirty", "At 10:30", 1),

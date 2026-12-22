@@ -48,7 +48,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
             "duckEnabled", "muteOtherAudio", "cleanupEnabled", "hexCleanupEnabled", "hexCleanupModel",
             "dictionaryTotal", "dictionaryEnabled",
             "micPermission", "usableInputs", "connectedTransport", "connectedChannels",
-            "removeFillers", "handleBacktracks", "formatLists", "normalizePunctuation", "grammarPass",
+            "removeFillers", "handleBacktracks", "formatLists", "normalizePunctuation",
             "itnEnabled", "itnAvailable", "itnVersion", "activationMode", "hotkeySet",
             "axTrusted", "sandbox", "audioInput", "accessibilityEntitlement", "outgoingNetwork",
         ])

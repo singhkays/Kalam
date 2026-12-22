@@ -44,7 +44,6 @@ protocol SettingsBacking: AnyObject {
     var handleBacktracks: Bool { get set }
     var formatLists: Bool { get set }
     var normalizePunctuation: Bool { get set }
-    var grammarPass: GrammarPass { get set }
 
     // Dictionary — same store the recognizer reads
     var rules: [ReplacementRule] { get }
@@ -182,18 +181,6 @@ enum ActivationMode: String, CaseIterable, Codable, Sendable {
         case .toggle: "Toggle."
         case .hold: "Hold."
         case .doubleTap: "Double tap."
-        }
-    }
-}
-
-enum GrammarPass: String, CaseIterable, Codable, Sendable {
-    case off, light, full
-
-    var label: String {
-        switch self {
-        case .off: "Off"
-        case .light: "Light"
-        case .full: "Full"
         }
     }
 }

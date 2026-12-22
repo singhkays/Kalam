@@ -108,7 +108,7 @@ final class SettingsModelTests: XCTestCase {
         let model = makeModel(InMemorySettingsStore.fixtureSettled())
         XCTAssertEqual(model.mapCardTitle(for: .beingHeard), "HD Pro Webcam C920")
         XCTAssertEqual(model.mapCardTitle(for: .trigger), "Right Command")
-        XCTAssertEqual(model.mapCardTitle(for: .cleanup), "3 rules, light")
+        XCTAssertEqual(model.mapCardTitle(for: .cleanup), "3 rules")
         XCTAssertEqual(model.mapCardTitle(for: .dictionary), "3 rules")
         XCTAssertEqual(model.mapCardTitle(for: .engine), "Parakeet Ultra")
         XCTAssertEqual(model.mapCardTitle(for: .updates), "Updates")
@@ -118,7 +118,7 @@ final class SettingsModelTests: XCTestCase {
         let store = InMemorySettingsStore.fixtureSettled()
         store.hexCleanupEnabled = true
         store.hexCleanupModelStatus = .missing
-        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "3 rules, light")
+        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "3 rules")
 
         store.hexCleanupModelStatus = .verified(manifestDigest: "abc")
         XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "Hex + 3 rules")
@@ -179,19 +179,25 @@ final class SettingsModelTests: XCTestCase {
     }
 
     func testCleanupMapTitle() {
-        XCTAssertEqual(makeModel(InMemorySettingsStore.fixtureSettled()).cleanupMapTitle, "3 rules, light")
+        XCTAssertEqual(makeModel(InMemorySettingsStore.fixtureSettled()).cleanupMapTitle, "3 rules")
 
         let off = InMemorySettingsStore.fixtureCleanupOff()
         off.removeFillers = true
         XCTAssertEqual(makeModel(off).cleanupMapTitle, "Off")
 
-        let full = InMemorySettingsStore.fixtureSettled()
-        full.removeFillers = false
-        full.handleBacktracks = false
-        full.formatLists = false
-        full.normalizePunctuation = false
-        full.grammarPass = .full
-        XCTAssertEqual(makeModel(full).cleanupMapTitle, "0 rules, full") // grammar-only config
+        let emptyRules = InMemorySettingsStore.fixtureSettled()
+        emptyRules.removeFillers = false
+        emptyRules.handleBacktracks = false
+        emptyRules.formatLists = false
+        emptyRules.normalizePunctuation = false
+        XCTAssertEqual(makeModel(emptyRules).cleanupMapTitle, "Off")
+
+        let singleRule = InMemorySettingsStore.fixtureSettled()
+        singleRule.removeFillers = true
+        singleRule.handleBacktracks = false
+        singleRule.formatLists = false
+        singleRule.normalizePunctuation = false
+        XCTAssertEqual(makeModel(singleRule).cleanupMapTitle, "1 rule")
     }
 
     // MARK: - Contents nav states

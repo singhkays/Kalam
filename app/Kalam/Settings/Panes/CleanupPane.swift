@@ -120,31 +120,6 @@ struct CleanupPane: View {
             .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
             .allowsHitTesting(model.cleanupEnabled)
             .padding(.top, 18)
-
-            // Grammar
-            VStack(spacing: 0) {
-                SettingsCardHeader(title: "Grammar pass")
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("How much to rewrite")
-                            .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
-                        Text(grammarDetail)
-                            .font(SettingsType.styleRowDetail)
-                            .foregroundStyle(Color.kInk2)
-                    }
-                    Spacer()
-                    PaperSegment(
-                        selection: $model.grammarPass,
-                        options: GrammarPass.allCases.map { ($0, $0.label) },
-                        disabled: !model.cleanupEnabled
-                    )
-                }
-                .padding(SettingsLayout.diveRowPad)
-                .rowTopEdge(first: true)
-            }
-            .settingsCard()
-            .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
-            .padding(.top, 18)
         }
     }
 
@@ -152,14 +127,6 @@ struct CleanupPane: View {
         model.cleanupEnabled
             ? "Fixed rules run on every transcript before it is typed; turn them off to type exactly what was heard."
             : "Cleanup is off, so Kalam types exactly what it heard. Turn the master on to use the rules below."
-    }
-
-    private var grammarDetail: String {
-        guard model.cleanupEnabled else { return "Skipped while cleanup is off." }
-        if model.hexCleanupEnabled && model.hexCleanupModelStatus.isVerified {
-            return "Skipped while Hex smart cleanup is active (still used on fallback or non-English)."
-        }
-        return "Skipped past about 400 words."
     }
 
     private var hexToggleBinding: Binding<Bool> {

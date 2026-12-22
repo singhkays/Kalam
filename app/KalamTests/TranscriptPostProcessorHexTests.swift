@@ -9,7 +9,6 @@ final class TranscriptPostProcessorHexTests: XCTestCase {
 
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
-        config.grammarMode = .off
 
         // Hex (with strict single-ITN) leaves words intact; NeMo ITN converts them once downstream.
         let processor = TranscriptPostProcessor(
@@ -28,7 +27,6 @@ final class TranscriptPostProcessorHexTests: XCTestCase {
     func testDictionaryProtectedTermsForwardedAndMultilingualSkipped() async {
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
-        config.grammarMode = .off
 
         let entries = [
             DictionaryEntry(trigger: "kalam app", replacement: "Kalam", isEnabled: true),
@@ -84,7 +82,6 @@ final class TranscriptPostProcessorHexTests: XCTestCase {
     func testBacktrackExemptionPreservedWithHybridHexPipeline() async {
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
-        config.grammarMode = .off
 
         let processor = TranscriptPostProcessor(
             cleanupConfig: config,

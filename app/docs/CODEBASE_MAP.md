@@ -169,8 +169,8 @@ All deterministic pure-text logic; headless-testable (Swift Testing, no Xcode):
 
 | Source | Public surface |
 |---|---|
-| `TextCleanupEngine.swift` | `TextCleanupEngine.clean(_:configuration:) -> TextCleanupResult` (+stats). Fillers, backtrack cues, spoken list formatting, punctuation. Grammar pass (NSSpellChecker) lives here behind `canImport(AppKit)`, timeout-bounded, skipped >1200 chars. |
-| `TextCleanupConfiguration.swift` | Flag struct + `TextCleanupGrammarMode` (off/light/full); UserDefaults save/load. |
+| `TextCleanupEngine.swift` | `TextCleanupEngine.clean(_:configuration:) -> TextCleanupResult` (+stats). Fillers, backtrack cues, spoken list formatting, punctuation, and hybrid Hex pre/post stages. |
+| `TextCleanupConfiguration.swift` | Cleanup flag struct (`enabled`, `removeFillers`, `backtrack`, `listFormatting`, `punctuation`, `hexCleanupEnabled`); UserDefaults save/load. |
 | `DictionaryEntry.swift` | Codable entry model (whole-word + suffix matching enforced; legacy flags deleted in dead dictionary flags removal). |
 | `ReplacementCompiler.swift` | `ReplacementCompiler.compile(entries:)` → `CompiledReplacementEngine.apply(to:) -> (String, Int)`. Phrase rules first (longest first), then word rules. |
 | `ITNSpanProtector.swift` | `protect(_:)` / `restore(_:spans:)` around Nemo ITN so ranges, idioms, digit sequences survive (ITN span protection). |

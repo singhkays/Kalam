@@ -36,8 +36,8 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
   - Supports both quick burst dictation and longer continuous speaking without mode switching.
 - Text cleanup pipeline (Cleanup dive)
   - Reduces common ASR noise (fillers, spoken corrections, punctuation drift) before text reaches your app.
-- Optional grammar pass (`Off` / `Light` / `Full`)
-  - Lets you trade speed vs polish while enforcing a strict timeout so paste latency stays predictable.
+- Optional smart cleanup (`Hex CleanupTaggerV3`)
+  - Opt-in English neural tagger verified against an upstream-pinned SHA-256 manifest in Settings → The Engine.
 - Custom dictionary (phrase-first, then word rules)
   - Corrects recurring domain terms, names, and product language consistently.
 - ITN normalization (`NemoTextProcessing`)
@@ -109,8 +109,7 @@ Core files:
   - Typography (settings v1.2 visual alignment, 2026-08-13; supersedes the earlier web-font stack): the v1.2 locked design — **Instrument Serif display-only** (map hero 36 / dive display 34 / updates figure 48, bundled under `Resources/Fonts/`, lazy-registered once per process by `SettingsFont.ensureBrandFontRegistered()`), **New York** (`SettingsFont.book`) for small serif roles (map card titles, map foot, model name), body = SF Pro, kickers/states = SF Mono. CSS→AppKit weight mapping is anchor-piecewise (`nsWeight` in `SettingsTokens.swift`; probe-verified — the linear formula renders 500→476, 640→682). SF Symbols stay on the system font (icons are not typography)
   - Window presentation: AppDelegate `openSettingsWindow` hosts `SettingsRoot` (menu-bar "Settings…"); `.selectModelsSettingsTab` deep-links to the Engine dive
 - `Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` / `TextCleanupConfiguration.swift`
-  - Deterministic low-latency transcript cleanup pipeline
-  - Optional grammar pass (`off` / `light` / `full`) with timeout budget (AppKit-gated)
+  - Deterministic low-latency transcript cleanup pipeline (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
 - `app/Kalam/SettingsConfiguration.swift` — `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration`, and `MicrophoneDeviceService` all live here (no separate mic files; the old `SettingsUI.swift` tabbed shell was deleted in the settings redesign)
 
 ## Runtime Flow
@@ -136,7 +135,7 @@ Core files:
 Current ordering in code:
 
 1. ASR returns text and optional batch token timings.
-2. When **Smart cleanup (Hex)** is off (default), non-English (gated by `HexLanguageGate`), or unavailable/unverified, `TextCleanupEngine.clean(...)` runs deterministic cleanup (fillers → pause-aware backtracks → lists → punctuation → optional `NSSpellChecker` grammar).
+2. When **Smart cleanup (Hex)** is off (default), non-English (gated by `HexLanguageGate`), or unavailable/unverified, `TextCleanupEngine.clean(...)` runs deterministic cleanup (fillers → pause-aware backtracks → lists → punctuation).
    When **Smart cleanup (Hex)** is opted in, verified against the upstream-pinned SHA-256 manifest (`cleanup-v3/` in the user's models folder), and the transcript is eligible English text:
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` prefix mode, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
@@ -498,12 +497,8 @@ and logs `ValidationGate verdict=` with the transcription summary.
   - Detects short spoken sequences with numeric markers and rewrites to numbered lines
 - `punctuation`
   - Fixes spacing around punctuation and collapses repeated punctuation
-- `grammarMode` / `grammarTimeoutMs`
-  - Optional grammar pass using `NSSpellChecker`
-  - `off`: deterministic-only path
-  - `light`: low edit cap, spelling-focused
-  - `full`: higher edit cap + sentence-start capitalization
-  - Hard budget cap and skip for long transcripts (`>1200` chars)
+- `hexCleanupEnabled`
+  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
 
 ### Cleanup examples
 
@@ -594,56 +589,6 @@ Output:
 hello, world! this is fine
 ```
 
-`grammarMode = light` (spelling-focused)
-
-Input:
-
-```text
-teh release is tomorow
-```
-
-Output:
-
-```text
-the release is tomorrow
-```
-
-`grammarMode = full` (deeper pass + sentence starts)
-
-Input:
-
-```text
-this is done. please send teh summary
-```
-
-Output:
-
-```text
-This is done. Please send the summary
-```
-
-`grammar protected terms`
-
-Input:
-
-```text
-keep APIKey and GPT4o unchanged
-```
-
-Output:
-
-```text
-keep APIKey and GPT4o unchanged
-```
-
-`grammar skip for long transcripts` (`>1200` chars)
-
-Behavior:
-
-```text
-Grammar stage is skipped; deterministic cleanup output is used directly.
-```
-
 ## Configuration
 
 UserDefaults keys include:
@@ -679,8 +624,8 @@ UserDefaults keys include:
 - `textCleanup.backtrack`
 - `textCleanup.listFormatting`
 - `textCleanup.punctuation`
-- `textCleanup.grammarMode`
-- `textCleanup.grammarTimeoutMs`
+- `textCleanup.hexCleanupEnabled`
+- `textCleanup.grammarMode` / `textCleanup.grammarTimeoutMs` — REMOVED (legacy stored keys are ignored harmlessly)
 
 ## Model Setup
 
@@ -775,11 +720,11 @@ Dependency updates should be deliberate: update the exact version in the Xcode p
 
 System frameworks:
 
-- `SwiftUI`, `AppKit` (AppKit's `NSSpellChecker` powers the optional grammar pass)
+- `SwiftUI`, `AppKit`
 - `AVFoundation`
 - `ApplicationServices`
 - `CoreAudio`, `AudioToolbox`
-- `NaturalLanguage` (used for tokenization in cleanup)
+- `NaturalLanguage` (used for word tokenization in cleanup and `HexLanguageGate`)
 
 ## Inverse Text Normalization (ITN)
 
@@ -861,7 +806,7 @@ SWIFT_TOOLCHAIN=/path/to/swift ./scripts/test-engine.sh
 |---|---|---|
 | Filler removal, backtrack, lists, punctuation | `./scripts/test-engine.sh` | `Packages/KalamTextEngine/Tests/` |
 | Dictionary compilation and case mimicry | `./scripts/test-engine.sh` | `Packages/KalamTextEngine/Tests/` |
-| Grammar pass (`NSSpellChecker`) | `./scripts/test-engine.sh` | `Packages/KalamTextEngine/Tests/TextCleanupGrammarTests.swift` |
+| Hex decoder, language gate, hybrid pipeline | `./scripts/test-engine.sh` | `Packages/KalamTextEngine/Tests/` |
 | ITN, ASR, onboarding, full integration | `xcodebuild test` (Xcode only) | `KalamTests/` |
 
 ## Build / Run (Xcode)
@@ -999,7 +944,7 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Accessibility support and synthesized event handling vary by target app.
 - Clipboard restore is guarded by pasteboard text and change count so user or target-app clipboard changes are left untouched.
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
-- Grammar/cleanup unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
+- Cleanup, dictionary, and Hex hybrid unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
 - Startup logs print ITN status/version and a smoke normalization example.
 - End-to-end stop-to-delivery telemetry logs one privacy-safe `Interaction stages` summary per session (`captureDrainedMs`, `modelWaitMs`, `audioPrepMs`, `asrMs`, `postProcessMs`, `axResolveMs`, `pasteSettleMs`, `dispatchMs`, `verifiedInsertMs`, `longestMainThreadStallMs`, `totalMs`, `outcome`, `recovery`, `pasteLeg`, `speculative`, `transport` via `InteractionStageMetrics` + `MainThreadStallTracker`, counts/timings/statuses only).
 - **Resumed speech after pause (post-key-up causal tradeoff):** `PostRollDecision` uses `preKeyUpCredit` (down to a 15 ms hardware-flush floor when key-up occurs mid-pause) and `effectiveQuietToStopMs` (65 ms high-SNR / 100 ms moderate-SNR, back-dated across the cleared 60 ms tail window via `quietStartAfterTailClear`). Inserted pauses spanning or exceeding those quiet gates stop capture early before late resumed speech arrives; extending the gates past 100–300 ms pauses recovers capture completeness and `SpeculativeASR`/`AudioPreparation` parity at the cost of breaking the `< 65 ms` quiet-room exit contract (`ResumedSpeechEarlyStopTests` pins both behaviors).

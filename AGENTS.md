@@ -9,7 +9,7 @@ Kalam is a privacy-first macOS menu bar dictation app (Swift 6, deployment targe
 - **No network code.** The sandbox deliberately omits `com.apple.security.network.client`. Any `URLSession`, socket, or network call in the app is a regression — flag it in review.
 - **Never log transcript or audio content.** Logs may contain only counts/timings with `privacy: .public`. Policy: `app/docs/SECURITY.md`.
 - **Sandbox + hardened runtime + library validation stay enabled** (`app/Kalam/Kalam.entitlements`).
-- **Deterministic cleanup/dictionary logic lives in `app/Packages/KalamTextEngine/`** (SwiftPM package, headless-testable via Swift Testing). Keep new pure-text logic there with tests. The grammar pass (AppKit `NSSpellChecker`) lives in `TextCleanupEngine` behind `canImport(AppKit)`.
+- **Deterministic cleanup/dictionary logic lives in `app/Packages/KalamTextEngine/`** (SwiftPM package, headless-testable via Swift Testing). Keep new pure-text logic there with tests.
 - **Audio buffers are `secureZero()`'d after use** (`app/Kalam/Services/AudioRecorder.swift`).
 - **Clipboard-restore guard semantics stay intact**: restore the user's clipboard only if pasteboard changeCount is unchanged AND content equals what Kalam wrote.
 
@@ -51,7 +51,7 @@ Kalam is a privacy-first macOS menu bar dictation app (Swift 6, deployment targe
 | `CustomDictionaryManager.swift` | `@MainActor`; `~/Library/Application Support/Kalam/user_dictionary.json`; debounced save; compiles rules via `ReplacementCompiler`. |
 | `PTTHotkeyConfiguration.swift` | Activation modes + key combinations + persistence. |
 | `SettingsConfiguration.swift` | General + microphone config; UserDefaults keys. |
-| `Packages/KalamTextEngine` | Cleanup engine incl. AppKit-gated grammar pass (`NSSpellChecker`, timeout-bounded, `>1200` chars skipped); headless-testable. |
+| `Packages/KalamTextEngine` | Deterministic cleanup engine, Hex `CleanupTaggerV3` decoder/hybrid pipeline, dictionary compiler, ITN span protector, validation gate; headless-testable. |
 | `NemoTextProcessing.swift` | ITN bridge to `NemoTextProcessing.xcframework` (optional at runtime). |
 | `Services/ASRService.swift` | **Actor** — FluidAudio integration, model warmup. |
 | `Services/PasteService.swift` | `@MainActor` — CGEvent/Cmd+V/AX paste + clipboard snapshot/restore. |
@@ -78,7 +78,7 @@ ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager
 | Command | When | Notes |
 |---|---|---|
 | `./scripts/test-engine.sh` | Engine package tests (headless, no Xcode) | From repo root; needs brew Swift (`/opt/homebrew/opt/swift/bin/swift`); 41 tests green |
-| `cd app && xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO` | Full suite (Xcode) | Covers grammar/ITN/onboarding/integration; requires Xcode |
+| `cd app && xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO` | Full suite (Xcode) | Covers ITN/onboarding/integration; requires Xcode |
 | `./build.sh` (or CI) | DMG build | arm64, ad-hoc signing when `SIGNING_IDENTITY` unset |
 | `cd landing-page && npm ci && npm run build` | Landing page | |
 
@@ -87,7 +87,6 @@ ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager
 - **Add a cleanup rule** → engine package: `app/Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` + an `@Test` in `Tests/KalamTextEngineTests/` + run `./scripts/test-engine.sh`.
 - **Add a dictionary feature** → `DictionaryEntry.swift` / `ReplacementCompiler.swift` + tests.
 - **Change paste behavior** → `Services/PasteService.swift`; respect the clipboard guard; test the failure path (clipboard restore on failed paste).
-- **Touch the grammar pass** → `app/Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` (AppKit-gated section); tests are headless via `./scripts/test-engine.sh`.
 - **Add Settings UI** → one dive pane per destination in `Kalam/Settings/Panes/` (shared controls in `Kalam/Settings/Controls/`); state flows through `SettingsModel` over the `SettingsBacking` protocol, never direct store access. Use `KalamTheme`/`KalamControlStyles`; label icon-only buttons (accessibility labels for icon-only buttons). Offline HTML mock-ups live in `app/docs/plans/kalam-compass-1.7/` (indexed with build/commit correspondence in `app/docs/CODEBASE_MAP.md`; Engine post-install Option A is synced to **Kalam 1.2 build 1 · `cc53300` / PR #74**).
 - **Fix a concurrency / timing bug, or write a regression test for one** → read `app/docs/dev-design/2026-10-03-investigation-discipline.md` FIRST. Non-negotiable core rule: **a test that passes on the broken code is worthless — revert the fix and watch it fail before you trust it.** Also covers: force the condition deterministically instead of by thread timing; know which lock each call takes or your test deadlocks (`sample` the hung pid); and when a "fix" would contradict an adjacent code comment, the comment is evidence about intent — simulate both variants before editing.
 

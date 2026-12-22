@@ -217,7 +217,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         config.textCleanup.backtrack = true
         config.textCleanup.listFormatting = true
         config.textCleanup.punctuation = false
-        config.textCleanup.grammarMode = .full
         config.save(to: suite)
 
         let backing = makeBacking()
@@ -226,7 +225,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(backing.handleBacktracks)
         XCTAssertTrue(backing.formatLists)
         XCTAssertFalse(backing.normalizePunctuation)
-        XCTAssertEqual(backing.grammarPass, .full)
         XCTAssertFalse(backing.hexCleanupEnabled)
 
         backing.hexCleanupEnabled = true
@@ -234,10 +232,8 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(TextCleanupConfiguration.load(from: suite).hexCleanupEnabled)
 
         backing.removeFillers = true
-        backing.grammarPass = .light
         let reloaded = ModelsConfiguration.load(from: suite).textCleanup
         XCTAssertTrue(reloaded.removeFillers)
-        XCTAssertEqual(reloaded.grammarMode, .light)
     }
 
     // MARK: - Dictionary

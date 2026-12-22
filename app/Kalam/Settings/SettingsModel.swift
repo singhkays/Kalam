@@ -182,11 +182,6 @@ final class SettingsModel {
         set { store.normalizePunctuation = newValue }
     }
 
-    var grammarPass: GrammarPass {
-        get { _ = revision; return store.grammarPass }
-        set { store.grammarPass = newValue }
-    }
-
     var rules: [ReplacementRule] { _ = revision; return store.rules }
     func addRule(_ rule: ReplacementRule) { store.addRule(rule) }
     func updateRule(_ rule: ReplacementRule) { store.updateRule(rule) }
@@ -488,10 +483,12 @@ final class SettingsModel {
     var cleanupMapTitle: String {
         guard cleanupEnabled else { return "Off" }
         if hexCleanupEnabled && hexCleanupModelStatus.isVerified {
-            return cleanupRulesOnCount == 0 ? "Hex" : "Hex + \(cleanupRulesOnCount) rules"
+            return cleanupRulesOnCount == 0
+                ? "Hex"
+                : "Hex + \(cleanupRulesOnCount) \(cleanupRulesOnCount == 1 ? "rule" : "rules")"
         }
-        if grammarPass == .off && cleanupRulesOnCount == 0 { return "Off" }
-        return "\(cleanupRulesOnCount) rules, \(grammarPass.rawValue)"
+        if cleanupRulesOnCount == 0 { return "Off" }
+        return cleanupRulesOnCount == 1 ? "1 rule" : "\(cleanupRulesOnCount) rules"
     }
 
     // MARK: - Map derivation (keep here, not in MapView)

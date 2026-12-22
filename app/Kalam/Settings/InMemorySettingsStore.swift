@@ -45,7 +45,6 @@ final class InMemorySettingsStore: SettingsBacking {
     var handleBacktracks: Bool = false { didSet { ping() } }
     var formatLists: Bool = true { didSet { ping() } }
     var normalizePunctuation: Bool = true { didSet { ping() } }
-    var grammarPass: GrammarPass = .light { didSet { ping() } }
 
     var rules: [ReplacementRule] = [] { didSet { ping() } }
 

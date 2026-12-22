@@ -19,7 +19,6 @@ import Testing
 @Test func hybridPipelineRunsBacktrackBeforeHexAndFormatsListsAfterHex() async {
     var config = TextCleanupConfiguration.defaults
     config.hexCleanupEnabled = true
-    config.grammarMode = .off
 
     actor Recorder {
         var seenInput: String?
@@ -45,8 +44,7 @@ import Testing
 
 @Test func hybridPipelineCapitalizesLeadingStartWhilePreservingBrandsAndListItems() {
     let engine = TextCleanupEngine()
-    var config = TextCleanupConfiguration.defaults
-    config.grammarMode = .off
+    let config = TextCleanupConfiguration.defaults
 
     let r1 = engine.applyPostHexFormatting(
         "send it tomorrow.",
@@ -84,7 +82,6 @@ import Testing
 @Test func hybridPipelineSkipsHexOnGermanAndFailsOpenOnInvalidOutputs() async {
     var config = TextCleanupConfiguration.defaults
     config.hexCleanupEnabled = true
-    config.grammarMode = .off
 
     let german = "Hallo, wir sollten das Meeting morgen um drei Uhr nachmittags planen."
     let germanResult = await HexHybridCleanupPipeline.clean(
