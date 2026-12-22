@@ -227,6 +227,11 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(backing.formatLists)
         XCTAssertFalse(backing.normalizePunctuation)
         XCTAssertEqual(backing.grammarPass, .full)
+        XCTAssertFalse(backing.hexCleanupEnabled)
+
+        backing.hexCleanupEnabled = true
+        XCTAssertTrue(backing.hexCleanupEnabled)
+        XCTAssertTrue(TextCleanupConfiguration.load(from: suite).hexCleanupEnabled)
 
         backing.removeFillers = true
         backing.grammarPass = .light

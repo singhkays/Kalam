@@ -114,6 +114,19 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.mapCardTitle(for: .updates), "Updates")
     }
 
+    func testCleanupMapTitleReflectsVerifiedHexMode() {
+        let store = InMemorySettingsStore.fixtureSettled()
+        store.hexCleanupEnabled = true
+        store.hexCleanupModelStatus = .missing
+        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "3 rules, light")
+
+        store.hexCleanupModelStatus = .verified(manifestDigest: "abc")
+        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "Hex + 3 rules")
+
+        store.cleanupEnabled = false
+        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "Off")
+    }
+
     func testMapCardTitleEdgeStates() {
         let empty = makeModel(InMemorySettingsStore.fixtureDefaultEmptyDictionary())
         XCTAssertEqual(empty.mapCardTitle(for: .dictionary), "No rules yet")

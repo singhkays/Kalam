@@ -190,6 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                     self.refreshOnboardingState(reopenIfNeeded: false)
                     await self.dictation.prepareRuntimeIfPossible()
                     guard !Task.isCancelled else { return }
+                    let cleanupConfig = TextCleanupConfiguration.load()
+                    if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled {
+                        await HexCleanupService.shared.warmUpIfEnabled(
+                            cleanupConfig: cleanupConfig,
+                            libraryURL: ModelsConfiguration.loadASRSelection().library
+                        )
+                    } else {
+                        await HexCleanupService.shared.unload()
+                    }
+                    guard !Task.isCancelled else { return }
                     self.refreshOnboardingState(reopenIfNeeded: false)
                 }
                 self.modelsConfigCoalesceTask = run
@@ -269,6 +279,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.dictation.prepareRuntimeIfPossible()
+            let cleanupConfig = TextCleanupConfiguration.load()
+            if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled {
+                await HexCleanupService.shared.warmUpIfEnabled(
+                    cleanupConfig: cleanupConfig,
+                    libraryURL: ModelsConfiguration.loadASRSelection().library
+                )
+            }
             self.refreshOnboardingState(reopenIfNeeded: true)
         }
 

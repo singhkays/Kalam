@@ -144,6 +144,24 @@ final class SettingsModel {
         set { store.cleanupEnabled = newValue }
     }
 
+    var hexCleanupEnabled: Bool {
+        get { _ = revision; return store.hexCleanupEnabled }
+        set { store.hexCleanupEnabled = newValue }
+    }
+
+    var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus {
+        _ = revision
+        return store.hexCleanupModelStatus
+    }
+
+    var hexCleanupInstallCommand: String {
+        _ = revision
+        return store.hexCleanupInstallCommand
+    }
+
+    func rescanHexCleanupModel() { store.rescanHexCleanupModel() }
+    func verifyHexCleanupModel() async { await store.verifyHexCleanupModel() }
+
     var removeFillers: Bool {
         get { _ = revision; return store.removeFillers }
         set { store.removeFillers = newValue }
@@ -469,6 +487,9 @@ final class SettingsModel {
 
     var cleanupMapTitle: String {
         guard cleanupEnabled else { return "Off" }
+        if hexCleanupEnabled && hexCleanupModelStatus.isVerified {
+            return cleanupRulesOnCount == 0 ? "Hex" : "Hex + \(cleanupRulesOnCount) rules"
+        }
         if grammarPass == .off && cleanupRulesOnCount == 0 { return "Off" }
         return "\(cleanupRulesOnCount) rules, \(grammarPass.rawValue)"
     }

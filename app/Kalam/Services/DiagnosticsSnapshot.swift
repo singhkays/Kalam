@@ -43,6 +43,8 @@ enum DiagnosticsSnapshot {
             "duckEnabled=\(defaults.bool(forKey: "duckEnabled"))",
             "muteOtherAudio=\(model.muteOtherAudio)",
             "cleanupEnabled=\(model.cleanupEnabled)",
+            "hexCleanupEnabled=\(model.hexCleanupEnabled)",
+            "hexCleanupModel=\(model.hexCleanupModelStatus.diagnosticsLabel)",
             "dictionaryTotal=\(dictionaryEntries.count)",
             "dictionaryEnabled=\(dictionaryEntries.filter(\.isEnabled).count)",
             "micPermission=\(micPermission)",

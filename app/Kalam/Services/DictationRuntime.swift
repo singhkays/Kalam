@@ -280,10 +280,13 @@ final class DictationRuntime {
         }
 
         func makePostProcessor(dictionaryEngine: CompiledReplacementEngine) -> TranscriptPostProcessor {
-            TranscriptPostProcessor(
+            let selection = ModelsConfiguration.loadASRSelection(from: defaults)
+            return TranscriptPostProcessor(
                 cleanupConfig: TextCleanupConfiguration.load(from: defaults),
                 dictionaryEngine: dictionaryEngine,
-                defaults: defaults
+                defaults: defaults,
+                isEnglishOnlyModel: !selection.version.isMultilingual,
+                libraryURL: selection.library
             )
         }
     }

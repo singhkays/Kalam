@@ -35,6 +35,11 @@ protocol SettingsBacking: AnyObject {
 
     // Cleanup (American: normalizePunctuation)
     var cleanupEnabled: Bool { get set }
+    var hexCleanupEnabled: Bool { get set }
+    var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus { get }
+    var hexCleanupInstallCommand: String { get }
+    func rescanHexCleanupModel()
+    func verifyHexCleanupModel() async
     var removeFillers: Bool { get set }
     var handleBacktracks: Bool { get set }
     var formatLists: Bool { get set }

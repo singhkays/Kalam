@@ -2,6 +2,8 @@ import SwiftUI
 
 struct CleanupPane: View {
     @Bindable var model: SettingsModel
+    @State private var copiedHexCommand = false
+    @State private var verifyingHexModel = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -33,6 +35,74 @@ struct CleanupPane: View {
                 .rowTopEdge(first: true)
             }
             .settingsCard()
+            .padding(.top, 18)
+
+            // Smart cleanup (Hex)
+            VStack(spacing: 0) {
+                SettingsCardHeader(
+                    title: "Smart cleanup (Hex)",
+                    trailing: model.hexCleanupModelStatus.badgeTitle,
+                    trailingColor: hexBadgeColor
+                )
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Use Hex neural tagger (English)")
+                            .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
+                        Text("Runs after backtracks and before lists/ITN on English text. Falls back automatically to deterministic rules.")
+                            .font(SettingsType.styleRowDetail)
+                            .foregroundStyle(Color.kInk2)
+                    }
+                    Spacer()
+                    PaperToggle(isOn: $model.hexCleanupEnabled, disabled: !model.cleanupEnabled)
+                }
+                .padding(SettingsLayout.diveRowPad)
+                .rowTopEdge(first: true)
+
+                HStack(spacing: 10) {
+                    Text(hexStatusDetail)
+                        .font(SettingsType.styleRowDetail)
+                        .foregroundStyle(Color.kInk2)
+                    Spacer()
+                    Button("Rescan") {
+                        model.rescanHexCleanupModel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Rescan Hex cleanup model")
+
+                    Button(verifyingHexModel ? "Verifying…" : "Verify") {
+                        guard !verifyingHexModel else { return }
+                        verifyingHexModel = true
+                        Task {
+                            await model.verifyHexCleanupModel()
+                            verifyingHexModel = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(verifyingHexModel || model.hexCleanupModelStatus == .missing || model.hexCleanupModelStatus == .modelLibraryNotConfigured)
+                    .accessibilityLabel("Verify Hex cleanup model checksum")
+                }
+                .padding(SettingsLayout.diveRowPad)
+                .rowTopEdge(first: false)
+
+                if model.hexCleanupEnabled || !model.hexCleanupModelStatus.isVerified {
+                    CommandCopyRow(
+                        buttonTitle: "Copy Hex install command",
+                        copiedTitle: "Copied",
+                        commandText: model.hexCleanupInstallCommand,
+                        disclosureTitle: "Show Terminal command",
+                        helpText: "Downloads CleanupTaggerV3 (~30 MB) from anomalyco/hex and verifies its pinned SHA-256 before unpacking into your models folder.",
+                        isCopied: copiedHexCommand,
+                        copyAction: copyHexInstallCommand
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+                }
+            }
+            .settingsCard()
+            .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
+            .allowsHitTesting(model.cleanupEnabled)
             .padding(.top, 18)
 
             // Rules
@@ -80,7 +150,7 @@ struct CleanupPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("How much to rewrite")
                             .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
-                        Text(model.cleanupEnabled ? "Skipped past about 400 words." : "Skipped while cleanup is off.")
+                        Text(grammarDetail)
                             .font(SettingsType.styleRowDetail)
                             .foregroundStyle(Color.kInk2)
                     }
@@ -104,6 +174,49 @@ struct CleanupPane: View {
         model.cleanupEnabled
             ? "Fixed rules run on every transcript before it is typed; turn them off to type exactly what was heard."
             : "Cleanup is off, so Kalam types exactly what it heard. Turn the master on to use the rules below."
+    }
+
+    private var grammarDetail: String {
+        guard model.cleanupEnabled else { return "Skipped while cleanup is off." }
+        if model.hexCleanupEnabled && model.hexCleanupModelStatus.isVerified {
+            return "Skipped while Hex smart cleanup is active."
+        }
+        return "Skipped past about 400 words."
+    }
+
+    private var hexBadgeColor: Color {
+        switch model.hexCleanupModelStatus {
+        case .verified: Color.kGreen
+        case .tampered: Color.red
+        case .incomplete: Color.orange
+        case .missing, .modelLibraryNotConfigured: Color.kInk3
+        }
+    }
+
+    private var hexStatusDetail: String {
+        switch model.hexCleanupModelStatus {
+        case .modelLibraryNotConfigured:
+            return "Choose a models folder in The Engine first."
+        case .missing:
+            return "Optional ~30 MB model not found in cleanup-v3/."
+        case .incomplete:
+            return "Model files found; click Verify to confirm SHA-256."
+        case .tampered(let reason):
+            return reason
+        case .verified:
+            return "Upstream SHA-256 verified. Runs locally on CPU only."
+        }
+    }
+
+    private func copyHexInstallCommand() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(model.hexCleanupInstallCommand, forType: .string)
+        copiedHexCommand = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            copiedHexCommand = false
+        }
     }
 
     private func ruleRow(_ title: String, _ binding: Binding<Bool>, first: Bool = false) -> some View {
