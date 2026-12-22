@@ -58,7 +58,7 @@ final class IndicatorPresentationStateTests: XCTestCase {
 
     func testWaveformAndGlyphIngestStayIndependentForStyleGating() {
         let state = IndicatorPresentationState()
-        let loud: [Float] = [Float](repeating: 0.5, count: 512)
+        let loud: [Float] = (0..<512).map { $0.isMultiple(of: 2) ? 0.5 : -0.5 }
 
         // Machined style only ingests envelope — glyph stays at rest.
         state.waveform.ingest(samples: loud, active: true)

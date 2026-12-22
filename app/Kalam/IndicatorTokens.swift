@@ -21,7 +21,7 @@ enum IndicatorTokens {
     static let barWidth: CGFloat = 2.5
     static let barGap: CGFloat = 1.5
     static let entryFraction: CGFloat = 0.98
-    static let waveformVPadding: CGFloat = 4
+    static let waveformVPadding: CGFloat = 2
     static let barAlpha: CGFloat = 0.95
     /// Silence bars render as near-flat nubs so valleys visibly bottom out.
     static let waveformMinBarHeight: CGFloat = 2.0

@@ -739,8 +739,10 @@ final class AudioRecorder: @unchecked Sendable {
             // The shrink is a latency lever only; Bluetooth keeps its default.
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bluetooth transport (HFP setup protection)") }
         } else if let boundDeviceID {
-            if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID) {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public)") }
+            let rate = Self.nominalSampleRate(for: boundDeviceID) ?? 48_000
+            let requested = Self.targetRingBufferFrames(sampleRate: rate, transportTag: boundTransportTag) ?? 256
+            if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID, requestedFrames: requested) {
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public) requested=\(requested, privacy: .public)") }
             } else {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer shrink failed (set or read-back); leaving device default") }
             }
@@ -774,6 +776,33 @@ final class AudioRecorder: @unchecked Sendable {
     func invalidatePreparedState() {
         preparedStateInvalidated = true
         stoppedGeneration = nil
+    }
+
+    /// Rate-aware HAL input buffer target (~5-8 ms) for non-Bluetooth devices.
+    /// <=24 kHz inputs (e.g. C920 at 16 kHz) use 128 frames (8 ms), cutting ~11 ms
+    /// off cold-start first callback vs 256 frames (16 ms) with zero overloads;
+    /// >24 kHz inputs (e.g. built-in at 48 kHz) keep 256 frames (5.3 ms).
+    nonisolated static func targetRingBufferFrames(sampleRate: Double, transportTag: String) -> UInt32? {
+        guard transportTag != "bluetooth", sampleRate > 0 else { return nil }
+        return sampleRate <= 24_000 ? 128 : 256
+    }
+
+    nonisolated static func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var rate: Double = 0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate) == noErr,
+              rate > 0 else { return nil }
+        return rate
+    }
+
+    /// Never re-prepare Bluetooth graphs after delivery: keeping the HFP unit
+    /// warm risks disturbing SCO negotiation or route handoff.
+    nonisolated static func shouldPrepareAfterDelivery(transportTag: String) -> Bool {
+        transportTag != "bluetooth"
     }
 
     /// K-49 lever (a): shrink the device-level HAL ring so less un-drained
@@ -1233,13 +1262,13 @@ final class AudioRecorder: @unchecked Sendable {
     private func currentInputDeviceID() -> AudioDeviceID? {
         Self.currentInputDeviceID(of: engine)
     }
-
     /// Reallocate render resources once for the graph stopped by this capture.
     /// Never rebuild a graph, change device settings or start input here.
     @MainActor
     func prepareAfterDelivery(expectedGeneration: Int) async {
         guard !Task.isCancelled, !engineIsBusy, stoppedGeneration == expectedGeneration,
               captureGeneration == expectedGeneration, isPrepared, !preparedStateInvalidated,
+              Self.shouldPrepareAfterDelivery(transportTag: timingMarks.snapshot().transportTag),
               let device = boundCaptureDeviceID, preparedInputDeviceID == device else { return }
         stoppedGeneration = nil
         await prepareStoppedGraph(validate: { [self] in

@@ -18,6 +18,7 @@ final class IndicatorPresentationState: ObservableObject {
         var secondaryAction: (() -> Void)?
         var targetAppName: String = ""
         var targetAppIcon: NSImage?
+        var isStarting = false
         var isRecording: Bool = false
         /// Canonical K-48 state behind the overlay state; nil for the transient
         /// info/error forms (they always render the deck per the fallback law).
@@ -91,12 +92,12 @@ final class IndicatorWaveformState: ObservableObject {
     @Published private(set) var envelope = IndicatorWaveformMath.Envelope()
     @Published private(set) var glyph = IndicatorWaveformMath.GlyphEnvelope()
 
-    func ingest(samples: [Float], active: Bool) {
-        IndicatorWaveformMath.ingest(samples: samples, active: active, into: &envelope)
+    func ingest(samples: [Float], active: Bool, adaptCeiling: Bool = true) {
+        IndicatorWaveformMath.ingest(samples: samples, active: active, adaptCeiling: adaptCeiling, into: &envelope)
     }
 
-    func ingestGlyph(samples: [Float]) {
-        glyph.ingest(samples)
+    func ingestGlyph(samples: [Float], adaptCeiling: Bool = true) {
+        glyph.ingest(samples, adaptCeiling: adaptCeiling)
     }
 
     func reset() {

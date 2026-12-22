@@ -261,7 +261,7 @@ final class SettingsModel {
     var releaseURL: URL { _ = revision; return store.releaseURL }
 
     var versionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0"
+        KalamBuildIdentity.current.settingsVersionString
     }
 
     // MARK: - Derived mic

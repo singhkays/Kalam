@@ -120,6 +120,63 @@ final class OnboardingSnapshotCacheTests: XCTestCase {
         XCTAssertEqual(probe.calls, [.rebuild, .microphone, .accessibility])
     }
 
+    func testFastReadyCheckReturnsNilWhenEmpty() {
+        let probe = SnapshotProbe()
+        XCTAssertNil(probe.fastReadyCheck(at: .zero))
+        XCTAssertEqual(probe.calls, [])
+    }
+
+    func testFastReadyCheckFreshReadySkipsRebuildAndRefresh() {
+        let probe = SnapshotProbe()
+        XCTAssertTrue(probe.snapshot(at: .zero).canStartDictating)
+        probe.calls = []
+
+        XCTAssertEqual(
+            probe.fastReadyCheck(at: .seconds(30) - .nanoseconds(1)),
+            .init(needsBackgroundRefresh: false)
+        )
+        XCTAssertEqual(probe.calls, [.microphone, .accessibility])
+    }
+
+    func testFastReadyCheckExpiredReadyRequestsBackgroundRefreshWithoutRebuild() {
+        let probe = SnapshotProbe()
+        XCTAssertTrue(probe.snapshot(at: .zero).canStartDictating)
+        probe.calls = []
+
+        XCTAssertEqual(
+            probe.fastReadyCheck(at: .seconds(30)),
+            .init(needsBackgroundRefresh: true)
+        )
+        XCTAssertEqual(probe.calls, [.microphone, .accessibility])
+    }
+
+    func testFastReadyCheckReturnsNilWhenPermissionRevoked() {
+        let probe = SnapshotProbe()
+        XCTAssertTrue(probe.snapshot(at: .zero).canStartDictating)
+
+        probe.microphoneAuthorization = .denied
+        probe.calls = []
+        XCTAssertNil(probe.fastReadyCheck(at: .seconds(1)))
+        XCTAssertEqual(probe.calls, [.microphone])
+
+        probe.microphoneAuthorization = .authorized
+        probe.accessibilityTrusted = false
+        probe.calls = []
+        XCTAssertNil(probe.fastReadyCheck(at: .seconds(1)))
+        XCTAssertEqual(probe.calls, [.microphone, .accessibility])
+    }
+
+    func testFastReadyCheckReturnsNilWhenIncomplete() {
+        let probe = SnapshotProbe()
+        probe.microphoneAuthorization = .denied
+        XCTAssertTrue(probe.snapshot(at: .zero).hasIncompleteRequirements)
+        probe.microphoneAuthorization = .authorized
+        probe.calls = []
+
+        XCTAssertNil(probe.fastReadyCheck(at: .seconds(1)))
+        XCTAssertEqual(probe.calls, [])
+    }
+
     private final class SnapshotProbe {
         enum Call: Equatable {
             case microphone
@@ -139,6 +196,13 @@ final class OnboardingSnapshotCacheTests: XCTestCase {
                 now: start.advanced(by: age),
                 permissionsAreValid: { self.readMicrophone() == .authorized && self.readAccessibility() },
                 rebuild: rebuild
+            )
+        }
+
+        func fastReadyCheck(at age: Duration) -> OnboardingSnapshotCache.FastReadyResult? {
+            cache.fastReadyCheck(
+                now: start.advanced(by: age),
+                permissionsAreValid: { self.readMicrophone() == .authorized && self.readAccessibility() }
             )
         }
 

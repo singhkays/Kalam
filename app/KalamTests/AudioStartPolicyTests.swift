@@ -214,6 +214,12 @@ final class AudioStartPolicyTests: XCTestCase {
         XCTAssertFalse(recorder.engineIsBusy)
     }
 
+    func testPrepareAfterDeliverySkipsBluetoothTransport() {
+        XCTAssertTrue(AudioRecorder.shouldPrepareAfterDelivery(transportTag: "builtin"))
+        XCTAssertTrue(AudioRecorder.shouldPrepareAfterDelivery(transportTag: "usb"))
+        XCTAssertFalse(AudioRecorder.shouldPrepareAfterDelivery(transportTag: "bluetooth"))
+    }
+
     // MARK: - Deadline sanity
 
     func testTimeoutCoversWorstObservedStartsWithMargin() {
