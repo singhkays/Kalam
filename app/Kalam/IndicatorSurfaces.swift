@@ -720,7 +720,7 @@ struct IndicatorDeckSurface: View {
 
     var body: some View {
         IndicatorStadium(cornerRadius: IndicatorTokens.cornerRadius) {
-            if presentation.isRecording {
+            if presentation.isRecording || presentation.isStarting {
                 VStack(spacing: IndicatorTokens.waveformTopSpacing) {
                     HStack(spacing: 7) {
                         IndicatorAppIcon(image: presentation.targetAppIcon, side: 16)
@@ -730,7 +730,7 @@ struct IndicatorDeckSurface: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 8)
-                        BreathingDot(reduceMotion: reduceMotion, isAnimating: isAnimating)
+                        BreathingDot(reduceMotion: reduceMotion, isAnimating: isAnimating && !presentation.isStarting)
                         Text(elapsed)
                             .font(IndicatorTokens.timerFont(compact: false))
                             .foregroundStyle(.white.opacity(0.55))
@@ -835,6 +835,7 @@ struct IndicatorCapsuleRootView: View {
     @ObservedObject var state: IndicatorPresentationState
 
     private var isCompact: Bool {
+        if state.presentation.isStarting { return state.session.style == .whisper }
         guard let canonical = state.presentation.canonicalState else { return false }
         return IndicatorStateModel.usesCompactSurface(style: state.session.style, state: canonical)
     }

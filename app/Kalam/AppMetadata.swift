@@ -31,3 +31,53 @@ enum KalamAppName {
         #endif
     }
 }
+
+struct KalamBuildIdentity: Equatable, Sendable {
+    let appName: String
+    let shortVersion: String
+    let buildNumber: String?
+    let bundleIdentifier: String?
+
+    var isProductionRelease: Bool { appName == "Kalam" }
+
+    var menuHeaderTitle: String {
+        if !isProductionRelease, let buildNumber, !buildNumber.isEmpty {
+            return "\(appName) · Build \(buildNumber)"
+        }
+        return "\(appName) \(shortVersion)"
+    }
+
+    var detailTooltip: String {
+        let versionPart: String
+        if let buildNumber, !buildNumber.isEmpty {
+            versionPart = "\(shortVersion) (\(buildNumber))"
+        } else {
+            versionPart = shortVersion
+        }
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            return "\(bundleIdentifier) · \(versionPart)"
+        }
+        return versionPart
+    }
+
+    var settingsVersionString: String {
+        if !isProductionRelease, let buildNumber, !buildNumber.isEmpty {
+            return "\(shortVersion) (\(buildNumber))"
+        }
+        return shortVersion
+    }
+
+    var quitMenuTitle: String { "Quit \(appName)" }
+
+    static var current: KalamBuildIdentity {
+        let bundle = Bundle.main
+        let shortVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0"
+        let buildNumber = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        return KalamBuildIdentity(
+            appName: KalamAppName.current,
+            shortVersion: shortVersion,
+            buildNumber: buildNumber,
+            bundleIdentifier: bundle.bundleIdentifier
+        )
+    }
+}

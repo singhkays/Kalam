@@ -145,10 +145,15 @@ Current ordering in code:
 
 The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
 
-1. Hotkey event -> stale-transcription cancel -> readiness guards. Readiness comes
-   from a **cached onboarding snapshot** (`OnboardingSnapshotCacheDecision.effectiveMaxAge`:
-   **30 s TTL** when ready with live fast TCC checks on mic + AX trust, **2 s TTL** when
-   incomplete). Anything that can change readiness MUST call
+1. A start press immediately displays the listening surface (target app icon/name
+   and resting waveform/glyph bars, with zero fade-in and no “Starting…” text flash)
+   in the prewarmed recording window. Pending delivery and held-transcript actions
+   retain their existing UI. Cancellation dismisses only the pending indicator.
+   Readiness uses a **cached onboarding snapshot** (`OnboardingSnapshotCache.fastReadyCheck`):
+   when already verified ready and live TCC checks on mic + AX trust pass, key-down
+   returns immediately with no disk/bookmark/CoreAudio rebuild, scheduling a background
+   refresh once past the **30 s TTL** (`2 s TTL` when incomplete). Anything that can
+   change readiness MUST call
    `invalidateOnboardingSnapshot()` — the wired paths are the models/general/hotkey/
    mic-priority config notifications, app activation, wake, device change,
    ASR readiness updates, and `refreshOnboardingState`. New readiness inputs need a new hook.
@@ -173,14 +178,18 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    without churning a 100+ ms background rebuild; when `WarmEnginePool` adopts a spare
    (initial prepare, device switch, wake), `PreparedGraph` carries prebuilt `AVAudioConverter`
    metadata (`AudioCaptureExchange.installPrebuiltConverter`).
-3. `startCollecting()` (engine start) -> PTT state sync -> overlay shown via
-   event-driven first-buffer wakeup (`audio.waitForNextBufferOrTimeout`, replacing 10 ms
-   sleep polling) with a fast recording-state fade from a prewarmed window
-   (`overlay.prewarm()` at launch; placement screen persists across sessions so warm
-   sessions place with no AX work).
-4. ONLY THEN: chime + duck scheduling, then the record-time paste-target AX capture
-   (every AX reference is messaging-timeout-bounded in `AccessibilityFocusResolver`,
-   including returned elements) and a silent `refinePlacementIfMoved` correction.
+3. After engine start, Kalam commits the session immediately and checks whether the
+   first input buffer has already arrived; if so, it activates listening synchronously,
+   otherwise it arms a user-initiated wakeup before CoreAudio device-tracking,
+   speculative ASR setup, and off-main paste-target capture. The same window switches
+   to active listening with zero fade-in. The 500 ms wait timeout only rechecks session
+   ownership; the stall watchdog handles missing input. Start timing still measures listening.
+4. On non-Bluetooth inputs, the first buffer also triggers the preloaded macOS
+   `/System/Library/Sounds/Pop.aiff` cue. Stop and Escape reuse this cue. When enabled,
+   muting waits at least 120 ms, then checks actual playback progress (`isPlaying` and
+   `currentTime < 0.16 s`) every 20 ms up to a total of 600 ms so `Pop.aiff`'s silent
+   tail does not stall speaker ducking. Stopping cancels the wait. Bluetooth starts
+   leave audio output untouched.
 
 While recording, Kalam watches the input device bound to the graph. A
 topology change leaves a live capture running. If the input stops, Kalam
@@ -191,16 +200,18 @@ Stage timing logs one line per successful start (`Recording start latency …`, 
 timings only), gated by `LatencyTuningOptions.startStageTimingKey` and now appends a
 `transport=` classification (see `AudioTransportTag`) plus cross-leg
 `pttDownToFirstBufferMs` / `engineStartToFirstBufferMs` fields on the paired
-`Recording timing` line (`SessionTimingMarks`). The engine stops after each session so the macOS mic indicator turns off.
+`Recording timing` line (`SessionTimingMarks`). The engine stops after each session so the macOS mic indicator turns off (`kAudioDevicePropertyDeviceIsRunningSomewhere == 0`).
+Non-Bluetooth inputs use a rate-aware HAL buffer target (`AudioRecorder.targetRingBufferFrames`): `128` frames for ≤24 kHz inputs (e.g. C920 at 16 kHz, 8 ms slices) and `256` frames for >24 kHz inputs (e.g. built-in at 48 kHz, 5.3 ms slices); Bluetooth leaves the device default untouched.
 After a successful paste, including a successful retry of the latest held transcript,
 the runtime checks for pending or active capture on the main actor. The recorder
-reserves the stopped graph for its capture generation. On the serial engine queue
-it checks device liveness, binding and microphone authorization, then calls
-`AVAudioEngine.prepare()` without starting input. A new press cancels queued work.
-Once preparation begins it cannot be interrupted. A press then waits asynchronously
-for exclusive access within the existing start deadline. Completion wakes waiters
-immediately. Device changes cancel pending work and defer rebuilding until the graph
-is free. The next press still performs its normal readiness and permission checks.
+reserves the stopped graph for its capture generation (skipping Bluetooth transports).
+On the serial engine queue it checks device liveness, binding and microphone
+authorization, then calls `AVAudioEngine.prepare()` without starting input. A new
+press cancels queued work. Once preparation begins it cannot be interrupted. A press
+then waits asynchronously for exclusive access within the existing start deadline.
+Completion wakes waiters immediately. Device changes cancel pending work and defer
+rebuilding until the graph is free. The next press still performs its normal readiness
+and permission checks.
 
 ## Model selection
 

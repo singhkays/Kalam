@@ -30,6 +30,7 @@ final class DictationOverlayController {
     }
 
     private enum OverlayState {
+        case starting
         case recordingHold
         case recordingToggle
         case transcribing
@@ -98,6 +99,7 @@ final class DictationOverlayController {
     private var visibilityGeneration: UInt64 = 0
     private var isPresentingHeldTranscript = false
     private var isOverlayActive = false
+    private var ceilingAdaptHoldUntil: ContinuousClock.Instant?
 
     init(
         accessibilityWorker: AccessibilityWorker = .shared,
@@ -167,10 +169,27 @@ final class DictationOverlayController {
         return screensProvider().first(where: { $0.id == ps.id })
     }
 
-    func showRecording(isHoldMode: Bool) {
-        // K-48 mid-flight rule: read settings exactly once per session; changes apply at the next session.
+    private func captureAppearance() {
         sessionStyle = GeneralSettingsConfiguration.load().indicatorStyle
         sessionReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    func showStarting() {
+        guard !isPresentingHeldTranscript else { return }
+        ceilingAdaptHoldUntil = nil
+        captureAppearance()
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let targetName = frontApp?.localizedName ?? ""
+        let targetIcon = frontApp?.icon
+        transition(to: .starting, autoHideAfter: nil, targetAppName: targetName, targetAppIcon: targetIcon)
+    }
+
+    func hideIfStarting() {
+        if isOverlayActive && presentationState.presentation.isStarting { hide() }
+    }
+
+    func showRecording(isHoldMode: Bool) {
+        if !presentationState.presentation.isStarting { captureAppearance() }
         // Capture the frontmost app that will receive the pasted text.
         let frontApp = NSWorkspace.shared.frontmostApplication
         let targetName = frontApp?.localizedName ?? ""
@@ -227,10 +246,15 @@ final class DictationOverlayController {
         hide()
     }
 
+    func holdWaveformCeilingAdaptation(for duration: Duration) {
+        ceilingAdaptHoldUntil = ContinuousClock.now.advanced(by: duration)
+    }
+
     func hide() {
         visibilityGeneration &+= 1
         let hideGeneration = visibilityGeneration
         isPresentingHeldTranscript = false
+        ceilingAdaptHoldUntil = nil
         window?.ignoresMouseEvents = true
         isOverlayActive = false
         stateTask?.cancel()
@@ -291,7 +315,7 @@ final class DictationOverlayController {
             let mapped = indicatorState(for: state) ?? .listening
             currentWindowSize = NSSize(width: IndicatorStateModel.compactWidth(state: mapped), height: Metrics.pillHeight)
         } else {
-            currentWindowSize = showsWaveform ? recordingWindowSize : compactWindowSize
+            currentWindowSize = showsWaveform || presentation.isStarting ? recordingWindowSize : compactWindowSize
             // K-52 UX: the held-transcript notice must show its full line, app
             // name included. Grow the deck to fit message + Paste (+ Discard)
             // (capped to the screen) instead of clipping the tail. Recording
@@ -337,15 +361,19 @@ final class DictationOverlayController {
         let ringOn = IndicatorTokens.ringPeriod(style: sessionStyle, canonicalState: canonical) != nil
         let glowOn = IndicatorTokens.ringGlowVisible(style: sessionStyle, canonicalState: canonical)
         indicatorDiag.debug("SwiftUI indicator presented style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public) ring=\(ringOn, privacy: .public) glow=\(glowOn, privacy: .public)")
-        w.alphaValue = 0.0
+        // Show starting and recording states immediately with zero fade-in.
+        let instant = presentation.isStarting || showsWaveform
+        w.alphaValue = instant ? 1 : 0
         w.orderFrontRegardless()
         // Log geometry at INFO for local troubleshooting of a stuck overlay.
         let f = w.frame
         indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
         let presentDuration = showsWaveform ? recordingFadeDuration : fadeDuration
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = presentDuration
-            w.animator().alphaValue = 1.0
+        if !instant {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = presentDuration
+                w.animator().alphaValue = 1.0
+            }
         }
         if let autoHideAfter {
             stateTask = Task { [weak self] in
@@ -389,12 +417,13 @@ final class DictationOverlayController {
         switch state {
         case .recordingHold, .recordingToggle: return .listening
         case .transcribing: return .transcribing
-        case .preparingModel, .info, .error: return nil
+        case .starting, .preparingModel, .info, .error: return nil
         }
     }
 
     /// K-48: ONLY whisper renders the compact pill; machined keeps the deck.
     private func usesCompactSurface(for state: OverlayState) -> Bool {
+        if case .starting = state { return sessionStyle == .whisper }
         guard sessionStyle == .whisper,
               let mapped = indicatorState(for: state),
               IndicatorStateModel.usesCompactSurface(style: sessionStyle, state: mapped) else { return false }
@@ -406,6 +435,15 @@ final class DictationOverlayController {
                               targetAppIcon: NSImage? = nil) -> IndicatorPresentationState.Presentation {
         let canonical = indicatorState(for: state)
         switch state {
+        case .starting:
+            return .init(
+                message: "",
+                targetAppName: targetAppName,
+                targetAppIcon: targetAppIcon,
+                isStarting: true,
+                isRecording: false,
+                canonicalState: nil
+            )
         case .recordingHold:
             return .init(
                 message: "Release to stop",
@@ -473,10 +511,11 @@ final class DictationOverlayController {
             guard let self else { return }
             while !Task.isCancelled {
                 var samples = self.waveformProvider?() ?? []
+                let adaptCeiling = self.ceilingAdaptHoldUntil.map { ContinuousClock.now >= $0 } ?? true
                 if self.presentationState.session.style == .whisper {
-                    self.presentationState.waveform.ingestGlyph(samples: samples)
+                    self.presentationState.waveform.ingestGlyph(samples: samples, adaptCeiling: adaptCeiling)
                 } else {
-                    self.presentationState.waveform.ingest(samples: samples, active: true)
+                    self.presentationState.waveform.ingest(samples: samples, active: true, adaptCeiling: adaptCeiling)
                 }
                 samples.secureZero()
                 try? await Task.sleep(nanoseconds: 33_000_000)

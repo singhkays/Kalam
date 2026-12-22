@@ -52,6 +52,7 @@ final class AppNapActivityGuard {
 
 @MainActor
 protocol DictationRuntimeUI: AnyObject {
+    var hasActiveMicrophoneCheck: Bool { get }
     func stopMicrophoneCheckForDictation() async
     func dictationRequirementsAreMet() -> Bool
     func showDictationSetupRepair()
@@ -60,6 +61,7 @@ protocol DictationRuntimeUI: AnyObject {
 }
 
 extension DictationRuntimeUI {
+    var hasActiveMicrophoneCheck: Bool { true }
     func heldTranscriptStateChanged() {}
 }
 
@@ -224,7 +226,7 @@ final class DictationRuntime {
         var drainedCapture: DrainedCapture?
         var micStallTask: Task<Void, Never>?
         var overlayWatchdogTask: Task<Void, Never>?
-        var duckingStartWorkItem: DispatchWorkItem?
+        var duckingTask: Task<Void, Never>?
         let settings: SessionSettings
 
         init(pressedAt: ContinuousClock.Instant, defaults: UserDefaults = .standard) {
@@ -370,9 +372,10 @@ final class DictationRuntime {
     private var audioMonitor: AudioDeviceMonitor?
     private var inputRefreshPending = false
     private var microphoneCandidatesCache = MicrophoneCandidatesCache()
-    private let recordingChime = NSSound(named: NSSound.Name("Breeze"))
+    static let recordingCueURL = URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff")
+    static let recordingCueAudibleDuration: TimeInterval = 0.16
+    private let recordingChimeVolume: Float = 0.35
     private var recordingChimePlayer: AVAudioPlayer?
-    private let recordingChimeVolume: Float = 0.15
 
     init(
         asr: ASRService = ASRService(),
@@ -748,12 +751,17 @@ final class DictationRuntime {
                 pendingStart = session
                 // Latch pending synchronously so a release can abandon a bounded start.
                 pttState.beginPending(triggerMode)
+                // Preserve any previous session's in-flight delivery UI until commit.
+                if !lifecycle.isActive { overlay.showStarting() }
                 let frontmost = NSWorkspace.shared.frontmostApplication
                 session.startTask = Task { [weak self] in
                     guard let self else { return }
                     let started = await self.performStartRecording(session, frontmost: frontmost)
                     guard self.pendingStart === session else { return }
-                    if !started { self.pttState.rollbackPending() }
+                    if !started {
+                        self.pttState.rollbackPending()
+                        self.overlay.hideIfStarting()
+                    }
                     session.startTask = nil
                     self.pendingStart = nil
                     self.syncAppNapActivity()
@@ -828,8 +836,10 @@ final class DictationRuntime {
 
     private func performStartRecording(_ session: Session, frontmost: NSRunningApplication?) async -> Bool {
         guard !isRecording, pendingStart === session, !Task.isCancelled else { return false }
-        await ui?.stopMicrophoneCheckForDictation()
-        guard !isRecording, pendingStart === session, !Task.isCancelled else { return false }
+        if ui?.hasActiveMicrophoneCheck == true {
+            await ui?.stopMicrophoneCheckForDictation()
+            guard !isRecording, pendingStart === session, !Task.isCancelled else { return false }
+        }
         guard ui?.dictationRequirementsAreMet() == true else {
             ui?.showDictationSetupRepair()
             overlay.showInfoAndAutoHide("Complete setup to start dictation")
@@ -902,10 +912,10 @@ final class DictationRuntime {
             }
         }
 
+        let pickedUID: String?
         do {
-            let pickedUID = try prepareAudioForRecording()
+            pickedUID = try prepareAudioForRecording()
             session.startProbe?.mark(.audioPrepared)
-            UserDefaults.standard.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         } catch {
             logger.warning("Audio input setup failed before recording code=\((error as NSError).code, privacy: .public)")
             overlay.showError("Microphone setup failed", action: .openMicrophoneSettings, autoHideAfter: 4.0)
@@ -938,44 +948,8 @@ final class DictationRuntime {
         session.captureGeneration = captureGeneration
         let settings = session.settings
         let triggerMode = pttState.recordingTriggerMode ?? .hold
-        audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
-        // Present "recording" only once audio is actually flowing. The capsule is
-        // the user's "speak now" signal; showing it at engine-start invites
-        // speech into a ~90 ms blind window (tap install + buffer fill +
-        // converter prime on Bluetooth) and the opening fragment is lost. The
-        // lifecycle still advances immediately below — only the visual signal
-        // waits, bounded by a timeout so a dead mic can never suppress the UI
-        // forever (the stall watchdog owns that case).
+        let isBluetoothStart = audio.lastSessionTiming.transportTag == "bluetooth"
         let presentedHoldMode = triggerMode == .hold
-        session.presentationTask = Task { [weak self] in
-            guard let self else { return }
-            defer { session.presentationTask = nil }
-            let deadline = ContinuousClock.now + .milliseconds(500)
-            var lastCallbacks = self.audio.publishedCallbackCount()
-            while self.audio.lastSessionTiming.firstBufferAt == nil {
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                guard remaining > .zero else { break }
-                await self.audio.waitForNextBufferOrTimeout(
-                    afterCallbackCount: lastCallbacks,
-                    timeoutNanoseconds: max(1, remaining.clampedNanoseconds)
-                )
-                lastCallbacks = self.audio.publishedCallbackCount()
-                guard self.activeSession === session, !Task.isCancelled,
-                      case .recording = self.lifecycle.phase else { return }
-            }
-            guard self.activeSession === session, !Task.isCancelled,
-                  case .recording = self.lifecycle.phase else { return }
-            self.overlay.showRecording(isHoldMode: presentedHoldMode)
-            if let element = session.targetElement {
-                self.overlay.refinePlacementIfMoved(focusHint: element)
-            }
-            session.startProbe?.mark(.indicatorShown)
-            if settings.startTimingEnabled,
-               let line = session.startProbe?.summaryLine() {
-                self.logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
-            }
-            session.startProbe = nil
-        }
         // K-52: the start committed — advance the machine (this is where a
         // superseded session's transcript gets preserved / its tasks killed).
         dispatchLifecycle(.keyDown(session: sessionID), context: "start", starting: session)
@@ -984,13 +958,39 @@ final class DictationRuntime {
         // policy (abandon / Esc) stays exercised headlessly in the machine
         // tests; `locked` mirrors the PTT trigger mode (toggle = latched).
         dispatchLifecycle(.captureStarted(session: sessionID, locked: triggerMode == .toggle), context: "capture")
-        // NOTE: indicatorShown + the latency summary line now live in the
-        // first-buffer-gated presentation task above, so toIndicatorMs measures
-        // the honest "speak now" signal rather than engine start.
+        // Present immediately if the first audio buffer already arrived; otherwise
+        // arm a user-initiated wakeup before CoreAudio listener/AX/speculative work.
+        if audio.lastSessionTiming.firstBufferAt != nil {
+            presentRecordingReady(for: session, isHoldMode: presentedHoldMode, isBluetoothStart: isBluetoothStart, settings: settings)
+        } else {
+            session.presentationTask = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                defer { session.presentationTask = nil }
+                var lastCallbacks = self.audio.publishedCallbackCount()
+                while self.audio.lastSessionTiming.firstBufferAt == nil {
+                    await self.audio.waitForNextBufferOrTimeout(
+                        afterCallbackCount: lastCallbacks,
+                        timeoutNanoseconds: 500_000_000
+                    )
+                    lastCallbacks = self.audio.publishedCallbackCount()
+                    guard self.activeSession === session, !Task.isCancelled,
+                          case .recording = self.lifecycle.phase else { return }
+                }
+                guard self.activeSession === session, !Task.isCancelled,
+                      case .recording = self.lifecycle.phase else { return }
+                self.presentRecordingReady(for: session, isHoldMode: presentedHoldMode, isBluetoothStart: isBluetoothStart, settings: settings)
+            }
+        }
+        if pickedUID != UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID) {
+            UserDefaults.standard.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
+        }
+        audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
+        // NOTE: indicatorShown + the latency summary line now live in
+        // presentRecordingReady, so toIndicatorMs measures the honest "speak now"
+        // signal rather than engine start.
         // Mid-hold stall watchdog starts only on a committed recording (same
         // gate as the lifecycle machine advance below).
         startMicStallWatchdog(for: session, isHoldMode: triggerMode == .hold)
-        let isBluetoothStart = self.audio.lastSessionTiming.transportTag == "bluetooth"
         if !startsWhileLoading {
             session.speculativeASR = SpeculativeASRSession(
                 generation: captureGeneration, capture: audio, preparation: audioPreparation,
@@ -1008,35 +1008,6 @@ final class DictationRuntime {
             },
             postProcessor: processing.postProcessor
         )
-
-        // Bluetooth HFP protection: opening the SCO mic flips the whole
-        // Bluetooth route (A2DP music -> HFP call). Any output touch during
-        // that flip — chime at full volume, duck/mute volume set, ring
-        // reconfig (skipped in prepare) — risks the HAL overload stall seen
-        // live (617ms first buffer, then tap starvation to shortfall). The
-        // indicator pill is the start cue on Bluetooth; audio stays untouched
-        // until the stream settles. Mic-first order is unchanged.
-        // Play chime (so user hears it at full volume)
-        let chimeDuration: TimeInterval
-        if isBluetoothStart {
-            chimeDuration = 0
-            logger.info("Bluetooth start: chime suppressed to protect HFP setup")
-        } else {
-            chimeDuration = playRecordingChime()
-        }
-
-        // Then duck system volume if enabled (slight delay so the chime is audible)
-        if settings.duckEnabled, !isBluetoothStart {
-            let workItem = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRecording, self.lifecycle.session == sessionID else { return }
-                    SystemAudioDucker.shared.startDucking()
-                }
-            }
-            session.duckingStartWorkItem = workItem
-            let delay = max(0.12, min(0.6, chimeDuration))
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
-        }
 
         // record-time paste target capture - off-main via AccessibilityWorker so
         // stalled target apps never freeze `@MainActor` or Escape cancellation.
@@ -1081,6 +1052,7 @@ final class DictationRuntime {
         pendingStart?.startTask?.cancel()
         pendingStart?.startTask = nil
         pendingStart = nil
+        overlay.hideIfStarting()
         warmPool.setRecordingActive(false)
         syncAppNapActivity()
         logger.debug("Pending engine start abandoned reason=\(reason, privacy: .public)")
@@ -2108,8 +2080,8 @@ final class DictationRuntime {
     }
 
     private func stopRecordingDucking(_ session: Session?) {
-        session?.duckingStartWorkItem?.cancel()
-        session?.duckingStartWorkItem = nil
+        session?.duckingTask?.cancel()
+        session?.duckingTask = nil
         SystemAudioDucker.shared.stopDucking()
     }
 
@@ -2368,26 +2340,65 @@ final class DictationRuntime {
         }
     }
 
-    @discardableResult
-    private func playRecordingChime() -> TimeInterval {
-        if let player = recordingChimePlayer {
-            player.volume = recordingChimeVolume
-            player.currentTime = 0
-            player.play()
-            return player.duration > 0 ? player.duration : 0.12
+    private func presentRecordingReady(
+        for session: Session,
+        isHoldMode: Bool,
+        isBluetoothStart: Bool,
+        settings: SessionSettings
+    ) {
+        overlay.showRecording(isHoldMode: isHoldMode)
+        if let element = session.targetElement {
+            overlay.refinePlacementIfMoved(focusHint: element)
         }
-
-        if let sound = recordingChime {
-            sound.stop()
-            sound.volume = recordingChimeVolume
-            sound.currentTime = 0
-            sound.play()
-            let duration = sound.duration
-            return duration > 0 ? duration : 0.12
+        session.startProbe?.mark(.indicatorShown)
+        if settings.startTimingEnabled,
+           let line = session.startProbe?.summaryLine() {
+            logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
         }
+        session.startProbe = nil
+        if !isBluetoothStart {
+            if recordingChimePlayer != nil {
+                overlay.holdWaveformCeilingAdaptation(for: .milliseconds(250))
+            }
+            playRecordingChime()
+            if settings.duckEnabled { scheduleDucking(for: session) }
+        }
+    }
 
-        NSSound.beep()
-        return 0.12
+    private func playRecordingChime() {
+        guard let player = recordingChimePlayer else { return }
+        player.currentTime = 0
+        if !player.play() { logger.warning("Recording cue playback unavailable") }
+    }
+
+    private func scheduleDucking(for session: Session) {
+        session.duckingTask = Task { [weak self, weak session] in
+            await Self.waitForCue {
+                guard let player = self?.recordingChimePlayer else { return (false, 0) }
+                return (player.isPlaying, player.currentTime)
+            }
+            guard !Task.isCancelled, let self, let session,
+                  self.activeSession === session, self.isRecording else { return }
+            SystemAudioDucker.shared.startDucking()
+        }
+    }
+
+    // Check actual player progress after the minimum grace period so Pop.aiff's
+    // silent tail doesn't stall speaker ducking, and a stalled output device
+    // cannot prevent muting for the rest of a recording.
+    static func waitForCue(
+        audibleDuration: TimeInterval = recordingCueAudibleDuration,
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        progress: () -> (isPlaying: Bool, currentTime: TimeInterval)
+    ) async {
+        do {
+            try await sleep(.milliseconds(120))
+            for _ in 0..<24 {
+                let state = progress()
+                guard state.isPlaying, state.currentTime < audibleDuration else { break }
+                try await sleep(.milliseconds(20))
+            }
+        } catch { return }
     }
 
     /// K-52 discard: clear the held-transcript slot WITHOUT delivering it. The
@@ -2398,20 +2409,13 @@ final class DictationRuntime {
     }
 
     private func prepareRecordingChime() {
-        let systemSoundPath = "/System/Library/Sounds/Breeze.aiff"
-        let systemSoundURL = URL(fileURLWithPath: systemSoundPath)
-
-        if FileManager.default.fileExists(atPath: systemSoundPath),
-           let player = try? AVAudioPlayer(contentsOf: systemSoundURL) {
-            player.volume = recordingChimeVolume
-            player.prepareToPlay()
-            recordingChimePlayer = player
+        guard let player = try? AVAudioPlayer(contentsOf: Self.recordingCueURL) else {
+            logger.warning("Recording cue unavailable")
             return
         }
-
-        if let sound = recordingChime {
-            sound.volume = recordingChimeVolume
-        }
+        player.volume = recordingChimeVolume
+        player.prepareToPlay()
+        recordingChimePlayer = player
     }
 }
 

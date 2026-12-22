@@ -21,20 +21,31 @@ enum IndicatorWaveformMath {
     /// Maximum stored history bars; matches the deck's on-screen bar capacity.
     static let maxHistory = 150
 
-    /// Below this, the meter always reads 0 AND the window never moves the
-    /// ceiling: room tone must neither show nor calibrate.
-    static let absoluteFloorDb: CGFloat = -46.0
-    /// Ceiling starting point: near the settled value for the owner's C920,
-    /// so the first syllable already reads near-final. Adapts from here.
-    static let initialCeilingDb: CGFloat = -21.0
-    static let curveGamma: CGFloat = 0.55
-    /// Headroom kept above the tracked session peak: sustained peaks read
-    /// ~0.7 (tall, not clamped) while louder moments still have somewhere
-    /// to go. Onsets briefly flash higher while the attack converges.
-    static let ceilingHeadroomDb: CGFloat = 12.0
-    /// Only windows louder than this may pull the ceiling DOWN. Speech
-    /// qualifies; whispers, room tone, and pauses never do.
-    static let ceilingAdaptGateDb: CGFloat = -36.0
+    /// Initial effective floor (matches `effectiveFloorDb(noiseFloorDb: initialNoiseFloorDb)`).
+    /// Kept as the default floor for backward-compatible callers like `MicrophoneSetupCheck`.
+    static let absoluteFloorDb: CGFloat = -50.5
+    /// Lower/initial/upper bounds for the adaptive room noise floor.
+    static let minNoiseFloorDb: CGFloat = -62.0
+    static let initialNoiseFloorDb: CGFloat = -54.0
+    static let maxNoiseFloorDb: CGFloat = -45.0
+    /// Margin above the tracked room noise floor kept flat at 0.
+    static let noiseFloorMarginDb: CGFloat = 3.5
+    /// Hard minimum for the effective floor so near-digital silence can't expose hiss.
+    static let minEffectiveFloorDb: CGFloat = -56.0
+    /// Only windows within this band above the current noise floor (and <= maxNoiseFloorDb)
+    /// may slowly pull the floor up, so speech never drags the floor upward.
+    static let noiseFloorUpBandDb: CGFloat = 7.0
+    static let noiseFloorDownRate: CGFloat = 0.5
+    static let noiseFloorUpRate: CGFloat = 0.12
+    /// Ceiling starting point: tuned for monitor-mounted/C920 mics so normal
+    /// speech fills the frame immediately while keeping headroom. Adapts from here.
+    static let initialCeilingDb: CGFloat = -25.0
+    static let curveGamma: CGFloat = 0.52
+    /// Headroom kept above the tracked session peak: sustained speech sits tall
+    /// with air above while louder moments still have somewhere to go.
+    static let ceilingHeadroomDb: CGFloat = 8.0
+    /// Speech must sit at least this far above the effective floor to pull the ceiling down.
+    static let ceilingAdaptAboveFloorDb: CGFloat = 9.0
     /// Climb rate toward louder windows: converges in ~2 ticks, so onsets
     /// track within ~60ms but single-frame spikes only half-land.
     static let ceilingAttackPerTick: CGFloat = 0.5
@@ -45,27 +56,48 @@ enum IndicatorWaveformMath {
     /// sticking high.
     static let ceilingChaseRangeDb: CGFloat = 40.0
 
+    /// Effective display floor derived from the tracked room noise floor.
+    static func effectiveFloorDb(noiseFloorDb: CGFloat) -> CGFloat {
+        max(minEffectiveFloorDb, noiseFloorDb + noiseFloorMarginDb)
+    }
+
+    /// Next-tick room noise floor: drops quickly to quiet room tone, climbs slowly
+    /// only on uninterrupted steady room noise within `noiseFloorUpBandDb` (and
+    /// capped at `maxNoiseFloorDb`). Speech never lifts the floor.
+    static func adaptedNoiseFloor(_ current: CGFloat, windowDb: CGFloat) -> CGFloat {
+        if windowDb < current {
+            return max(minNoiseFloorDb, current + (windowDb - current) * noiseFloorDownRate)
+        }
+        if windowDb <= maxNoiseFloorDb, windowDb <= current + noiseFloorUpBandDb {
+            return min(maxNoiseFloorDb, current + (windowDb - current) * noiseFloorUpRate)
+        }
+        return current
+    }
+
     /// dBFS of one tick's RMS energy. Pure helper shared by deck and glyph.
     static func windowDb(rms: CGFloat) -> CGFloat {
         CGFloat(20.0 * log10(max(Double(rms), 1e-5)))
     }
 
-    /// 0...1 meter level for a window against a ceiling. Floor is absolute;
-    /// the ceiling slides per `adaptedCeiling`.
-    static func level(windowDb: CGFloat, ceilingDb: CGFloat) -> CGFloat {
-        let norm = max(0.0, min(1.0, (windowDb - absoluteFloorDb) / max(1.0, ceilingDb - absoluteFloorDb)))
+    /// 0...1 meter level for a window against a floor and ceiling.
+    static func level(windowDb: CGFloat, ceilingDb: CGFloat, floorDb: CGFloat = absoluteFloorDb) -> CGFloat {
+        let norm = max(0.0, min(1.0, (windowDb - floorDb) / max(1.0, ceilingDb - floorDb)))
         return pow(norm, curveGamma)
     }
 
     /// Next-tick ceiling: it tracks the session peak plus `ceilingHeadroomDb`
-    /// — instant-ish up, slow gated down. Deterministic in (current, window)
+    /// — instant-ish up, slow gated down. Deterministic in (current, window, effectiveFloor)
     /// so the whole meter stays headless-testable.
-    static func adaptedCeiling(_ current: CGFloat, windowDb: CGFloat) -> CGFloat {
+    static func adaptedCeiling(
+        _ current: CGFloat,
+        windowDb: CGFloat,
+        effectiveFloorDb: CGFloat = absoluteFloorDb
+    ) -> CGFloat {
         let target = windowDb + ceilingHeadroomDb
         if target > current {
             return current + (target - current) * ceilingAttackPerTick
         }
-        guard windowDb > ceilingAdaptGateDb,
+        guard windowDb > effectiveFloorDb + ceilingAdaptAboveFloorDb,
               current - target < ceilingChaseRangeDb else { return current }
         return current + (target - current) * ceilingReleasePerTick
     }
@@ -84,6 +116,38 @@ enum IndicatorWaveformMath {
         return sqrt(sum / CGFloat(max(1, samples.count)))
     }
 
+    /// 2nd-order Butterworth high-pass RMS (`fc = 180 Hz`, `fs = 16 kHz`, `Q = 1/sqrt(2)`).
+    /// Display-only: attenuates footsteps/desk thumps (40 Hz ≈ -25 dB, 80 Hz ≈ -14 dB)
+    /// while leaving speech (300–4000 Hz) effectively untouched. Buffers shorter than
+    /// 8 samples skip filtering since they carry no sub-200 Hz frequency information.
+    static func speechBandRms(_ samples: ArraySlice<Float>) -> CGFloat {
+        guard samples.count >= 8 else { return rms(samples) }
+        guard let first = samples.first, first.isFinite else { return .nan }
+        let b0 = 0.9512454212
+        let b1 = -1.9024908424
+        let b2 = 0.9512454212
+        let a1 = -1.9001124192
+        let a2 = 0.9048692656
+        // Initialize prior input state to DC steady state so mid-cycle snapshots
+        // and constant offsets produce zero startup step transient.
+        var x1 = Double(first)
+        var x2 = x1
+        var y1 = 0.0
+        var y2 = 0.0
+        var sumSq = 0.0
+        for s in samples {
+            let x0 = Double(s)
+            guard x0.isFinite else { return .nan }
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            sumSq += y0 * y0
+            x2 = x1
+            x1 = x0
+            y2 = y1
+            y1 = y0
+        }
+        return CGFloat(sqrt(sumSq / Double(samples.count)))
+    }
+
     /// Session level state carried between waveform ticks. `ceilingDb` is the
     /// slow adaptive ceiling (see `adaptedCeiling`); it starts at
     /// `initialCeilingDb` so the first syllable already reads near-final.
@@ -91,27 +155,32 @@ enum IndicatorWaveformMath {
         var smoothedAmp: CGFloat = 0.0
         var history: [CGFloat] = []
         var ceilingDb: CGFloat = initialCeilingDb
+        var noiseFloorDb: CGFloat = initialNoiseFloorDb
     }
 
     /// Ingests one buffer and pushes exactly one history bar. Inactive ticks,
     /// empty buffers, and non-finite energy (defensive: a NaN must decay, not
     /// poison the meter to full-scale forever) fall back toward silence.
-    static func ingest(samples: [Float], active: Bool, into envelope: inout Envelope) {
+    static func ingest(samples: [Float], active: Bool, adaptCeiling: Bool = true, into envelope: inout Envelope) {
         guard active, !samples.isEmpty else {
             envelope.smoothedAmp *= 0.82
             push(into: &envelope, amp: envelope.smoothedAmp)
             return
         }
 
-        let energy = rms(samples)
+        let energy = speechBandRms(samples[...])
         guard energy.isFinite else {
             envelope.smoothedAmp *= 0.82
             push(into: &envelope, amp: envelope.smoothedAmp)
             return
         }
         let db = windowDb(rms: energy)
-        envelope.ceilingDb = adaptedCeiling(envelope.ceilingDb, windowDb: db)
-        let target = level(windowDb: db, ceilingDb: envelope.ceilingDb)
+        envelope.noiseFloorDb = adaptedNoiseFloor(envelope.noiseFloorDb, windowDb: db)
+        let floorDb = effectiveFloorDb(noiseFloorDb: envelope.noiseFloorDb)
+        if adaptCeiling {
+            envelope.ceilingDb = adaptedCeiling(envelope.ceilingDb, windowDb: db, effectiveFloorDb: floorDb)
+        }
+        let target = level(windowDb: db, ceilingDb: envelope.ceilingDb, floorDb: floorDb)
 
         // Fast attack, slow release: transients pop but the meter falls naturally.
         let coeff: CGFloat = target > envelope.smoothedAmp ? 0.65 : 0.18
@@ -132,9 +201,16 @@ enum IndicatorWaveformMath {
     struct GlyphEnvelope {
         var smoothed: [CGFloat] = [0.0, 0.0, 0.0]
         var ceilingDb: CGFloat = initialCeilingDb
+        var noiseFloorDb: CGFloat = initialNoiseFloorDb
 
-        mutating func ingest(_ samples: [Float]) {
-            _ = glyphLevels(samples: samples, smoothed: &smoothed, ceilingDb: &ceilingDb)
+        mutating func ingest(_ samples: [Float], adaptCeiling: Bool = true) {
+            _ = glyphLevels(
+                samples: samples,
+                smoothed: &smoothed,
+                ceilingDb: &ceilingDb,
+                noiseFloorDb: &noiseFloorDb,
+                adaptCeiling: adaptCeiling
+            )
         }
     }
 
@@ -157,7 +233,26 @@ enum IndicatorWaveformMath {
     static func glyphLevels(
         samples: [Float],
         smoothed: inout [CGFloat],
-        ceilingDb: inout CGFloat
+        ceilingDb: inout CGFloat,
+        adaptCeiling: Bool = true
+    ) -> [CGFloat] {
+        var noiseFloorDb = initialNoiseFloorDb
+        return glyphLevels(
+            samples: samples,
+            smoothed: &smoothed,
+            ceilingDb: &ceilingDb,
+            noiseFloorDb: &noiseFloorDb,
+            adaptCeiling: adaptCeiling
+        )
+    }
+
+    @discardableResult
+    static func glyphLevels(
+        samples: [Float],
+        smoothed: inout [CGFloat],
+        ceilingDb: inout CGFloat,
+        noiseFloorDb: inout CGFloat,
+        adaptCeiling: Bool = true
     ) -> [CGFloat] {
         guard !samples.isEmpty else {
             for i in 0..<3 {
@@ -171,16 +266,27 @@ enum IndicatorWaveformMath {
         let chunkSize = max(1, count / 3)
 
         var sliceDb: [CGFloat] = [0, 0, 0]
+        var validMinDb: CGFloat?
         for i in 0..<3 {
             let start = min(count, i * chunkSize)
             let end = (i == 2) ? count : min(count, (i + 1) * chunkSize)
-            let sliceRms = start < end ? rms(samples[start..<end]) : 0
-            sliceDb[i] = sliceRms.isFinite ? windowDb(rms: sliceRms) : absoluteFloorDb
+            let sliceRms = start < end ? speechBandRms(samples[start..<end]) : 0
+            let db = sliceRms.isFinite ? windowDb(rms: sliceRms) : absoluteFloorDb
+            sliceDb[i] = db
+            if start < end, sliceRms.isFinite {
+                validMinDb = validMinDb.map { min($0, db) } ?? db
+            }
         }
-        ceilingDb = adaptedCeiling(ceilingDb, windowDb: sliceDb.max() ?? absoluteFloorDb)
+        if let validMinDb {
+            noiseFloorDb = adaptedNoiseFloor(noiseFloorDb, windowDb: validMinDb)
+        }
+        let floorDb = effectiveFloorDb(noiseFloorDb: noiseFloorDb)
+        if adaptCeiling {
+            ceilingDb = adaptedCeiling(ceilingDb, windowDb: sliceDb.max() ?? floorDb, effectiveFloorDb: floorDb)
+        }
 
         for i in 0..<3 {
-            let target = level(windowDb: sliceDb[i], ceilingDb: ceilingDb)
+            let target = level(windowDb: sliceDb[i], ceilingDb: ceilingDb, floorDb: floorDb)
 
             // Fast attack (0.65), smooth decay (0.22)
             let coeff: CGFloat = target > smoothed[i] ? 0.65 : 0.22

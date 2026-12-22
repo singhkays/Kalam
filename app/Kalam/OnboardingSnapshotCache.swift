@@ -13,11 +13,33 @@ enum OnboardingSnapshotCacheDecision {
 }
 
 struct OnboardingSnapshotCache {
+    struct FastReadyResult: Equatable {
+        let needsBackgroundRefresh: Bool
+    }
+
     private var entry: (snapshot: OnboardingStatusSnapshot, cachedAt: ContinuousClock.Instant)?
 
     // Freshness backstop for the event-driven invalidation in AppDelegate.
     private static let incompleteMaxAge: Duration = .seconds(2)
     private static let readyMaxAge: Duration = .seconds(30)
+
+    /// Fast hot-path check for key-down: when setup was already verified ready and
+    /// live TCC permissions (mic + AX) are still valid, returns immediately without
+    /// rebuilding the snapshot (avoiding bookmark resolution, disk model scan, and
+    /// CoreAudio device enumeration on the main thread). Returns `nil` when there is
+    /// no ready cached snapshot or a permission was revoked, so the caller falls
+    /// back to a synchronous rebuild.
+    func fastReadyCheck(
+        now: ContinuousClock.Instant,
+        permissionsAreValid: () -> Bool
+    ) -> FastReadyResult? {
+        guard let entry, entry.snapshot.canStartDictating else { return nil }
+        guard permissionsAreValid() else { return nil }
+        let fresh = OnboardingSnapshotCacheDecision.shouldReuse(
+            cachedAt: entry.cachedAt, now: now, maxAge: Self.readyMaxAge
+        )
+        return FastReadyResult(needsBackgroundRefresh: !fresh)
+    }
 
     mutating func snapshot(
         now: ContinuousClock.Instant,

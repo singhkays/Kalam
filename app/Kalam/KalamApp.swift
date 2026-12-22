@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     private var overlay: DictationOverlayController { dictation.overlay }
 
     private var onboardingSnapshotCache = OnboardingSnapshotCache()
+    private var onboardingBackgroundRefreshTask: Task<Void, Never>?
     private var statusItem: NSStatusItem!
     private var heldTranscriptMenuSection: HeldTranscriptMenuSection!
     private var setupMenuItem: NSMenuItem!
@@ -109,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         overlay.prewarm()
 
         // Status bar icon/menu
+        let buildIdentity = KalamBuildIdentity.current
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             // 1. Load the image by its name from your Assets.xcassets file.
@@ -116,14 +118,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                 
                 button.image = image
             }
+            button.toolTip = buildIdentity.menuHeaderTitle
         }
         let menu = NSMenu()
         menu.delegate = self
+        let versionHeader = NSMenuItem(title: buildIdentity.menuHeaderTitle, action: nil, keyEquivalent: "")
+        versionHeader.isEnabled = false
+        versionHeader.toolTip = buildIdentity.detailTooltip
+        menu.addItem(versionHeader)
+        menu.addItem(.separator())
         heldTranscriptMenuSection = HeldTranscriptMenuSection(
             onPaste: { [weak self] in self?.dictation.pasteHeldTranscript() },
             onDiscard: { [weak self] in self?.dictation.discardHeldTranscript() }
         )
-        heldTranscriptMenuSection.insert(into: menu)
+        heldTranscriptMenuSection.insert(into: menu, at: menu.items.count)
         setupMenuItem = NSMenuItem(title: "Complete Setup…", action: #selector(openSetup), keyEquivalent: "")
         setupMenuItem.target = self
         menu.addItem(setupMenuItem)
@@ -134,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         latestReleaseItem.target = self
         menu.addItem(latestReleaseItem)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Kalam", action: #selector(quit), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: buildIdentity.quitMenuTitle, action: #selector(quit), keyEquivalent: "q"))
         statusItem.menu = menu
         
         // Load custom dictionary at startup
@@ -344,6 +352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     private func invalidateOnboardingSnapshot() {
+        onboardingBackgroundRefreshTask?.cancel()
+        onboardingBackgroundRefreshTask = nil
         onboardingSnapshotCache = OnboardingSnapshotCache()
     }
 
@@ -661,12 +671,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         refreshOnboardingState(reopenIfNeeded: false)
     }
 
+    var hasActiveMicrophoneCheck: Bool { onboardingController != nil }
+
     func stopMicrophoneCheckForDictation() async {
         await onboardingController?.microphoneCheck.stopAndWait()
     }
 
     func dictationRequirementsAreMet() -> Bool {
-        !currentOnboardingSnapshot().hasIncompleteRequirements
+        if let fast = onboardingSnapshotCache.fastReadyCheck(
+            now: ContinuousClock.now,
+            permissionsAreValid: {
+                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
+                AccessibilityHelper.isTrusted
+            }
+        ) {
+            if fast.needsBackgroundRefresh {
+                scheduleBackgroundOnboardingRefresh()
+            }
+            return true
+        }
+        return !currentOnboardingSnapshot().hasIncompleteRequirements
+    }
+
+    private func scheduleBackgroundOnboardingRefresh() {
+        guard onboardingBackgroundRefreshTask == nil else { return }
+        onboardingBackgroundRefreshTask = Task { @MainActor [weak self] in
+            defer { self?.onboardingBackgroundRefreshTask = nil }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self else { return }
+            _ = self.currentOnboardingSnapshot()
+        }
     }
 
     func showDictationSetupRepair() {

@@ -319,4 +319,16 @@ final class AudioPrepareDecisionTests: XCTestCase {
             }
         }
     }
+
+    func testTargetRingBufferFramesScalesByRateAndSkipsBluetooth() {
+        XCTAssertEqual(AudioRecorder.targetRingBufferFrames(sampleRate: 16_000, transportTag: "usb"), 128)
+        XCTAssertEqual(AudioRecorder.targetRingBufferFrames(sampleRate: 24_000, transportTag: "usb"), 128)
+        XCTAssertEqual(AudioRecorder.targetRingBufferFrames(sampleRate: 32_000, transportTag: "usb"), 256)
+        XCTAssertEqual(AudioRecorder.targetRingBufferFrames(sampleRate: 44_100, transportTag: "builtin"), 256)
+        XCTAssertEqual(AudioRecorder.targetRingBufferFrames(sampleRate: 48_000, transportTag: "builtin"), 256)
+        XCTAssertNil(AudioRecorder.targetRingBufferFrames(sampleRate: 16_000, transportTag: "bluetooth"))
+        XCTAssertNil(AudioRecorder.targetRingBufferFrames(sampleRate: 48_000, transportTag: "bluetooth"))
+        XCTAssertNil(AudioRecorder.targetRingBufferFrames(sampleRate: 0, transportTag: "usb"))
+        XCTAssertNil(AudioRecorder.targetRingBufferFrames(sampleRate: -16_000, transportTag: "usb"))
+    }
 }
