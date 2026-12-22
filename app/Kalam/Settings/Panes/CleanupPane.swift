@@ -2,8 +2,7 @@ import SwiftUI
 
 struct CleanupPane: View {
     @Bindable var model: SettingsModel
-    @State private var copiedHexCommand = false
-    @State private var verifyingHexModel = false
+    var onNavigateToEngine: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -53,51 +52,30 @@ struct CleanupPane: View {
                             .foregroundStyle(Color.kInk2)
                     }
                     Spacer()
-                    PaperToggle(isOn: $model.hexCleanupEnabled, disabled: !model.cleanupEnabled)
+                    PaperToggle(
+                        isOn: hexToggleBinding,
+                        disabled: !model.cleanupEnabled || !model.hexCleanupModelStatus.isVerified
+                    )
                 }
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: true)
 
-                HStack(spacing: 10) {
-                    Text(hexStatusDetail)
-                        .font(SettingsType.styleRowDetail)
-                        .foregroundStyle(Color.kInk2)
-                    Spacer()
-                    Button("Rescan") {
-                        model.rescanHexCleanupModel()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("Rescan Hex cleanup model")
-
-                    Button(verifyingHexModel ? "Verifying…" : "Verify") {
-                        guard !verifyingHexModel else { return }
-                        verifyingHexModel = true
-                        Task {
-                            await model.verifyHexCleanupModel()
-                            verifyingHexModel = false
+                if !model.hexCleanupModelStatus.isVerified {
+                    HStack(spacing: 10) {
+                        Text(hexStatusDetail)
+                            .font(SettingsType.styleRowDetail)
+                            .foregroundStyle(hexStatusDetailColor)
+                        Spacer()
+                        if let onNavigateToEngine {
+                            Button(hexNavigateTitle) {
+                                onNavigateToEngine()
+                            }
+                            .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                            .accessibilityLabel("Open The Engine to set up Hex cleanup model")
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(verifyingHexModel || model.hexCleanupModelStatus == .missing || model.hexCleanupModelStatus == .modelLibraryNotConfigured)
-                    .accessibilityLabel("Verify Hex cleanup model checksum")
-                }
-                .padding(SettingsLayout.diveRowPad)
-                .rowTopEdge(first: false)
-
-                if !model.hexCleanupModelStatus.isVerified {
-                    CommandCopyRow(
-                        buttonTitle: "Copy Hex install command",
-                        copiedTitle: "Copied",
-                        commandText: model.hexCleanupInstallCommand,
-                        disclosureTitle: "Show Terminal command",
-                        helpText: "Downloads CleanupTaggerV3 (~30 MB) from anomalyco/hex and verifies its pinned SHA-256 before unpacking into your models folder.",
-                        isCopied: copiedHexCommand,
-                        copyAction: copyHexInstallCommand
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 14)
+                    .padding(SettingsLayout.diveRowPad)
+                    .rowTopEdge(first: false)
                 }
             }
             .settingsCard()
@@ -184,38 +162,45 @@ struct CleanupPane: View {
         return "Skipped past about 400 words."
     }
 
+    private var hexToggleBinding: Binding<Bool> {
+        Binding(
+            get: { model.hexCleanupModelStatus.isVerified && model.hexCleanupEnabled },
+            set: { model.hexCleanupEnabled = $0 }
+        )
+    }
+
     private var hexBadgeColor: Color {
         switch model.hexCleanupModelStatus {
         case .verified: Color.kGreen
-        case .tampered: Color.red
-        case .incomplete: Color.orange
+        case .tampered: Color.kBad
+        case .incomplete: Color.kWarn
         case .missing, .modelLibraryNotConfigured: Color.kInk3
         }
+    }
+
+    private var hexStatusDetailColor: Color {
+        if case .tampered = model.hexCleanupModelStatus {
+            return Color.kBad
+        }
+        return Color.kInk2
+    }
+
+    private var hexNavigateTitle: String {
+        model.hexCleanupModelStatus == .incomplete ? "Verify in The Engine →" : "Set up in The Engine →"
     }
 
     private var hexStatusDetail: String {
         switch model.hexCleanupModelStatus {
         case .modelLibraryNotConfigured:
-            return "Choose a models folder in The Engine first."
+            return "Choose a models folder and install the optional ~30 MB model in The Engine."
         case .missing:
-            return "Optional ~30 MB model not found in cleanup-v3/."
+            return "Optional ~30 MB model not installed yet."
         case .incomplete:
-            return "Model files found; click Verify to confirm SHA-256."
+            return "Model files found in your models folder — verify SHA-256 in The Engine."
         case .tampered(let reason):
             return reason
         case .verified:
-            return "Upstream SHA-256 verified. Runs locally on CPU only."
-        }
-    }
-
-    private func copyHexInstallCommand() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(model.hexCleanupInstallCommand, forType: .string)
-        copiedHexCommand = true
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            copiedHexCommand = false
+            return ""
         }
     }
 

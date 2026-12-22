@@ -674,4 +674,25 @@ final class SettingsModelTests: XCTestCase {
         let manifestCount = ModelSetupSupport.requiredModelFiles(for: .v2).count
         XCTAssertEqual(EngineActiveCard.headerStatus(for: incompleteRows).label, "v2 · 3 of \(manifestCount) files")
     }
+
+    // MARK: - Option A EngineHexCleanupCard pure action helpers
+
+    func testEngineHexCleanupCardActionHelpers() {
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .modelLibraryNotConfigured, isExpanded: false), "Install…")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .modelLibraryNotConfigured, isExpanded: true), "Close")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .missing, isExpanded: false), "Install…")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .missing, isExpanded: true), "Close")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .incomplete, isExpanded: false), "Install…")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .incomplete, isExpanded: true), "Close")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .tampered(reason: "hash mismatch"), isExpanded: false), "Reinstall…")
+        XCTAssertEqual(EngineHexCleanupCard.installActionTitle(for: .tampered(reason: "hash mismatch"), isExpanded: true), "Close")
+        XCTAssertNil(EngineHexCleanupCard.installActionTitle(for: .verified(manifestDigest: "abc"), isExpanded: false))
+        XCTAssertNil(EngineHexCleanupCard.installActionTitle(for: .verified(manifestDigest: "abc"), isExpanded: true))
+
+        XCTAssertFalse(EngineHexCleanupCard.showsVerifyAction(for: .modelLibraryNotConfigured))
+        XCTAssertFalse(EngineHexCleanupCard.showsVerifyAction(for: .missing))
+        XCTAssertTrue(EngineHexCleanupCard.showsVerifyAction(for: .incomplete))
+        XCTAssertTrue(EngineHexCleanupCard.showsVerifyAction(for: .tampered(reason: "hash mismatch")))
+        XCTAssertFalse(EngineHexCleanupCard.showsVerifyAction(for: .verified(manifestDigest: "abc")))
+    }
 }

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct EnginePane: View {
     @Bindable var model: SettingsModel
+    var onNavigateToCleanup: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -19,12 +20,18 @@ struct EnginePane: View {
 
                 EngineModelFolderCard(model: model)
                     .padding(.top, 14)
+
+                EngineHexCleanupCard(model: model, onNavigateToCleanup: onNavigateToCleanup)
+                    .padding(.top, 14)
             } else {
                 EngineGetTheModelCard(model: model)
                     .padding(.top, 18)
 
                 EngineActiveCard(model: model)
                     .padding(.top, 18)
+
+                EngineHexCleanupCard(model: model, onNavigateToCleanup: onNavigateToCleanup)
+                    .padding(.top, 14)
             }
 
             whyCard
@@ -104,8 +111,275 @@ struct EngineModelFolderCard: View {
 
     private var detailLine: String {
         let count = model.activeInstalledVersions.count
-        let countText = "\(count) \(count == 1 ? "model" : "models") on disk"
-        return model.hasConfirmedHFCLIInstall ? "\(countText) · tool confirmed" : countText
+        var parts = ["\(count) \(count == 1 ? "model" : "models") on disk"]
+        if model.hexCleanupModelStatus.isVerified {
+            parts.append("Hex cleanup")
+        }
+        if model.hasConfirmedHFCLIInstall {
+            parts.append("tool confirmed")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func revealFolder() {
+        if EngineCardSupport.revealInFinder(model.modelFolder) {
+            revealFailed = false
+        } else {
+            revealFailed = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                revealFailed = false
+            }
+        }
+    }
+}
+
+// MARK: - Optional Hex smart cleanup model card
+
+struct EngineHexCleanupCard: View {
+    @Bindable var model: SettingsModel
+    var onNavigateToCleanup: (() -> Void)? = nil
+
+    @State private var isInstallDrawerOpen = false
+    @State private var copiedCommand = false
+    @State private var verifying = false
+    @State private var revealFailed = false
+
+    // MARK: - Pure state helpers (unit-tested)
+
+    static func installActionTitle(
+        for status: HexCleanupModelSupport.HexCleanupModelStatus,
+        isExpanded: Bool
+    ) -> String? {
+        switch status {
+        case .modelLibraryNotConfigured, .missing, .incomplete:
+            return isExpanded ? "Close" : "Install…"
+        case .tampered:
+            return isExpanded ? "Close" : "Reinstall…"
+        case .verified:
+            return nil
+        }
+    }
+
+    static func showsVerifyAction(
+        for status: HexCleanupModelSupport.HexCleanupModelStatus
+    ) -> Bool {
+        switch status {
+        case .incomplete, .tampered:
+            return true
+        case .modelLibraryNotConfigured, .missing, .verified:
+            return false
+        }
+    }
+
+    var body: some View {
+        let status = model.hexCleanupModelStatus
+        let canShowDrawer = !status.isVerified && status != .modelLibraryNotConfigured
+
+        VStack(spacing: 0) {
+            SettingsCardHeader(
+                title: "Smart cleanup model",
+                trailing: status.badgeTitle,
+                trailingColor: badgeColor(for: status),
+                showsWash: true
+            )
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Hex CleanupTaggerV3")
+                        .font(SettingsType.styleRowTitle)
+                        .compassTracking(SettingsType.trackRowTitle)
+                        .foregroundStyle(Color.kInk)
+
+                    Text(detailText(for: status))
+                        .font(SettingsType.styleRowDetail)
+                        .foregroundStyle(detailColor(for: status))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                trailingControls(for: status)
+            }
+            .padding(SettingsLayout.diveRowPad)
+            .rowTopEdge(first: true)
+
+            if isInstallDrawerOpen && canShowDrawer {
+                installDrawer
+            }
+        }
+        .settingsCard(continuous: true)
+        .onChange(of: model.hexCleanupModelStatus) { _, newStatus in
+            if newStatus.isVerified {
+                isInstallDrawerOpen = false
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func trailingControls(for status: HexCleanupModelSupport.HexCleanupModelStatus) -> some View {
+        switch status {
+        case .modelLibraryNotConfigured:
+            Button("Install…") {}
+                .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                .disabled(true)
+                .accessibilityLabel("Choose a model folder above before installing Hex cleanup model")
+
+        case .missing:
+            if let title = Self.installActionTitle(for: status, isExpanded: isInstallDrawerOpen) {
+                Button(title) {
+                    isInstallDrawerOpen.toggle()
+                    copiedCommand = false
+                    revealFailed = false
+                }
+                .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                .accessibilityLabel(isInstallDrawerOpen ? "Close Hex install instructions" : "Install Hex cleanup model")
+            }
+
+        case .incomplete, .tampered:
+            HStack(spacing: 8) {
+                if Self.showsVerifyAction(for: status) {
+                    Button(verifying ? "Verifying…" : "Verify") {
+                        runVerify()
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .disabled(verifying)
+                    .accessibilityLabel("Verify Hex cleanup model checksum")
+                }
+
+                if let title = Self.installActionTitle(for: status, isExpanded: isInstallDrawerOpen) {
+                    Button(title) {
+                        isInstallDrawerOpen.toggle()
+                        copiedCommand = false
+                        revealFailed = false
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .accessibilityLabel(isInstallDrawerOpen ? "Close Hex install instructions" : "Install Hex cleanup model")
+                }
+            }
+
+        case .verified:
+            HStack(spacing: 8) {
+                Text("VERIFIED")
+                    .font(SettingsFont.mono(10))
+                    .tracking(0.8)
+                    .foregroundStyle(Color.kGreen)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.kGreenT)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.kCardEdge, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityLabel("Verified")
+
+                Button(verifying ? "Verifying…" : "Re-verify") {
+                    runVerify()
+                }
+                .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                .disabled(verifying)
+                .accessibilityLabel("Re-verify Hex cleanup model checksum")
+
+                if let onNavigateToCleanup {
+                    Button("Open Cleanup →") {
+                        onNavigateToCleanup()
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .accessibilityLabel("Open Cleanup settings")
+                }
+            }
+        }
+    }
+
+    private var installDrawer: some View {
+        let command = model.hexCleanupInstallCommand
+        return VStack(alignment: .leading, spacing: 0) {
+            Divider().background(Color.kHair2)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Downloads CleanupTaggerV3 (~30 MB) into \(EngineCardSupport.displayPath(for: model.modelFolder))/cleanup-v3 and verifies its pinned SHA-256.")
+                    .font(SettingsType.styleRowDetail)
+                    .foregroundStyle(Color.kInk2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                EngineCommandWell(command: command, background: Color.kPanel)
+                    .padding(.top, 8)
+
+                HStack(spacing: 8) {
+                    Button(copiedCommand ? "Copied ✓" : "Copy install command") {
+                        EngineCardSupport.copyToPasteboard(command)
+                        copiedCommand = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedCommand = false
+                        }
+                    }
+                    .buttonStyle(SettingsPrimaryButtonStyle())
+                    .frame(minHeight: 34)
+                    .accessibilityLabel("Copy Hex install command")
+
+                    Button("Reveal in Finder") {
+                        revealFolder()
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle())
+                    .accessibilityLabel("Reveal model folder in Finder")
+
+                    Button(verifying ? "Verifying…" : "Check & verify") {
+                        runVerify()
+                    }
+                    .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                    .disabled(verifying)
+                    .accessibilityLabel("Check disk and verify Hex cleanup model checksum")
+                }
+                .padding(.top, 8)
+
+                EngineRevealFallbackHint(isVisible: revealFailed)
+                    .padding(.top, 6)
+            }
+            .padding(SettingsLayout.diveRowPad)
+        }
+    }
+
+    private func badgeColor(for status: HexCleanupModelSupport.HexCleanupModelStatus) -> Color {
+        switch status {
+        case .verified: Color.kGreen
+        case .tampered: Color.kBad
+        case .incomplete: Color.kWarn
+        case .missing, .modelLibraryNotConfigured: Color.kInk3
+        }
+    }
+
+    private func detailColor(for status: HexCleanupModelSupport.HexCleanupModelStatus) -> Color {
+        if case .tampered = status {
+            return Color.kBad
+        }
+        return Color.kInk2
+    }
+
+    private func detailText(for status: HexCleanupModelSupport.HexCleanupModelStatus) -> String {
+        switch status {
+        case .modelLibraryNotConfigured:
+            return "Optional ~30 MB English neural cleanup · Choose a model folder above first."
+        case .missing:
+            return "Optional ~30 MB · English · Runs locally on CPU · Installs into cleanup-v3/"
+        case .incomplete:
+            return "Files found in cleanup-v3/ — click Verify to confirm upstream SHA-256."
+        case .tampered(let reason):
+            return reason
+        case .verified:
+            return "Upstream SHA-256 verified · Runs locally on CPU."
+        }
+    }
+
+    private func runVerify() {
+        guard !verifying else { return }
+        verifying = true
+        Task {
+            await model.verifyHexCleanupModel()
+            verifying = false
+        }
     }
 
     private func revealFolder() {
