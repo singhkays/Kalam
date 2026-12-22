@@ -25,23 +25,58 @@ struct TranscriptPostProcessor: Sendable {
     private let cleanupConfig: TextCleanupConfiguration
     private let dictionaryEngine: CompiledReplacementEngine
     private let itnSpanLimit: UInt32
+    private let isEnglishOnlyModel: Bool
+    private let protectedTerms: [String]
+    private let hexCleaner: (@Sendable (String, [String]) async -> String?)?
 
     init(
         cleanupConfig: TextCleanupConfiguration,
         dictionaryEngine: CompiledReplacementEngine,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        isEnglishOnlyModel: Bool = true,
+        libraryURL: URL? = nil,
+        hexCleaner: (@Sendable (String, [String]) async -> String?)? = nil
     ) {
         self.cleanupConfig = cleanupConfig
         self.dictionaryEngine = dictionaryEngine
         self.itnSpanLimit = Self.itnSpanTokens(from: defaults)
+        self.isEnglishOnlyModel = isEnglishOnlyModel
+        self.protectedTerms = dictionaryEngine.rules
+            .filter(\.entry.isEnabled)
+            // Place canonical replacement before trigger so CompoundVocabulary's first-write-wins
+            // table preserves the user's preferred form (not the spoken trigger).
+            .flatMap { [$0.entry.replacement, $0.entry.trigger] }
+        if let hexCleaner {
+            self.hexCleaner = hexCleaner
+        } else if cleanupConfig.hexCleanupEnabled {
+            self.hexCleaner = { text, terms in
+                await HexCleanupService.shared.clean(text, protectedTerms: terms, libraryURL: libraryURL)
+            }
+        } else {
+            self.hexCleaner = nil
+        }
     }
 
     nonisolated func processOffMain(_ text: String, timings: [TranscriptTiming] = []) async -> Output {
-        process(text, timings: timings)
+        if hexCleaner != nil {
+            return await processOffMain(TranscriptInput(text: text, timings: timings))
+        }
+        return process(text, timings: timings)
     }
 
     nonisolated func processOffMain(_ transcript: TranscriptInput) async -> Output {
-        process(transcript, rawInput: transcript.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let rawInput = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hexCleaner else {
+            return process(transcript, rawInput: rawInput)
+        }
+        let cleanupResult = await HexHybridCleanupPipeline.clean(
+            transcript,
+            configuration: cleanupConfig,
+            isEnglishOnlyModel: isEnglishOnlyModel,
+            protectedTerms: protectedTerms,
+            runHex: hexCleaner
+        )
+        return finalize(cleanupResult: cleanupResult, rawInput: rawInput)
     }
 
     func process(_ input: String, timings: [TranscriptTiming] = []) -> Output {
@@ -50,6 +85,10 @@ struct TranscriptPostProcessor: Sendable {
 
     private func process(_ input: TranscriptInput, rawInput: String) -> Output {
         let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig)
+        return finalize(cleanupResult: cleanupResult, rawInput: rawInput)
+    }
+
+    private func finalize(cleanupResult: TextCleanupResult, rawInput: String) -> Output {
         // K-55 ValidationGate: raw (ASR) vs *cleanup* output only.
         // ITN/dictionary are curated and legitimately change tokens (e.g. "fifty dollars" -> "$50.20",
         // "open ai" -> "OpenAI"), so they must not be counted as divergence.

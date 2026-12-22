@@ -33,7 +33,6 @@ final class KalamEngineIntegrationTests: XCTestCase {
         }
 
         var config = TextCleanupConfiguration.defaults
-        config.grammarMode = .off
         let input = "um call sam at five"
         let enabled = TranscriptPostProcessor(cleanupConfig: config, dictionaryEngine: .empty).process(input)
         XCTAssertEqual(enabled.text, "call sam at 5")

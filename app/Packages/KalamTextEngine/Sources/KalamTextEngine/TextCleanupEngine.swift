@@ -1,25 +1,18 @@
 import Foundation
 import NaturalLanguage
 
-#if canImport(AppKit)
-import AppKit
-#endif
-
 public struct TextCleanupStats: Equatable, Sendable {
     public var fillerRemovals: Int = 0
     public var backtrackEdits: Int = 0
     public var listItemsFormatted: Int = 0
     public var punctuationEdits: Int = 0
-    public var grammarEdits: Int = 0
 
     public var durationMs: Double = 0
 
-    public var grammarAttempted: Bool = false
-    public var grammarTimedOut: Bool = false
-    public var grammarSkippedForLength: Bool = false
+    public var hexCleanupApplied: Bool = false
 
     public var totalEdits: Int {
-        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits + grammarEdits
+        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits
     }
 
     public init() {}
@@ -88,23 +81,6 @@ public struct TextCleanupEngine: Sendable {
             stats.punctuationEdits = count
         }
 
-        if configuration.grammarMode != .off {
-            stats.grammarAttempted = true
-            #if canImport(AppKit)
-            if out.count > Self.maxGrammarInputCharacters {
-                stats.grammarSkippedForLength = true
-            } else {
-                let deadline = now().advanced(by: .milliseconds(configuration.boundedGrammarTimeoutMs))
-                let grammarResult = runGrammar(text: out, mode: configuration.grammarMode, deadline: deadline, now: now)
-                stats.grammarTimedOut = grammarResult.timedOut
-                if !grammarResult.timedOut {
-                    out = grammarResult.text
-                    stats.grammarEdits = grammarResult.edits
-                }
-            }
-            #endif
-        }
-
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
         if out.isEmpty {
             out = input
@@ -113,6 +89,138 @@ public struct TextCleanupEngine: Sendable {
         let elapsed = started.duration(to: now()).components
         stats.durationMs = Double(elapsed.seconds) * 1_000.0 + Double(elapsed.attoseconds) / 1e15
         return TextCleanupResult(text: out, stats: stats)
+    }
+
+    /// Stage 1 of the hybrid Hex pipeline: pause-aware deterministic backtrack cues.
+    public func applyBacktrackStage(
+        _ transcript: TranscriptInput,
+        configuration: TextCleanupConfiguration
+    ) -> (text: String, backtrackEdits: Int) {
+        let input = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard configuration.enabled, configuration.backtrack, !input.isEmpty else {
+            return (input, 0)
+        }
+        var pauses = TranscriptPauses(alignedTo: transcript, enabled: true)
+        return applyBacktrack(in: input, pauses: &pauses)
+    }
+
+    /// Stage 3 of the hybrid Hex pipeline: deterministic list formatting, punctuation/spacing,
+    /// leading sentence capitalization after filler/backtrack deletion, and question repair.
+    public func applyPostHexFormatting(
+        _ text: String,
+        originalInput: TranscriptInput,
+        configuration: TextCleanupConfiguration,
+        backtrackEdits: Int,
+        startedAt: ContinuousClock.Instant = .now
+    ) -> TextCleanupResult {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var stats = TextCleanupStats()
+        stats.backtrackEdits = backtrackEdits
+        stats.hexCleanupApplied = true
+
+        if configuration.listFormatting {
+            let (updated, count) = formatNumberedList(in: out)
+            out = updated
+            stats.listItemsFormatted = count
+        }
+
+        if configuration.punctuation {
+            let (updated, count) = normalizePunctuation(in: out)
+            out = updated
+            stats.punctuationEdits += count
+
+            let (capitalized, capCount) = normalizeLeadingSentenceCapitalization(in: out)
+            out = capitalized
+            stats.punctuationEdits += capCount
+
+            let polished = EnglishSentencePolish.afterHex(out, input: originalInput)
+            if polished != out {
+                out = polished
+                stats.punctuationEdits += 1
+            }
+        }
+
+        out = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.isEmpty {
+            out = originalInput.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            stats.hexCleanupApplied = false
+        }
+
+        let elapsed = startedAt.duration(to: .now).components
+        stats.durationMs = Double(elapsed.seconds) * 1_000.0 + Double(elapsed.attoseconds) / 1e15
+        return TextCleanupResult(text: out, stats: stats)
+    }
+
+    /// Capitalizes a lowercase first letter at utterance start or immediately after a sentence
+    /// terminator / newline while preserving list items (`1. logs`), ALL CAPS, URLs/emails,
+    /// and mixed-case branded identifiers (`iPad`, `eBay`, `macOS`).
+    func normalizeLeadingSentenceCapitalization(in text: String) -> (String, Int) {
+        guard !text.isEmpty else { return (text, 0) }
+        let links = Self.linkRanges(in: text)
+        var chars = Array(text)
+        var edits = 0
+        var atSentenceStart = true
+        var utf16Offset = 0
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if atSentenceStart {
+                if ch.isWhitespace {
+                    utf16Offset += String(ch).utf16.count
+                    i += 1
+                    continue
+                }
+                if ch.isLowercase {
+                    // Identify the full whitespace-delimited token starting here.
+                    var tokenEnd = i
+                    var tokenUTF16Len = 0
+                    while tokenEnd < chars.count && !chars[tokenEnd].isWhitespace {
+                        tokenUTF16Len += String(chars[tokenEnd]).utf16.count
+                        tokenEnd += 1
+                    }
+                    let token = String(chars[i..<tokenEnd])
+                    let tokenRange = NSRange(location: utf16Offset, length: tokenUTF16Len)
+                    let inLink = links.contains { NSIntersectionRange($0, tokenRange).length > 0 }
+                    let isMixedOrProtected = token.contains(where: { $0.isUppercase || $0.isNumber })
+                        || token.contains("@") || token.contains("/") || token.contains("_")
+                        || token.dropLast().contains(".")
+                    if !inLink && !isMixedOrProtected {
+                        let upper = String(ch).uppercased()
+                        if upper.count == 1, let upperChar = upper.first {
+                            chars[i] = upperChar
+                            edits += 1
+                        }
+                    }
+                }
+                atSentenceStart = false
+            }
+
+            if ch == "\n" || ch == "." || ch == "?" || ch == "!" {
+                if ch == "\n" {
+                    atSentenceStart = true
+                } else if i + 1 < chars.count && chars[i + 1].isWhitespace {
+                    // Do not treat numbered list markers ("1.", "10.") or common abbreviations ("Dr.") as sentence endings.
+                    var wordStart = i
+                    while wordStart > 0 && !chars[wordStart - 1].isWhitespace {
+                        wordStart -= 1
+                    }
+                    let isListMarker = ch == "." && wordStart < i && chars[wordStart..<i].allSatisfy(\.isNumber)
+                    var isAbbreviation = false
+                    if ch == "." && wordStart < i && !isListMarker {
+                        let word = String(chars[wordStart..<i]).lowercased()
+                        isAbbreviation = Self.nonTerminalAbbreviations.contains(word)
+                    }
+                    if !isListMarker && !isAbbreviation {
+                        atSentenceStart = true
+                    }
+                }
+            }
+            utf16Offset += String(chars[i]).utf16.count
+            i += 1
+        }
+
+        return (edits == 0 ? text : String(chars), edits)
     }
 
     private func removeFillers(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
@@ -370,158 +478,6 @@ public struct TextCleanupEngine: Sendable {
         }
     }
 
-    // MARK: - Grammar pass (AppKit-only)
-
-#if canImport(AppKit)
-
-    private func runGrammar(
-        text: String,
-        mode: TextCleanupGrammarMode,
-        deadline: ContinuousClock.Instant,
-        now: @Sendable () -> ContinuousClock.Instant
-    ) -> (text: String, edits: Int, timedOut: Bool) {
-        let checker = NSSpellChecker.shared
-        let docTag = NSSpellChecker.uniqueSpellDocumentTag()
-        let language = Locale.current.identifier
-        defer { checker.closeSpellDocument(withTag: docTag) }
-
-        var out = text
-        var edits = 0
-
-        var links = Self.linkRanges(in: out)
-        let correctionCap = mode == .light ? 12 : 28
-        let passCap = mode == .light ? 1 : 2
-
-        for _ in 0..<passCap {
-            if now() >= deadline {
-                return (text, 0, true)
-            }
-            var location = 0
-            while location < (out as NSString).length, edits < correctionCap {
-                if now() >= deadline {
-                    return (text, 0, true)
-                }
-                let misspelledRange = checker.checkSpelling(
-                    of: out, startingAt: location, language: nil, wrap: false,
-                    inSpellDocumentWithTag: docTag, wordCount: nil
-                )
-                guard misspelledRange.location != NSNotFound else { break }
-
-                let nsOut = out as NSString
-                let originalWord = nsOut.substring(with: misspelledRange)
-                if Self.isProtectedTerm(originalWord) ||
-                    links.contains(where: { NSIntersectionRange($0, misspelledRange).length > 0 }) {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                let replacement = checker.correction(
-                    forWordRange: misspelledRange,
-                    in: out,
-                    language: language,
-                    inSpellDocumentWithTag: docTag
-                ) ?? checker.guesses(
-                    forWordRange: misspelledRange,
-                    in: out,
-                    language: language,
-                    inSpellDocumentWithTag: docTag
-                )?.first
-
-                guard let replacement else {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                if replacement.caseInsensitiveCompare(originalWord) == .orderedSame {
-                    location = misspelledRange.location + misspelledRange.length
-                    continue
-                }
-
-                out = nsOut.replacingCharacters(in: misspelledRange, with: replacement)
-                edits += 1
-                let replacementLength = replacement.utf16.count
-                Self.shiftLinkRanges(&links, after: misspelledRange, replacementLength: replacementLength)
-                location = misspelledRange.location + replacementLength
-            }
-        }
-
-        if now() >= deadline {
-            return (text, 0, true)
-        }
-        let punctuationResult = normalizePunctuation(in: out)
-        out = punctuationResult.0
-        edits += punctuationResult.1
-
-        if mode == .full {
-            if now() >= deadline {
-                return (text, 0, true)
-            }
-            let sentenceResult = normalizeSentenceStarts(in: out)
-            out = sentenceResult.0
-            edits += sentenceResult.1
-        }
-
-        return (out, edits, false)
-    }
-
-    func normalizeSentenceStarts(in text: String) -> (String, Int) {
-        guard !text.isEmpty else { return (text, 0) }
-
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
-
-        var output = text
-        var editCount = 0
-        var offset = 0
-        let links = Self.linkRanges(in: text)
-
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let sentence = text[range]
-            guard let letterIndex = sentence.firstIndex(where: { $0.isLetter }) else { return true }
-            let ch = sentence[letterIndex]
-            guard ch.isLowercase else { return true }
-
-            let originalRange = NSRange(letterIndex..<text.index(after: letterIndex), in: text)
-            guard !links.contains(where: { NSIntersectionRange($0, originalRange).length > 0 }) else { return true }
-            let replaceRange = NSRange(location: originalRange.location + offset, length: originalRange.length)
-
-            let nsOutput = output as NSString
-            let replacement = String(ch).uppercased()
-            output = nsOutput.replacingCharacters(in: replaceRange, with: replacement)
-            editCount += 1
-            offset += replacement.utf16.count - originalRange.length
-            return true
-        }
-
-        return (output, editCount)
-    }
-
-    /// True when the token must never be rewritten by the grammar pass:
-    /// numbers, URLs/paths, all-caps acronyms, and mixed-case words (brands, APIKeys).
-    /// Internal (not private) so headless tests can pin the rules.
-    static func isProtectedTerm(_ token: String) -> Bool {
-        if token.count <= 1 { return false }
-        if token.contains(where: { $0.isNumber }) { return true }
-        if token.contains("@") || token.contains("/") || token.contains("_") || token.contains(".") { return true }
-
-        let letters = token.filter { $0.isLetter }
-        if letters.count >= 2 && letters.allSatisfy({ $0.isUppercase }) {
-            return true
-        }
-
-        var sawUpper = false
-        var sawLower = false
-        for ch in letters {
-            if ch.isUppercase { sawUpper = true }
-            if ch.isLowercase { sawLower = true }
-        }
-        return sawUpper && sawLower
-    }
-
-    private static let maxGrammarInputCharacters = 1200
-
-#endif
-
     private func listAwareBacktrackStart(before index: String.Index, clauseStart: String.Index, in text: String) -> String.Index? {
         guard clauseStart < index else { return nil }
         let validRanges = Self.sequentialNumberMarkers(in: text, range: clauseStart..<index)
@@ -651,5 +607,8 @@ public struct TextCleanupEngine: Sendable {
     private static let spaceAroundNewlinePattern = try! NSRegularExpression(pattern: "[\\t ]*\\n[\\t ]*", options: [])
 
     private static let clauseBoundaryCharacters: Set<Character> = [".", "!", "?", ";", "\n"]
+    private static let nonTerminalAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e"
+    ]
     private static let listTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;:.!-"))
 }

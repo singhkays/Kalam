@@ -125,23 +125,31 @@ final class ModelIntegrityStore: @unchecked Sendable {
         self.defaults = defaults
     }
 
-    private static func storageKey(directoryPath: String, version: ASRModelVersion) -> String {
+    private static func storageKey(directoryPath: String, modelKey: String) -> String {
         let canonical = URL(fileURLWithPath: directoryPath, isDirectory: true)
             .resolvingSymlinksInPath()
             .standardizedFileURL
             .path
-        return "\(canonical)#\(version.rawValue)"
+        return "\(canonical)#\(modelKey)"
     }
 
     func record(forDirectory directory: URL, version: ASRModelVersion) -> ModelIntegrityRecord? {
-        let key = Self.storageKey(directoryPath: directory.path, version: version)
+        record(forDirectory: directory, modelKey: version.rawValue)
+    }
+
+    func record(forDirectory directory: URL, modelKey: String) -> ModelIntegrityRecord? {
+        let key = Self.storageKey(directoryPath: directory.path, modelKey: modelKey)
         return lock.withLock {
             loadAllLocked()[key]
         }
     }
 
     func save(_ record: ModelIntegrityRecord, forDirectory directory: URL, version: ASRModelVersion) {
-        let key = Self.storageKey(directoryPath: directory.path, version: version)
+        save(record, forDirectory: directory, modelKey: version.rawValue)
+    }
+
+    func save(_ record: ModelIntegrityRecord, forDirectory directory: URL, modelKey: String) {
+        let key = Self.storageKey(directoryPath: directory.path, modelKey: modelKey)
         lock.withLock {
             var all = loadAllLocked()
             all[key] = record
@@ -150,7 +158,11 @@ final class ModelIntegrityStore: @unchecked Sendable {
     }
 
     func removeRecord(forDirectory directory: URL, version: ASRModelVersion) {
-        let key = Self.storageKey(directoryPath: directory.path, version: version)
+        removeRecord(forDirectory: directory, modelKey: version.rawValue)
+    }
+
+    func removeRecord(forDirectory directory: URL, modelKey: String) {
+        let key = Self.storageKey(directoryPath: directory.path, modelKey: modelKey)
         lock.withLock {
             var all = loadAllLocked()
             all.removeValue(forKey: key)
@@ -182,6 +194,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     private static let streamChunkSize = 1_048_576 // 1 MiB streaming buffer
     private static let ignoredFilenames: Set<String> = [
         ".DS_Store",
+        ".pin",
         sidecarManifestFilename,
     ]
     private static let ignoredDirectoryNames: Set<String> = [
@@ -228,6 +241,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -379,6 +399,13 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let started = ContinuousClock.now
         return withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .unavailable
@@ -552,14 +579,26 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     }
 
     private func computeManifest(in directory: URL, version: ASRModelVersion) throws -> ModelIntegrityManifest {
+        try computeManifest(in: directory, modelKey: version.rawValue)
+    }
+
+    private func computeManifest(in directory: URL, modelKey: String) throws -> ModelIntegrityManifest {
         let metadata = try collectFileMetadata(in: directory)
-        return try computeManifest(from: metadata, in: directory, version: version)
+        return try computeManifest(from: metadata, in: directory, modelKey: modelKey)
     }
 
     private func computeManifest(
         from metadata: [FileMetadata],
         in directory: URL,
         version: ASRModelVersion
+    ) throws -> ModelIntegrityManifest {
+        try computeManifest(from: metadata, in: directory, modelKey: version.rawValue)
+    }
+
+    private func computeManifest(
+        from metadata: [FileMetadata],
+        in directory: URL,
+        modelKey: String
     ) throws -> ModelIntegrityManifest {
         let entries = try metadata.map { item in
             let fileURL = directory.appendingPathComponent(item.relativePath)
@@ -571,7 +610,151 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 modificationTimeIntervalSince1970: item.modificationTimeIntervalSince1970
             )
         }
-        return ModelIntegrityManifest.make(modelVersion: version.rawValue, entries: entries)
+        return ModelIntegrityManifest.make(modelVersion: modelKey, entries: entries)
+    }
+
+    /// Fast metadata-only status check for an auxiliary model requiring an exact upstream pin.
+    func fastPinnedStatus(
+        modelDirectory: URL,
+        libraryURL: URL?,
+        modelKey: String,
+        pinnedManifest: ModelIntegrityManifest
+    ) -> ModelIntegrityStatus {
+        withOptionalSecurityScopedAccess(libraryURL) {
+            let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                return .unavailable
+            }
+            let metadata: [FileMetadata]
+            do {
+                metadata = try collectFileMetadata(in: standardizedDir)
+            } catch EnumerationError.symlinkDetected(let relativePath) {
+                return .tampered(
+                    reason: "Unexpected symbolic link inside model directory.",
+                    mismatchedPaths: [relativePath]
+                )
+            } catch {
+                return .unavailable
+            }
+            guard !metadata.isEmpty else { return .unavailable }
+
+            guard let record = store.record(forDirectory: standardizedDir, modelKey: modelKey),
+                  record.provenance == .upstreamPinned,
+                  record.manifest.manifestDigest == pinnedManifest.manifestDigest else {
+                return .unverifiedCustom(fileCount: metadata.count, hasSidecarManifest: false)
+            }
+
+            let diffPaths = metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata)
+            if diffPaths.isEmpty {
+                return .verified(
+                    provenance: .upstreamPinned,
+                    manifestDigest: record.manifest.manifestDigest,
+                    fileCount: record.manifest.entries.count,
+                    fastCheckOnly: true
+                )
+            }
+            return .tampered(
+                reason: "Model files changed on disk since last verification.",
+                mismatchedPaths: diffPaths
+            )
+        }
+    }
+
+    /// Strict verification for an auxiliary model that must match an upstream-pinned SHA-256 manifest.
+    /// Never falls back to TOFU: any mismatch or symlink returns `.tampered`.
+    func verifyPinnedAuxiliary(
+        modelDirectory: URL,
+        libraryURL: URL?,
+        modelKey: String,
+        pinnedManifest: ModelIntegrityManifest,
+        forceFullHash: Bool
+    ) -> ModelIntegrityStatus {
+        let started = ContinuousClock.now
+        return withOptionalSecurityScopedAccess(libraryURL) {
+            let standardizedDir = modelDirectory.standardizedFileURL
+            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                logger.warning("Auxiliary model verification blocked root symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link at model directory root.",
+                    mismatchedPaths: [standardizedDir.lastPathComponent]
+                )
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: standardizedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                return .unavailable
+            }
+            let metadata: [FileMetadata]
+            do {
+                metadata = try collectFileMetadata(in: standardizedDir)
+            } catch EnumerationError.symlinkDetected(let relativePath) {
+                logger.warning("Auxiliary model verification blocked symlink count=1")
+                return .tampered(
+                    reason: "Unexpected symbolic link inside model directory.",
+                    mismatchedPaths: [relativePath]
+                )
+            } catch {
+                return .unavailable
+            }
+            guard !metadata.isEmpty else { return .unavailable }
+
+            let existingRecord = store.record(forDirectory: standardizedDir, modelKey: modelKey)
+            if !forceFullHash,
+               let record = existingRecord,
+               record.provenance == .upstreamPinned,
+               record.manifest.manifestDigest == pinnedManifest.manifestDigest,
+               metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata).isEmpty {
+                return .verified(
+                    provenance: .upstreamPinned,
+                    manifestDigest: record.manifest.manifestDigest,
+                    fileCount: record.manifest.entries.count,
+                    fastCheckOnly: true
+                )
+            }
+
+            let computed: ModelIntegrityManifest
+            do {
+                computed = try computeManifest(from: metadata, in: standardizedDir, modelKey: modelKey)
+            } catch {
+                return .tampered(
+                    reason: "Failed to read model files for SHA-256 verification.",
+                    mismatchedPaths: []
+                )
+            }
+
+            let elapsedMs = Int(started.duration(to: .now).millisecondsDouble)
+            let mismatches = pinnedManifest.mismatchedPaths(against: computed)
+            guard mismatches.isEmpty else {
+                logger.warning("Auxiliary model integrity mismatch count=\(mismatches.count, privacy: .public) ms=\(elapsedMs, privacy: .public)")
+                return .tampered(
+                    reason: "Model files differ from the verified upstream Hex manifest.",
+                    mismatchedPaths: mismatches
+                )
+            }
+
+            let record = ModelIntegrityRecord(
+                directoryPath: standardizedDir.path,
+                modelVersion: modelKey,
+                provenance: .upstreamPinned,
+                manifest: computed,
+                trustedAt: Date()
+            )
+            store.save(record, forDirectory: standardizedDir, modelKey: modelKey)
+            logger.info("Auxiliary model SHA-256 verified files=\(computed.entries.count, privacy: .public) ms=\(elapsedMs, privacy: .public)")
+            return .verified(
+                provenance: .upstreamPinned,
+                manifestDigest: computed.manifestDigest,
+                fileCount: computed.entries.count,
+                fastCheckOnly: false
+            )
+        }
     }
 
     private func collectFileMetadata(in directory: URL) throws -> [FileMetadata] {
@@ -597,7 +780,6 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         var items: [FileMetadata] = []
         for case let fileURL as URL in enumerator {
             let filename = fileURL.lastPathComponent
-            if Self.ignoredFilenames.contains(filename) { continue }
             let values = try fileURL.resourceValues(forKeys: Set(keys))
             let fullPath = fileURL.standardizedFileURL.path
             let relPath = fullPath.hasPrefix(rootPrefix)
@@ -605,6 +787,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 : filename
             if values.isSymbolicLink == true {
                 throw EnumerationError.symlinkDetected(relativePath: relPath.isEmpty ? filename : relPath)
+            }
+            if Self.ignoredFilenames.contains(filename) {
+                if values.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
             }
             if values.isDirectory == true, Self.ignoredDirectoryNames.contains(filename) {
                 enumerator.skipDescendants()

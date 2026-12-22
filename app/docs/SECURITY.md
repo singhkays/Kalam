@@ -23,7 +23,7 @@ Runtime behavior still depends on macOS permission grants and target-app support
 - **Irreducible framework & runtime boundaries**:
   - **Swift `String` & `Data`**: Transcript strings (`ASRTranscript`, `TranscriptPostProcessor`, `HeldTranscript`) and `PasteboardSnapshot` bytes are immutable/ARC-managed types cleared by dropping references (`committedText = nil`, `discardHeldTranscript()`, `terminate()`) rather than overwritten in place.
   - **`FluidAudio` / CoreML / ANE / `AVAudioConverter`**: `FluidAudio`'s recording-scoped `BatchWindowReuseContext` retains up to 16 decoded window PCM `Data` keys until the session ends; CoreML `MLMultiArray` tensors, Apple Neural Engine driver buffers, and `AVAudioConverter` internal ring buffers live outside Kalam's direct `memset_s` control and follow framework/OS deallocation lifetimes.
-  - **`NSSpellChecker` & `NSPasteboard`**: Grammar checking (`NSSpellChecker`) and clipboard-backed paste (`NSPasteboard`) hand text to system frameworks/daemons; Kalam limits clipboard exposure via `.currentHostOnly` and immediate/guarded restore.
+  - **`NSPasteboard`**: Clipboard-backed paste (`NSPasteboard`) hands text to the system pasteboard daemon; Kalam limits clipboard exposure via `.currentHostOnly` and immediate/guarded restore. Transcript text is no longer passed to `NSSpellChecker`.
 
 ### Transcription Data
 - Transcribed text is processed entirely locally
@@ -56,8 +56,8 @@ The bundle contains no log excerpts, audio, transcripts, paths, device identifie
 
 - **Hardened Runtime**: Enabled to prevent code injection and tampering
 - **Library Validation**: Prevents malicious dynamic library injection
-- **Memory Security**: Kalam wipes owned PCM buffers after transcription, cancellation, and termination with `memset_s`; irreducible downstream copies (Swift `String`s, `FluidAudio` `BatchWindowReuseContext`, CoreML/`MLMultiArray`/ANE buffers, `NSSpellChecker`, `NSPasteboard`) follow framework/OS lifetimes and are not claimed to be cryptographically wiped.
-- **Model Integrity**: `ModelIntegrityVerifier` performs strictly offline `CryptoKit` SHA-256 verification (1 MiB streaming reads, zero network calls) on model import/folder change, first load, and on-demand verification in Settings, while normal app launches run fast path/size/mtime metadata checks (0 ms full hashing on unchanged models). It rejects unexpected symlinks, distinguishes upstream-pinned manifests from user-trusted custom local variants (via `kalam-manifest.json` sidecar or local trust store), and blocks tampered models before CoreML loads them.
+- **Memory Security**: Kalam wipes owned PCM buffers after transcription, cancellation, and termination with `memset_s`; irreducible downstream copies (Swift `String`s, `FluidAudio` `BatchWindowReuseContext`, CoreML/`MLMultiArray`/ANE buffers, `NSPasteboard`) follow framework/OS lifetimes and are not claimed to be cryptographically wiped.
+- **Model Integrity**: `ModelIntegrityVerifier` performs strictly offline `CryptoKit` SHA-256 verification (1 MiB streaming reads, zero network calls) on model import/folder change, first load, and on-demand verification in Settings, while normal app launches run fast path/size/mtime metadata checks (0 ms full hashing on unchanged models). It rejects unexpected symlinks, distinguishes upstream-pinned manifests from user-trusted custom local variants (via `kalam-manifest.json` sidecar or local trust store), and blocks tampered models before CoreML loads them. The optional Hex `CleanupTaggerV3` model (`cleanup-v3/`) is verified exclusively against an upstream-pinned 5-file SHA-256 manifest derived from `anomalyco/hex` release `model-cleanup-tagger-3` (`HexCleanupTagger-3-macos.zip`, SHA-256 `7fe0c6d2d0330ad0ed7ceaf82c518cef4c04b12b28dfd12490a7dca9cdc1f603`) and never falls back to trust-on-first-use.
 - **Network Security**: Kalam is built with **zero network entitlements** in the Xcode project sandbox. This is a deliberate design choice; even if the app tried to make a network request, it would be blocked at the OS level. ASR models are user-provisioned and loaded from local disk only.
 - **Update Discovery**: Kalam does not auto-check for updates. The **View Latest Release…** action is user-initiated and opens GitHub in the user's browser; Kalam itself still has no outgoing network entitlement.
 
@@ -68,6 +68,7 @@ The bundle contains no log excerpts, audio, transcripts, paths, device identifie
 | FluidAudio | github.com/FluidInference/FluidAudio | Apache 2.0 |
 | NemoTextProcessing | github.com/FluidInference/text-processing-rs | Apache 2.0 |
 | HotKey | github.com/soffes/HotKey | Public Domain |
+| Hex Cleanup Tagger (Swift decoder + optional `CleanupTaggerV3` model) | github.com/anomalyco/hex (`model-cleanup-tagger-3`) | MIT (code) / Apache 2.0 (`jhu-clsp/ettin-encoder-32m` weights) |
 
 ## Verifying the Build
 

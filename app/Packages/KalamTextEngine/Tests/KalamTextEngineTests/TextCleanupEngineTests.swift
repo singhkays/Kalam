@@ -49,7 +49,6 @@ func fillerRemovalDropsOnlyFillerCommas(input: String, expected: String, count: 
     let result = TextCleanupEngine().clean(input, configuration: config())
     #expect(result.text == expected)
     #expect(result.stats.fillerRemovals == count)
-    #expect(!result.stats.grammarAttempted)
 }
 
 @Test func backtrackScratchThatRemovesPriorClause() {
@@ -80,7 +79,6 @@ func backtrackRespectsCuePunctuation(input: String, expected: String, count: Int
     let result = TextCleanupEngine().clean(input, configuration: config())
     #expect(result.text == expected)
     #expect(result.stats.backtrackEdits == count)
-    #expect(!result.stats.grammarAttempted)
 }
 
 @Test func backtrackCueWithFollowingWordsDoesNotCrossSentenceBoundary() {
@@ -293,26 +291,6 @@ From Star Trek in 1966 to Siri in 2011 we have come far.
     }
 }
 
-@Test func configurationBoundedTimeout() {
-    var config = TextCleanupConfiguration.defaults
-    config.grammarTimeoutMs = 1_000
-    #expect(config.boundedGrammarTimeoutMs == 400)
-
-    config.grammarTimeoutMs = 10
-    #expect(config.boundedGrammarTimeoutMs == 25)
-
-    config.grammarTimeoutMs = 175
-    #expect(config.boundedGrammarTimeoutMs == 175)
-}
-
-@Test func configurationDefaultsGrammarMode() {
-    #expect(TextCleanupConfiguration.defaults.grammarMode == .light)
-
-    var explicitFull = TextCleanupConfiguration.defaults
-    explicitFull.grammarMode = .full
-    #expect(explicitFull.grammarMode == .full)
-}
-
 @Test func configurationPersistenceRoundTrip() {
     let suiteName = "TextCleanupEngineTests.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -321,30 +299,21 @@ From Star Trek in 1966 to Siri in 2011 we have come far.
     }
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
+    // Legacy grammar-pass keys stored by older builds must be ignored cleanly.
+    defaults.set("full", forKey: "textCleanup.grammarMode")
+    defaults.set(250, forKey: "textCleanup.grammarTimeoutMs")
+
     var configuration = TextCleanupConfiguration.defaults
-    configuration.grammarMode = .full
-    configuration.grammarTimeoutMs = 175
+    configuration.enabled = false
+    configuration.removeFillers = false
+    configuration.backtrack = true
+    configuration.listFormatting = false
+    configuration.punctuation = true
+    configuration.hexCleanupEnabled = true
     configuration.save(to: defaults)
 
     let loaded = TextCleanupConfiguration.load(from: defaults)
-    #expect(loaded.grammarMode == .full)
-    #expect(loaded.grammarTimeoutMs == 175)
-}
-
-@Test func configurationSavesBoundedTimeout() {
-    let suiteName = "TextCleanupEngineTests.\(UUID().uuidString)"
-    guard let defaults = UserDefaults(suiteName: suiteName) else {
-        Issue.record("Unable to create isolated defaults suite")
-        return
-    }
-    defer { defaults.removePersistentDomain(forName: suiteName) }
-
-    var configuration = TextCleanupConfiguration.defaults
-    configuration.grammarTimeoutMs = 1_000
-    configuration.save(to: defaults)
-
-    let loaded = TextCleanupConfiguration.load(from: defaults)
-    #expect(loaded.grammarTimeoutMs == 400)
+    #expect(loaded == configuration)
 }
 
 // MARK: - Helpers
@@ -354,18 +323,14 @@ private func config(
     removeFillers: Bool = true,
     backtrack: Bool = true,
     listFormatting: Bool = true,
-    punctuation: Bool = true,
-    grammarMode: TextCleanupGrammarMode = .off,
-    grammarTimeoutMs: Int = 100
+    punctuation: Bool = true
 ) -> TextCleanupConfiguration {
     TextCleanupConfiguration(
         enabled: enabled,
         removeFillers: removeFillers,
         backtrack: backtrack,
         listFormatting: listFormatting,
-        punctuation: punctuation,
-        grammarMode: grammarMode,
-        grammarTimeoutMs: grammarTimeoutMs
+        punctuation: punctuation
     )
 }
 

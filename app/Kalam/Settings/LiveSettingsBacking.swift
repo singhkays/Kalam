@@ -274,6 +274,41 @@ final class LiveSettingsBacking: SettingsBacking {
         set { saveCleanup { $0.enabled = newValue } }
     }
 
+    var hexCleanupEnabled: Bool {
+        get { cleanup.hexCleanupEnabled }
+        set { saveCleanup { $0.hexCleanupEnabled = newValue } }
+    }
+
+    var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus {
+        let libraryURL = loadedConfig().modelLibraryURL
+        let path = libraryURL?.path
+        if let hit = hexStatusCache, hit.path == path {
+            return hit.value
+        }
+        let status = HexCleanupModelSupport.fastStatus(libraryURL: libraryURL, verifier: integrityVerifier)
+        hexStatusCache = (path, status)
+        return status
+    }
+
+    var hexCleanupInstallCommand: String {
+        HexCleanupModelSupport.installCommand(libraryURL: loadedConfig().modelLibraryURL)
+    }
+
+    func rescanHexCleanupModel() {
+        hexStatusCache = nil
+        ping()
+    }
+
+    func verifyHexCleanupModel() async {
+        let libraryURL = loadedConfig().modelLibraryURL
+        let verifier = integrityVerifier
+        _ = await Task.detached(priority: .userInitiated) {
+            HexCleanupModelSupport.verify(libraryURL: libraryURL, forceFullHash: true, verifier: verifier)
+        }.value
+        // Observer for `.modelIntegrityDidChange` clears all derived caches and pings UI.
+        NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+    }
+
     var removeFillers: Bool {
         get { cleanup.removeFillers }
         set { saveCleanup { $0.removeFillers = newValue } }
@@ -292,25 +327,6 @@ final class LiveSettingsBacking: SettingsBacking {
     var normalizePunctuation: Bool {
         get { cleanup.punctuation }
         set { saveCleanup { $0.punctuation = newValue } }
-    }
-
-    var grammarPass: GrammarPass {
-        get {
-            switch cleanup.grammarMode {
-            case .off: return .off
-            case .light: return .light
-            case .full: return .full
-            }
-        }
-        set {
-            saveCleanup {
-                switch newValue {
-                case .off: $0.grammarMode = .off
-                case .light: $0.grammarMode = .light
-                case .full: $0.grammarMode = .full
-                }
-            }
-        }
     }
 
     private func saveCleanup(_ mutate: (inout TextCleanupConfiguration) -> Void) {
@@ -387,6 +403,7 @@ final class LiveSettingsBacking: SettingsBacking {
     private var installedVersionsCache: (path: String?, value: [ASRModelVersion])?
     private var manifestCache: [String: [ASRModelFileEntry]] = [:]
     private var integrityCache: (path: String?, version: ASRModelVersion, value: ModelIntegrityStatus)?
+    private var hexStatusCache: (path: String?, value: HexCleanupModelSupport.HexCleanupModelStatus)?
     // The loaded config itself: resolving the security-scoped bookmark on
     // every getter cost ~1ms × dozens of reads per render. Cached alongside
     // the scan memos; every mutation path below clears it after saving.
@@ -405,6 +422,7 @@ final class LiveSettingsBacking: SettingsBacking {
         installedVersionsCache = nil
         manifestCache = [:]
         integrityCache = nil
+        hexStatusCache = nil
     }
 
     // MARK: - Engine

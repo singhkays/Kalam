@@ -34,11 +34,17 @@ final class InMemorySettingsStore: SettingsBacking {
     ) { didSet { ping() } }
 
     var cleanupEnabled: Bool = true { didSet { ping() } }
+    var hexCleanupEnabled: Bool = false { didSet { ping() } }
+    var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus = .missing { didSet { ping() } }
+    var hexCleanupInstallCommand: String {
+        HexCleanupModelSupport.installCommand(libraryURL: modelFolder)
+    }
+    func rescanHexCleanupModel() { ping() }
+    func verifyHexCleanupModel() async { ping() }
     var removeFillers: Bool = true { didSet { ping() } }
     var handleBacktracks: Bool = false { didSet { ping() } }
     var formatLists: Bool = true { didSet { ping() } }
     var normalizePunctuation: Bool = true { didSet { ping() } }
-    var grammarPass: GrammarPass = .light { didSet { ping() } }
 
     var rules: [ReplacementRule] = [] { didSet { ping() } }
 

@@ -217,7 +217,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         config.textCleanup.backtrack = true
         config.textCleanup.listFormatting = true
         config.textCleanup.punctuation = false
-        config.textCleanup.grammarMode = .full
         config.save(to: suite)
 
         let backing = makeBacking()
@@ -226,13 +225,29 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(backing.handleBacktracks)
         XCTAssertTrue(backing.formatLists)
         XCTAssertFalse(backing.normalizePunctuation)
-        XCTAssertEqual(backing.grammarPass, .full)
+        XCTAssertFalse(backing.hexCleanupEnabled)
+
+        backing.hexCleanupEnabled = true
+        XCTAssertTrue(backing.hexCleanupEnabled)
+        XCTAssertTrue(TextCleanupConfiguration.load(from: suite).hexCleanupEnabled)
 
         backing.removeFillers = true
-        backing.grammarPass = .light
         let reloaded = ModelsConfiguration.load(from: suite).textCleanup
         XCTAssertTrue(reloaded.removeFillers)
-        XCTAssertEqual(reloaded.grammarMode, .light)
+    }
+
+    func testDefaultHotkeyIsRightOptionAndPreservesSavedShiftCommand() {
+        let fresh = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(fresh.keyCombination, .rightOption)
+        XCTAssertEqual(fresh.displayString, "Right ⌥")
+
+        var explicitShiftCommand = PTTHotkeyConfiguration.defaults
+        explicitShiftCommand.apply(keyCombination: .shiftCommand)
+        explicitShiftCommand.save(to: suite)
+
+        let reloaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(reloaded.keyCombination, .shiftCommand)
+        XCTAssertEqual(reloaded.displayString, "⇧ + ⌘")
     }
 
     // MARK: - Dictionary

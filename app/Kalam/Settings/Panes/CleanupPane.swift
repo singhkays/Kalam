@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CleanupPane: View {
     @Bindable var model: SettingsModel
+    var onNavigateToEngine: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -33,6 +34,53 @@ struct CleanupPane: View {
                 .rowTopEdge(first: true)
             }
             .settingsCard()
+            .padding(.top, 18)
+
+            // Smart cleanup (Hex)
+            VStack(spacing: 0) {
+                SettingsCardHeader(
+                    title: "Smart cleanup (Hex)",
+                    trailing: model.hexCleanupModelStatus.badgeTitle,
+                    trailingColor: hexBadgeColor
+                )
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Use Hex neural tagger (English)")
+                            .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
+                        Text("Runs after backtracks and before lists/ITN on English text. Falls back automatically to deterministic rules.")
+                            .font(SettingsType.styleRowDetail)
+                            .foregroundStyle(Color.kInk2)
+                    }
+                    Spacer()
+                    PaperToggle(
+                        isOn: hexToggleBinding,
+                        disabled: !model.cleanupEnabled || !model.hexCleanupModelStatus.isVerified
+                    )
+                }
+                .padding(SettingsLayout.diveRowPad)
+                .rowTopEdge(first: true)
+
+                if !model.hexCleanupModelStatus.isVerified {
+                    HStack(spacing: 10) {
+                        Text(hexStatusDetail)
+                            .font(SettingsType.styleRowDetail)
+                            .foregroundStyle(hexStatusDetailColor)
+                        Spacer()
+                        if let onNavigateToEngine {
+                            Button(hexNavigateTitle) {
+                                onNavigateToEngine()
+                            }
+                            .buttonStyle(SettingsSecondaryButtonStyle(compact: true))
+                            .accessibilityLabel("Open The Engine to set up Hex cleanup model")
+                        }
+                    }
+                    .padding(SettingsLayout.diveRowPad)
+                    .rowTopEdge(first: false)
+                }
+            }
+            .settingsCard()
+            .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
+            .allowsHitTesting(model.cleanupEnabled)
             .padding(.top, 18)
 
             // Rules
@@ -72,31 +120,6 @@ struct CleanupPane: View {
             .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
             .allowsHitTesting(model.cleanupEnabled)
             .padding(.top, 18)
-
-            // Grammar
-            VStack(spacing: 0) {
-                SettingsCardHeader(title: "Grammar pass")
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("How much to rewrite")
-                            .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
-                        Text(model.cleanupEnabled ? "Skipped past about 400 words." : "Skipped while cleanup is off.")
-                            .font(SettingsType.styleRowDetail)
-                            .foregroundStyle(Color.kInk2)
-                    }
-                    Spacer()
-                    PaperSegment(
-                        selection: $model.grammarPass,
-                        options: GrammarPass.allCases.map { ($0, $0.label) },
-                        disabled: !model.cleanupEnabled
-                    )
-                }
-                .padding(SettingsLayout.diveRowPad)
-                .rowTopEdge(first: true)
-            }
-            .settingsCard()
-            .opacity(model.cleanupEnabled ? 1 : SettingsLayout.dimOpacity)
-            .padding(.top, 18)
         }
     }
 
@@ -104,6 +127,48 @@ struct CleanupPane: View {
         model.cleanupEnabled
             ? "Fixed rules run on every transcript before it is typed; turn them off to type exactly what was heard."
             : "Cleanup is off, so Kalam types exactly what it heard. Turn the master on to use the rules below."
+    }
+
+    private var hexToggleBinding: Binding<Bool> {
+        Binding(
+            get: { model.hexCleanupModelStatus.isVerified && model.hexCleanupEnabled },
+            set: { model.hexCleanupEnabled = $0 }
+        )
+    }
+
+    private var hexBadgeColor: Color {
+        switch model.hexCleanupModelStatus {
+        case .verified: Color.kGreen
+        case .tampered: Color.kBad
+        case .incomplete: Color.kWarn
+        case .missing, .modelLibraryNotConfigured: Color.kInk3
+        }
+    }
+
+    private var hexStatusDetailColor: Color {
+        if case .tampered = model.hexCleanupModelStatus {
+            return Color.kBad
+        }
+        return Color.kInk2
+    }
+
+    private var hexNavigateTitle: String {
+        model.hexCleanupModelStatus == .incomplete ? "Verify in The Engine →" : "Set up in The Engine →"
+    }
+
+    private var hexStatusDetail: String {
+        switch model.hexCleanupModelStatus {
+        case .modelLibraryNotConfigured:
+            return "Choose a models folder and install the optional ~30 MB model in The Engine."
+        case .missing:
+            return "Optional ~30 MB model not installed yet."
+        case .incomplete:
+            return "Model files found in your models folder — verify SHA-256 in The Engine."
+        case .tampered(let reason):
+            return reason
+        case .verified:
+            return ""
+        }
     }
 
     private func ruleRow(_ title: String, _ binding: Binding<Bool>, first: Bool = false) -> some View {

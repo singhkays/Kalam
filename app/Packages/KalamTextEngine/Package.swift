@@ -8,7 +8,10 @@ let package = Package(
         .library(name: "KalamTextEngine", targets: ["KalamTextEngine"]),
     ],
     targets: [
-        .target(name: "KalamTextEngine"),
+        .target(
+            name: "KalamTextEngine",
+            exclude: ["HexCleanup/LICENSE"]
+        ),
         .testTarget(name: "KalamTextEngineTests", dependencies: ["KalamTextEngine"]),
     ]
 )

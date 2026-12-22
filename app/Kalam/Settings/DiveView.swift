@@ -62,9 +62,9 @@ struct DiveView: View {
         switch destination {
         case .beingHeard: BeingHeardPane(model: model)
         case .trigger: TriggerPane(model: model)
-        case .cleanup: CleanupPane(model: model)
+        case .cleanup: CleanupPane(model: model, onNavigateToEngine: { path = [.engine] })
         case .dictionary: DictionaryPane(model: model)
-        case .engine: EnginePane(model: model)
+        case .engine: EnginePane(model: model, onNavigateToCleanup: { path = [.cleanup] })
         case .updates: UpdatesPane(model: model)
         }
     }

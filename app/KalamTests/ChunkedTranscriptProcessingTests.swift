@@ -6,8 +6,7 @@ final class ChunkedTranscriptProcessingTests: XCTestCase {
     @MainActor
     func testChunkBoundariesUseTheWholeTranscriptPipeline() async throws {
         try XCTSkipUnless(NemoTextProcessing.isAvailable)
-        var config = TextCleanupConfiguration.defaults
-        config.grammarMode = .off
+        let config = TextCleanupConfiguration.defaults
         let dictionary = ReplacementCompiler.compile(entries: [
             DictionaryEntry(trigger: "open ai", replacement: "OpenAI", preserveCase: false),
             DictionaryEntry(trigger: "café 東京", replacement: "Café Tokyo", preserveCase: false)

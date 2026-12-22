@@ -190,6 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                     self.refreshOnboardingState(reopenIfNeeded: false)
                     await self.dictation.prepareRuntimeIfPossible()
                     guard !Task.isCancelled else { return }
+                    let cleanupConfig = TextCleanupConfiguration.load()
+                    if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled {
+                        await HexCleanupService.shared.warmUpIfEnabled(
+                            cleanupConfig: cleanupConfig,
+                            libraryURL: ModelsConfiguration.loadASRSelection().library
+                        )
+                    } else {
+                        await HexCleanupService.shared.unload()
+                    }
+                    guard !Task.isCancelled else { return }
                     self.refreshOnboardingState(reopenIfNeeded: false)
                 }
                 self.modelsConfigCoalesceTask = run
@@ -269,6 +279,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.dictation.prepareRuntimeIfPossible()
+            let cleanupConfig = TextCleanupConfiguration.load()
+            if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled {
+                await HexCleanupService.shared.warmUpIfEnabled(
+                    cleanupConfig: cleanupConfig,
+                    libraryURL: ModelsConfiguration.loadASRSelection().library
+                )
+            }
             self.refreshOnboardingState(reopenIfNeeded: true)
         }
 
@@ -625,29 +642,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     /// First-use warmup for post-processing subsystems whose lazy init would
-    /// otherwise land inside the FIRST dictation after every launch (measured
-    /// 2026-08-25: cleanup+itn+dictionary stage 52 ms first press vs 5 ms warm,
-    /// dominated by NSSpellChecker.shared first use in the grammar pass).
+    /// otherwise land inside the FIRST dictation after every launch.
     /// Utility QoS, off the critical path; results discarded.
     private func warmupPostProcessing() {
         Task(priority: .utility) {
             _ = NemoTextProcessing.normalizeSentence("warmup one two three")
-            #if canImport(AppKit)
-            // Mirror the engine's grammar-pass call shape (checkString with
-            // .spelling + .grammar) so the same subsystems initialize now.
-            let checker = NSSpellChecker.shared
-            let docTag = NSSpellChecker.uniqueSpellDocumentTag()
-            _ = checker.check(
-                "warmup sentence",
-                range: NSRange(location: 0, length: 15),
-                types: NSTextCheckingTypes(NSTextCheckingResult.CheckingType.spelling.union(.grammar).rawValue),
-                options: nil,
-                inSpellDocumentWithTag: docTag,
-                orthography: nil,
-                wordCount: nil
-            )
-            checker.closeSpellDocument(withTag: docTag)
-            #endif
             await MainActor.run { [weak self] in
                 self?.logger.info("Post-processing warmup complete")
             }

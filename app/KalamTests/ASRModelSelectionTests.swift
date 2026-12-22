@@ -26,7 +26,6 @@ final class ASRModelSelectionTests: XCTestCase {
         var cleanup = TextCleanupConfiguration.defaults
         cleanup.enabled = true
         cleanup.removeFillers = true
-        cleanup.grammarMode = .off
         cleanup.save(to: defaults)
         defaults.set(16, forKey: "internal.itn.maxSpanTokens")
         var dictionary = ReplacementCompiler.compile(entries: [
@@ -44,7 +43,6 @@ final class ASRModelSelectionTests: XCTestCase {
 
         var cleanupOnSmallSpan = TextCleanupConfiguration.defaults
         cleanupOnSmallSpan.enabled = true
-        cleanupOnSmallSpan.grammarMode = .off
         cleanupOnSmallSpan.save(to: defaults)
         let smallSpan = RecordingProcessingConfiguration(model: model, defaults: defaults, dictionaryEngine: dictionary)
 
@@ -73,7 +71,6 @@ final class ASRModelSelectionTests: XCTestCase {
         var cleanup = TextCleanupConfiguration.defaults
         cleanup.enabled = true
         cleanup.removeFillers = true
-        cleanup.grammarMode = .off
         cleanup.save(to: defaults)
         defaults.set(16, forKey: "internal.itn.maxSpanTokens")
         defaults.set(false, forKey: "internal.latency.speculativeAsrEnabled")
@@ -181,7 +178,6 @@ final class ASRModelSelectionTests: XCTestCase {
         var cleanup = TextCleanupConfiguration.defaults
         cleanup.enabled = true
         cleanup.removeFillers = true
-        cleanup.grammarMode = .off
         cleanup.save(to: defaults)
         defaults.set(false, forKey: "internal.latency.speculativeAsrEnabled")
         defaults.set(60, forKey: "internal.latency.postRollMinMs")

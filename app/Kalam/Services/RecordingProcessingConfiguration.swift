@@ -19,7 +19,9 @@ struct RecordingProcessingConfiguration: Sendable {
         postProcessor = TranscriptPostProcessor(
             cleanupConfig: cleanupConfig,
             dictionaryEngine: dictionaryEngine,
-            defaults: defaults
+            defaults: defaults,
+            isEnglishOnlyModel: !model.selection.version.isMultilingual,
+            libraryURL: model.selection.library
         )
     }
 }

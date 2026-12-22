@@ -45,9 +45,10 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertEqual(lines.first, "Kalam diagnostics")
         XCTAssertEqual(lines.dropFirst().map { $0.components(separatedBy: "=")[0] }, [
             "app", "os", "model", "engine", "verboseAudio", "stageTiming", "startStageTiming",
-            "duckEnabled", "muteOtherAudio", "cleanupEnabled", "dictionaryTotal", "dictionaryEnabled",
+            "duckEnabled", "muteOtherAudio", "cleanupEnabled", "hexCleanupEnabled", "hexCleanupModel",
+            "dictionaryTotal", "dictionaryEnabled",
             "micPermission", "usableInputs", "connectedTransport", "connectedChannels",
-            "removeFillers", "handleBacktracks", "formatLists", "normalizePunctuation", "grammarPass",
+            "removeFillers", "handleBacktracks", "formatLists", "normalizePunctuation",
             "itnEnabled", "itnAvailable", "itnVersion", "activationMode", "hotkeySet",
             "axTrusted", "sandbox", "audioInput", "accessibilityEntitlement", "outgoingNetwork",
         ])
