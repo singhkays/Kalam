@@ -30,6 +30,251 @@ final class AudioPrepareDecisionTests: XCTestCase {
         XCTAssertTrue(recorder.isPreparedStateInvalidatedForTesting)
     }
 
+    func testReconfiguresWhenBoundDeviceOrFormatDriftsWithUnchangedPreferredID() {
+        let fmt48Stereo = AudioFormatSignature(sampleRate: 48_000, channelCount: 2)
+        let fmt16Stereo = AudioFormatSignature(sampleRate: 16_000, channelCount: 2)
+
+        // Default-input mode (preferredDeviceID == nil): system default switched
+        // from Built-in (82) to C920 (97) before AudioDeviceMonitor debounce fired.
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true,
+            lastDeviceID: nil,
+            preferredDeviceID: nil,
+            invalidated: false,
+            lastBoundDeviceID: 82,
+            currentExpectedBoundDeviceID: 97
+        ))
+
+        // Same device ID, but attached sink format (48 kHz) diverged from current input bus (16 kHz).
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true,
+            lastDeviceID: 97,
+            preferredDeviceID: 97,
+            invalidated: false,
+            lastBoundDeviceID: 97,
+            currentExpectedBoundDeviceID: 97,
+            liveBoundDeviceID: 97,
+            attachedFormat: fmt48Stereo,
+            currentInputFormat: fmt16Stereo,
+            currentOutputFormat: fmt48Stereo,
+            hardwareNominalSampleRate: 16_000
+        ))
+
+        // Same device ID and input bus (16 kHz), but output bus stayed stuck at 48 kHz.
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true,
+            lastDeviceID: 97,
+            preferredDeviceID: 97,
+            invalidated: false,
+            lastBoundDeviceID: 97,
+            currentExpectedBoundDeviceID: 97,
+            liveBoundDeviceID: 97,
+            attachedFormat: fmt16Stereo,
+            currentInputFormat: fmt16Stereo,
+            currentOutputFormat: fmt48Stereo,
+            hardwareNominalSampleRate: 16_000
+        ))
+
+        // Same device ID, but CoreAudio hardware nominal rate shifted to 16 kHz while graph reports 48 kHz.
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true,
+            lastDeviceID: 97,
+            preferredDeviceID: 97,
+            invalidated: false,
+            lastBoundDeviceID: 97,
+            currentExpectedBoundDeviceID: 97,
+            liveBoundDeviceID: 97,
+            attachedFormat: fmt48Stereo,
+            currentInputFormat: fmt48Stereo,
+            currentOutputFormat: fmt48Stereo,
+            hardwareNominalSampleRate: 16_000
+        ))
+
+        // Consistent steady-state graph preserves Track 2A reuse (no unnecessary reconfigure).
+        XCTAssertFalse(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true,
+            lastDeviceID: 97,
+            preferredDeviceID: 97,
+            invalidated: false,
+            lastBoundDeviceID: 97,
+            currentExpectedBoundDeviceID: 97,
+            liveBoundDeviceID: 97,
+            attachedFormat: fmt16Stereo,
+            currentInputFormat: fmt16Stereo,
+            currentOutputFormat: fmt16Stereo,
+            hardwareNominalSampleRate: 16_000
+        ))
+    }
+
+    func testValidateLiveCaptureDetectsAllFormatMismatchModes() {
+        let fmt48Stereo = AudioFormatSignature(sampleRate: 48_000, channelCount: 2)
+        let fmt16Stereo = AudioFormatSignature(sampleRate: 16_000, channelCount: 2)
+        let fmt16Mono = AudioFormatSignature(sampleRate: 16_000, channelCount: 1)
+        let invalidFmt = AudioFormatSignature(sampleRate: 0, channelCount: 0)
+
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt48Stereo,
+                liveInputBusFormat: invalidFmt,
+                liveOutputBusFormat: fmt48Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (48_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            ),
+            .invalidLiveInputFormat
+        )
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt48Stereo,
+                liveInputBusFormat: fmt16Stereo,
+                liveOutputBusFormat: fmt48Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (48_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            ),
+            .attachedSinkDivergedFromInputBus
+        )
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt16Stereo,
+                liveInputBusFormat: fmt16Stereo,
+                liveOutputBusFormat: fmt48Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (16_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            ),
+            .outputBusDivergedFromInputBus
+        )
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt48Stereo,
+                liveInputBusFormat: fmt48Stereo,
+                liveOutputBusFormat: fmt48Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (48_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            ),
+            .hardwareSampleRateDiverged
+        )
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt16Stereo,
+                liveInputBusFormat: fmt16Stereo,
+                liveOutputBusFormat: fmt16Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (48_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            ),
+            .converterDivergedFromSink
+        )
+        XCTAssertEqual(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt16Stereo,
+                liveInputBusFormat: fmt16Stereo,
+                liveOutputBusFormat: fmt16Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (16_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 82
+            ),
+            .boundDeviceDiverged
+        )
+        XCTAssertNil(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt16Stereo,
+                liveInputBusFormat: fmt16Stereo,
+                liveOutputBusFormat: fmt16Stereo,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: (16_000, 2),
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            )
+        )
+        XCTAssertNil(
+            AudioCaptureFormatValidation.validateLiveCapture(
+                attachedFormat: fmt16Mono,
+                liveInputBusFormat: fmt16Mono,
+                liveOutputBusFormat: fmt16Mono,
+                hardwareNominalSampleRate: 16_000,
+                converterFormat: nil,
+                expectedDeviceID: 97,
+                liveBoundDeviceID: 97
+            )
+        )
+    }
+
+    func testPostStart48kTo16kMismatchTriggersSingleRebuildAndSucceeds() throws {
+        let recorder = AudioRecorder()
+        let fmt48Stereo = AudioFormatSignature(sampleRate: 48_000, channelCount: 2)
+        let fmt16Stereo = AudioFormatSignature(sampleRate: 16_000, channelCount: 2)
+
+        var current = AudioRecorder.LiveFormatProbeSnapshot(
+            attachedFormat: fmt48Stereo,
+            liveInputBusFormat: fmt16Stereo,
+            liveOutputBusFormat: fmt48Stereo,
+            hardwareNominalSampleRate: 16_000,
+            converterFormat: (48_000, 2),
+            expectedDeviceID: 97,
+            liveBoundDeviceID: 97
+        )
+        var rebuildReasons: [AudioCaptureFormatValidation.MismatchReason] = []
+        var abortCount = 0
+
+        try recorder.validateLiveCaptureOrRebuild(using: .init(
+            probe: { current },
+            rebuildAndRestart: { reason in
+                rebuildReasons.append(reason)
+                current = AudioRecorder.LiveFormatProbeSnapshot(
+                    attachedFormat: fmt16Stereo,
+                    liveInputBusFormat: fmt16Stereo,
+                    liveOutputBusFormat: fmt16Stereo,
+                    hardwareNominalSampleRate: 16_000,
+                    converterFormat: (16_000, 2),
+                    expectedDeviceID: 97,
+                    liveBoundDeviceID: 97
+                )
+            },
+            abortOnPersistentMismatch: { abortCount += 1 }
+        ))
+
+        XCTAssertEqual(rebuildReasons, [.attachedSinkDivergedFromInputBus])
+        XCTAssertEqual(abortCount, 0)
+    }
+
+    func testPersistentPostStartFormatMismatchAbortsAndThrowsInsteadOfCapturingCorruptAudio() {
+        let recorder = AudioRecorder()
+        let fmt48Stereo = AudioFormatSignature(sampleRate: 48_000, channelCount: 2)
+
+        let mismatched = AudioRecorder.LiveFormatProbeSnapshot(
+            attachedFormat: fmt48Stereo,
+            liveInputBusFormat: fmt48Stereo,
+            liveOutputBusFormat: fmt48Stereo,
+            hardwareNominalSampleRate: 16_000,
+            converterFormat: (48_000, 2),
+            expectedDeviceID: 97,
+            liveBoundDeviceID: 97
+        )
+        var rebuildCount = 0
+        var abortCount = 0
+
+        XCTAssertThrowsError(try recorder.validateLiveCaptureOrRebuild(using: .init(
+            probe: { mismatched },
+            rebuildAndRestart: { _ in rebuildCount += 1 },
+            abortOnPersistentMismatch: { abortCount += 1 }
+        ))) { error in
+            guard case AudioRecorderError.invalidInputFormat = error else {
+                return XCTFail("Expected AudioRecorderError.invalidInputFormat, got \(error)")
+            }
+        }
+        XCTAssertEqual(rebuildCount, 1)
+        XCTAssertEqual(abortCount, 1)
+    }
+
     @MainActor
     func testSinkAttachAndWarmPoolMatchHardwareInputFormatAcrossLiveDevices() throws {
         let devices = (try? AudioDeviceDebug.allInputDeviceInfos())?.filter { !$0.isVirtualLike && !$0.isHiddenLike } ?? []
@@ -43,12 +288,17 @@ final class AudioPrepareDecisionTests: XCTestCase {
         for device in devices {
             let graph = try WarmEnginePool.defaultPreparedGraphFactory(for: device.uid)
             let hwFormat = graph.engine.inputNode.inputFormat(forBus: 0)
+            XCTAssertEqual(graph.boundDeviceID, device.id, "Warm pool bound device mismatch for \(device.name)")
             XCTAssertEqual(graph.converterInputSampleRate, hwFormat.sampleRate, "Warm pool converter rate mismatch for \(device.name)")
             XCTAssertEqual(graph.converterInputChannelCount, hwFormat.channelCount, "Warm pool converter channel mismatch for \(device.name)")
+            XCTAssertEqual(graph.inputFormat?.sampleRate, hwFormat.sampleRate, "Warm pool recorded format mismatch for \(device.name)")
 
             let recorder = AudioRecorder()
             try recorder.prepare(preferredInputDeviceID: device.id)
             XCTAssertTrue(recorder.attachSinkNodeForTesting(), "Expected sink attach to succeed for \(device.name)")
+            XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, device.id, "Recorder bound device mismatch for \(device.name)")
+            XCTAssertEqual(recorder.attachedSinkFormatForTesting?.sampleRate, hwFormat.sampleRate, "Recorder sink rate mismatch for \(device.name)")
+            XCTAssertEqual(recorder.attachedSinkFormatForTesting?.channelCount, hwFormat.channelCount, "Recorder sink channel mismatch for \(device.name)")
         }
 
         // Test B: switching across all available devices on a single AudioRecorder.
@@ -57,6 +307,15 @@ final class AudioPrepareDecisionTests: XCTestCase {
             for device in devices {
                 try switchingRecorder.prepare(preferredInputDeviceID: device.id)
                 XCTAssertTrue(switchingRecorder.attachSinkNodeForTesting(), "Expected sink attach to succeed after switching to \(device.name)")
+                let nominalRate = AudioDeviceDebug.nominalSampleRate(for: device.id)
+                if let nominalRate {
+                    XCTAssertEqual(
+                        switchingRecorder.attachedSinkFormatForTesting?.sampleRate ?? 0,
+                        nominalRate,
+                        accuracy: 1.0,
+                        "Switched sink rate must match hardware nominal rate for \(device.name)"
+                    )
+                }
             }
         }
     }

@@ -46,19 +46,28 @@ final class WarmEnginePool: @unchecked Sendable {
         let converter: AVAudioConverter?
         let converterInputSampleRate: Double
         let converterInputChannelCount: AVAudioChannelCount
+        let boundDeviceID: AudioDeviceID?
+        let inputFormat: AudioFormatSignature?
+        let inspectsLiveHardware: Bool
 
         init(
             deviceUID: String?,
             engine: AVAudioEngine,
             converter: AVAudioConverter? = nil,
             converterInputSampleRate: Double = 0,
-            converterInputChannelCount: AVAudioChannelCount = 0
+            converterInputChannelCount: AVAudioChannelCount = 0,
+            boundDeviceID: AudioDeviceID? = nil,
+            inputFormat: AudioFormatSignature? = nil,
+            inspectsLiveHardware: Bool = false
         ) {
             self.deviceUID = deviceUID
             self.engine = engine
             self.converter = converter
             self.converterInputSampleRate = converterInputSampleRate
             self.converterInputChannelCount = converterInputChannelCount
+            self.boundDeviceID = boundDeviceID
+            self.inputFormat = inputFormat
+            self.inspectsLiveHardware = inspectsLiveHardware
         }
     }
 
@@ -229,7 +238,10 @@ final class WarmEnginePool: @unchecked Sendable {
                 engine: built.engine,
                 converter: built.converter,
                 converterInputSampleRate: built.converterInputSampleRate,
-                converterInputChannelCount: built.converterInputChannelCount
+                converterInputChannelCount: built.converterInputChannelCount,
+                boundDeviceID: built.boundDeviceID,
+                inputFormat: built.inputFormat,
+                inspectsLiveHardware: built.inspectsLiveHardware
             )
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public)") }
         } catch {
@@ -403,12 +415,41 @@ final class WarmEnginePool: @unchecked Sendable {
     }
 
     static func defaultPreparedGraphFactory(for deviceUID: String?) throws -> PreparedGraph {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        try defaultPreparedGraphFactory(
+            for: deviceUID,
+            authorizationCheck: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
+            deviceIDResolver: { AudioDeviceDebug.deviceID(forUID: $0) }
+        )
+    }
+
+    static func defaultPreparedGraphFactory(
+        for deviceUID: String?,
+        authorizationCheck: () -> Bool,
+        deviceIDResolver: (String) -> AudioDeviceID?
+    ) throws -> PreparedGraph {
+        guard authorizationCheck() else {
             throw AudioRecorderError.micPermissionDenied
         }
+        // Fail fast before constructing an engine when a specific UID cannot
+        // be resolved — silently falling through would bind the spare to
+        // CADefaultDeviceAggregate (e.g. 48 kHz) under the requested UID.
+        let explicitDeviceID: AudioDeviceID?
+        if let uid = deviceUID {
+            guard let resolved = deviceIDResolver(uid) else {
+                throw AudioRecorderError.invalidInputFormat
+            }
+            explicitDeviceID = resolved
+        } else {
+            explicitDeviceID = nil
+        }
+
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        if let uid = deviceUID, let deviceID = AudioDeviceDebug.deviceID(forUID: uid), let audioUnit = input.audioUnit {
+        var boundDeviceID: AudioDeviceID?
+        if let deviceID = explicitDeviceID {
+            guard let audioUnit = input.audioUnit else {
+                throw AudioRecorderError.invalidInputFormat
+            }
             var id = deviceID
             let status = AudioUnitSetProperty(
                 audioUnit,
@@ -421,6 +462,39 @@ final class WarmEnginePool: @unchecked Sendable {
             if status != noErr {
                 throw AudioRecorderError.engineStartFailed(NSError(domain: "Kalam.AudioRecorder", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Warm pool: bind failed OSStatus \(status)"]))
             }
+            boundDeviceID = deviceID
+        } else {
+            // Best-effort bind to the physical default input device to avoid
+            // CADefaultDeviceAggregate coupling a 16 kHz USB mic to a 48 kHz
+            // output clock.
+            let (defaultID, defaultStatus) = AudioDeviceDebug.defaultInputDeviceID()
+            if defaultStatus == noErr, defaultID != kAudioObjectUnknown, let audioUnit = input.audioUnit {
+                var id = defaultID
+                if AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &id,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                ) == noErr {
+                    boundDeviceID = defaultID
+                }
+            }
+        }
+        if boundDeviceID == nil, let audioUnit = input.audioUnit {
+            var current = AudioDeviceID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            if AudioUnitGetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &current,
+                &size
+            ) == noErr, current != kAudioObjectUnknown {
+                boundDeviceID = current
+            }
         }
         // NOTE: no device ring-buffer shrink here by design. The ring size is
         // device-global state: `AudioRecorder.prepare` (live, press-time, engine
@@ -429,19 +503,32 @@ final class WarmEnginePool: @unchecked Sendable {
         // reconfigures the HAL mid-hold (overload → dropped tap callbacks →
         // builtin mic stall). The pool only constructs + binds + prepares +
         // prebuilds converter metadata (Track 2D).
-        let fmt = input.inputFormat(forBus: 0)
-        guard fmt.channelCount > 0, fmt.sampleRate > 0 else {
+        let preFmt = input.inputFormat(forBus: 0)
+        guard preFmt.channelCount > 0, preFmt.sampleRate > 0 else {
             throw AudioRecorderError.invalidInputFormat
         }
         engine.prepare()
         assert(!engine.isRunning, "engine must not be running after prepare")
+        let fmt = input.inputFormat(forBus: 0)
+        let signature = AudioFormatSignature(fmt)
+        guard signature.isValid else {
+            throw AudioRecorderError.invalidInputFormat
+        }
+        if let boundDeviceID,
+           let hardwareRate = AudioDeviceDebug.nominalSampleRate(for: boundDeviceID),
+           !signature.matchesSampleRate(hardwareRate) {
+            throw AudioRecorderError.invalidInputFormat
+        }
         let built = prebuiltConverter(sampleRate: fmt.sampleRate, channelCount: fmt.channelCount)
         return PreparedGraph(
             deviceUID: deviceUID,
             engine: engine,
             converter: built?.converter,
             converterInputSampleRate: built?.sampleRate ?? 0,
-            converterInputChannelCount: built?.channelCount ?? 0
+            converterInputChannelCount: built?.channelCount ?? 0,
+            boundDeviceID: boundDeviceID,
+            inputFormat: signature,
+            inspectsLiveHardware: true
         )
     }
 

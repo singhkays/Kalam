@@ -521,4 +521,104 @@ final class WarmEnginePoolTests: XCTestCase {
         XCTAssertFalse(fourth.fromCache)
         XCTAssertEqual(loads, 3)
     }
+
+    func testDefaultPreparedGraphFactoryThrowsWhenRequestedUIDCannotResolve() {
+        XCTAssertThrowsError(try WarmEnginePool.defaultPreparedGraphFactory(
+            for: "AppleUSBAudioEngine:HD Pro Webcam C920:missing",
+            authorizationCheck: { true },
+            deviceIDResolver: { _ in nil }
+        )) { error in
+            guard case AudioRecorderError.invalidInputFormat = error else {
+                return XCTFail("Expected AudioRecorderError.invalidInputFormat, got \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testRecorderPrepareRejectsStaleWarmPoolGraphWithMismatchedDeviceOrConverterFormat() throws {
+        let clock = FakeClock()
+        let nonexistentDeviceID: AudioDeviceID = 999_999
+        let conv48 = try XCTUnwrap(WarmEnginePool.prebuiltConverter(sampleRate: 48_000, channelCount: 2))
+        let conv16 = try XCTUnwrap(WarmEnginePool.prebuiltConverter(sampleRate: 16_000, channelCount: 2))
+        let fmt16Stereo = AudioFormatSignature(sampleRate: 16_000, channelCount: 2)
+
+        // Case A: Spare UID matches, but boundDeviceID belongs to an older/different device (e.g. USB reconnect).
+        do {
+            let pool = WarmEnginePool(
+                debounceInterval: 0.25,
+                permissionCheck: { true },
+                currentDeviceProvider: { "usb-c920" },
+                graphFactory: { uid in
+                    WarmEnginePool.PreparedGraph(
+                        deviceUID: uid,
+                        engine: AVAudioEngine(),
+                        converter: conv16.converter,
+                        converterInputSampleRate: conv16.sampleRate,
+                        converterInputChannelCount: conv16.channelCount,
+                        boundDeviceID: 82,
+                        inputFormat: fmt16Stereo
+                    )
+                },
+                scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
+            )
+            pool.prewarm(for: "usb-c920")
+            let recorder = AudioRecorder()
+            XCTAssertThrowsError(
+                try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool),
+                "Warm spare bound to a different AudioDeviceID must be rejected rather than silently adopted"
+            )
+        }
+
+        // Case B: Spare boundDeviceID matches, but converter was prebuilt at 48 kHz while input format is 16 kHz.
+        do {
+            let pool = WarmEnginePool(
+                debounceInterval: 0.25,
+                permissionCheck: { true },
+                currentDeviceProvider: { "usb-c920" },
+                graphFactory: { uid in
+                    WarmEnginePool.PreparedGraph(
+                        deviceUID: uid,
+                        engine: AVAudioEngine(),
+                        converter: conv48.converter,
+                        converterInputSampleRate: conv48.sampleRate,
+                        converterInputChannelCount: conv48.channelCount,
+                        boundDeviceID: nonexistentDeviceID,
+                        inputFormat: fmt16Stereo
+                    )
+                },
+                scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
+            )
+            pool.prewarm(for: "usb-c920")
+            let recorder = AudioRecorder()
+            XCTAssertThrowsError(
+                try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool),
+                "Warm spare with a 48 kHz converter on a 16 kHz format must be rejected"
+            )
+        }
+
+        // Case C: Matching boundDeviceID + matching 16 kHz converter adopts cleanly.
+        do {
+            let pool = WarmEnginePool(
+                debounceInterval: 0.25,
+                permissionCheck: { true },
+                currentDeviceProvider: { "usb-c920" },
+                graphFactory: { uid in
+                    WarmEnginePool.PreparedGraph(
+                        deviceUID: uid,
+                        engine: AVAudioEngine(),
+                        converter: conv16.converter,
+                        converterInputSampleRate: conv16.sampleRate,
+                        converterInputChannelCount: conv16.channelCount,
+                        boundDeviceID: nonexistentDeviceID,
+                        inputFormat: fmt16Stereo
+                    )
+                },
+                scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
+            )
+            pool.prewarm(for: "usb-c920")
+            let recorder = AudioRecorder()
+            try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool)
+            XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, nonexistentDeviceID)
+        }
+    }
 }

@@ -217,6 +217,26 @@ final class AudioCaptureExchange: @unchecked Sendable {
         format: AVAudioFormat
     ) -> Bool {
         guard frameCount > 0, format.sampleRate > 0, format.channelCount > 0 else { return true }
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        let expectedPlanes = format.isInterleaved ? 1 : Int(format.channelCount)
+        let expectedPlaneChannels: UInt32 = format.isInterleaved ? format.channelCount : 1
+        let bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
+        guard srcList.count == expectedPlanes, bytesPerFrame > 0 else {
+            dropCounter.withLockIfAvailable { $0 += 1 }
+            return false
+        }
+        var availableFrames = frameCount
+        for plane in srcList {
+            guard plane.mData != nil else { return true }
+            if plane.mNumberChannels != 0 && plane.mNumberChannels != expectedPlaneChannels {
+                dropCounter.withLockIfAvailable { $0 += 1 }
+                return false
+            }
+            availableFrames = min(availableFrames, plane.mDataByteSize / bytesPerFrame)
+        }
+        let clampedFrames = availableFrames
+        guard clampedFrames > 0 else { return true }
+
         let wrappedList = UncheckedAudioBufferList(pointer: audioBufferList)
         if let publishedLive = lock.withLockIfAvailable({ state -> Bool in
             guard state.collecting else { return false }
@@ -229,22 +249,21 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     state.converterInputSampleRate = 0
                     state.converterInputChannelCount = 0
                 }
-                let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: wrappedList.pointer))
-                if let first = srcList.first, let ptr = first.mData?.assumingMemoryBound(to: Float.self) {
-                    let available = Int(first.mDataByteSize) / MemoryLayout<Float>.stride
-                    let count = min(Int(frameCount), available)
+                let directList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: wrappedList.pointer))
+                if let first = directList.first, let ptr = first.mData?.assumingMemoryBound(to: Float.self) {
+                    let count = Int(clampedFrames)
                     if count > 0 {
                         append(UnsafeBufferPointer(start: ptr, count: count), into: &state)
                     }
                     return true
                 }
             }
-            guard let scratchInput = reusableInputBuffer(for: format, frameCapacity: frameCount, state: &state) else {
-                var mono = extractMonoFloatSamples(from: wrappedList.pointer, frameCount: frameCount, format: format)
+            guard let scratchInput = reusableInputBuffer(for: format, frameCapacity: clampedFrames, state: &state) else {
+                var mono = extractMonoFloatSamples(from: wrappedList.pointer, frameCount: clampedFrames, format: format)
                 appendResampledMonoFallback(consume mono, sampleRate: format.sampleRate, into: &state)
                 return true
             }
-            scratchInput.frameLength = frameCount
+            scratchInput.frameLength = clampedFrames
             copyAudioBufferList(wrappedList.pointer, into: scratchInput)
             processLocked(scratchInput, into: &state)
             Self.zeroPCMBuffer(scratchInput)
@@ -257,7 +276,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
             return true
         }
 
-        guard deferAudioBufferList(audioBufferList, frameCount: frameCount, format: format) else {
+        guard deferAudioBufferList(audioBufferList, frameCount: clampedFrames, format: format) else {
             dropCounter.withLockIfAvailable { $0 += 1 }
             return false
         }
@@ -406,19 +425,62 @@ final class AudioCaptureExchange: @unchecked Sendable {
         lock.withLock { $0.sessionGeneration }
     }
 
+    /// Wipes any audio and stale converter accumulated before a post-start
+    /// format-mismatch rebuild, keeping the current capture generation active.
+    func resetForFormatRebuild(maxSamples: Int? = nil) {
+        withCaptureBoundary { state in
+            _ = takeDeferred()
+            state.collecting = true
+            state.callbackCount = 0
+            state.sampleBuffer.secureZero()
+            state.sampleBuffer.removeAll(keepingCapacity: true)
+            state.remainingCaptureSamples = maxSamples
+            Self.zeroPCMBuffer(state.scratchInputBuffer)
+            Self.zeroPCMBuffer(state.scratchOutputBuffer)
+            state.scratchInputBuffer = nil
+            state.scratchOutputBuffer = nil
+            state.converter = nil
+            state.converterInputSampleRate = 0
+            state.converterInputChannelCount = 0
+        }
+    }
+
+    /// Clears a prebuilt converter before any callbacks have arrived for the
+    /// active session (or while not collecting), preventing a stale converter
+    /// from carrying across a sink rebuild.
+    func clearConverterIfIdle() {
+        lock.withLock { state in
+            guard !state.collecting || state.callbackCount == 0 else { return }
+            state.converter = nil
+            state.converterInputSampleRate = 0
+            state.converterInputChannelCount = 0
+        }
+    }
+
     /// K-49 lever (b): build the resample converter eagerly at session start
     /// so the render thread's FIRST buffer does not pay construction on the
     /// critical path. Mirrors the rebuild conditions in `processLocked`; a
-    /// mismatched request is ignored (render thread rebuilds lazily exactly
-    /// as before). Returns true when a converter is in place for precisely
-    /// this input format.
+    /// mismatched request is ignored once audio has started flowing (render
+    /// thread rebuilds lazily), or replaced immediately when `replaceIfIdle`
+    /// is true and no callbacks have arrived yet. Returns true when a converter
+    /// is in place for precisely this input format.
     @discardableResult
-    func prebuildConverter(inputSampleRate: Double, inputChannelCount: AVAudioChannelCount) -> Bool {
+    func prebuildConverter(
+        inputSampleRate: Double,
+        inputChannelCount: AVAudioChannelCount,
+        replaceIfIdle: Bool = false
+    ) -> Bool {
         lock.withLock { state in
             if let converter = state.converter {
-                // A tap callback may already have created the active stream.
-                return converter.inputFormat.sampleRate == inputSampleRate &&
+                let matches = converter.inputFormat.sampleRate == inputSampleRate &&
                     converter.inputFormat.channelCount == inputChannelCount
+                if matches {
+                    return true
+                }
+                guard replaceIfIdle && (!state.collecting || state.callbackCount == 0) else {
+                    // A tap callback may already have created the active stream.
+                    return false
+                }
             }
             guard let format = AVAudioFormat(
                     commonFormat: .pcmFormatFloat32,
@@ -454,13 +516,19 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
     }
 
-    /// Test seam: the recorded input format of the converter currently in
-    /// place, or nil when none exists.
-    var converterInfoForTesting: (sampleRate: Double, channelCount: AVAudioChannelCount)? {
+    /// The recorded input format of the converter currently in place, or nil
+    /// when none exists.
+    var converterFormatInfo: (sampleRate: Double, channelCount: AVAudioChannelCount)? {
         lock.withLock { state in
             guard state.converter != nil else { return nil }
             return (state.converterInputSampleRate, state.converterInputChannelCount)
         }
+    }
+
+    /// Test seam: the recorded input format of the converter currently in
+    /// place, or nil when none exists.
+    var converterInfoForTesting: (sampleRate: Double, channelCount: AVAudioChannelCount)? {
+        converterFormatInfo
     }
 
     /// Stops capture and returns the samples only when `expectedGeneration`
