@@ -34,6 +34,7 @@ struct TranscriptPostProcessor: Sendable {
         dictionaryEngine: CompiledReplacementEngine,
         defaults: UserDefaults = .standard,
         isEnglishOnlyModel: Bool = true,
+        hexAsrMode: CleanupV3Asr = .qwen3,
         libraryURL: URL? = nil,
         hexCleaner: (@Sendable (String, [String]) async -> String?)? = nil
     ) {
@@ -50,7 +51,7 @@ struct TranscriptPostProcessor: Sendable {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {
             self.hexCleaner = { text, terms in
-                await HexCleanupService.shared.clean(text, protectedTerms: terms, libraryURL: libraryURL)
+                await HexCleanupService.shared.clean(text, asr: hexAsrMode, protectedTerms: terms, libraryURL: libraryURL)
             }
         } else {
             self.hexCleaner = nil

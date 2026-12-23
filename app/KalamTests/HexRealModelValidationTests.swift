@@ -101,6 +101,29 @@ final class HexRealModelValidationTests: XCTestCase {
         XCTAssertEqual(latencyOut.text, "So I think we should ship the release tomorrow morning.")
         XCTAssertLessThan(elapsedMs, 50.0, "Warm hybrid Hex latency exceeded 50 ms: \(elapsedMs)")
 
+        // 3e. Punctuated ASR (.qwen3) + post-Hex question tail repair on split questions.
+        let qwen3Processor = TranscriptPostProcessor(
+            cleanupConfig: config,
+            dictionaryEngine: .empty,
+            defaults: defaults,
+            isEnglishOnlyModel: true,
+            libraryURL: libraryDir,
+            hexCleaner: { text, terms in
+                await warmService.clean(text, asr: .qwen3, protectedTerms: terms, libraryURL: libraryDir)
+            }
+        )
+        let split1 = await qwen3Processor.processOffMain(
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. Updating it."
+        )
+        XCTAssertFalse(split1.gateRawFallback)
+        XCTAssertEqual(
+            split1.text,
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss updating it?"
+        )
+        let split2 = await qwen3Processor.processOffMain("Can we ship this today. With the new screens.")
+        XCTAssertFalse(split2.gateRawFallback)
+        XCTAssertEqual(split2.text, "Can we ship this today with the new screens?")
+
         // 4. Tampering 1 byte blocks loading and fails open cleanly.
         let modelFile = HexCleanupModelSupport.directory(in: libraryDir).appendingPathComponent("runtime.json")
         var runtimeData = try Data(contentsOf: modelFile)
