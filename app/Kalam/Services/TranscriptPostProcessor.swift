@@ -34,6 +34,7 @@ struct TranscriptPostProcessor: Sendable {
         dictionaryEngine: CompiledReplacementEngine,
         defaults: UserDefaults = .standard,
         isEnglishOnlyModel: Bool = true,
+        hexAsrMode: CleanupV3Asr? = nil,
         libraryURL: URL? = nil,
         hexCleaner: (@Sendable (String, [String]) async -> String?)? = nil
     ) {
@@ -46,11 +47,12 @@ struct TranscriptPostProcessor: Sendable {
             // Place canonical replacement before trigger so CompoundVocabulary's first-write-wins
             // table preserves the user's preferred form (not the spoken trigger).
             .flatMap { [$0.entry.replacement, $0.entry.trigger] }
+        let resolvedHexAsrMode = hexAsrMode ?? (cleanupConfig.punctuation ? .parakeet : .qwen3)
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {
             self.hexCleaner = { text, terms in
-                await HexCleanupService.shared.clean(text, protectedTerms: terms, libraryURL: libraryURL)
+                await HexCleanupService.shared.clean(text, asr: resolvedHexAsrMode, protectedTerms: terms, libraryURL: libraryURL)
             }
         } else {
             self.hexCleaner = nil

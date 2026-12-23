@@ -138,8 +138,8 @@ Current ordering in code:
 2. When **Smart cleanup (Hex)** is off (default), non-English (gated by `HexLanguageGate`), or unavailable/unverified, `TextCleanupEngine.clean(...)` runs deterministic cleanup (fillers → pause-aware backtracks → lists → punctuation).
    When **Smart cleanup (Hex)** is opted in, verified against the upstream-pinned SHA-256 manifest (`cleanup-v3/` in the user's models folder), and the transcript is eligible English text:
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
-   - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` prefix mode, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
-   - Deterministic numbered-list formatting, punctuation/spacing normalization, leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands), and `EnglishSentencePolish.afterHex` question/fragment repair run on the tagger output.
+   - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.qwen3` mode for punctuated ASR models v2/Ultra/Cohere and `.parakeet` for unpunctuated 110M, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
+   - Deterministic numbered-list formatting, punctuation/spacing normalization, `EnglishSentencePolish.afterHex` question/fragment repair (run **before** capitalization so Hex's lowercase continuation cues are preserved), and leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands) run on the tagger output.
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
 3. `ValidationGate` verifies raw vs. cleanup output (with the `backtrackEdits > 0` exemption).
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection).
@@ -498,7 +498,7 @@ and logs `ValidationGate verdict=` with the transcription summary.
 - `punctuation`
   - Fixes spacing around punctuation and collapses repeated punctuation
 - `hexCleanupEnabled`
-  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
+  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`. When `punctuation` (default ON) is also enabled, Kalam runs `HexRepunctuationPreparer` and routes Hex in `.parakeet` mode so Hex punctuates full sentences cleanly (preserving proper nouns, URLs, currency, abbreviations, exclamations, and question/answer boundaries); turning `punctuation` off preserves ASR punctuation in `.qwen3` mode.
 
 ### Cleanup examples
 

@@ -9,7 +9,7 @@ public enum EnglishSentencePolish {
     }
 
     private static let sentence = try! NSRegularExpression(
-        pattern: #"(?:^|(?<=[.?!] )|(?<=\n))(?![A-Za-z]+[-(])[A-Za-z][A-Za-z'’(), -]*[.?!]?(?=$|\n|(?<=[.?!]) )"#
+        pattern: #"(?:^|(?<=[.?!] )|(?<=\n))(?![A-Za-z]+[-(])[A-Za-z](?:[A-Za-z0-9'’(), -]|\.(?=\d))*[.?!]?(?=$|\n|(?<=[.?!]) )"#
     )
     private static let question = try! NSRegularExpression(
         pattern: #"(?ix)^ (?: what \s happened [.?]?$ | (?:"# +
@@ -29,8 +29,23 @@ public enum EnglishSentencePolish {
     private static let continuation = try! NSRegularExpression(
         pattern: #"^(?:so|but|and) (?:I|we|it|he|she|they|you|there|that|this|the)(?:['’][a-z]+)? [a-z]"#
     )
-    private static let tail = try! NSRegularExpression(
-        pattern: #"^(?:with|without|about|for|from|on|in|using) (?:the|a|an|our|your|their|this|that)(?: [a-z-]+){1,10}[.?]?$"#
+    private static let gerundTail = try! NSRegularExpression(
+        pattern: #"(?i)^[A-Za-z]{2,}ing(?:\s+[A-Za-z0-9'’-]+){0,5}[.?]?$"#
+    )
+    private static let prepTail = try! NSRegularExpression(
+        pattern: #"(?i)^(?:with|without|about|for|from|on|in|using|to|before|after|while|during|instead\s+of|over|under|through|into|at)\s+[A-Za-z0-9'’-]+(?:\s+[A-Za-z0-9'’-]+){0,8}[.?]?$"#
+    )
+    private static let orTail = try! NSRegularExpression(
+        pattern: #"(?i)^or\s+[A-Za-z0-9'’-]+(?:\s+[A-Za-z0-9'’-]+){0,7}[.?]?$"#
+    )
+    private static let invertedOrQuestion = try! NSRegularExpression(
+        pattern: #"(?i)^or\s+(?:is|are|was|were|can|could|will|would|should|do|does|did|has|have|had)\s+[A-Za-z]"#
+    )
+    private static let finiteVerb = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:am|is|are|was|were|has|have|had|will|would|can|could|should|do|does|did|might|must|shall|think|know|want|need|agree|looks|seems)\b|['’](?:m|re|s|ve|ll|d)\b|n['’]t\b"#
+    )
+    private static let independentStarter = try! NSRegularExpression(
+        pattern: #"(?i)^(?:i|we|you|he|she|they|it|yes|no|yeah|yep|nope|sure|ok|okay|thanks|please|there|here|that|this|these|those)\b"#
     )
     private static let followUp = try! NSRegularExpression(
         pattern: #"^(?:and|or) (?:(?:the|our|your|those|these) )?[a-z-]+s ((?:what|when|where|why|how|who) .+)$"#
@@ -57,7 +72,12 @@ public enum EnglishSentencePolish {
             let adjacent = gap == " " && !previous.isEmpty
             let canJoin = adjacent && (joins?.contains(match.range.location) ?? true)
             let abbreviation = adjacent && isAbbreviation(previous)
-            if canJoin && !abbreviation, let joined = join(previous, current, questionsOnly: questionsOnly) {
+            if adjacent && !abbreviation, let joined = joinQuestionTail(previous, current) {
+                output.removeLast(joined.remove)
+                output += joined.insert
+                current = joined.rest
+                edits += 1
+            } else if canJoin && !abbreviation, let joined = join(previous, current, questionsOnly: questionsOnly) {
                 output.removeLast(joined.remove)
                 output += joined.insert
                 current = joined.rest
@@ -102,11 +122,58 @@ public enum EnglishSentencePolish {
         return (text.hasSuffix(".") ? String(text.dropLast()) : text) + "?"
     }
 
-    private static func join(_ left: String, _ right: String, questionsOnly: Bool) -> (remove: Int, insert: String, rest: String)? {
+    private static func hasFiniteVerb(_ text: String) -> Bool {
+        finiteVerb.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
+
+    private static func hasIndependentClause(_ text: String) -> Bool {
+        let range = NSRange(location: 0, length: text.utf16.count)
+        return hasFiniteVerb(text) || independentStarter.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func lowercasedFirstWord(_ text: String) -> String {
+        guard let first = text.first, first.isUppercase else { return text }
+        let word = text.prefix { !$0.isWhitespace }
+        if word == "I" || word.hasPrefix("I'") || word.hasPrefix("I’") {
+            return text
+        }
+        let letters = word.filter(\.isLetter)
+        if letters.count >= 2 && letters.allSatisfy(\.isUppercase) {
+            return text
+        }
+        return first.lowercased() + text.dropFirst()
+    }
+
+    private static func joinQuestionTail(_ left: String, _ right: String) -> (remove: Int, insert: String, rest: String)? {
+        guard left.hasSuffix("?"), left.count > 1,
+              !right.hasSuffix("!"), !right.contains(",") else {
+            return nil
+        }
         let range = NSRange(location: 0, length: right.utf16.count)
-        if left.hasSuffix("?"), isQuestion(left), tail.firstMatch(in: right, range: range) != nil {
+        let wordCount = right.split(whereSeparator: \.isWhitespace).count
+
+        // 1. Lowercase continuation (Hex or ASR already preserved continuation case).
+        if right.first?.isLowercase == true, (1...10).contains(wordCount), !hasIndependentClause(right) {
             return (1, " ", asking(right))
         }
+        // 2. Gerund / participial tail ("Updating it.").
+        if gerundTail.firstMatch(in: right, range: range) != nil, !hasFiniteVerb(right) {
+            return (1, " ", lowercasedFirstWord(asking(right)))
+        }
+        // 3. Prepositional / subordinating fragment ("With the new screens?", "To GitHub.", "While saving the file.").
+        if prepTail.firstMatch(in: right, range: range) != nil, !hasIndependentClause(right) {
+            return (1, " ", lowercasedFirstWord(asking(right)))
+        }
+        // 4. Alternative "Or ..." tail ("Or some other model?", "Or did it fail on CI.").
+        if orTail.firstMatch(in: right, range: range) != nil,
+           !hasIndependentClause(right) || invertedOrQuestion.firstMatch(in: right, range: range) != nil {
+            return (1, " ", lowercasedFirstWord(asking(right)))
+        }
+        return nil
+    }
+
+    private static func join(_ left: String, _ right: String, questionsOnly: Bool) -> (remove: Int, insert: String, rest: String)? {
+        let range = NSRange(location: 0, length: right.utf16.count)
         guard left.hasSuffix("."), left.contains(" ") else { return nil }
         // The app name disambiguates the homophone. Keep "build-off"
         // as dictated in every other context.

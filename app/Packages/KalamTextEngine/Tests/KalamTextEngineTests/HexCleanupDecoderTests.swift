@@ -115,9 +115,63 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
     // Idempotent
     #expect(EnglishSentencePolish.afterHex(repaired, input: TranscriptInput(text: repaired)) == repaired)
 
-    // Capitalized continuation stays preserved per upstream EnglishSentencePolish contract.
-    let preserved = "Can we ship? With the new screens."
-    #expect(EnglishSentencePolish.afterHex(preserved, input: TranscriptInput(text: preserved)) == preserved)
+    // Capitalized prepositional tail heals when it has no independent clause.
+    let capitalizedTail = "Can we ship? With the new screens."
+    #expect(EnglishSentencePolish.afterHex(capitalizedTail, input: TranscriptInput(text: capitalizedTail)) == "Can we ship with the new screens?")
+
+    // Independent follow-up clauses remain separate.
+    let independent = "Can we ship? With the new screens we can."
+    #expect(EnglishSentencePolish.afterHex(independent, input: TranscriptInput(text: independent)) == independent)
+}
+
+@Test func danglingNonseamTerminalAndSentenceStartCasingGuards() throws {
+    #expect(CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "the", atSentenceStart: false, rightRaw: "model", clauseHasWh: false))
+    #expect(CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "a", atSentenceStart: false, rightRaw: "cat", clauseHasWh: false))
+    #expect(CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "A", atSentenceStart: true, rightRaw: "cat", clauseHasWh: false))
+    #expect(!CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "A", atSentenceStart: false, rightRaw: "cat", clauseHasWh: false))
+    #expect(CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "for", atSentenceStart: false, rightRaw: "is", clauseHasWh: false))
+    #expect(!CleanupV3Decoder.danglingNonseamTerminal(leftRaw: "for", atSentenceStart: false, rightRaw: "is", clauseHasWh: true))
+
+    let config = makeMinimalRuntimeConfig(useItn: false)
+
+    // Mid-sentence CAP_FIRST after a comma is suppressed ("So, Let" -> "So, let").
+    let midAtoms = CleanupV3Atoms("So, let me check.")
+    let midLogits = midAtoms.items.indices.map { index -> CleanupV3Logits in
+        var entry = CleanupV3Logits()
+        entry.action[0] = 10
+        if index == 1 {
+            entry.casing[1] = 10 // CAP_FIRST
+        }
+        return entry
+    }
+    let midDecoded = try CleanupV3Decoder.decode(
+        atoms: midAtoms,
+        logits: midLogits,
+        config: config,
+        asr: .qwen3,
+        protectedTerms: CleanupV3ProtectedTerms()
+    )
+    #expect(midDecoded.rendered == "So, let me check.")
+
+    // Deleting a capitalized opener/filler at sentence start promotes surviving "hello" -> "Hello".
+    let startAtoms = CleanupV3Atoms("Um, hello there.")
+    let startLogits = startAtoms.items.indices.map { index -> CleanupV3Logits in
+        var entry = CleanupV3Logits()
+        if index == 0 {
+            entry.action[3] = 10 // S_FILLER
+        } else {
+            entry.action[0] = 10 // KEEP
+        }
+        return entry
+    }
+    let startDecoded = try CleanupV3Decoder.decode(
+        atoms: startAtoms,
+        logits: startLogits,
+        config: config,
+        asr: .qwen3,
+        protectedTerms: CleanupV3ProtectedTerms()
+    )
+    #expect(startDecoded.rendered == "Hello there.")
 }
 
 @Test func budgetMatchesWindowScaling() {

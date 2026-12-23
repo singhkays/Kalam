@@ -42,7 +42,12 @@ public enum HexHybridCleanupPipeline {
             return engine.clean(transcript, configuration: configuration)
         }
 
-        guard let rawHex = await runHex(candidateInput, protectedTerms) else {
+        let shouldRepunctuate = configuration.punctuation
+        let hexInput = shouldRepunctuate
+            ? HexRepunctuationPreparer.prepare(candidateInput, protectedTerms: protectedTerms)
+            : candidateInput
+
+        guard let rawHex = await runHex(hexInput, protectedTerms) else {
             return engine.clean(transcript, configuration: configuration)
         }
         let hexText = rawHex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -52,12 +57,21 @@ public enum HexHybridCleanupPipeline {
             return engine.clean(transcript, configuration: configuration)
         }
 
-        return engine.applyPostHexFormatting(
+        let result = engine.applyPostHexFormatting(
             hexText,
             originalInput: transcript,
             configuration: configuration,
             backtrackEdits: backtrackEdits,
             startedAt: started
         )
+        if shouldRepunctuate && result.stats.hexCleanupApplied {
+            let restored = HexRepunctuationPreparer.restoreTerminalPunctuation(result.text, rawInput: candidateInput)
+            if restored != result.text {
+                var stats = result.stats
+                stats.punctuationEdits += 1
+                return TextCleanupResult(text: restored, stats: stats)
+            }
+        }
+        return result
     }
 }

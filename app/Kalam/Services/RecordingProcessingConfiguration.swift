@@ -21,6 +21,7 @@ struct RecordingProcessingConfiguration: Sendable {
             dictionaryEngine: dictionaryEngine,
             defaults: defaults,
             isEnglishOnlyModel: !model.selection.version.isMultilingual,
+            hexAsrMode: (!model.selection.version.emitsPunctuation || cleanupConfig.punctuation) ? .parakeet : .qwen3,
             libraryURL: model.selection.library
         )
     }

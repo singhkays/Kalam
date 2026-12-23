@@ -47,7 +47,7 @@ struct CleanupPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Use Hex neural tagger (English)")
                             .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
-                        Text("Runs after backtracks and before lists/ITN on English text. Falls back automatically to deterministic rules.")
+                        Text("Refines English phrasing, fillers, and sentence punctuation locally. Falls back to fixed rules automatically.")
                             .font(SettingsType.styleRowDetail)
                             .foregroundStyle(Color.kInk2)
                     }

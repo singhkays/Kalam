@@ -129,15 +129,18 @@ public struct TextCleanupEngine: Sendable {
             out = updated
             stats.punctuationEdits += count
 
-            let (capitalized, capCount) = normalizeLeadingSentenceCapitalization(in: out)
-            out = capitalized
-            stats.punctuationEdits += capCount
-
+            // Inspect Hex's original casing BEFORE normalizing sentence starts,
+            // since lowercase continuations ("with the new screens.") are evidence
+            // that a detached tail belongs to the preceding question.
             let polished = EnglishSentencePolish.afterHex(out, input: originalInput)
             if polished != out {
                 out = polished
                 stats.punctuationEdits += 1
             }
+
+            let (capitalized, capCount) = normalizeLeadingSentenceCapitalization(in: out)
+            out = capitalized
+            stats.punctuationEdits += capCount
         }
 
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
