@@ -193,3 +193,110 @@ import Testing
         #expect(out == sentence)
     }
 }
+
+@Test func repunctuationPreparerPreservesProperNounsURLsAbbreviationsAndBoundaries() {
+    // Split question tail gets stripped and lowercased for Hex .parakeet re-punctuation.
+    #expect(
+        HexRepunctuationPreparer.prepare(
+            "I still see the same blurry Pioneer Town photo. Is there a caching issue or did you miss. Updating it."
+        )
+        == "I still see the same blurry Pioneer Town photo. Is there a caching issue or did you miss updating it"
+    )
+
+    // Proper nouns, days, organizations, brands, acronyms, and protectedTerms stay intact even after a stripped stop.
+    #expect(
+        HexRepunctuationPreparer.prepare(
+            "We finished early. Sarah met Google on Monday. SwiftUI, GitHub, macOS, QA, API, README, and Mytool stayed ready.",
+            protectedTerms: ["Mytool"]
+        )
+        == "We finished early Sarah met Google on Monday SwiftUI, GitHub, macOS, QA API README and Mytool stayed ready"
+    )
+
+    // Currency, URLs, abbreviations, exclamations, and clear question/answer boundaries are preserved.
+    #expect(
+        HexRepunctuationPreparer.prepare(
+            "That costs $5.50. See https://example.com. Dr. Rivera said this looks great! Did you check the logs? I think so. Did you push the PR? Yes, it is green."
+        )
+        == "That costs $5.50. See https://example.com. Dr. Rivera said this looks great! Did you check the logs? I think so. Did you push the PR? Yes it is green"
+    )
+
+    // Numbered list prefix at line start is preserved.
+    #expect(
+        HexRepunctuationPreparer.prepare("1. First item.\n2. Second item.")
+        == "1. First item\n2. Second item"
+    )
+
+    // Terminal punctuation restoration handles prose, exclamations, currency, lists, and URLs.
+    #expect(
+        HexRepunctuationPreparer.restoreTerminalPunctuation(
+            "That costs $5.50",
+            rawInput: "That costs $5.50."
+        )
+        == "That costs $5.50."
+    )
+    #expect(
+        HexRepunctuationPreparer.restoreTerminalPunctuation(
+            "This looks great",
+            rawInput: "This looks great!"
+        )
+        == "This looks great!"
+    )
+    #expect(
+        HexRepunctuationPreparer.restoreTerminalPunctuation(
+            "We must ship:\n1. logs\n2. bugs",
+            rawInput: "We must ship one logs two bugs."
+        )
+        == "We must ship:\n1. logs\n2. bugs"
+    )
+    #expect(
+        HexRepunctuationPreparer.restoreTerminalPunctuation(
+            "Visit https://example.com",
+            rawInput: "Visit https://example.com."
+        )
+        == "Visit https://example.com"
+    )
+}
+
+@Test func hybridPipelineRepunctuatesByDefaultAndRespectsPunctuationOff() async {
+    actor Recorder {
+        var seen: String?
+        func record(_ value: String) { seen = value }
+    }
+
+    var onConfig = TextCleanupConfiguration.defaults
+    onConfig.hexCleanupEnabled = true
+    onConfig.punctuation = true
+
+    let onRecorder = Recorder()
+    let onResult = await HexHybridCleanupPipeline.clean(
+        TranscriptInput(text: "Can we ship this today. With the new screens."),
+        configuration: onConfig,
+        isEnglishOnlyModel: true,
+        protectedTerms: []
+    ) { candidate, _ in
+        await onRecorder.record(candidate)
+        return candidate
+    }
+    let onSeen = await onRecorder.seen
+    #expect(onSeen == "Can we ship this today with the new screens")
+    #expect(onResult.text == "Can we ship this today with the new screens?")
+    #expect(onResult.stats.punctuationEdits > 0)
+
+    var offConfig = TextCleanupConfiguration.defaults
+    offConfig.hexCleanupEnabled = true
+    offConfig.punctuation = false
+
+    let offRecorder = Recorder()
+    let offResult = await HexHybridCleanupPipeline.clean(
+        TranscriptInput(text: "Can we ship this today. With the new screens."),
+        configuration: offConfig,
+        isEnglishOnlyModel: true,
+        protectedTerms: []
+    ) { candidate, _ in
+        await offRecorder.record(candidate)
+        return candidate
+    }
+    let offSeen = await offRecorder.seen
+    #expect(offSeen == "Can we ship this today. With the new screens.")
+    #expect(offResult.text == "Can we ship this today. With the new screens.")
+}

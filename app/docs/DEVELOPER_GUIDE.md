@@ -599,7 +599,7 @@ and logs `ValidationGate verdict=` with the transcription summary.
 - `punctuation`
   - Fixes spacing around punctuation and collapses repeated punctuation
 - `hexCleanupEnabled`
-  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
+  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`. When `punctuation` (default ON) is also enabled, Kalam runs `HexRepunctuationPreparer` and routes Hex in `.parakeet` mode so Hex punctuates full sentences cleanly (preserving proper nouns, URLs, currency, abbreviations, exclamations, and question/answer boundaries); turning `punctuation` off preserves ASR punctuation in `.qwen3` mode.
 - Always-on production polish (`TextCleanupEngine.production(...)`, §2.4)
   - `ProtectedSpanDetector` preserves `.link`, `.date`, and `.phoneNumber` spans across punctuation normalization, leading sentence capitalization, and boundary repair; `.date` is deliberately excluded from `ASRFormatPolish` clock-time normalization and `ProperNounRestorer`'s block list so `"10.30 a.m."` and `"monday"` / `"january"` still normalize cleanly.
   - `ASRFormatPolish` removes dangling pause commas after unambiguous conjunctions (guarding parenthetical asides and discourse starters), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.` → `10:30 a.m.`, `9.15am` → `9:15 am`, `10 30 a.m.` → `10:30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames → `Mr.`/`Mrs.`). Gated on `configuration.punctuation && linguisticPolish`; skips `.link`/`.phoneNumber`/case-sensitive custom dictionary triggers.

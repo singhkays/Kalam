@@ -22,7 +22,7 @@ struct RecordingProcessingConfiguration: Sendable {
             defaults: defaults,
             modelVersion: model.selection.version,
             isEnglishOnlyModel: !model.selection.version.isMultilingual,
-            hexAsrMode: model.selection.version.emitsPunctuation ? .qwen3 : .parakeet,
+            hexAsrMode: (!model.selection.version.emitsPunctuation || cleanupConfig.punctuation) ? .parakeet : .qwen3,
             libraryURL: model.selection.library
         )
     }
