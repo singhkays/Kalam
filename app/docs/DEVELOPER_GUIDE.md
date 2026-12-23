@@ -498,7 +498,7 @@ and logs `ValidationGate verdict=` with the transcription summary.
 - `punctuation`
   - Fixes spacing around punctuation and collapses repeated punctuation
 - `hexCleanupEnabled`
-  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
+  - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`. When `punctuation` (default ON) is also enabled, Kalam runs `HexRepunctuationPreparer` and routes Hex in `.parakeet` mode so Hex punctuates full sentences cleanly (preserving proper nouns, URLs, currency, abbreviations, exclamations, and question/answer boundaries); turning `punctuation` off preserves ASR punctuation in `.qwen3` mode.
 
 ### Cleanup examples
 

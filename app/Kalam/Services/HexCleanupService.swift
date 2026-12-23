@@ -69,7 +69,7 @@ actor HexCleanupService {
 
     func clean(
         _ text: String,
-        asr: CleanupV3Asr = .qwen3,
+        asr: CleanupV3Asr = .parakeet,
         protectedTerms: [String],
         libraryURL: URL?
     ) -> String? {
