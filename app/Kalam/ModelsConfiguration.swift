@@ -131,6 +131,12 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         Set(defaults.stringArray(forKey: ultraLanguagesKey) ?? []).intersection(ultraSupportedLanguages)
     }
 
+    /// True for ASR models whose raw transcripts already include sentence punctuation
+    /// (Parakeet 0.6b v2/Ultra and Cohere 2.0 Nano); false for unpunctuated Parakeet 110M.
+    public var emitsPunctuation: Bool {
+        self != .tdtCtc110m
+    }
+
     public var requiredModelDirectoryNames: [String] {
         switch self {
         case .v2:
