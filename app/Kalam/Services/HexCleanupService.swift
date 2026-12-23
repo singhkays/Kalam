@@ -67,7 +67,12 @@ actor HexCleanupService {
         loaded = nil
     }
 
-    func clean(_ text: String, protectedTerms: [String], libraryURL: URL?) -> String? {
+    func clean(
+        _ text: String,
+        asr: CleanupV3Asr = .qwen3,
+        protectedTerms: [String],
+        libraryURL: URL?
+    ) -> String? {
         guard !Task.isCancelled, !text.isEmpty, text.utf8.count <= Self.maxInputUTF8Bytes, let libraryURL else {
             return nil
         }
@@ -96,7 +101,7 @@ actor HexCleanupService {
             let deadline = ContinuousClock.now.advanced(by: .milliseconds(budgetMs))
             let result = try CleanupV3Pipeline.cleanText(
                 text,
-                asr: .parakeet,
+                asr: asr,
                 casual: false,
                 protectedTerms: protectedTerms,
                 deadline: deadline

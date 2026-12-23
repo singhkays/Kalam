@@ -107,3 +107,89 @@ import Testing
         #expect(fallback.text == "I think we should ship this.")
     }
 }
+
+@Test func postHexHealsSplitQuestionTailsBeforeCapitalizingAndPreservesFollowUps() {
+    let engine = TextCleanupEngine()
+    let config = TextCleanupConfiguration.defaults
+
+    let positiveCases: [(String, String)] = [
+        (
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. Updating it.",
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss updating it?"
+        ),
+        (
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss? Updating it.",
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss updating it?"
+        ),
+        (
+            "Can we ship this today. with the new screens.",
+            "Can we ship this today with the new screens?"
+        ),
+        (
+            "Can we ship this today? with the new screens?",
+            "Can we ship this today with the new screens?"
+        ),
+        (
+            "Did you remember to push the branch. To GitHub.",
+            "Did you remember to push the branch to GitHub?"
+        ),
+        (
+            "Why did the app freeze. While saving the file.",
+            "Why did the app freeze while saving the file?"
+        ),
+        (
+            "Is there something going on with our hex cleanup model? Or some other model?",
+            "Is there something going on with our hex cleanup model or some other model?"
+        ),
+        (
+            "Can you check if the build passed. Or did it fail on CI.",
+            "Can you check if the build passed or did it fail on CI?"
+        ),
+        (
+            "Wait, did we already ship version 2.5 or are we still waiting? On QA signoff.",
+            "Wait, did we already ship version 2.5 or are we still waiting on QA signoff?"
+        ),
+    ]
+
+    for (raw, expected) in positiveCases {
+        let out = engine.applyPostHexFormatting(
+            raw,
+            originalInput: TranscriptInput(text: raw),
+            configuration: config,
+            backtrackEdits: 0
+        ).text
+        #expect(out == expected)
+    }
+
+    // Ordering check with a 400ms pause between question and detached tail.
+    let paused = "Can we ship this today? with the new screens?"
+    let pausedTimings = [
+        TranscriptTiming(piece: "Can we ship this today?", start: 0.0, end: 1.0),
+        TranscriptTiming(piece: " with the new screens?", start: 1.4, end: 2.2),
+    ]
+    let pausedOut = engine.applyPostHexFormatting(
+        paused,
+        originalInput: TranscriptInput(text: paused, timings: pausedTimings),
+        configuration: config,
+        backtrackEdits: 0
+    ).text
+    #expect(pausedOut == "Can we ship this today with the new screens?")
+
+    // Negative guards: real follow-up sentences must NEVER merge.
+    let negativeCases = [
+        "Did you check the logs? I think so.",
+        "Did you push the PR? Yes, it is green.",
+        "Can we ship? We should wait for QA.",
+        "Did it break? Updating it is risky.",
+        "Can we ship? With the new screens we can.",
+    ]
+    for sentence in negativeCases {
+        let out = engine.applyPostHexFormatting(
+            sentence,
+            originalInput: TranscriptInput(text: sentence),
+            configuration: config,
+            backtrackEdits: 0
+        ).text
+        #expect(out == sentence)
+    }
+}
