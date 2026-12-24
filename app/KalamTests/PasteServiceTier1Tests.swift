@@ -658,4 +658,272 @@ final class PasteServiceTier1Tests: XCTestCase {
             XCTAssertNil(service.prefetchClipboardSnapshotForNonAX(targetElement: element, destinationPID: 42))
         }
     }
+
+    // MARK: - Smart Spacing & Mid-Sentence Continuation Casing (§4.1)
+
+    func testSmartSpacingAXInsertPrependsSpaceWithoutExtraReads() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = "hello"
+        var valueReads = 0
+        var selectionReads = 0
+        strategies.getElementValue = { _ in
+            valueReads += 1
+            return document
+        }
+        strategies.getSelection = { _ in
+            selectionReads += 1
+            return NSRange(location: 5, length: 0)
+        }
+        strategies.axSetSelectedText = { _, inserted in
+            document += inserted
+            return .success
+        }
+
+        try await PasteService(strategies: strategies).paste("world", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(document, "hello world")
+        // 1 baseline read + 1 immediate readback verify; 1 selection read. Zero extra AX IPC.
+        XCTAssertEqual(valueReads, 2)
+        XCTAssertEqual(selectionReads, 1)
+    }
+
+    func testSmartSpacingAXInsertDoesNotDoubleSpace() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = "hello "
+        strategies.getElementValue = { _ in document }
+        strategies.getSelection = { _ in NSRange(location: 6, length: 0) }
+        strategies.axSetSelectedText = { _, inserted in
+            document += inserted
+            return .success
+        }
+
+        try await PasteService(strategies: strategies).paste("world", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(document, "hello world")
+    }
+
+    func testSmartSpacingMidSentenceLowercasesAndRespectsProtectedWords() async throws {
+        // 1. Mid-sentence verb lowercased
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var document = "We should"
+            strategies.getElementValue = { _ in document }
+            strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
+            strategies.axSetSelectedText = { _, inserted in
+                document += inserted
+                return .success
+            }
+
+            try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(document, "We should ship it.")
+        }
+
+        // 2. Protected Custom Dictionary term stays capitalized
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var document = "Use "
+            strategies.getElementValue = { _ in document }
+            strategies.getSelection = { _ in NSRange(location: 4, length: 0) }
+            strategies.axSetSelectedText = { _, inserted in
+                document += inserted
+                return .success
+            }
+
+            try await PasteService(strategies: strategies).paste(
+                "Mint today.",
+                preferPid: 42,
+                pidPostingEnabled: false,
+                protectedLeadingWords: ["mint"]
+            )
+            XCTAssertEqual(document, "Use Mint today.")
+        }
+    }
+
+    func testSmartSpacingSkipsNonEmptySelection() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = "We should replace"
+        var insertedText: String?
+        strategies.getElementValue = { _ in document }
+        strategies.getSelection = { _ in NSRange(location: 10, length: 7) }
+        strategies.axSetSelectedText = { _, inserted in
+            insertedText = inserted
+            document = "We should " + inserted
+            return .success
+        }
+
+        try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(insertedText, "Ship it.")
+        XCTAssertEqual(document, "We should Ship it.")
+    }
+
+    func testSmartSpacingCarriesAdjustedTextToUnicodeAndCmdVOnAXRefusal() async throws {
+        // 1. AX refusal -> Unicode fallback receives adjusted text without re-reading AX
+        do {
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var valueReads = 0
+            var selectionReads = 0
+            var postedUnicode: String?
+            strategies.getElementValue = { _ in
+                valueReads += 1
+                return "We should"
+            }
+            strategies.getSelection = { _ in
+                selectionReads += 1
+                return NSRange(location: 9, length: 0)
+            }
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postUnicodeText = { text in
+                postedUnicode = text
+                return true
+            }
+            strategies.postCmdV = { _ in XCTFail("Unexpected Cmd+V"); return false }
+
+            try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(postedUnicode, " ship it.")
+            XCTAssertEqual(valueReads, 1)
+            XCTAssertEqual(selectionReads, 1)
+        }
+
+        // 2. AX refusal + Unicode decline -> Cmd+V receives adjusted text without re-reading AX
+        do {
+            let board = isolatedPasteboard()
+            board.clearContents()
+            board.setString("orig", forType: .string)
+            let element = AXUIElementCreateSystemWide()
+            var strategies = axStrategies(element: element, pasteboard: board)
+            var valueReads = 0
+            var selectionReads = 0
+            var clipboardPayload: String?
+            strategies.getElementValue = { _ in
+                valueReads += 1
+                return "We should"
+            }
+            strategies.getSelection = { _ in
+                selectionReads += 1
+                return NSRange(location: 9, length: 0)
+            }
+            strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+            strategies.postUnicodeText = { _ in false }
+            strategies.postCmdV = { _ in
+                clipboardPayload = board.string(forType: .string)
+                return true
+            }
+
+            try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+            XCTAssertEqual(clipboardPayload, " ship it.")
+            XCTAssertEqual(valueReads, 1)
+            XCTAssertEqual(selectionReads, 1)
+        }
+    }
+
+    func testSmartSpacingLateAXFallbackDoesNotDoubleSpace() async throws {
+        let fallbackElement = AXUIElementCreateApplication(42)
+        var strategies = axStrategies(element: fallbackElement, pasteboard: isolatedPasteboard())
+        var document = "We should"
+        var setPayloads: [String] = []
+        var recheckCalls = 0
+
+        // Initial focus unresolved (partial-AX app), then resolved during late axFallback.
+        strategies.resolveFocusedElement = { _ in
+            .failure(AccessibilityFocusResolutionError(reason: "not yet resolved"))
+        }
+        strategies.resolveFocusedElementWithoutDescendantSearch = { _ in
+            recheckCalls += 1
+            // Return element only on the post-clipboard recheck (after Unicode declined).
+            if recheckCalls >= 2 {
+                return .success(AccessibilityFocusedElementResolution(element: fallbackElement, appName: "Editor", strategy: "test"))
+            }
+            return .failure(AccessibilityFocusResolutionError(reason: "not yet resolved"))
+        }
+        strategies.getElementValue = { _ in document }
+        strategies.getSelection = { _ in NSRange(location: document.utf16.count, length: 0) }
+        strategies.axSetSelectedText = { _, inserted in
+            setPayloads.append(inserted)
+            document += inserted
+            return .success
+        }
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in false }
+
+        try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(setPayloads, [" ship it."])
+        XCTAssertEqual(document, "We should ship it.")
+    }
+
+    func testSmartSpacingCapturedElementPasteAppliesSpacingAndVerifies() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = "We should"
+        strategies.getElementValue = { _ in document }
+        strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
+        strategies.axSetSelectedText = { _, inserted in
+            document += inserted
+            return .success
+        }
+
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        try await PasteService(strategies: strategies).paste(into: element, text: "Ship it.", destination: destination)
+        XCTAssertEqual(document, "We should ship it.")
+    }
+
+    func testSmartSpacingSecureFieldRejectsBeforeReadingValue() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        strategies.getElementSubrole = { _ in kAXSecureTextFieldSubrole }
+        strategies.getElementValue = { _ in
+            XCTFail("Secure field value must never be read")
+            return "secret"
+        }
+        strategies.getSelection = { _ in
+            XCTFail("Secure field selection must never be read")
+            return NSRange(location: 6, length: 0)
+        }
+
+        do {
+            try await PasteService(strategies: strategies).paste("world", preferPid: 42, pidPostingEnabled: false)
+            XCTFail("Secure field must throw")
+        } catch PasteServiceError.secureField {}
+    }
+
+    func testSmartSpacingHeldTranscriptRetryDoesNotDoubleSpace() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var document = "We should"
+        var attempt = 0
+        var setPayloads: [String] = []
+        strategies.getElementValue = { _ in document }
+        strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
+        strategies.axSetSelectedText = { _, inserted in
+            attempt += 1
+            setPayloads.append(inserted)
+            if attempt == 1 {
+                return .attributeUnsupported
+            }
+            document += inserted
+            return .success
+        }
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in false }
+
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        let held = PasteService.HeldTranscript(
+            session: UUID(),
+            text: "Ship it.",
+            destination: destination,
+            protectedLeadingWords: []
+        )
+        let service = PasteService(strategies: strategies)
+        do {
+            try await held.deliver(using: service, bringToFront: { _ in true })
+            XCTFail("First attempt must fail")
+        } catch PasteServiceError.pasteExecutionFailed {}
+
+        try await held.deliver(using: service, bringToFront: { _ in true })
+        XCTAssertEqual(setPayloads, [" ship it.", " ship it."])
+        XCTAssertEqual(document, "We should ship it.")
+    }
 }

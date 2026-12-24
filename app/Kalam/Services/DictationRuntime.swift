@@ -1881,6 +1881,7 @@ final class DictationRuntime {
                 elapsedSinceKeyUpMs: elapsedSinceKeyUpMs,
                 pidPostingEnabled: settings.pidPostingEnabled,
                 prefetchedClipboard: prefetchedClipboard,
+                protectedLeadingWords: postProcessor.protectedLeadingWords,
                 metrics: pasteMetrics
             )
             finalOutcome = deliveryOutcome
@@ -1908,6 +1909,7 @@ final class DictationRuntime {
         elapsedSinceKeyUpMs: Int,
         pidPostingEnabled: Bool,
         prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteService.PasteMetricsCollector? = nil
     ) async -> InteractionStageMetrics.Outcome {
         do {
@@ -1926,17 +1928,25 @@ final class DictationRuntime {
                     prefetchedClipboard: prefetchedClipboard,
                     keyEventSettleDelayMs: delayMs,
                     keyEventSettleElapsedMs: elapsedSinceKeyUpMs,
+                    protectedLeadingWords: protectedLeadingWords,
                     metrics: metrics
                 )
             case .capturedElement(let element):
                 do {
-                    try await paster.paste(into: element, text: text, destination: destination, metrics: metrics)
+                    try await paster.paste(
+                        into: element,
+                        text: text,
+                        destination: destination,
+                        protectedLeadingWords: protectedLeadingWords,
+                        metrics: metrics
+                    )
                 } catch PasteServiceError.pasteExecutionFailed {
                     try await paster.pasteAfterActivation(
                         text,
                         destination: destination,
                         expectedElement: element,
                         bringToFront: bringDestinationToFront,
+                        protectedLeadingWords: protectedLeadingWords,
                         metrics: metrics
                     )
                 }
@@ -1945,6 +1955,7 @@ final class DictationRuntime {
                     text,
                     destination: destination,
                     bringToFront: bringDestinationToFront,
+                    protectedLeadingWords: protectedLeadingWords,
                     metrics: metrics
                 )
             }
@@ -1969,7 +1980,8 @@ final class DictationRuntime {
                 session: stopSessionID,
                 text: text,
                 destination: destination,
-                holdReason: holdReason
+                holdReason: holdReason,
+                protectedLeadingWords: protectedLeadingWords
             )
             if lifecycle.session == stopSessionID, !Task.isCancelled {
                 setHeldTranscript(held)
@@ -2161,8 +2173,16 @@ final class DictationRuntime {
 
     private func holdTranscript(_ text: String, from session: Session, notice: HoldNoticePolicy) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let protected = session.processing?.postProcessor.protectedLeadingWords
+            ?? session.fallbackPostProcessor?.protectedLeadingWords
+            ?? []
         setHeldTranscript(
-            PasteService.HeldTranscript(session: session.id, text: text, destination: session.destination)
+            PasteService.HeldTranscript(
+                session: session.id,
+                text: text,
+                destination: session.destination,
+                protectedLeadingWords: protected
+            )
         )
         if notice != .never { pendingHeldNotice = true }
     }

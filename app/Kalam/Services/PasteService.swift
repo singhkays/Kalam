@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import KalamTextEngine
 import OSLog
 
 enum PasteServiceError: LocalizedError {
@@ -328,6 +329,7 @@ final class PasteService {
         let text: String
         let destination: Destination?
         var holdReason: HoldReason?
+        let protectedLeadingWords: Set<String>
 
         var deliveryUnconfirmed: Bool {
             get { holdReason == .deliveryUnconfirmed }
@@ -345,12 +347,14 @@ final class PasteService {
             text: String,
             destination: Destination?,
             deliveryUnconfirmed: Bool = false,
-            holdReason: HoldReason? = nil
+            holdReason: HoldReason? = nil,
+            protectedLeadingWords: Set<String> = []
         ) {
             self.session = session
             self.text = text
             self.destination = destination
             self.holdReason = holdReason ?? (deliveryUnconfirmed ? .deliveryUnconfirmed : nil)
+            self.protectedLeadingWords = protectedLeadingWords
         }
 
         func deliver(
@@ -362,7 +366,12 @@ final class PasteService {
             let guarded = Destination(pid: destination.pid, name: destination.name) {
                 stillOwned() && destination.isAlive()
             }
-            try await service.pasteAfterActivation(text, destination: guarded, bringToFront: bringToFront)
+            try await service.pasteAfterActivation(
+                text,
+                destination: guarded,
+                bringToFront: bringToFront,
+                protectedLeadingWords: protectedLeadingWords
+            )
         }
     }
 
@@ -463,6 +472,7 @@ final class PasteService {
         destination: Destination,
         expectedElement: AXUIElement? = nil,
         bringToFront: (Destination) async -> Bool,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
@@ -482,6 +492,7 @@ final class PasteService {
         }
         try await performPaste(text, preferPid: destination.pid, pidPostingEnabled: false,
                                targetIsAlive: destination.isAlive, expectedElement: expectedElement,
+                               protectedLeadingWords: protectedLeadingWords,
                                metrics: metrics)
         if activated, let metrics, metrics.recovery == .none {
             metrics.recovery = .activatedApp
@@ -566,6 +577,7 @@ final class PasteService {
         prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
         keyEventSettleDelayMs: Int = 0,
         keyEventSettleElapsedMs: Int = 0,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
@@ -580,6 +592,7 @@ final class PasteService {
             prefetchedClipboard: prefetchedClipboard,
             keyEventSettleDelayMs: keyEventSettleDelayMs,
             keyEventSettleElapsedMs: keyEventSettleElapsedMs,
+            protectedLeadingWords: protectedLeadingWords,
             metrics: metrics
         )
     }
@@ -594,6 +607,7 @@ final class PasteService {
         prefetchedClipboard: PrefetchedClipboardSnapshot? = nil,
         keyEventSettleDelayMs: Int = 0,
         keyEventSettleElapsedMs: Int = 0,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
@@ -687,14 +701,25 @@ final class PasteService {
         let element = try await resolveAndValidateFocus()
         var currentElement = element
         var focusResolvedAfterWrite = false
+        var deliveryText = text
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: preferPid.flatMap(strategies.bundleIDForPID))
         let attemptedInitialAX = element != nil && !forcePaste
-        if let element, !forcePaste,
-           try await insertAndVerify(into: element, text: text, validate: validateFrontmost, metrics: metrics) {
-            metrics?.pasteLeg = .ax
-            logLeg("ax", count: text.count)
-            return
+        if let element, !forcePaste {
+            switch try await insertAndVerify(
+                into: element,
+                text: text,
+                validate: validateFrontmost,
+                protectedLeadingWords: protectedLeadingWords,
+                metrics: metrics
+            ) {
+            case .inserted(let count):
+                metrics?.pasteLeg = .ax
+                logLeg("ax", count: count)
+                return
+            case .declined(let adjustedText):
+                deliveryText = adjustedText
+            }
         }
 
         let settleStart = metrics?.mark() ?? 0
@@ -709,10 +734,10 @@ final class PasteService {
         if let postUnicodeText = strategies.postUnicodeText {
             currentElement = try await recheckFocusForDelivery()
             let start = metrics?.mark() ?? 0
-            unicodePosted = postUnicodeText(text)
+            unicodePosted = postUnicodeText(deliveryText)
             metrics?.addDispatch(since: start)
         } else {
-            let utf16 = text.utf16
+            let utf16 = deliveryText.utf16
             let start = metrics?.mark() ?? 0
             let chunks = Self.unicodeEventChunks(utf16)
             metrics?.addUnicodePhase(.chunking, since: start)
@@ -740,7 +765,7 @@ final class PasteService {
         if unicodePosted {
             metrics?.pasteLeg = .unicode
             if attemptedInitialAX { metrics?.recovery = .fallbackUnicode }
-            logLeg("unicode", count: text.count)
+            logLeg("unicode", count: deliveryText.count)
             return
         }
 
@@ -784,7 +809,7 @@ final class PasteService {
         }
         try Task.checkCancellation()
         let writeStart = metrics?.mark() ?? 0
-        let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: text)
+        let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: deliveryText)
         if let metrics { metrics.addDispatch(since: writeStart) }
         restoration = (snapshot, inserted)
         let afterWriteRan: Bool
@@ -814,7 +839,7 @@ final class PasteService {
                 outcome = .cmdV
                 metrics?.pasteLeg = .cmdVPid
                 if attemptedInitialAX { metrics?.recovery = .fallbackCmdVPid }
-                logLeg("cmd-v-pid", count: text.count)
+                logLeg("cmd-v-pid", count: deliveryText.count)
                 return
             }
             currentElement = try await recheckFocusForDelivery()
@@ -832,20 +857,28 @@ final class PasteService {
             if attemptedInitialAX || (pidPostingEnabled && preferPid != nil) {
                 metrics?.recovery = .fallbackCmdV
             }
-            logLeg("cmd-v", count: text.count)
+            logLeg("cmd-v", count: deliveryText.count)
             return
         }
 
         // Try AX here if focus became resolvable or the app prefers key events.
+        // Pass raw `text` (never `deliveryText`) so spacing is computed fresh
+        // once and never double-applied.
         if !focusResolvedAfterWrite {
             currentElement = try await resolveAndValidateFocus()
         }
         if let currentElement, forcePaste || element.map({ CFEqual($0, currentElement) }) != true {
-            if try await insertAndVerify(into: currentElement, text: text, validate: validateFrontmost, metrics: metrics) {
+            if case .inserted(let count) = try await insertAndVerify(
+                into: currentElement,
+                text: text,
+                validate: validateFrontmost,
+                protectedLeadingWords: protectedLeadingWords,
+                metrics: metrics
+            ) {
                 outcome = .accessibility
                 metrics?.pasteLeg = .axFallback
                 metrics?.recovery = .fallbackAX
-                logLeg("ax-fallback", count: text.count)
+                logLeg("ax-fallback", count: count)
                 return
             }
         }
@@ -856,6 +889,7 @@ final class PasteService {
         into element: AXUIElement,
         text: String,
         destination: Destination? = nil,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
@@ -871,13 +905,23 @@ final class PasteService {
         let initialMetadata = try await validate()
         if let metrics { metrics.addAxResolve(since: validateStart) }
         let pid = destination?.pid ?? initialMetadata.pid
-        guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)),
-              try await insertAndVerify(into: element, text: text, validate: { _ = try await validate() }, metrics: metrics) else {
+        guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
         }
-        metrics?.pasteLeg = .axCaptured
-        metrics?.recovery = .capturedElement
-        logLeg("ax-captured", count: text.count)
+        switch try await insertAndVerify(
+            into: element,
+            text: text,
+            validate: { _ = try await validate() },
+            protectedLeadingWords: protectedLeadingWords,
+            metrics: metrics
+        ) {
+        case .inserted(let count):
+            metrics?.pasteLeg = .axCaptured
+            metrics?.recovery = .capturedElement
+            logLeg("ax-captured", count: count)
+        case .declined:
+            throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
+        }
     }
 
     private func focusedResolution(skipDescendantSearch: Bool = false) async -> AccessibilityFocusedElementResolution? {
@@ -1216,14 +1260,20 @@ final class PasteService {
         return (false, true)
     }
 
+    private enum AXInsertOutcome {
+        case inserted(count: Int)
+        case declined(adjustedText: String)
+    }
+
     /// A successful SET with uncertain readback or a messaging failure
     /// may already have inserted. Only definitive refusals can fall through.
     private func insertAndVerify(
         into element: AXUIElement,
         text: String,
         validate: () async throws -> Void,
+        protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
-    ) async throws -> Bool {
+    ) async throws -> AXInsertOutcome {
         let preReadStart = metrics?.mark() ?? 0
         let overrideMs = UserDefaults.standard.integer(forKey: "internal.paste.setVerifyTimeoutOverrideMs")
         let timeoutOverrideSeconds: Float? = overrideMs > 0 ? Float(overrideMs) / 1000 : nil
@@ -1272,21 +1322,32 @@ final class PasteService {
         try Task.checkCancellation()
         try await validate()
         try Task.checkCancellation()
+        let effectiveText: String
+        if let before = baseline.value, let selected = baseline.selection {
+            effectiveText = SmartSpacing.adjust(
+                text,
+                in: before,
+                selection: selected,
+                protectedLeadingWords: protectedLeadingWords
+            )
+        } else {
+            effectiveText = text
+        }
         if let metrics { metrics.addVerifiedInsert(since: preReadStart) }
 
         let setStart = metrics?.mark() ?? 0
         let setResult: AXError
         if let customSet = strategies.axSetSelectedText {
-            setResult = customSet(element, text)
+            setResult = customSet(element, effectiveText)
         } else {
-            setResult = await strategies.accessibilityWorker.setSelectedText(token: token, text: text)
+            setResult = await strategies.accessibilityWorker.setSelectedText(token: token, text: effectiveText)
         }
         if let metrics { metrics.addDispatch(since: setStart) }
         switch setResult {
         case .success:
             break
         case .attributeUnsupported, .noValue, .illegalArgument, .invalidUIElement, .notImplemented:
-            return false
+            return .declined(adjustedText: effectiveText)
         default:
             throw PasteServiceError.deliveryUnconfirmed
         }
@@ -1315,13 +1376,15 @@ final class PasteService {
                     if range != nil { Self.makeAXValueContiguous(&after) }
                     guard after != before else { continue }
                     if let range {
-                        if Self.matchesEditBytes(before: before, range: range, text: text, after: after) { return true }
+                        if Self.matchesEditBytes(before: before, range: range, text: effectiveText, after: after) {
+                            return .inserted(count: effectiveText.count)
+                        }
                         // Swift equality also accepts canonically equivalent Unicode. Compare
                         // the complete expected String for a non-byte-identical readback.
-                        if expected == nil { expected = before.replacingCharacters(in: range, with: text) }
-                        if after == expected { return true }
-                    } else if after == text {
-                        return true
+                        if expected == nil { expected = before.replacingCharacters(in: range, with: effectiveText) }
+                        if after == expected { return .inserted(count: effectiveText.count) }
+                    } else if after == effectiveText {
+                        return .inserted(count: effectiveText.count)
                     }
                 }
             } else {
@@ -1329,13 +1392,13 @@ final class PasteService {
                     token: token,
                     before: before,
                     selection: selected,
-                    text: text
+                    text: effectiveText
                 )
                 if Task.isCancelled {
                     throw PasteServiceError.deliveryUnconfirmed
                 }
                 if verified {
-                    return true
+                    return .inserted(count: effectiveText.count)
                 }
             }
         }
