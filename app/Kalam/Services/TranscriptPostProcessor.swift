@@ -27,6 +27,7 @@ struct TranscriptPostProcessor: Sendable {
     private let itnSpanLimit: UInt32
     private let isEnglishOnlyModel: Bool
     private let protectedTerms: [String]
+    let protectedLeadingWords: Set<String>
     private let hexCleaner: (@Sendable (String, [String]) async -> String?)?
 
     init(
@@ -46,6 +47,7 @@ struct TranscriptPostProcessor: Sendable {
             // Place canonical replacement before trigger so CompoundVocabulary's first-write-wins
             // table preserves the user's preferred form (not the spoken trigger).
             .flatMap { [$0.entry.replacement, $0.entry.trigger] }
+        self.protectedLeadingWords = SmartSpacing.protectedLeadingWords(from: dictionaryEngine)
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {

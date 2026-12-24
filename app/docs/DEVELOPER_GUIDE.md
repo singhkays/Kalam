@@ -406,6 +406,23 @@ Kalam rechecks the destination before posting events, including after the clipbo
 The optional PID-posted Cmd+V path can fall back to a global post after a refusal.
 Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
+**Smart spacing and mid-sentence continuation casing.** Always-on and zero extra AX IPC:
+`PasteService.insertAndVerify` reuses the `(value, selection)` baseline already fetched by
+`AccessibilityWorker.prepareInsert` and calls `SmartSpacing.adjust` (in `KalamTextEngine`).
+At a collapsed caret (`selection.length == 0`, `location > 0`), it inserts one leading space
+when the preceding character is a letter, digit, emoji, sentence/closing punctuation, or
+closing quote (with CJK-aware boundary rules) and the dictated text does not begin with
+whitespace or closing punctuation. It never double-spaces, never alters non-empty selections,
+and never reads secure or password fields (rejected before `prepareInsert`). When the text
+before the caret ends mid-sentence (skipping horizontal spaces only, never crossing newlines,
+sentence terminators, bullets, or opening quotes), plain title-case leading words are
+lowercased via a closed glue-word fast path plus an in-process bounded `NLTagger([.nameType, .lemma])`
+context check, while protecting `I`/`I'…`, acronyms, camelCase, a built-in everyday-word
+brand list, and capitalized Custom Dictionary replacement words (precomputed in
+`TranscriptPostProcessor.protectedLeadingWords`). On definitive AX refusal, the adjusted text
+carries into Unicode/Cmd+V fallbacks without re-reading AX; late `axFallback` and
+`HeldTranscript.deliver` retries always start from raw `text` so spacing is never double-applied.
+
 **AX verification and recovery.** Kalam sets `kAXSelectedTextAttribute` and compares the
 full document readback to the expected edit when the UTF-16 selection range is
 available. It compares the original prefix, inserted text, and original suffix
