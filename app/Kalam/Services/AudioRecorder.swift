@@ -740,9 +740,9 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bluetooth transport (HFP setup protection)") }
         } else if let boundDeviceID {
             let rate = Self.nominalSampleRate(for: boundDeviceID) ?? 48_000
-            let requested = Self.targetRingBufferFrames(sampleRate: rate, transportTag: boundTransportTag) ?? 256
-            if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID, requestedFrames: requested) {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public) requested=\(requested, privacy: .public)") }
+            let requestedFrames = Self.targetRingBufferFrames(sampleRate: rate, transportTag: boundTransportTag) ?? 256
+            if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID, requestedFrames: requestedFrames) {
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public) requested=\(requestedFrames, privacy: .public)") }
             } else {
                 if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer shrink failed (set or read-back); leaving device default") }
             }
