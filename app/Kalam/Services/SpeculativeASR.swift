@@ -889,6 +889,11 @@ struct SpeculativeASROutcome: Sendable {
     }
 }
 
+struct SealedChunkResult: Sendable {
+    let sampleRange: Range<Int>
+    let result: SpeculativeASRTaskResult
+}
+
 enum SpeculativeASRTaskResult: Sendable {
     case transcribed(SpeculativeASROutcome)
     case noSpeech(originalSampleCount: Int, trimmedSampleCount: Int, quality: SpeechQualityGuard.Diagnostics?)
@@ -952,9 +957,24 @@ final class SpeculativeASRSession {
         var hasPostSnapshotBlip = false
     }
 
+    private struct SealedChunkEntry {
+        let sampleRange: Range<Int>
+        let padMs: Int
+        let task: DecodeTask
+        var completedResult: SpeculativeASRTaskResult?
+    }
+
+    private struct PredecodedSeamEntry {
+        let sampleRange: Range<Int>
+        let padMs: Int
+        let task: DecodeTask
+    }
+
     private enum Phase {
         case recording, postRoll, drained, cancelled
     }
+
+    private static let maxPredecodedSeams = 6
 
     private let generation: Int
     private let capture: any SpeculativeASRCapture
@@ -964,10 +984,15 @@ final class SpeculativeASRSession {
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
     private var pendingTail: PendingTail?
+    /// `?`-extended speculative tail starting at the last sealed `?` chunk's lower bound.
+    /// Kept separate from `pendingTail` / `parkedTails` so it can never be reused as a plain tail.
+    private var extendedPendingTail: PendingTail?
     /// Non-destructively parked prior candidates kept until complete post-roll
     /// drain validation (bounded to 1 parked entry so at most 2 tails exist).
     private var parkedTails: [PendingTail] = []
-    private var sealedChunks: [DecodeTask] = []
+    private var sealedChunks: [SealedChunkEntry] = []
+    private var chunkObserverTasks: [Task<Void, Never>] = []
+    private var predecodedSeams: [Range<Int>: PredecodedSeamEntry] = [:]
     private(set) var committedSampleOffset = 0
     private(set) var lastDiagnosticReason: SpeculativeDiagnosticReason = .none
     private(set) var lastDetailDb: Int = -120
@@ -1104,6 +1129,26 @@ final class SpeculativeASRSession {
                         self.parkCandidate(existing)
                         self.pendingTail = nil
                     }
+                } else if let existingExtended = self.extendedPendingTail {
+                    let postSnapshotCount = snapshot.capturedSampleCount - existingExtended.snapshotSampleCount
+                    switch SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
+                        ringSamples: snapshot.samples,
+                        postSnapshotCount: postSnapshotCount,
+                        floorMarginDb: snrConstants.floorMarginDb
+                    ) {
+                    case .quiet, .parkedTransientBlip:
+                        break
+                    case .cancelPeak(let peakDb):
+                        self.lastDiagnosticReason = .cancelledHoldPeak
+                        self.lastDetailDb = peakDb
+                        existingExtended.task.cancel()
+                        self.extendedPendingTail = nil
+                    case .cancelSustainedSpeech(let maxDb):
+                        self.lastDiagnosticReason = .cancelledHoldQuiet
+                        self.lastDetailDb = maxDb
+                        existingExtended.task.cancel()
+                        self.extendedPendingTail = nil
+                    }
                 } else if !self.parkedTails.isEmpty {
                     self.cancelParkedTailsInvalidatedByPeak(
                         ringSamples: snapshot.samples,
@@ -1161,7 +1206,18 @@ final class SpeculativeASRSession {
                         sealedChunk = nil
                     }
                     if let sealedChunk {
-                        self.sealedChunks.append(sealedChunk)
+                        let newIndex = self.sealedChunks.count
+                        let chunkRange = committedOffset..<splitSample
+                        self.sealedChunks.append(SealedChunkEntry(
+                            sampleRange: chunkRange,
+                            padMs: padMs,
+                            task: sealedChunk,
+                            completedResult: nil
+                        ))
+                        self.extendedPendingTail?.task.cancel()
+                        self.extendedPendingTail = nil
+                        self.observeSealedChunk(at: newIndex, task: sealedChunk)
+                        self.maybeScheduleBackgroundInteriorSeam(aroundChunkIndex: newIndex - 1)
                         self.committedSampleOffset = splitSample
                         lastSpeculatedCount = nil
                         pauseTracker.reset()
@@ -1227,7 +1283,7 @@ final class SpeculativeASRSession {
                     continue
                 }
 
-                guard self.pendingTail == nil else { continue }
+                guard self.pendingTail == nil && self.extendedPendingTail == nil else { continue }
                 let triggerAllowed = SpeculativeASRPolicy.shouldTrigger(
                     capturedSamples: uncommittedCount,
                     lastSpeculatedSampleCount: lastSpeculatedCount.map { $0 - committedOffset },
@@ -1251,24 +1307,33 @@ final class SpeculativeASRSession {
                     }
                     continue
                 }
+                let startOffset = self.tailStartOffsetForSpeculation(
+                    committedOffset: committedOffset,
+                    targetEnd: count
+                )
                 guard !Task.isCancelled,
                       isCurrent(),
                       let snapshot = self.capture.snapshotCapturedSamples(
                           expectedGeneration: self.generation,
-                          range: committedOffset..<count
+                          range: startOffset..<count
                       ) else {
                     continue
                 }
                 lastSpeculatedCount = count
-                // An unsealed decode from sample zero may become the whole transcript.
-                self.pendingTail = self.startDecode(
+                let decoded = self.startDecode(
                     samples: consume snapshot,
-                    startSampleOffset: committedOffset,
+                    startSampleOffset: startOffset,
                     snapshotSampleCount: count,
                     padMs: padMs,
                     triggerSource: .hold,
-                    postProcessor: committedOffset == 0 ? postProcessor : nil
+                    postProcessor: startOffset == 0 && committedOffset == 0 ? postProcessor : nil
                 )
+                if startOffset < committedOffset {
+                    self.extendedPendingTail = decoded
+                } else {
+                    // An unsealed decode from sample zero may become the whole transcript.
+                    self.pendingTail = decoded
+                }
             }
         }
     }
@@ -1331,7 +1396,7 @@ final class SpeculativeASRSession {
                 guard var snapshot = self.capture.recentRingSnapshot(
                     expectedGeneration: self.generation, afterCallbackCount: lastAnalyzedCallbacks
                 ) else {
-                    if self.pendingTail != nil { return }
+                    if self.pendingTail != nil || self.extendedPendingTail != nil { return }
                     continue
                 }
                 defer { snapshot.samples.secureZero() }
@@ -1367,6 +1432,29 @@ final class SpeculativeASRSession {
                         // validation still sees it if no newer overlap succeeds.
                         self.parkCandidate(existing)
                         self.pendingTail = nil
+                    }
+                } else if let existingExtended = self.extendedPendingTail {
+                    let postSnapshotCount = snapshot.capturedSampleCount - existingExtended.snapshotSampleCount
+                    switch SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
+                        ringSamples: snapshot.samples,
+                        postSnapshotCount: postSnapshotCount,
+                        floorMarginDb: snrConstants.floorMarginDb
+                    ) {
+                    case .quiet, .parkedTransientBlip:
+                        // Extended `?` candidate already covers key-up; keep it alive
+                        // so drain validation (`evaluateReuse`) can reuse it with zero
+                        // extra key-up ASR work.
+                        return
+                    case .cancelPeak(let peakDb):
+                        self.lastDiagnosticReason = .cancelledHoldPeak
+                        self.lastDetailDb = peakDb
+                        existingExtended.task.cancel()
+                        self.extendedPendingTail = nil
+                    case .cancelSustainedSpeech(let maxDb):
+                        self.lastDiagnosticReason = .cancelledHoldQuiet
+                        self.lastDetailDb = maxDb
+                        existingExtended.task.cancel()
+                        self.extendedPendingTail = nil
                     }
                 } else if !self.parkedTails.isEmpty {
                     self.cancelParkedTailsInvalidatedByPeak(
@@ -1442,23 +1530,33 @@ final class SpeculativeASRSession {
                     }
                     continue
                 }
+                let startOffset = self.tailStartOffsetForSpeculation(
+                    committedOffset: committedOffset,
+                    targetEnd: count
+                )
                 guard !Task.isCancelled,
                       isCurrent(),
                       self.phase == .postRoll,
                       let capturedSnapshot = self.capture.snapshotCapturedSamples(
                           expectedGeneration: self.generation,
-                          range: committedOffset..<count
+                          range: startOffset..<count
                       ) else {
                     return
                 }
-                self.pendingTail = self.startDecode(
+                let decoded = self.startDecode(
                     samples: consume capturedSnapshot,
-                    startSampleOffset: committedOffset,
+                    startSampleOffset: startOffset,
                     snapshotSampleCount: count,
                     padMs: padMs,
                     triggerSource: triggerSource,
-                    postProcessor: committedOffset == 0 ? postProcessor : nil
+                    postProcessor: startOffset == 0 && committedOffset == 0 ? postProcessor : nil
                 )
+                if startOffset < committedOffset {
+                    self.extendedPendingTail?.task.cancel()
+                    self.extendedPendingTail = decoded
+                } else {
+                    self.pendingTail = decoded
+                }
                 return
             }
         }
@@ -1479,20 +1577,79 @@ final class SpeculativeASRSession {
         }
     }
 
-    func sealedResults() async -> [SpeculativeASRTaskResult]? {
+    func sealedChunkResults() async -> [SealedChunkResult]? {
         guard phase == .drained, !sealedChunks.isEmpty else { return nil }
-        var results: [SpeculativeASRTaskResult] = []
-        for chunk in sealedChunks {
-            let result = await awaitResult(chunk)
+        let entries = sealedChunks
+        var results: [SealedChunkResult] = []
+        results.reserveCapacity(entries.count)
+        for entry in entries {
+            let result = await awaitResult(entry.task)
             if case .failedOrCancelled = result {
                 lastDiagnosticReason = .decodeFailed
                 cancel()
                 return nil
             }
-            results.append(result)
+            results.append(SealedChunkResult(sampleRange: entry.sampleRange, result: result))
         }
         lastDiagnosticReason = .chunked
         return results
+    }
+
+    func sealedResults() async -> [SpeculativeASRTaskResult]? {
+        await sealedChunkResults()?.map(\.result)
+    }
+
+    func predecodedSeamResult(for sampleRange: Range<Int>, padMs: Int) async -> SpeculativeASRTaskResult? {
+        guard phase == .drained, let entry = predecodedSeams.removeValue(forKey: sampleRange) else {
+            return nil
+        }
+        guard entry.padMs == padMs else {
+            entry.task.cancel()
+            return nil
+        }
+        let result = await awaitResult(entry.task)
+        if case .transcribed = result { return result }
+        return nil
+    }
+
+    func extendedTailResult(
+        for sampleRange: Range<Int>,
+        finalSamples: [Float],
+        padMs: Int,
+        floorMarginDb: Float
+    ) async -> SpeculativeASRTaskResult? {
+        guard phase == .drained, let candidate = extendedPendingTail else { return nil }
+        extendedPendingTail = nil
+        guard candidate.startSampleOffset == sampleRange.lowerBound,
+              sampleRange.upperBound == finalSamples.count,
+              candidate.padMs == padMs else {
+            candidate.task.cancel()
+            return nil
+        }
+        let verdict = SpeculativeASRPolicy.evaluateReuse(
+            snapshotSampleCount: candidate.snapshotSampleCount,
+            finalSamples: finalSamples,
+            floorMarginDb: floorMarginDb
+        )
+        guard verdict == .reusable else {
+            candidate.task.cancel()
+            return nil
+        }
+        let result = await awaitResult(candidate.task)
+        if case .transcribed = result {
+            lastDiagnosticReason = .hit
+            lastTriggerSource = candidate.triggerSource
+            return result
+        }
+        return nil
+    }
+
+    func discardPendingTail() {
+        pendingTail?.task.cancel()
+        pendingTail = nil
+        extendedPendingTail?.task.cancel()
+        extendedPendingTail = nil
+        cancelParkedTails()
     }
 
     func tailResult(
@@ -1585,10 +1742,88 @@ final class SpeculativeASRSession {
         windowReusePadMs = nil
         pendingTail?.task.cancel()
         pendingTail = nil
+        extendedPendingTail?.task.cancel()
+        extendedPendingTail = nil
         cancelParkedTails()
-        for chunk in sealedChunks { chunk.cancel() }
+        for entry in predecodedSeams.values { entry.task.cancel() }
+        predecodedSeams.removeAll()
+        for observer in chunkObserverTasks { observer.cancel() }
+        chunkObserverTasks.removeAll()
+        for entry in sealedChunks { entry.task.cancel() }
         sealedChunks.removeAll()
         committedSampleOffset = 0
+    }
+
+    private func observeSealedChunk(at index: Int, task: DecodeTask) {
+        let observer = Task { [weak self] in
+            let result = await task.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.phase != .cancelled,
+                  index < self.sealedChunks.count,
+                  self.sealedChunks[index].task == task else {
+                return
+            }
+            self.sealedChunks[index].completedResult = result
+            self.maybeScheduleBackgroundInteriorSeam(aroundChunkIndex: index)
+        }
+        chunkObserverTasks.append(observer)
+    }
+
+    private func maybeScheduleBackgroundInteriorSeam(aroundChunkIndex index: Int) {
+        guard phase == .recording,
+              index >= 0,
+              index + 1 < sealedChunks.count,
+              predecodedSeams.count < Self.maxPredecodedSeams else {
+            return
+        }
+        let left = sealedChunks[index]
+        let right = sealedChunks[index + 1]
+        guard case .transcribed(let outcome) = left.completedResult,
+              PauseSeamPlanner.endsInQuestion(outcome.text),
+              left.padMs == right.padMs,
+              left.sampleRange.upperBound == right.sampleRange.lowerBound else {
+            return
+        }
+        let span = left.sampleRange.lowerBound..<right.sampleRange.upperBound
+        guard span.count > 0,
+              span.count <= PauseSeamPlanner.defaultMaxSeamSamples,
+              predecodedSeams[span] == nil else {
+            return
+        }
+        guard let seamSamples = capture.snapshotCapturedSamples(
+            expectedGeneration: generation,
+            range: span
+        ) else {
+            return
+        }
+        let captured = CapturedPCM(consume seamSamples)
+        let task = Task(priority: .utility) { [decode] in
+            defer { captured.discard() }
+            var input = captured.take()
+            defer { input.secureZero() }
+            guard !Task.isCancelled else { return SpeculativeASRTaskResult.failedOrCancelled }
+            var decodeInput: [Float] = []
+            swap(&decodeInput, &input)
+            return await decode(consume decodeInput, span.upperBound, left.padMs, nil)
+        }
+        predecodedSeams[span] = PredecodedSeamEntry(
+            sampleRange: span,
+            padMs: left.padMs,
+            task: task
+        )
+    }
+
+    private func tailStartOffsetForSpeculation(committedOffset: Int, targetEnd: Int) -> Int {
+        guard let last = sealedChunks.last,
+              last.sampleRange.upperBound == committedOffset,
+              case .transcribed(let outcome) = last.completedResult,
+              PauseSeamPlanner.endsInQuestion(outcome.text),
+              targetEnd > last.sampleRange.lowerBound,
+              (targetEnd - last.sampleRange.lowerBound) <= PauseSeamPlanner.defaultMaxSeamSamples else {
+            return committedOffset
+        }
+        return last.sampleRange.lowerBound
     }
 
     private func parkCandidate(_ tail: PendingTail) {
@@ -1621,15 +1856,19 @@ final class SpeculativeASRSession {
     }
 
     private func awaitResult(_ task: DecodeTask) async -> SpeculativeASRTaskResult {
-        let chunks = sealedChunks
+        let chunks = sealedChunks.map(\.task)
         let tail = pendingTail?.task
+        let extended = extendedPendingTail?.task
         let parked = parkedTails.map(\.task)
+        let seams = predecodedSeams.values.map(\.task)
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             for chunk in chunks { chunk.cancel() }
             tail?.cancel()
+            extended?.cancel()
             for candidate in parked { candidate.cancel() }
+            for seam in seams { seam.cancel() }
             task.cancel()
         }
         guard phase == .drained, !Task.isCancelled else { return .failedOrCancelled }

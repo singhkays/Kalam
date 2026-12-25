@@ -266,6 +266,189 @@ final class SpeculativeASRSessionTests: XCTestCase {
         XCTAssertTrue(parakeetSession.hasWindowReusePreviewRunnerForTesting)
     }
 
+    func testSealedChunkResultsPreserveContiguousSampleSpansAcrossPromotedAndFreshChunks() async throws {
+        let exhausted = expectation(description: "recording watcher seals promoted and fresh chunks")
+        let capture = Capture(generation: 1, callbacks: [
+            (192_000, 100),  // starts pendingTail 0..<192_000
+            (194_560, 180),  // promotes chunk 1 (0..<192_960)
+            (242_960, 100),  // starts short pendingTail 192_960..<242_960 (< 64k min)
+            (384_960, 180)   // fresh chunk 2 (192_960..<383_360)
+        ])
+        capture.onIdle = { exhausted.fulfill() }
+        let session = makeSession(capture)
+        defer { session.cancel() }
+
+        watchRecording(session)
+        await fulfillment(of: [exhausted], timeout: 2)
+        session.handoff(expectedGeneration: 1)
+        var samples = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 400_000)) }).take()
+        defer { samples.secureZero() }
+
+        let sealedOpt = await session.sealedChunkResults()
+        let sealed = try XCTUnwrap(sealedOpt)
+        XCTAssertEqual(sealed.count, 2)
+        XCTAssertEqual(sealed[0].sampleRange, 0..<192_960)
+        XCTAssertEqual(sealed[1].sampleRange, 192_960..<383_360)
+        XCTAssertEqual(sealed[1].sampleRange.upperBound, session.committedSampleOffset)
+        assertNoSpeech(sealed[0].result, sampleCount: 192_000)
+        assertNoSpeech(sealed[1].result, sampleCount: 190_400)
+    }
+
+    func testDiscardPendingTailCancelsActiveAndParkedTailsWithoutInvalidatingSealedChunks() async throws {
+        let exhausted = expectation(description: "recording watcher seals chunk and starts pending tail")
+        let capture = Capture(generation: 1, callbacks: [
+            (192_000, 100),
+            (194_560, 180),
+            (204_000, 100)
+        ])
+        capture.onIdle = { exhausted.fulfill() }
+        let session = makeSession(capture)
+        defer { session.cancel() }
+
+        watchRecording(session)
+        await fulfillment(of: [exhausted], timeout: 2)
+        session.handoff(expectedGeneration: 1)
+        var samples = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 204_000)) }).take()
+        defer { samples.secureZero() }
+
+        session.discardPendingTail()
+        let tail = await session.tailResult(finalSamples: samples, padMs: 300, floorMarginDb: 3)
+        XCTAssertNil(tail)
+
+        let sealedOpt = await session.sealedChunkResults()
+        let sealed = try XCTUnwrap(sealedOpt)
+        XCTAssertEqual(sealed.count, 1)
+        XCTAssertEqual(sealed[0].sampleRange, 0..<192_960)
+        assertNoSpeech(sealed[0].result, sampleCount: 192_000)
+    }
+
+    func testBackgroundInteriorQuestionSeamPredecodesDuringHoldAndReusesAtFinalization() async throws {
+        let chunk0Done = expectation(description: "chunk 0 seals as question")
+        let chunk1Done = expectation(description: "chunk 1 seals")
+        let seamPredecoded = expectation(description: "background interior question seam pre-decodes during hold")
+        let seamRange = 0..<383_360
+        let capture = Capture(generation: 1, callbacks: [
+            (192_000, 100),
+            (194_560, 180),
+            (242_960, 100),
+            (384_960, 180)
+        ])
+        var seenCount = 0
+        let diag = SpeechQualityGuard.Diagnostics(
+            verdict: true, noiseFloorDb: -70, speechThresholdDb: -50, peakDb: -10,
+            requiredWindows: 3, maxRunWindows: 20, totalWindows: 40
+        )
+        let session = SpeculativeASRSession(generation: 1, capture: capture, isReady: { true }) { samples, total, _, _ in
+            var s = consume samples
+            let len = s.count
+            defer { s.secureZero() }
+            if len == 383_360 && total == 383_360 {
+                seamPredecoded.fulfill()
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: total, padMs: 300, originalSampleCount: len,
+                    trimmedSampleCount: len, trimCompletedAt: .now, quality: diag,
+                    asrInputMs: len / 16, text: "Should we ship it today.", asrDurationMs: 25
+                ))
+            }
+            seenCount += 1
+            if seenCount == 1 {
+                chunk0Done.fulfill()
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: total, padMs: 300, originalSampleCount: len,
+                    trimmedSampleCount: len, trimCompletedAt: .now, quality: diag,
+                    asrInputMs: len / 16, text: "Should we?", asrDurationMs: 10
+                ))
+            }
+            chunk1Done.fulfill()
+            return .transcribed(SpeculativeASROutcome(
+                snapshotSampleCount: total, padMs: 300, originalSampleCount: len,
+                trimmedSampleCount: len, trimCompletedAt: .now, quality: diag,
+                asrInputMs: len / 16, text: "Ship it today.", asrDurationMs: 10
+            ))
+        }
+        defer { session.cancel() }
+
+        watchRecording(session)
+        await fulfillment(of: [chunk0Done, chunk1Done, seamPredecoded], timeout: 3)
+        session.handoff(expectedGeneration: 1)
+        var final = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 384_960)) }).take()
+        defer { final.secureZero() }
+
+        let predecoded = await session.predecodedSeamResult(for: seamRange, padMs: 300)
+        guard case .transcribed(let outcome) = predecoded else {
+            return XCTFail("Expected predecoded interior seam result")
+        }
+        XCTAssertEqual(outcome.text, "Should we ship it today.")
+        let secondRead = await session.predecodedSeamResult(for: seamRange, padMs: 300)
+        XCTAssertNil(secondRead, "Predecoded seam should be consumed once")
+    }
+
+    func testQuestionExtendedPendingTailStartsAtLastChunkAndNeverMatchesPlainTail() async throws {
+        let chunk0Done = expectation(description: "chunk 0 decoded as question")
+        let exhausted = expectation(description: "callbacks exhausted")
+        let capture = Capture(generation: 1, callbacks: [
+            (192_000, 100),
+            (194_560, 180)
+        ])
+        capture.onIdle = { exhausted.fulfill() }
+        let diag = SpeechQualityGuard.Diagnostics(
+            verdict: true, noiseFloorDb: -70, speechThresholdDb: -50, peakDb: -10,
+            requiredWindows: 3, maxRunWindows: 20, totalWindows: 40
+        )
+        var decodedRanges: [(Int, Int)] = []
+        let session = SpeculativeASRSession(generation: 1, capture: capture, isReady: { true }) { samples, total, _, _ in
+            var s = consume samples
+            let len = s.count
+            defer { s.secureZero() }
+            decodedRanges.append((len, total))
+            if len == 192_000 {
+                chunk0Done.fulfill()
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: total, padMs: 300, originalSampleCount: len,
+                    trimmedSampleCount: len, trimCompletedAt: .now, quality: diag,
+                    asrInputMs: len / 16, text: "Prior to cutting it?", asrDurationMs: 12
+                ))
+            }
+            return .transcribed(SpeculativeASROutcome(
+                snapshotSampleCount: total, padMs: 300, originalSampleCount: len,
+                trimmedSampleCount: len, trimCompletedAt: .now, quality: diag,
+                asrInputMs: len / 16, text: "Prior to cutting a release?", asrDurationMs: 15
+            ))
+        }
+        defer { session.cancel() }
+
+        watchRecording(session)
+        await fulfillment(of: [chunk0Done, exhausted], timeout: 2)
+        // Wait briefly for observer task to record chunk 0's completedResult.
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Push a quiet-ending tail after the `?` chunk (committedOffset == 192_960).
+        let tailTriggered = expectation(description: "extended tail callback processed")
+        capture.onIdle = { tailTriggered.fulfill() }
+        capture.push(210_000, quietMs: 100)
+        await fulfillment(of: [tailTriggered], timeout: 2)
+        session.handoff(expectedGeneration: 1)
+
+        var final = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: 210_000)) }).take()
+        defer { final.secureZero() }
+
+        // Plain tailResult MUST NOT return the extended `?` tail (NoDoubleCoverage!).
+        let plainTail = await session.tailResult(finalSamples: final, padMs: 300, floorMarginDb: 3)
+        XCTAssertNil(plainTail)
+
+        // extendedTailResult MUST return the merged 0..<210_000 decode!
+        let extended = await session.extendedTailResult(
+            for: 0..<210_000,
+            finalSamples: final,
+            padMs: 300,
+            floorMarginDb: 3
+        )
+        guard case .transcribed(let outcome) = extended else {
+            return XCTFail("Expected extended `?` tail result for 0..<210_000")
+        }
+        XCTAssertEqual(outcome.text, "Prior to cutting a release?")
+    }
+
     private var processor: TranscriptPostProcessor {
         TranscriptPostProcessor(
             cleanupConfig: .defaults,
