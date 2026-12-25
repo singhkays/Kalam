@@ -221,9 +221,14 @@ enum AudioPrepareDecision {
         attachedFormat: AudioFormatSignature? = nil,
         currentInputFormat: AudioFormatSignature? = nil,
         currentOutputFormat: AudioFormatSignature? = nil,
-        hardwareNominalSampleRate: Double? = nil
+        hardwareNominalSampleRate: Double? = nil,
+        lastVoiceProcessing: Bool = false,
+        wantedVoiceProcessing: Bool = false
     ) -> Bool {
-        guard isPrepared, lastDeviceID == preferredDeviceID, !invalidated else {
+        guard isPrepared,
+              lastDeviceID == preferredDeviceID,
+              !invalidated,
+              lastVoiceProcessing == wantedVoiceProcessing else {
             return true
         }
         if let lastBoundDeviceID, let currentExpectedBoundDeviceID,
@@ -408,6 +413,50 @@ enum AudioStartPolicy {
     static func shouldSelfClean(wasAbandoned: Bool) -> Bool { wasAbandoned }
 }
 
+enum AudioVoiceProcessingStartOutcome: Equatable, Sendable {
+    case rawStarted(actualDeviceID: AudioDeviceID?)
+    case voiceProcessingStarted(actualDeviceID: AudioDeviceID?)
+    case fellBackToRaw(reason: VoiceIsolationFallbackReason, actualDeviceID: AudioDeviceID?)
+}
+
+/// Pure orchestrator for the bounded VP start with Obj-C exception capture,
+/// post-start device-ID verification, and at most one inline raw fallback retry.
+enum AudioVoiceProcessingStartRunner {
+    static func start(
+        wantedVoiceProcessing: Bool,
+        expectedDeviceID: AudioDeviceID?,
+        startVP: () throws -> AudioDeviceID?,
+        tearDownVPForFallback: () -> Void,
+        recordFallback: (VoiceIsolationFallbackReason) -> Void,
+        startRaw: () throws -> AudioDeviceID?
+    ) throws -> AudioVoiceProcessingStartOutcome {
+        guard wantedVoiceProcessing else {
+            return .rawStarted(actualDeviceID: try startRaw())
+        }
+
+        let actualDeviceID: AudioDeviceID?
+        do {
+            actualDeviceID = try ObjCExceptionBridge.catching(startVP)
+        } catch is ObjCExceptionError {
+            tearDownVPForFallback()
+            recordFallback(.objcException)
+            return .fellBackToRaw(reason: .objcException, actualDeviceID: try startRaw())
+        } catch {
+            tearDownVPForFallback()
+            recordFallback(.startFailed)
+            return .fellBackToRaw(reason: .startFailed, actualDeviceID: try startRaw())
+        }
+
+        if let expectedDeviceID, actualDeviceID != expectedDeviceID {
+            tearDownVPForFallback()
+            recordFallback(.deviceHijacked)
+            return .fellBackToRaw(reason: .deviceHijacked, actualDeviceID: try startRaw())
+        }
+
+        return .voiceProcessingStarted(actualDeviceID: actualDeviceID)
+    }
+}
+
 final class AudioRecorder: @unchecked Sendable {
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "AudioRecorder")
     private var engine = AVAudioEngine()
@@ -417,6 +466,88 @@ final class AudioRecorder: @unchecked Sendable {
     private var attachedSinkFormat: AudioFormatSignature?
     private var attachedTapFormat: AudioFormatSignature?
     private var boundCaptureDeviceID: AudioDeviceID?
+
+    private let voiceIsolationPolicy = OSAllocatedUnfairLock(initialState: VoiceIsolationPolicy(enabled: false))
+    private let isReconfiguringGraph = OSAllocatedUnfairLock(initialState: 0)
+    private let configChangeObserverLock = NSLock()
+    private var configChangeObserver: NSObjectProtocol?
+    private var preparedVoiceProcessing = false
+    private var preparedDeviceKey: String?
+
+    init() {
+        installConfigurationChangeObserver(for: engine)
+    }
+
+    static func shouldConsultWarmPool(wantedVoiceProcessing: Bool) -> Bool {
+        !wantedVoiceProcessing
+    }
+
+    func syncVoiceIsolationEnabled(_ enabled: Bool) {
+        let changed = voiceIsolationPolicy.withLock { policy -> Bool in
+            let wasEnabled = policy.isEnabled
+            policy.setEnabled(enabled)
+            return wasEnabled != enabled
+        }
+        if changed {
+            invalidatePreparedState()
+        }
+        syncVoiceIsolationTimingMarks()
+    }
+
+    private func syncVoiceIsolationTimingMarks() {
+        let snapshot = voiceIsolationPolicy.withLock { ($0.telemetryMode, $0.fallbackReason) }
+        timingMarks.setVoiceProcessingTelemetry(mode: snapshot.0, fallbackReason: snapshot.1)
+    }
+
+    private func withReconfigureGuard<T>(_ body: () throws -> T) rethrows -> T {
+        isReconfiguringGraph.withLock { $0 += 1 }
+        defer { isReconfiguringGraph.withLock { $0 -= 1 } }
+        return try body()
+    }
+
+    private func installConfigurationChangeObserver(for targetEngine: AVAudioEngine) {
+        let previous = configChangeObserverLock.withLock { () -> NSObjectProtocol? in
+            let existing = configChangeObserver
+            configChangeObserver = nil
+            return existing
+        }
+        if let previous {
+            NotificationCenter.default.removeObserver(previous)
+        }
+        let token = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: targetEngine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange()
+        }
+        configChangeObserverLock.withLock {
+            configChangeObserver = token
+        }
+    }
+
+    private func replaceEngineInstance(_ newEngine: AVAudioEngine) {
+        engine = newEngine
+        installConfigurationChangeObserver(for: newEngine)
+    }
+
+    func handleEngineConfigurationChange(at nowMs: Int64? = nil) {
+        guard isReconfiguringGraph.withLock({ $0 == 0 }) else { return }
+        invalidatePreparedState()
+        let timestampMs = nowMs ?? Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        let outcome = voiceIsolationPolicy.withLock { policy -> VoiceIsolationConfigChangeOutcome in
+            policy.recordConfigurationChange(at: timestampMs, for: policy.activeDeviceKey)
+        }
+        if outcome == .latchedFallback {
+            syncVoiceIsolationTimingMarks()
+            logger.warning("Voice isolation fell back to raw capture reason=\(VoiceIsolationFallbackReason.configChangeLoop.rawValue, privacy: .public)")
+        }
+    }
+
+    var voiceIsolationPolicySnapshotForTesting: (mode: VoiceProcessingTelemetryMode, fallbackReason: VoiceIsolationFallbackReason?, isPreparedWithVP: Bool) {
+        let snapshot = voiceIsolationPolicy.withLock { ($0.telemetryMode, $0.fallbackReason) }
+        return (snapshot.0, snapshot.1, preparedVoiceProcessing)
+    }
 
     @MainActor
     var captureInputDeviceID: AudioDeviceID? { boundCaptureDeviceID }
@@ -532,20 +663,22 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func tearDownCurrentEngineAndConverter(replaceEngine: Bool = false) {
-        stoppedGeneration = nil
-        if engine.isRunning {
-            engine.stop()
-        }
-        detachCaptureTapOrSink()
-        hasBoundInputNode = false
-        preparedBoundDeviceID = nil
-        if replaceEngine {
-            engine = AVAudioEngine()
-        }
-        exchange.withExclusiveAccess { state in
-            state.converter = nil
-            state.converterInputSampleRate = 0
-            state.converterInputChannelCount = 0
+        withReconfigureGuard {
+            stoppedGeneration = nil
+            if engine.isRunning {
+                engine.stop()
+            }
+            detachCaptureTapOrSink()
+            hasBoundInputNode = false
+            preparedBoundDeviceID = nil
+            if replaceEngine {
+                replaceEngineInstance(AVAudioEngine())
+            }
+            exchange.withExclusiveAccess { state in
+                state.converter = nil
+                state.converterInputSampleRate = 0
+                state.converterInputChannelCount = 0
+            }
         }
     }
 
@@ -560,6 +693,11 @@ final class AudioRecorder: @unchecked Sendable {
         // CoreAudio rebuild on every session. Reconfigure immediately if the
         // bound device, default input, attached sink format, or hardware nominal
         // sample rate drifted since the graph was prepared.
+        let deviceKey = preferredUID ?? preferredInputDeviceID.map { "id:\($0)" } ?? "default"
+        let desiredPath = voiceIsolationPolicy.withLock { $0.resolveDesiredPath(for: deviceKey) }
+        let wantedVP = (desiredPath == .voiceProcessing)
+        syncVoiceIsolationTimingMarks()
+
         let expectedBoundDeviceID: AudioDeviceID? = {
             if let preferredInputDeviceID { return preferredInputDeviceID }
             guard hasBoundInputNode else { return nil }
@@ -568,12 +706,12 @@ final class AudioRecorder: @unchecked Sendable {
         }()
         let liveBoundDeviceID: AudioDeviceID? = (isPrepared && hasBoundInputNode) ? currentInputDeviceID() : nil
         let currentInputFormat: AudioFormatSignature? = (isPrepared && hasBoundInputNode)
-            ? AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+            ? AudioFormatSignature(preparedVoiceProcessing ? engine.inputNode.outputFormat(forBus: 0) : engine.inputNode.inputFormat(forBus: 0))
             : nil
         let currentOutputFormat: AudioFormatSignature? = (isPrepared && hasBoundInputNode)
             ? AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
             : nil
-        let currentHardwareRate: Double? = (isPrepared && hasBoundInputNode)
+        let currentHardwareRate: Double? = (isPrepared && hasBoundInputNode && !wantedVP)
             ? (liveBoundDeviceID ?? expectedBoundDeviceID).flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
             : nil
 
@@ -588,15 +726,17 @@ final class AudioRecorder: @unchecked Sendable {
             attachedFormat: attachedSinkFormat ?? attachedTapFormat,
             currentInputFormat: currentInputFormat,
             currentOutputFormat: currentOutputFormat,
-            hardwareNominalSampleRate: currentHardwareRate
+            hardwareNominalSampleRate: currentHardwareRate,
+            lastVoiceProcessing: preparedVoiceProcessing,
+            wantedVoiceProcessing: wantedVP
         ) {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
             return
         }
         // Task-1: consult pool when reconfiguration is needed — a fresh spare
         // can be adopted without rebuilding the graph inline (device-change win).
-        // Single atomic take (K-61); misses log one line naming both UIDs (K-60).
-        if let pool = warmPool {
+        // WarmEnginePool stays strictly raw-only so idle VPIO never runs.
+        if Self.shouldConsultWarmPool(wantedVoiceProcessing: wantedVP), let pool = warmPool {
             let uid = preferredUID ?? pool.resolveUID(for: preferredInputDeviceID)
             if let graph = pool.takeIfFresh(for: uid) {
                 let isHardwareGraph = graph.inspectsLiveHardware
@@ -629,20 +769,25 @@ final class AudioRecorder: @unchecked Sendable {
                     converterSampleRate: graph.converterInputSampleRate,
                     converterChannelCount: graph.converterInputChannelCount
                 ) {
-                    tearDownCurrentEngineAndConverter()
-                    engine = graph.engine
-                    hasBoundInputNode = isHardwareGraph
-                    preparedBoundDeviceID = graphLiveBoundID
-                    if let converter = graph.converter {
-                        exchange.installPrebuiltConverter(
-                            converter,
-                            inputSampleRate: graph.converterInputSampleRate,
-                            inputChannelCount: graph.converterInputChannelCount
-                        )
+                    withReconfigureGuard {
+                        tearDownCurrentEngineAndConverter()
+                        replaceEngineInstance(graph.engine)
+                        hasBoundInputNode = isHardwareGraph
+                        preparedBoundDeviceID = graphLiveBoundID
+                        preparedVoiceProcessing = false
+                        preparedDeviceKey = deviceKey
+                        if let converter = graph.converter {
+                            exchange.installPrebuiltConverter(
+                                converter,
+                                inputSampleRate: graph.converterInputSampleRate,
+                                inputChannelCount: graph.converterInputChannelCount
+                            )
+                        }
+                        isPrepared = true
+                        preparedInputDeviceID = preferredInputDeviceID
+                        preparedStateInvalidated = false
                     }
-                    isPrepared = true
-                    preparedInputDeviceID = preferredInputDeviceID
-                    preparedStateInvalidated = false
+                    syncVoiceIsolationTimingMarks()
                     timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: preferredInputDeviceID ?? graphLiveBoundID))
                     if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph") }
                     return
@@ -667,106 +812,212 @@ final class AudioRecorder: @unchecked Sendable {
             throw AudioRecorderError.micPermissionDenied
         }
 
-        // Replace AVAudioEngine on full reconfigure so prior device AUHAL
-        // output-bus formats cannot linger across 48 kHz <-> 16 kHz switches.
-        tearDownCurrentEngineAndConverter(replaceEngine: true)
-        
-        // Log current default input device details (to confirm e.g. Logitech C920)
-        AudioDeviceDebug.logDefaultInputDeviceSummary()
-        
-        let input = engine.inputNode
-        var resolvedDefaultDeviceID: AudioDeviceID?
-        if let preferredInputDeviceID, let audioUnit = input.audioUnit {
-            var id = preferredInputDeviceID
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &id,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            guard status == noErr else {
-                throw AudioRecorderError.engineStartFailed(
-                    NSError(
-                        domain: "Kalam.AudioRecorder",
-                        code: Int(status),
-                        userInfo: [NSLocalizedDescriptionKey: "Failed to bind input device (OSStatus \(status))"]
-                    )
-                )
+        if wantedVP {
+            do {
+                try withReconfigureGuard {
+                    // Replace AVAudioEngine on every VP transition/reconfigure so
+                    // AUHAL/AUVoiceIO state never lingers across graphs.
+                    tearDownCurrentEngineAndConverter(replaceEngine: true)
+                    AudioDeviceDebug.logDefaultInputDeviceSummary()
+
+                    let input = engine.inputNode
+                    try ObjCExceptionBridge.catching {
+                        // Exact macOS VPIO order: enable VP first (replaces AUHAL
+                        // with AUVoiceIO), set min ducking, then bind device ID.
+                        try input.setVoiceProcessingEnabled(true)
+                        input.voiceProcessingOtherAudioDuckingConfiguration =
+                            AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                                enableAdvancedDucking: false,
+                                duckingLevel: .min
+                            )
+
+                        var resolvedDefaultDeviceID: AudioDeviceID?
+                        if let preferredInputDeviceID, let audioUnit = input.audioUnit {
+                            var id = preferredInputDeviceID
+                            let status = AudioUnitSetProperty(
+                                audioUnit,
+                                kAudioOutputUnitProperty_CurrentDevice,
+                                kAudioUnitScope_Global,
+                                0,
+                                &id,
+                                UInt32(MemoryLayout<AudioDeviceID>.size)
+                            )
+                            guard status == noErr else {
+                                throw AudioRecorderError.engineStartFailed(
+                                    NSError(
+                                        domain: "Kalam.AudioRecorder",
+                                        code: Int(status),
+                                        userInfo: [NSLocalizedDescriptionKey: "Failed to bind input device (OSStatus \(status))"]
+                                    )
+                                )
+                            }
+                        } else if preferredInputDeviceID == nil {
+                            let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
+                            if qStatus == noErr, def != kAudioObjectUnknown {
+                                resolvedDefaultDeviceID = def
+                                if let audioUnit = input.audioUnit {
+                                    var id = def
+                                    let bindStatus = AudioUnitSetProperty(
+                                        audioUnit,
+                                        kAudioOutputUnitProperty_CurrentDevice,
+                                        kAudioUnitScope_Global,
+                                        0,
+                                        &id,
+                                        UInt32(MemoryLayout<AudioDeviceID>.size)
+                                    )
+                                    if bindStatus != noErr, KalamDiagnosticFlags.verboseAudio {
+                                        logger.debug("Default input explicit bind skipped osStatus=\(Int(bindStatus), privacy: .public)")
+                                    }
+                                }
+                            }
+                        }
+
+                        let boundDeviceID = currentInputDeviceID() ?? resolvedDefaultDeviceID
+                        timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: boundDeviceID))
+
+                        let vpFormat = input.outputFormat(forBus: 0)
+                        guard vpFormat.channelCount > 0, vpFormat.sampleRate > 0 else {
+                            throw AudioRecorderError.invalidInputFormat
+                        }
+
+                        // Skip device ring-buffer shrink while VP is active to avoid
+                        // provoking VPIO reconfiguration storms.
+                        engine.prepare()
+
+                        let postPrepareFormat = input.outputFormat(forBus: 0)
+                        guard postPrepareFormat.channelCount > 0, postPrepareFormat.sampleRate > 0 else {
+                            throw AudioRecorderError.invalidInputFormat
+                        }
+
+                        hasBoundInputNode = true
+                        isPrepared = true
+                        preparedVoiceProcessing = true
+                        preparedDeviceKey = deviceKey
+                        preparedInputDeviceID = preferredInputDeviceID
+                        preparedBoundDeviceID = boundDeviceID
+                    }
+                }
+                syncVoiceIsolationTimingMarks()
+                return
+            } catch {
+                let reason: VoiceIsolationFallbackReason = (error is ObjCExceptionError) ? .objcException : .enableThrew
+                voiceIsolationPolicy.withLock { $0.recordFailure(reason, for: deviceKey) }
+                syncVoiceIsolationTimingMarks()
+                logger.warning("Voice isolation fell back to raw capture reason=\(reason.rawValue, privacy: .public)")
+                tearDownCurrentEngineAndConverter(replaceEngine: true)
+                preparedVoiceProcessing = false
+                try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: preferredUID, warmPool: warmPool)
+                return
             }
-        } else if preferredInputDeviceID == nil {
-            // Best-effort bind to the physical default input device so macOS
-            // does not wrap a 16 kHz USB mic inside a 48 kHz CADefaultDeviceAggregate.
-            let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
-            if qStatus == noErr, def != kAudioObjectUnknown {
-                resolvedDefaultDeviceID = def
-                if let audioUnit = input.audioUnit {
-                    var id = def
-                    let bindStatus = AudioUnitSetProperty(
-                        audioUnit,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &id,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
+        }
+
+        try withReconfigureGuard {
+            // Replace AVAudioEngine on full reconfigure so prior device AUHAL
+            // output-bus formats cannot linger across 48 kHz <-> 16 kHz switches.
+            tearDownCurrentEngineAndConverter(replaceEngine: true)
+            
+            // Log current default input device details (to confirm e.g. Logitech C920)
+            AudioDeviceDebug.logDefaultInputDeviceSummary()
+            
+            let input = engine.inputNode
+            var resolvedDefaultDeviceID: AudioDeviceID?
+            if let preferredInputDeviceID, let audioUnit = input.audioUnit {
+                var id = preferredInputDeviceID
+                let status = AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &id,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                guard status == noErr else {
+                    throw AudioRecorderError.engineStartFailed(
+                        NSError(
+                            domain: "Kalam.AudioRecorder",
+                            code: Int(status),
+                            userInfo: [NSLocalizedDescriptionKey: "Failed to bind input device (OSStatus \(status))"]
+                        )
                     )
-                    if bindStatus != noErr, KalamDiagnosticFlags.verboseAudio {
-                        logger.debug("Default input explicit bind skipped osStatus=\(Int(bindStatus), privacy: .public)")
+                }
+            } else if preferredInputDeviceID == nil {
+                // Best-effort bind to the physical default input device so macOS
+                // does not wrap a 16 kHz USB mic inside a 48 kHz CADefaultDeviceAggregate.
+                let (def, qStatus) = AudioDeviceDebug.defaultInputDeviceID()
+                if qStatus == noErr, def != kAudioObjectUnknown {
+                    resolvedDefaultDeviceID = def
+                    if let audioUnit = input.audioUnit {
+                        var id = def
+                        let bindStatus = AudioUnitSetProperty(
+                            audioUnit,
+                            kAudioOutputUnitProperty_CurrentDevice,
+                            kAudioUnitScope_Global,
+                            0,
+                            &id,
+                            UInt32(MemoryLayout<AudioDeviceID>.size)
+                        )
+                        if bindStatus != noErr, KalamDiagnosticFlags.verboseAudio {
+                            logger.debug("Default input explicit bind skipped osStatus=\(Int(bindStatus), privacy: .public)")
+                        }
                     }
                 }
             }
-        }
 
-        // K-49 lever (a): best-effort device-ring shrink on whichever device
-        // the graph is bound to (preferred or system default input).
-        let boundDeviceID: AudioDeviceID?
-        if let currentBound = currentInputDeviceID() {
-            boundDeviceID = currentBound
-        } else if let resolvedDefaultDeviceID {
-            boundDeviceID = resolvedDefaultDeviceID
-        } else {
-            boundDeviceID = nil
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bound-device query failed") }
-        }
-        // Task 0: classify the bound device's transport once per graph build
-        // (built-in / usb / bluetooth) so baseline logs are route-filterable.
-        let boundTransportTag = AudioTransportTag.label(forDeviceID: boundDeviceID)
-        timingMarks.setTransportTag(boundTransportTag)
-        if boundTransportTag == "bluetooth" {
-            // HFP/SCO streams renegotiate on open — reconfiguring the
-            // device ring mid-flip drops tap callbacks (HAL overload).
-            // The shrink is a latency lever only; Bluetooth keeps its default.
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bluetooth transport (HFP setup protection)") }
-        } else if let boundDeviceID {
-            let rate = Self.nominalSampleRate(for: boundDeviceID) ?? 48_000
-            let requestedFrames = Self.targetRingBufferFrames(sampleRate: rate, transportTag: boundTransportTag) ?? 256
-            if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID, requestedFrames: requestedFrames) {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public) requested=\(requestedFrames, privacy: .public)") }
+            // K-49 lever (a): best-effort device-ring shrink on whichever device
+            // the graph is bound to (preferred or system default input).
+            let boundDeviceID: AudioDeviceID?
+            if let currentBound = currentInputDeviceID() {
+                boundDeviceID = currentBound
+            } else if let resolvedDefaultDeviceID {
+                boundDeviceID = resolvedDefaultDeviceID
             } else {
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer shrink failed (set or read-back); leaving device default") }
+                boundDeviceID = nil
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bound-device query failed") }
             }
-        }
+            // Task 0: classify the bound device's transport once per graph build
+            // (built-in / usb / bluetooth) so baseline logs are route-filterable.
+            let boundTransportTag = AudioTransportTag.label(forDeviceID: boundDeviceID)
+            timingMarks.setTransportTag(boundTransportTag)
+            if boundTransportTag == "bluetooth" {
+                // HFP/SCO streams renegotiate on open — reconfiguring the
+                // device ring mid-flip drops tap callbacks (HAL overload).
+                // The shrink is a latency lever only; Bluetooth keeps its default.
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring shrink skipped: bluetooth transport (HFP setup protection)") }
+            } else if let boundDeviceID {
+                let rate = Self.nominalSampleRate(for: boundDeviceID) ?? 48_000
+                let requestedFrames = Self.targetRingBufferFrames(sampleRate: rate, transportTag: boundTransportTag) ?? 256
+                if let applied = Self.shrinkDeviceRingBuffer(deviceID: boundDeviceID, requestedFrames: requestedFrames) {
+                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer applied frames=\(applied, privacy: .public) requested=\(requestedFrames, privacy: .public)") }
+                } else {
+                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Device ring buffer shrink failed (set or read-back); leaving device default") }
+                }
+            }
 
-        let inputFormat = input.inputFormat(forBus: 0)
-        
-        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
-            throw AudioRecorderError.invalidInputFormat
+            let inputFormat = input.inputFormat(forBus: 0)
+            
+            guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
+                throw AudioRecorderError.invalidInputFormat
+            }
+            
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Input format sampleRate=\(inputFormat.sampleRate, privacy: .public) channels=\(inputFormat.channelCount, privacy: .public)") }
+            
+            // Prepare engine but don't start it yet - we'll start it when recording begins
+            try ObjCExceptionBridge.catching {
+                engine.prepare()
+            }
+            let postPrepareFormat = input.inputFormat(forBus: 0)
+            guard postPrepareFormat.channelCount > 0, postPrepareFormat.sampleRate > 0 else {
+                throw AudioRecorderError.invalidInputFormat
+            }
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine prepared tapBufferSize=\(self.tapBufferSizeFrames, privacy: .public)") }
+            hasBoundInputNode = true
+            isPrepared = true
+            preparedVoiceProcessing = false
+            preparedDeviceKey = deviceKey
+            preparedInputDeviceID = preferredInputDeviceID
+            preparedBoundDeviceID = boundDeviceID
         }
-        
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("Input format sampleRate=\(inputFormat.sampleRate, privacy: .public) channels=\(inputFormat.channelCount, privacy: .public)") }
-        
-        // Prepare engine but don't start it yet - we'll start it when recording begins
-        engine.prepare()
-        let postPrepareFormat = input.inputFormat(forBus: 0)
-        guard postPrepareFormat.channelCount > 0, postPrepareFormat.sampleRate > 0 else {
-            throw AudioRecorderError.invalidInputFormat
-        }
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine prepared tapBufferSize=\(self.tapBufferSizeFrames, privacy: .public)") }
-        hasBoundInputNode = true
-        isPrepared = true
-        preparedInputDeviceID = preferredInputDeviceID
-        preparedBoundDeviceID = boundDeviceID
+        syncVoiceIsolationTimingMarks()
     }
 
     /// Forces the next `prepare()` call to fully rebuild the audio graph
@@ -837,7 +1088,7 @@ final class AudioRecorder: @unchecked Sendable {
     
     @discardableResult
     private func attachSinkNodeIfPossible() -> Bool {
-        let sinkFormat = engine.inputNode.inputFormat(forBus: 0)
+        let sinkFormat = preparedVoiceProcessing ? engine.inputNode.outputFormat(forBus: 0) : engine.inputNode.inputFormat(forBus: 0)
         let sinkSignature = AudioFormatSignature(sinkFormat)
         guard sinkSignature.isValid else { return false }
 
@@ -847,7 +1098,7 @@ final class AudioRecorder: @unchecked Sendable {
                 attachedFormat: attachedSinkFormat,
                 liveInputBusFormat: sinkSignature,
                 liveOutputBusFormat: outputSignature,
-                hardwareNominalSampleRate: currentInputDeviceID().flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) },
+                hardwareNominalSampleRate: preparedVoiceProcessing ? nil : currentInputDeviceID().flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) },
                 converterFormat: exchange.converterFormatInfo,
                 expectedDeviceID: preparedInputDeviceID,
                 liveBoundDeviceID: currentInputDeviceID()
@@ -887,7 +1138,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func installFallbackTapIfNeeded() {
         guard sinkNode == nil, !tapInstalled else { return }
-        let tapFormat = engine.inputNode.inputFormat(forBus: 0)
+        let tapFormat = preparedVoiceProcessing ? engine.inputNode.outputFormat(forBus: 0) : engine.inputNode.inputFormat(forBus: 0)
         let tapSignature = AudioFormatSignature(tapFormat)
         guard tapSignature.isValid else { return }
         if KalamDiagnosticFlags.verboseAudio {
@@ -972,9 +1223,9 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func probeLiveCaptureFormat() -> LiveFormatProbeSnapshot {
         let liveBoundID = currentInputDeviceID()
-        let liveInput = AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
         let liveOutput = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
-        let hardwareRate = liveBoundID.flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
+        let liveInput = preparedVoiceProcessing ? liveOutput : AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+        let hardwareRate = preparedVoiceProcessing ? nil : liveBoundID.flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
         return LiveFormatProbeSnapshot(
             attachedFormat: attachedSinkFormat ?? attachedTapFormat,
             liveInputBusFormat: liveInput,
@@ -1003,27 +1254,73 @@ final class AudioRecorder: @unchecked Sendable {
         }
 
         if !engine.isRunning {
-            do {
-                try engine.start()
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started for recording") }
-                let liveOutputFormat = engine.inputNode.outputFormat(forBus: 0)
-                let liveInputBusFormat = engine.inputNode.inputFormat(forBus: 0)
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Live input output format sampleRate=\(liveOutputFormat.sampleRate, privacy: .public) channels=\(liveOutputFormat.channelCount, privacy: .public)") }
-                if KalamDiagnosticFlags.verboseAudio { logger.debug("Live input bus format sampleRate=\(liveInputBusFormat.sampleRate, privacy: .public) channels=\(liveInputBusFormat.channelCount, privacy: .public)") }
-            } catch {
-                // One recovery attempt: invalidate the stale graph binding
-                // (sleep/wake, dock reconnect) and retry from a fresh prepare.
-                logger.warning("Audio engine start failed code=\((error as NSError).code, privacy: .public); attempting re-prepare")
-                detachCaptureTapOrSink()
-                invalidatePreparedState()
-                do {
-                    try prepare(preferredInputDeviceID: preparedInputDeviceID)
-                    _ = attachSinkNodeIfPossible()
+            let expectedDeviceID: AudioDeviceID? = {
+                if let preparedInputDeviceID { return preparedInputDeviceID }
+                let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
+                return (status == noErr && def != kAudioObjectUnknown) ? def : nil
+            }()
+            let wasStartingVP = preparedVoiceProcessing
+            let startOutcome = try AudioVoiceProcessingStartRunner.start(
+                wantedVoiceProcessing: wasStartingVP,
+                expectedDeviceID: expectedDeviceID,
+                startVP: { [self] in
                     try engine.start()
-                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started after re-prepare") }
-                } catch {
-                    throw AudioRecorderError.engineStartFailed(error)
+                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started with voice processing") }
+                    return currentInputDeviceID()
+                },
+                tearDownVPForFallback: { [self] in
+                    withReconfigureGuard {
+                        if engine.isRunning { engine.stop() }
+                        detachCaptureTapOrSink()
+                        invalidatePreparedState()
+                        replaceEngineInstance(AVAudioEngine())
+                        preparedVoiceProcessing = false
+                    }
+                },
+                recordFallback: { [self] reason in
+                    voiceIsolationPolicy.withLock { $0.recordFailure(reason, for: preparedDeviceKey) }
+                    syncVoiceIsolationTimingMarks()
+                    logger.warning("Voice isolation fell back to raw capture reason=\(reason.rawValue, privacy: .public)")
+                },
+                startRaw: { [self] in
+                    if wasStartingVP {
+                        do {
+                            try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
+                            _ = attachSinkNodeIfPossible()
+                            try engine.start()
+                            return currentInputDeviceID()
+                        } catch {
+                            throw AudioRecorderError.engineStartFailed(error)
+                        }
+                    }
+                    do {
+                        try engine.start()
+                        if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started for recording") }
+                        let liveOutputFormat = engine.inputNode.outputFormat(forBus: 0)
+                        let liveInputBusFormat = engine.inputNode.inputFormat(forBus: 0)
+                        if KalamDiagnosticFlags.verboseAudio { logger.debug("Live input output format sampleRate=\(liveOutputFormat.sampleRate, privacy: .public) channels=\(liveOutputFormat.channelCount, privacy: .public)") }
+                        if KalamDiagnosticFlags.verboseAudio { logger.debug("Live input bus format sampleRate=\(liveInputBusFormat.sampleRate, privacy: .public) channels=\(liveInputBusFormat.channelCount, privacy: .public)") }
+                        return currentInputDeviceID()
+                    } catch {
+                        // One recovery attempt: invalidate the stale graph binding
+                        // (sleep/wake, dock reconnect) and retry from a fresh prepare.
+                        logger.warning("Audio engine start failed code=\((error as NSError).code, privacy: .public); attempting re-prepare")
+                        detachCaptureTapOrSink()
+                        invalidatePreparedState()
+                        do {
+                            try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
+                            _ = attachSinkNodeIfPossible()
+                            try engine.start()
+                            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started after re-prepare") }
+                            return currentInputDeviceID()
+                        } catch {
+                            throw AudioRecorderError.engineStartFailed(error)
+                        }
+                    }
                 }
+            )
+            if case .fellBackToRaw = startOutcome {
+                syncVoiceIsolationTimingMarks()
             }
         }
 
@@ -1277,9 +1574,9 @@ final class AudioRecorder: @unchecked Sendable {
                   currentInputDeviceID() == device,
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
             if let attached = attachedSinkFormat ?? attachedTapFormat {
-                let liveInput = AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
                 let liveOutput = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
-                let hardwareRate = AudioDeviceDebug.nominalSampleRate(for: device)
+                let liveInput = preparedVoiceProcessing ? liveOutput : AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
+                let hardwareRate = preparedVoiceProcessing ? nil : AudioDeviceDebug.nominalSampleRate(for: device)
                 if AudioCaptureFormatValidation.validateLiveCapture(
                     attachedFormat: attached,
                     liveInputBusFormat: liveInput,
@@ -1697,6 +1994,13 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     deinit {
+        if let observer = configChangeObserverLock.withLock({ () -> NSObjectProtocol? in
+            let old = configChangeObserver
+            configChangeObserver = nil
+            return old
+        }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if engine.isRunning {
             engine.stop()
         }
@@ -1709,6 +2013,20 @@ final class AudioRecorder: @unchecked Sendable {
 extension AudioRecorder {
     func setTransportTagForTesting(_ tag: String) {
         timingMarks.setTransportTag(tag)
+    }
+
+    func seedActiveVoiceIsolationDeviceForTesting(_ deviceKey: String?) {
+        voiceIsolationPolicy.withLock { _ = $0.resolveDesiredPath(for: deviceKey) }
+        preparedDeviceKey = deviceKey
+        syncVoiceIsolationTimingMarks()
+    }
+
+    func clearPreparedStateInvalidationForTesting() {
+        preparedStateInvalidated = false
+    }
+
+    func performWithReconfigureGuardForTesting(_ body: () -> Void) {
+        withReconfigureGuard(body)
     }
 }
 #endif

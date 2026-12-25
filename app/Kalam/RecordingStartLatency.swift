@@ -57,6 +57,8 @@ struct SessionTimingSnapshot: Sendable, Equatable {
     var engineStartAt: ContinuousClock.Instant?
     var firstBufferAt: ContinuousClock.Instant?
     var transportTag: String
+    var voiceProcessingMode: VoiceProcessingTelemetryMode = .off
+    var voiceProcessingFallbackReason: VoiceIsolationFallbackReason? = nil
 }
 
 /// One-time-per-session timing stamps shared between the main actor (session
@@ -79,6 +81,8 @@ final class SessionTimingMarks: @unchecked Sendable {
     private var engineStartAt: ContinuousClock.Instant?
     private var firstBufferAt: ContinuousClock.Instant?
     private var transportTag: String
+    private var voiceProcessingMode: VoiceProcessingTelemetryMode = .off
+    private var voiceProcessingFallbackReason: VoiceIsolationFallbackReason? = nil
 
     init(initialTransportTag: String = AudioTransportTag.unknown) {
         self.transportTag = initialTransportTag
@@ -116,13 +120,25 @@ final class SessionTimingMarks: @unchecked Sendable {
         transportTag = tag
     }
 
+    func setVoiceProcessingTelemetry(
+        mode: VoiceProcessingTelemetryMode,
+        fallbackReason: VoiceIsolationFallbackReason?
+    ) {
+        os_unfair_lock_lock(&mutex)
+        defer { os_unfair_lock_unlock(&mutex) }
+        voiceProcessingMode = mode
+        voiceProcessingFallbackReason = fallbackReason
+    }
+
     func snapshot() -> SessionTimingSnapshot {
         os_unfair_lock_lock(&mutex)
         defer { os_unfair_lock_unlock(&mutex) }
         return SessionTimingSnapshot(
             engineStartAt: engineStartAt,
             firstBufferAt: firstBufferAt,
-            transportTag: transportTag
+            transportTag: transportTag,
+            voiceProcessingMode: voiceProcessingMode,
+            voiceProcessingFallbackReason: voiceProcessingFallbackReason
         )
     }
 }
