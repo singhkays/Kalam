@@ -881,6 +881,19 @@ final class AudioRecorder: @unchecked Sendable {
                             throw AudioRecorderError.invalidInputFormat
                         }
 
+                        preparedVoiceProcessing = true
+                        preparedInputDeviceID = preferredInputDeviceID
+                        preparedBoundDeviceID = boundDeviceID
+
+                        // On macOS, AUVoiceIO locks inputNode's internal srcFormat
+                        // once engine.prepare() initializes the aggregate unit, so
+                        // the mono sink must be attached before engine.prepare().
+                        if Self.shouldAttachSinkBeforePrepare(voiceProcessingEnabled: true) {
+                            guard try attachSinkNodeOrThrow() else {
+                                throw AudioRecorderError.invalidInputFormat
+                            }
+                        }
+
                         // Skip device ring-buffer shrink while VP is active to avoid
                         // provoking VPIO reconfiguration storms.
                         engine.prepare()
@@ -892,10 +905,7 @@ final class AudioRecorder: @unchecked Sendable {
 
                         hasBoundInputNode = true
                         isPrepared = true
-                        preparedVoiceProcessing = true
                         preparedDeviceKey = deviceKey
-                        preparedInputDeviceID = preferredInputDeviceID
-                        preparedBoundDeviceID = boundDeviceID
                     }
                 }
                 syncVoiceIsolationTimingMarks()
@@ -1111,8 +1121,27 @@ final class AudioRecorder: @unchecked Sendable {
         return monoFormat
     }
 
+    nonisolated static func shouldAttachSinkBeforePrepare(voiceProcessingEnabled: Bool) -> Bool {
+        voiceProcessingEnabled
+    }
+
+    nonisolated static func shouldRebuildWholeGraphOnFormatMismatch(
+        voiceProcessingEnabled: Bool,
+        reason: AudioCaptureFormatValidation.MismatchReason
+    ) -> Bool {
+        if voiceProcessingEnabled {
+            return true
+        }
+        switch reason {
+        case .boundDeviceDiverged, .hardwareSampleRateDiverged, .invalidLiveInputFormat:
+            return true
+        case .attachedSinkDivergedFromInputBus, .outputBusDivergedFromInputBus, .converterDivergedFromSink:
+            return false
+        }
+    }
+
     @discardableResult
-    private func attachSinkNodeIfPossible() -> Bool {
+    private func attachSinkNodeOrThrow() throws -> Bool {
         let sinkFormat = Self.preferredCaptureFormat(
             voiceProcessingEnabled: preparedVoiceProcessing,
             inputBusFormat: engine.inputNode.inputFormat(forBus: 0),
@@ -1149,8 +1178,18 @@ final class AudioRecorder: @unchecked Sendable {
             self?.process(audioBufferList: audioBufferList, frameCount: frameCount, format: sinkFormat)
             return noErr
         }
-        engine.attach(sink)
-        engine.connect(engine.inputNode, to: sink, format: sinkFormat)
+        do {
+            try ObjCExceptionBridge.catching {
+                engine.attach(sink)
+                engine.connect(engine.inputNode, to: sink, format: sinkFormat)
+            }
+        } catch {
+            if sink.engine != nil {
+                engine.disconnectNodeInput(sink)
+                engine.detach(sink)
+            }
+            throw error
+        }
         sinkNode = sink
         attachedSinkFormat = sinkSignature
 
@@ -1162,6 +1201,16 @@ final class AudioRecorder: @unchecked Sendable {
             logger.debug("Converter pre-built ok=\(prebuilt, privacy: .public) inputSampleRate=\(sinkFormat.sampleRate, privacy: .public)")
         }
         return true
+    }
+
+    @discardableResult
+    private func attachSinkNodeIfPossible() -> Bool {
+        do {
+            return try attachSinkNodeOrThrow()
+        } catch {
+            logger.warning("AVAudioSinkNode attach failed code=\((error as NSError).code, privacy: .public)")
+            return false
+        }
     }
 
     private func installFallbackTapIfNeeded() {
@@ -1176,8 +1225,15 @@ final class AudioRecorder: @unchecked Sendable {
         if KalamDiagnosticFlags.verboseAudio {
             logger.debug("Installing fallback tap sampleRate=\(tapFormat.sampleRate, privacy: .public) channels=\(tapFormat.channelCount, privacy: .public)")
         }
-        engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
-            self?.process(buffer: buffer)
+        do {
+            try ObjCExceptionBridge.catching {
+                engine.inputNode.installTap(onBus: 0, bufferSize: tapBufferSizeFrames, format: tapFormat) { [weak self] (buffer, _) in
+                    self?.process(buffer: buffer)
+                }
+            }
+        } catch {
+            logger.warning("Fallback tap install failed code=\((error as NSError).code, privacy: .public)")
+            return
         }
         tapInstalled = true
         attachedTapFormat = tapSignature
@@ -1278,7 +1334,7 @@ final class AudioRecorder: @unchecked Sendable {
         // Prefer AVAudioSinkNode over installTap to receive true HAL render slices
         // (~10 ms) instead of ~90 ms coalesced tap bursts. Always verify an
         // already-attached sink still matches the current input bus format.
-        if !tapInstalled {
+        if !tapInstalled && !preparedVoiceProcessing {
             if !attachSinkNodeIfPossible(), KalamDiagnosticFlags.verboseAudio {
                 logger.debug("Deferring sink attach: input format not yet valid")
             }
@@ -1295,6 +1351,11 @@ final class AudioRecorder: @unchecked Sendable {
                 wantedVoiceProcessing: wasStartingVP,
                 expectedDeviceID: expectedDeviceID,
                 startVP: { [self] in
+                    if !tapInstalled {
+                        guard try attachSinkNodeOrThrow() else {
+                            throw AudioRecorderError.invalidInputFormat
+                        }
+                    }
                     try engine.start()
                     if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started with voice processing") }
                     return currentInputDeviceID()
@@ -1375,12 +1436,12 @@ final class AudioRecorder: @unchecked Sendable {
                 detachCaptureTapOrSink()
                 exchange.resetForFormatRebuild(maxSamples: maxSamples)
                 timingMarks.beginSession()
-                switch reason {
-                case .boundDeviceDiverged, .hardwareSampleRateDiverged, .invalidLiveInputFormat:
+                if Self.shouldRebuildWholeGraphOnFormatMismatch(
+                    voiceProcessingEnabled: preparedVoiceProcessing,
+                    reason: reason
+                ) {
                     invalidatePreparedState()
-                    try prepare(preferredInputDeviceID: preparedInputDeviceID)
-                case .attachedSinkDivergedFromInputBus, .outputBusDivergedFromInputBus, .converterDivergedFromSink:
-                    break
+                    try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
                 }
                 if !attachSinkNodeIfPossible() {
                     installFallbackTapIfNeeded()

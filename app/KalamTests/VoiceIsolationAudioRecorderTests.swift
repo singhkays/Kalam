@@ -325,6 +325,44 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         let nonZeroCount = samples.filter { abs($0) > 0.0001 }.count
         XCTAssertGreaterThan(nonZeroCount, 0)
     }
+
+    func testVoiceProcessingAttachesSinkBeforePrepareAndRebuildsWholeGraphOnMismatch() {
+        XCTAssertTrue(AudioRecorder.shouldAttachSinkBeforePrepare(voiceProcessingEnabled: true))
+        XCTAssertFalse(AudioRecorder.shouldAttachSinkBeforePrepare(voiceProcessingEnabled: false))
+
+        XCTAssertTrue(AudioRecorder.shouldRebuildWholeGraphOnFormatMismatch(
+            voiceProcessingEnabled: true,
+            reason: .attachedSinkDivergedFromInputBus
+        ))
+        XCTAssertTrue(AudioRecorder.shouldRebuildWholeGraphOnFormatMismatch(
+            voiceProcessingEnabled: true,
+            reason: .outputBusDivergedFromInputBus
+        ))
+        XCTAssertTrue(AudioRecorder.shouldRebuildWholeGraphOnFormatMismatch(
+            voiceProcessingEnabled: true,
+            reason: .converterDivergedFromSink
+        ))
+
+        XCTAssertFalse(AudioRecorder.shouldRebuildWholeGraphOnFormatMismatch(
+            voiceProcessingEnabled: false,
+            reason: .attachedSinkDivergedFromInputBus
+        ))
+        XCTAssertTrue(AudioRecorder.shouldRebuildWholeGraphOnFormatMismatch(
+            voiceProcessingEnabled: false,
+            reason: .boundDeviceDiverged
+        ))
+    }
+
+    func testObjCExceptionDuringSinkConnectIsCaughtNotFatal() {
+        let engine = AVAudioEngine()
+        let unattachedNode = AVAudioPlayerNode()
+
+        XCTAssertThrowsError(try ObjCExceptionBridge.catching {
+            engine.connect(unattachedNode, to: engine.mainMixerNode, format: nil)
+        }) { error in
+            XCTAssertTrue(error is ObjCExceptionError)
+        }
+    }
 }
 
 private final class NoopCancellable: WarmEnginePoolCancellable {
