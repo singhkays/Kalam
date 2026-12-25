@@ -71,6 +71,30 @@ Models the multi-pass deterministic cleanup + §2.4 polish pipeline over a bound
 
 Verified automatically by `TextCleanupPolishModelTests` (via `./scripts/test-engine.sh`), including 5 fault-injection pins.
 
+## 4. Apple Voice Processing / Voice Isolation (`VoiceIsolation.tla`)
+
+Models `VoiceIsolationPolicy`, raw-only `WarmEnginePool` interaction, post-`engine.start()` `kAudioOutputUnitProperty_CurrentDevice` verification, single inline VP → raw fallback inside `AudioRecorder`'s bounded start, and the sliding-window `AVAudioEngineConfigurationChange` storm latch (`>3` events in `30 s`).
+
+| TLA+ Variable / Action | Swift Source |
+|---|---|
+| `flag`, `vpPolicy`, `policyDevice`, `reconfigCount`, `ToggleFlag`, `SwitchDevice`, `ExternalConfigChangeVP`, `WindowExpire` | [`VoiceIsolationPolicy.swift`](../../Kalam/Services/VoiceIsolationPolicy.swift) |
+| `preparedGraph`, `preparedDevice`, `engineState`, `boundDevice`, `attemptOutcome`, `fallbackUsedInAttempt`, `VPStart*`, `RawStart*`, `FinishSelfClean` | [`AudioRecorder.swift`](../../Kalam/Services/AudioRecorder.swift) |
+| `warmPoolSpare` (`none` / `raw`) | [`WarmEnginePool.swift`](../../Kalam/Services/WarmEnginePool.swift) |
+
+### Invariants
+
+1. **`TypeOK`** — All variables remain within declared domains.
+2. **`NoIdleVPIOSpare`** — `WarmEnginePool` never caches a VP-enabled engine while idle (`warmPoolSpare /= "vp"`).
+3. **`NoWrongDeviceRunning`** — Any running engine is bound to the expected `targetDevice`.
+4. **`FallbackHonored`** — While latched in `fallback` for `targetDevice`, VP is never started or run until device change or flag toggle.
+5. **`FlagOffMeansNoVP`** — When `flag = FALSE`, VP is never started or run.
+6. **`GraphModeMatchesPolicy`** — `running_vp` implies `flag`, `vpPolicy = "active"`, `policyDevice = targetDevice`, and `preparedGraph = "vp"`.
+7. **`NoUnattendedRunningEngine`** — Timed-out, failed, or superseded attempts never leave the engine running.
+8. **`ConfigStormBoundsRetries`** — Exceeding `MaxReconfigures` (`3`) in the 30 s sliding window latches `vpPolicy = "fallback"`.
+9. **`BoundedSingleFallbackRetry`** — At most one inline VP → raw fallback retry occurs per bounded start attempt.
+
+Verified automatically by `VoiceIsolationTLAInvariantTests` (exhaustive BFS + Swift `VoiceIsolationPolicy` refinement + fault-injection checks) with zero external dependencies.
+
 ## Optional Local TLC Invocation
 
 If you happen to have `tla2tools.jar` installed locally:
@@ -79,4 +103,5 @@ If you happen to have `tla2tools.jar` installed locally:
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config KalamLifecycle.cfg KalamLifecycle.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config PauseChunkSeamRedecode.cfg PauseChunkSeamRedecode.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config TextCleanupPolish.cfg TextCleanupPolish.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config VoiceIsolation.cfg VoiceIsolation.tla
 ```
