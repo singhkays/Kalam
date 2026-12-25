@@ -16,7 +16,7 @@ final class ChunkedTranscriptProcessingTests: XCTestCase {
             ("dictionary", ["check with open", "ai tomorrow"], "check with OpenAI tomorrow"),
             ("currency", ["the total is two hundred and", "thirty five dollars"], "the total is $235"),
             ("decimal", ["the version is two point", "five."], "the version is 2.5."),
-            ("date", ["the meeting is january", "fifth twenty twenty five."], "the meeting is january 5 2025."),
+            ("date", ["the meeting is january", "fifth twenty twenty five."], "the meeting is January 5 2025."),
             ("correction", ["save the report. book Friday scratch", "that book Monday"], "save the report. book Monday"),
             ("repeated word", ["it was very", "very good"], "it was very very good"),
             ("repeated digits", ["the code is nine nine", "nine nine"], "the code is nine nine nine nine"),

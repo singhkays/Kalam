@@ -6,13 +6,16 @@ public struct TextCleanupStats: Equatable, Sendable {
     public var backtrackEdits: Int = 0
     public var listItemsFormatted: Int = 0
     public var punctuationEdits: Int = 0
+    /// Subset of punctuationEdits.
+    public var sentenceBoundaryEdits: Int = 0
+    public var properNounEdits: Int = 0
 
     public var durationMs: Double = 0
 
     public var hexCleanupApplied: Bool = false
 
     public var totalEdits: Int {
-        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits
+        fillerRemovals + backtrackEdits + listItemsFormatted + punctuationEdits + properNounEdits
     }
 
     public init() {}
@@ -29,7 +32,33 @@ public struct TextCleanupResult: Sendable {
 }
 
 public struct TextCleanupEngine: Sendable {
+    public var repairSentenceBoundaries = false
+    /// Also consider English infinitive fragments and dangling-word periods when boundary repair is enabled.
+    public var linguisticPolish = false
+    /// Restore capitalization of unambiguous proper nouns (days, months, languages, places).
+    public var restoreProperNouns = false
+    /// Lowercased word tokens that proper-noun restoration must skip (e.g. case-sensitive dictionary triggers).
+    public var protectedLowercaseTerms: Set<String> = []
+    /// Lowercased leading word tokens whose capitalization survives mid-sentence boundary joins.
+    public var protectedLeadingWords: Set<String> = []
+
     public init() {}
+
+    /// Production preset with §2.4 polish enabled (dangling-word pause-period
+    /// repair and conservative proper-noun restoration). Default `init()` keeps
+    /// opt-in flags `false` for backward compatibility with existing unit tests.
+    public static func production(
+        protectedLeadingWords: Set<String> = [],
+        protectedLowercaseTerms: Set<String> = []
+    ) -> TextCleanupEngine {
+        var engine = TextCleanupEngine()
+        engine.repairSentenceBoundaries = true
+        engine.linguisticPolish = true
+        engine.restoreProperNouns = true
+        engine.protectedLeadingWords = protectedLeadingWords
+        engine.protectedLowercaseTerms = protectedLowercaseTerms
+        return engine
+    }
 
     public func clean(
         _ text: String, configuration: TextCleanupConfiguration, timings: [TranscriptTiming] = []
@@ -55,7 +84,15 @@ public struct TextCleanupEngine: Sendable {
 
         var out = input
         var stats = TextCleanupStats()
-        var pauses = TranscriptPauses(alignedTo: transcript, enabled: configuration.backtrack)
+        var sharedTagger: NLTagger? = nil
+        var pauses = TranscriptPauses(
+            alignedTo: transcript,
+            enabled: configuration.backtrack,
+            repairBoundaries: repairSentenceBoundaries && configuration.punctuation,
+            linguisticPolish: linguisticPolish,
+            protectedLeadingWords: protectedLeadingWords,
+            tagger: &sharedTagger
+        )
 
         if configuration.removeFillers {
             let (updated, count) = removeFillers(in: out, pauses: &pauses)
@@ -69,16 +106,33 @@ public struct TextCleanupEngine: Sendable {
             stats.backtrackEdits = count
         }
 
+        // Keep original clause boundaries available to spoken corrections.
+        stats.sentenceBoundaryEdits = pauses.repairBoundaries(in: &out)
+
         if configuration.listFormatting {
             let (updated, count) = formatNumberedList(in: out)
             out = updated
             stats.listItemsFormatted = count
         }
 
+        var cachedProtectedSpans: [ProtectedSpan]? = nil
         if configuration.punctuation {
-            let (updated, count) = normalizePunctuation(in: out)
+            let (updated, count, spans) = normalizePunctuationWithSpans(in: out)
             out = updated
-            stats.punctuationEdits = count
+            stats.punctuationEdits = count + stats.sentenceBoundaryEdits
+            cachedProtectedSpans = spans
+        }
+
+        if restoreProperNouns {
+            let protected = cachedProtectedSpans ?? ProtectedSpanDetector.detect(in: out, kinds: [.link, .phoneNumber])
+            let (updated, count) = ProperNounRestorer.restore(
+                in: out,
+                protectedSpans: protected,
+                protectedLowercaseTerms: protectedLowercaseTerms,
+                tagger: &sharedTagger
+            )
+            out = updated
+            stats.properNounEdits = count
         }
 
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -156,7 +210,7 @@ public struct TextCleanupEngine: Sendable {
     /// and mixed-case branded identifiers (`iPad`, `eBay`, `macOS`).
     func normalizeLeadingSentenceCapitalization(in text: String) -> (String, Int) {
         guard !text.isEmpty else { return (text, 0) }
-        let links = Self.linkRanges(in: text)
+        let protectedSpans = ProtectedSpanDetector.detect(in: text)
         var chars = Array(text)
         var edits = 0
         var atSentenceStart = true
@@ -181,7 +235,7 @@ public struct TextCleanupEngine: Sendable {
                     }
                     let token = String(chars[i..<tokenEnd])
                     let tokenRange = NSRange(location: utf16Offset, length: tokenUTF16Len)
-                    let inLink = links.contains { NSIntersectionRange($0, tokenRange).length > 0 }
+                    let inLink = ProtectedSpanDetector.containsIntersection(protectedSpans, with: tokenRange)
                     let isMixedOrProtected = token.contains(where: { $0.isUppercase || $0.isNumber })
                         || token.contains("@") || token.contains("/") || token.contains("_")
                         || token.dropLast().contains(".")
@@ -423,6 +477,11 @@ public struct TextCleanupEngine: Sendable {
     }
 
     private func normalizePunctuation(in text: String) -> (String, Int) {
+        let result = normalizePunctuationWithSpans(in: text)
+        return (result.text, result.edits)
+    }
+
+    private func normalizePunctuationWithSpans(in text: String) -> (text: String, edits: Int, protectedSpans: [ProtectedSpan]?) {
         var out = text
         var edits = 0
 
@@ -434,48 +493,32 @@ public struct TextCleanupEngine: Sendable {
             (Self.multiSpacePattern, " ")
         ]
 
-        var links: [NSRange]?
+        var protectedSpans: [ProtectedSpan]?
         for (regex, template) in transformations {
             let range = NSRange(out.startIndex..<out.endIndex, in: out)
             let matches = regex.matches(in: out, range: range)
             guard !matches.isEmpty else { continue }
 
-            let protected = links ?? Self.linkRanges(in: out)
-            var shiftedLinks = protected
+            let protected = protectedSpans ?? ProtectedSpanDetector.detect(in: out)
+            var shiftedSpans = protected
             let replacements = matches.filter { match in
-                !protected.contains { NSIntersectionRange($0, match.range).length > 0 }
+                !ProtectedSpanDetector.containsIntersection(protected, with: match.range)
             }
-            links = protected
+            protectedSpans = protected
             guard !replacements.isEmpty else { continue }
 
             let updated = NSMutableString(string: out)
             for match in replacements.reversed() {
                 let replacement = regex.replacementString(for: match, in: out, offset: 0, template: template)
                 updated.replaceCharacters(in: match.range, with: replacement)
-                Self.shiftLinkRanges(&shiftedLinks, after: match.range, replacementLength: replacement.utf16.count)
+                ProtectedSpanDetector.shift(&shiftedSpans, after: match.range, replacementLength: replacement.utf16.count)
             }
             out = String(updated)
             edits += replacements.count
-            links = shiftedLinks
+            protectedSpans = shiftedSpans
         }
 
-        return (out, edits)
-    }
-
-    private static let linkDetector = try! NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-
-    private static func linkRanges(in text: String) -> [NSRange] {
-        guard text.contains(".") || text.contains("@") || text.contains("://") else { return [] }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return linkDetector.matches(in: text, range: range).map(\.range)
-    }
-
-    private static func shiftLinkRanges(_ links: inout [NSRange], after edit: NSRange, replacementLength: Int) {
-        let delta = replacementLength - edit.length
-        guard delta != 0 else { return }
-        for index in links.indices where links[index].location >= NSMaxRange(edit) {
-            links[index].location += delta
-        }
+        return (out, edits, protectedSpans)
     }
 
     private func listAwareBacktrackStart(before index: String.Index, clauseStart: String.Index, in text: String) -> String.Index? {

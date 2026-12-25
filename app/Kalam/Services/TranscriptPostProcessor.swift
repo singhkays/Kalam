@@ -28,6 +28,7 @@ struct TranscriptPostProcessor: Sendable {
     private let isEnglishOnlyModel: Bool
     private let protectedTerms: [String]
     let protectedLeadingWords: Set<String>
+    let protectedLowercaseTerms: Set<String>
     private let hexCleaner: (@Sendable (String, [String]) async -> String?)?
 
     init(
@@ -48,6 +49,7 @@ struct TranscriptPostProcessor: Sendable {
             // table preserves the user's preferred form (not the spoken trigger).
             .flatMap { [$0.entry.replacement, $0.entry.trigger] }
         self.protectedLeadingWords = SmartSpacing.protectedLeadingWords(from: dictionaryEngine)
+        self.protectedLowercaseTerms = ProperNounRestorer.caseSensitiveTriggerWords(from: dictionaryEngine)
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {
@@ -86,7 +88,10 @@ struct TranscriptPostProcessor: Sendable {
     }
 
     private func process(_ input: TranscriptInput, rawInput: String) -> Output {
-        let cleanupResult = TextCleanupEngine().clean(input, configuration: cleanupConfig)
+        let cleanupResult = TextCleanupEngine.production(
+            protectedLeadingWords: protectedLeadingWords,
+            protectedLowercaseTerms: protectedLowercaseTerms
+        ).clean(input, configuration: cleanupConfig)
         return finalize(cleanupResult: cleanupResult, rawInput: rawInput)
     }
 

@@ -109,7 +109,11 @@ Core files:
   - Typography (settings v1.2 visual alignment, 2026-08-13; supersedes the earlier web-font stack): the v1.2 locked design — **Instrument Serif display-only** (map hero 36 / dive display 34 / updates figure 48, bundled under `Resources/Fonts/`, lazy-registered once per process by `SettingsFont.ensureBrandFontRegistered()`), **New York** (`SettingsFont.book`) for small serif roles (map card titles, map foot, model name), body = SF Pro, kickers/states = SF Mono. CSS→AppKit weight mapping is anchor-piecewise (`nsWeight` in `SettingsTokens.swift`; probe-verified — the linear formula renders 500→476, 640→682). SF Symbols stay on the system font (icons are not typography)
   - Window presentation: AppDelegate `openSettingsWindow` hosts `SettingsRoot` (menu-bar "Settings…"); `.selectModelsSettingsTab` deep-links to the Engine dive
 - `Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` / `TextCleanupConfiguration.swift`
-  - Deterministic low-latency transcript cleanup pipeline (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
+  - Deterministic low-latency transcript cleanup pipeline (`TextCleanupEngine.production(...)` enables §2.4 polish in `TranscriptPostProcessor`; default `init()` keeps opt-in flags `false`)
+  - `ProtectedSpanDetector.swift` — typed `NSDataDetector` spans (`.link`, `.date`, `.phoneNumber`) behind a fast UTF-8 trigger pre-filter
+  - `ProperNounRestorer.swift` — O(1) allowlist (days, 9 unambiguous months, unambiguous languages) + bounded `NLTagger` `.placeName` verifier (skips `.link`/`.phoneNumber`/code/case-sensitive dictionary triggers; deliberately excludes `.date`)
+  - `SentenceBoundaryRepair.swift` — clause patterns, infinitive `to.`, and `NLTagger`-guarded dangling-word pause-period repair with `SmartSpacing` mid-sentence casing reuse
+  - `LinguisticHelpers.swift` — shared ICU `CFStringTransform` diacritic/script folding (`foldForMatching`) and bounded `NLTagger` screen-vocabulary extraction (`extractScreenVocabulary`) (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
 - `app/Kalam/SettingsConfiguration.swift` — `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration`, and `MicrophoneDeviceService` all live here (no separate mic files; the old `SettingsUI.swift` tabbed shell was deleted in the settings redesign)
 
 ## Runtime Flow
@@ -533,6 +537,12 @@ and logs `ValidationGate verdict=` with the transcription summary.
   - Fixes spacing around punctuation and collapses repeated punctuation
 - `hexCleanupEnabled`
   - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
+- Always-on production polish (`TextCleanupEngine.production(...)`, §2.4)
+  - `ProtectedSpanDetector` preserves `.link`, `.date`, and `.phoneNumber` spans across punctuation normalization, leading sentence capitalization, and boundary repair; `.date` is deliberately excluded from `ProperNounRestorer`'s block list so `"monday"` / `"january"` still restore cleanly.
+  - `ProperNounRestorer` restores unambiguous lowercase days, 9 unambiguous months, unambiguous languages, and `NLTagger`-verified places (`properNounEdits`, included in `totalEdits`), skipping `.link`, `.phoneNumber`, code/paths, personal names, ambiguous words (`march`, `may`, `august`, `turkey`, `china`, `polish`), and case-sensitive custom dictionary triggers.
+  - Expanded `SentenceBoundaryRepair` merges false mid-sentence pause periods after unambiguous prepositions, determiners/possessives, and conjunctions while blocking phrasal-verb particles, wh-question stranding, auxiliary ellipsis, protected spans, chunk boundaries, and acoustic pauses `>= 0.35 s`.
+  - Shares a single lazy local `NLTagger` per `clean(...)` call and reuses shifted `ProtectedSpan`s across passes (`~0.54 ms` Release / `~0.61 ms` Debug p50).
+  - Formal model: `docs/specs/TextCleanupPolish.tla` / `.cfg`, exhaustively verified by `TextCleanupPolishModelTests`.
 
 ### Cleanup examples
 

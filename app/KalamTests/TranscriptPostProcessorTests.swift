@@ -205,4 +205,43 @@ final class TranscriptPostProcessorTests: XCTestCase {
         let empty = processor.process("")
         XCTAssertEqual(empty.replacements, 0)
     }
+
+    func testProductionPipelineRestoresProperNounsWithoutForcingSentenceStart() {
+        let out = makeProcessor().process("let's meet monday in tokyo and speak english")
+        XCTAssertEqual(out.text, "let's meet Monday in Tokyo and speak English")
+        XCTAssertEqual(out.stats.properNounEdits, 3)
+        XCTAssertFalse(out.gateRawFallback)
+    }
+
+    func testProductionPipelineRespectsCaseSensitiveDictionaryTriggerOverProperNounRestore() {
+        let entry = DictionaryEntry(
+            trigger: "tokyo",
+            replacement: "Tokyo-HQ",
+            caseInsensitive: false,
+            preserveCase: false
+        )
+        let out = makeProcessor(entries: [entry]).process("meet in tokyo on monday")
+        XCTAssertEqual(out.text, "meet in Tokyo-HQ on Monday")
+        XCTAssertEqual(out.replacements, 1)
+        XCTAssertEqual(out.stats.properNounEdits, 1)
+    }
+
+    func testProductionPipelineRepairsDanglingPausePeriods() {
+        let processor = makeProcessor()
+        XCTAssertEqual(processor.process("We are looking for. A better approach.").text, "We are looking for a better approach.")
+        XCTAssertEqual(processor.process("I need to. Update the spec.").text, "I need to update the spec.")
+        XCTAssertEqual(processor.process("Send it to. Alice tomorrow.").text, "Send it to Alice tomorrow.")
+    }
+
+    func testProductionPipelineProtectsDatesTimesAndPhoneNumbers() {
+        let input = "Meet on Dec. 24 at 10:30 a.m. or call 415-555-0192."
+        XCTAssertEqual(makeProcessor().process(input).text, input)
+    }
+
+    func testProductionPipelineLeavesCleanupDisabledInert() {
+        var config = TextCleanupConfiguration.defaults
+        config.enabled = false
+        let input = "let's meet monday in tokyo. We are looking for. A better approach."
+        XCTAssertEqual(makeProcessor(config: config).process(input).text, input)
+    }
 }
