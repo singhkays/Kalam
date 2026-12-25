@@ -617,4 +617,52 @@ struct PauseChunkSeamModelTests {
         let result = explore(maxChunks: 3, maxSeamUnits: 2, fault: .allowExtendedTailAsPlainTail)
         #expect(result.violation == "NoDoubleCoverage")
     }
+
+    @Test("PauseSeamPlanner matches TLA+ model planner across all chunk/tail configurations")
+    func pauseSeamPlannerMatchesModel() {
+        let kinds: [ChunkKind] = [.speech, .speechQ, .noSpeech]
+        for maxSeamUnits in [2, 3] {
+            for k0 in kinds {
+                for k1 in kinds {
+                    for k2 in kinds {
+                        let rawKinds = [k0, k1, k2]
+                        for length in 1...3 {
+                            let chunks = (0..<length).map { i in Chunk(start: i, end: i + 1, kind: rawKinds[i]) }
+                            for hasTail in [false, true] {
+                                var modelState = ModelState(maxChunks: 3, maxSeamUnits: maxSeamUnits)
+                                modelState.chunks = chunks
+                                modelState.committedEnd = length
+                                modelState.clipLen = hasTail ? length + 1 : length
+                                modelState.hasSpokenTail = hasTail
+                                let expected = modelState.planWindows()
+
+                                let descriptors = chunks.compactMap { chunk -> SealedChunkDescriptor? in
+                                    switch chunk.kind {
+                                    case .speech: return SealedChunkDescriptor(sampleRange: chunk.start..<chunk.end, text: "Done.")
+                                    case .speechQ: return SealedChunkDescriptor(sampleRange: chunk.start..<chunk.end, text: "Why?")
+                                    case .noSpeech, .failed: return nil
+                                    }
+                                }
+                                let actual = PauseSeamPlanner.plan(
+                                    pieces: descriptors,
+                                    committedSampleOffset: modelState.committedEnd,
+                                    clipSampleCount: modelState.clipLen,
+                                    hasSpokenTail: hasTail,
+                                    maxSeamSamples: maxSeamUnits
+                                )
+                                let actualInterior = actual.interiorWindows.map {
+                                    Window(pStart: $0.pieceIndices.lowerBound, pEnd: $0.pieceIndices.upperBound, sStart: $0.sampleRange.lowerBound, sEnd: $0.sampleRange.upperBound, absorbsTail: $0.absorbsTail)
+                                }
+                                let actualTail = actual.tailWindow.map {
+                                    Window(pStart: $0.pieceIndices.lowerBound, pEnd: $0.pieceIndices.upperBound, sStart: $0.sampleRange.lowerBound, sEnd: $0.sampleRange.upperBound, absorbsTail: $0.absorbsTail)
+                                }
+                                #expect(actualInterior == expected.interior)
+                                #expect(actualTail == expected.tail)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
