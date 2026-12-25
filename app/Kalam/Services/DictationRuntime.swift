@@ -1546,102 +1546,95 @@ final class DictationRuntime {
                 return true
             }
 
-            // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them
-            // and only prepare/transcribe the tail after `committedSampleOffset`.
+            // 1C-2B: If sentence-pause chunking sealed earlier chunks mid-hold, await them,
+            // reuse/re-decode any `?` seams (with background pre-decode reuse when available),
+            // and fall back cleanly to whole-clip ASR on any failed chunk or seam.
             var chunkedOutcome: (input: TranscriptInput, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
             let sealedWaitStart = ContinuousClock.now
-            let sealedResults = await speculativeSession?.sealedResults()
-            if let session = speculativeSession, sealedResults == nil, session.committedSampleOffset > 0 {
+            let sealedChunkResults = await speculativeSession?.sealedChunkResults()
+            if let session = speculativeSession, sealedChunkResults == nil, session.committedSampleOffset > 0 {
                 stageRecovery = .chunkFallback
             }
-            if let session = speculativeSession, let sealedResults {
+            if let session = speculativeSession, let sealedChunkResults {
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
-                speculativeMode = .chunked
-                var parts: [(text: String, timings: [TranscriptTiming])] = []
-                var totalInputMs = 0
-                var totalAsrMs = 0
-                for result in sealedResults {
-                    switch result {
-                    case .transcribed(let outcome):
-                        parts.append((outcome.text, outcome.timings))
-                        totalInputMs += outcome.asrInputMs
-                        totalAsrMs += outcome.asrDurationMs
-                    case .noSpeech, .failedOrCancelled:
-                        break
-                    }
-                }
-                var tailHandled = false
-                var ranTailASR = false
-                if let tailResult = await session.tailResult(
+                let committedOffset = session.committedSampleOffset
+                let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: committedOffset)
+                let pendingTailResult = await session.tailResult(
                     finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
-                ) {
-                    switch tailResult {
-                    case .transcribed(let tailOutcome):
-                        parts.append((tailOutcome.text, tailOutcome.timings))
-                        totalInputMs += tailOutcome.asrInputMs
-                        totalAsrMs += tailOutcome.asrDurationMs
-                        tailHandled = true
-                    case .noSpeech:
-                        tailHandled = true
-                    case .failedOrCancelled:
-                        tailHandled = false
-                    }
-                }
+                )
                 let sealedAndTailDoneAt = ContinuousClock.now
                 asrStageMs += elapsedMs(from: sealedWaitStart, to: sealedAndTailDoneAt)
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
 
-                if !tailHandled && samples.count > session.committedSampleOffset {
-                    let tailSlice = Array(samples[session.committedSampleOffset...])
-                    let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: session.committedSampleOffset)
-                    let tailPrepStart = ContinuousClock.now
-                    if var tailPrepared = await self.audioPreparation.prepare(
-                        samples: consume tailSlice,
-                        padMs: padMs
-                    ) {
-                        audioPrepMs += elapsedMs(from: tailPrepStart, to: tailPrepared.trimCompletedAt)
-                        defer { tailPrepared.samples.secureZero() }
-                        guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
-                        if let diag = tailPrepared.quality, diag.verdict {
-                            guard enterTranscribingIfNeeded(&enteredTranscribing) else { return }
-                            ranTailASR = true
-                            var tailNorm: [Float] = []
-                            swap(&tailNorm, &tailPrepared.samples)
-                            let tailInputMs = Int(Double(tailNorm.count) / 16_000.0 * 1000)
-                            let tailAsrStart = ContinuousClock.now
-                            let tailTranscript: ASRTranscript
-                            if let recordingModel {
-                                tailTranscript = try await self.asr.transcribe(
-                                    samples: consume tailNorm,
-                                    recordingModel: recordingModel,
-                                    reuse: tailReuse,
-                                    options: processing?.asrOptions ?? .default
-                                )
-                            } else {
-                                tailTranscript = try await self.asr.transcribe(
-                                    samples: consume tailNorm,
-                                    reuse: tailReuse
-                                )
-                            }
-                            guard !Task.isCancelled else { return }
-                            let tailAsrElapsed = elapsedMs(from: tailAsrStart, to: .now)
-                            parts.append((tailTranscript.text, tailTranscript.timings))
-                            totalInputMs += tailInputMs
-                            totalAsrMs += tailAsrElapsed
-                            asrStageMs += tailAsrElapsed
+                let audioPrep = self.audioPreparation
+                let asrService = self.asr
+                let asrOptions = processing?.asrOptions ?? .default
+                let seamOutcome = await ChunkedSeamReDecoder.finalize(
+                    samples: samples,
+                    padMs: padMs,
+                    committedSampleOffset: committedOffset,
+                    sealedChunks: sealedChunkResults,
+                    pendingTailResult: pendingTailResult,
+                    windowReuseContext: tailReuse,
+                    protectedLeadingWords: postProcessor.protectedLeadingWords,
+                    predecodedInteriorSeam: { range in
+                        await session.predecodedSeamResult(for: range, padMs: padMs)
+                    },
+                    predecodedTailSeam: { range in
+                        await session.extendedTailResult(
+                            for: range,
+                            finalSamples: samples,
+                            padMs: padMs,
+                            floorMarginDb: floorMarginDb
+                        )
+                    },
+                    discardPendingTail: { session.discardPendingTail() },
+                    isCurrent: { self.lifecycle.session == stopSessionID },
+                    enterTranscribing: { enterTranscribingIfNeeded(&enteredTranscribing) },
+                    prepare: { slice, slicePadMs in
+                        await audioPrep.prepare(samples: consume slice, padMs: slicePadMs)
+                    },
+                    transcribe: { norm, reuse in
+                        if let recordingModel {
+                            return try await asrService.transcribe(
+                                samples: consume norm,
+                                recordingModel: recordingModel,
+                                reuse: reuse,
+                                options: asrOptions
+                            )
+                        } else {
+                            return try await asrService.transcribe(
+                                samples: consume norm,
+                                reuse: reuse
+                            )
                         }
-                    } else {
-                        audioPrepMs += elapsedMs(from: tailPrepStart, to: .now)
-                    }
-                }
-                guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
-                stageMark("trim")
-                chunkedOutcome = (
-                    input: TranscriptInput(chunks: parts),
-                    asrInputMs: totalInputMs,
-                    asrMs: totalAsrMs,
-                    ranTailASR: ranTailASR
+                    },
+                    onAudioPrepMs: { audioPrepMs += $0 },
+                    onAsrStageMs: { asrStageMs += $0 }
                 )
+
+                switch seamOutcome {
+                case .assembled(let input, let totalInputMs, let totalAsrMs, let ranTailASR, let interiorSeamCount, let tailSeamAbsorbed):
+                    speculativeMode = .chunked
+                    if interiorSeamCount > 0 || tailSeamAbsorbed {
+                        self.logger.info(
+                            "Chunked seam re-decode chunks=\(sealedChunkResults.count, privacy: .public) interiorSeamCount=\(interiorSeamCount, privacy: .public) tailSeamAbsorbed=\(tailSeamAbsorbed ? "true" : "false", privacy: .public)"
+                        )
+                    }
+                    stageMark("trim")
+                    chunkedOutcome = (
+                        input: input,
+                        asrInputMs: totalInputMs,
+                        asrMs: totalAsrMs,
+                        ranTailASR: ranTailASR
+                    )
+                case .fallbackToFullClip:
+                    session.cancel()
+                    stageRecovery = .chunkFallback
+                    chunkedOutcome = nil
+                case .cancelled:
+                    return
+                }
             }
 
             if let chunked = chunkedOutcome {
