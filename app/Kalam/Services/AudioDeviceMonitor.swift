@@ -58,10 +58,13 @@ final class AudioDeviceMonitor {
         }
         var defaultInput: @MainActor () -> AudioDeviceID = AudioDeviceMonitor.defaultInputDeviceID
         var isAlive: @MainActor (AudioDeviceID) -> Bool? = AudioDeviceMonitor.deviceIsAlive
+        var deviceTopology: @MainActor () -> Set<AudioDeviceDebug.PhysicalDeviceSignature>? = AudioDeviceDebug.physicalDeviceTopologySignature
     }
 
     private let properties: PropertyIO
     private var recordingDevice: AudioDeviceID?
+    private var lastDeviceTopology: Set<AudioDeviceDebug.PhysicalDeviceSignature>?
+    private var pendingForceRefresh = false
 
     var recordingDeviceIsAlive: Bool? {
         recordingDevice.flatMap(properties.isAlive)
@@ -81,6 +84,8 @@ final class AudioDeviceMonitor {
         stop()
         self.onDeviceChange = onDeviceChange
         self.onWake = onWake
+        pendingForceRefresh = false
+        lastDeviceTopology = properties.deviceTopology()
         registerHardwareListeners()
         registerWakeObserver()
         updateAliveListener()
@@ -90,6 +95,8 @@ final class AudioDeviceMonitor {
         onDeviceChange = nil
         onWake = nil
         recordingDevice = nil
+        lastDeviceTopology = nil
+        pendingForceRefresh = false
         for listener in registeredListeners {
             properties.remove(listener.object, listener.address, listener.block)
         }
@@ -109,7 +116,7 @@ final class AudioDeviceMonitor {
     // MARK: - Test hooks (bypass CoreAudio registration)
 
     func fireDevicesChangedForTesting() {
-        scheduleRefresh()
+        scheduleRefresh(force: true)
     }
 
     func fireWakeForTesting() {
@@ -118,8 +125,11 @@ final class AudioDeviceMonitor {
 
     // MARK: - Events
 
-    private func scheduleRefresh() {
+    private func scheduleRefresh(force: Bool) {
         guard onDeviceChange != nil else { return }
+        if force {
+            pendingForceRefresh = true
+        }
         debounceWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
@@ -131,6 +141,16 @@ final class AudioDeviceMonitor {
     }
 
     private func handleDeviceChange() {
+        let forceRefresh = pendingForceRefresh
+        pendingForceRefresh = false
+        let currentTopology = properties.deviceTopology()
+        if !forceRefresh,
+           let previousTopology = lastDeviceTopology,
+           let currentTopology,
+           previousTopology == currentTopology {
+            return
+        }
+        lastDeviceTopology = currentTopology
         updateAliveListener()
         onDeviceChange?()
     }
@@ -143,11 +163,11 @@ final class AudioDeviceMonitor {
 
     private func registerHardwareListeners() {
         let systemObject = AudioObjectID(kAudioObjectSystemObject)
-        let selectors: [AudioObjectPropertySelector] = [
-            kAudioHardwarePropertyDefaultInputDevice,
-            kAudioHardwarePropertyDevices
+        let selectors: [(AudioObjectPropertySelector, Bool)] = [
+            (kAudioHardwarePropertyDefaultInputDevice, true),
+            (kAudioHardwarePropertyDevices, false)
         ]
-        for selector in selectors {
+        for (selector, force) in selectors {
             let address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -155,7 +175,7 @@ final class AudioDeviceMonitor {
             )
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 Task { @MainActor [weak self] in
-                    self?.scheduleRefresh()
+                    self?.scheduleRefresh(force: force)
                 }
             }
             let status = properties.add(systemObject, address, block)
@@ -199,7 +219,7 @@ final class AudioDeviceMonitor {
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                self?.scheduleRefresh()
+                self?.scheduleRefresh(force: true)
             }
         }
         let status = properties.add(deviceID, address, block)

@@ -1087,9 +1087,37 @@ final class AudioRecorder: @unchecked Sendable {
         attachSinkNodeIfPossible()
     }
     
+    /// On macOS, AUVoiceIO exposes multi-channel discrete formats (e.g. 9ch on
+    /// Apple Silicon built-in mic: 3 mic + 6 speaker reference) whose direct
+    /// discrete-to-mono AVAudioConverter path outputs silence. Connecting the
+    /// sink/tap as mono Float32 at the VP bus sample rate asks AUVoiceIO for
+    /// processed mono speech directly.
+    nonisolated static func preferredCaptureFormat(
+        voiceProcessingEnabled: Bool,
+        inputBusFormat: AVAudioFormat,
+        outputBusFormat: AVAudioFormat
+    ) -> AVAudioFormat {
+        guard voiceProcessingEnabled else { return inputBusFormat }
+        let rate = outputBusFormat.sampleRate > 0 ? outputBusFormat.sampleRate : inputBusFormat.sampleRate
+        guard rate.isFinite, rate > 0,
+              let monoFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: rate,
+                  channels: 1,
+                  interleaved: false
+              ) else {
+            return outputBusFormat
+        }
+        return monoFormat
+    }
+
     @discardableResult
     private func attachSinkNodeIfPossible() -> Bool {
-        let sinkFormat = preparedVoiceProcessing ? engine.inputNode.outputFormat(forBus: 0) : engine.inputNode.inputFormat(forBus: 0)
+        let sinkFormat = Self.preferredCaptureFormat(
+            voiceProcessingEnabled: preparedVoiceProcessing,
+            inputBusFormat: engine.inputNode.inputFormat(forBus: 0),
+            outputBusFormat: engine.inputNode.outputFormat(forBus: 0)
+        )
         let sinkSignature = AudioFormatSignature(sinkFormat)
         guard sinkSignature.isValid else { return false }
 
@@ -1138,7 +1166,11 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func installFallbackTapIfNeeded() {
         guard sinkNode == nil, !tapInstalled else { return }
-        let tapFormat = preparedVoiceProcessing ? engine.inputNode.outputFormat(forBus: 0) : engine.inputNode.inputFormat(forBus: 0)
+        let tapFormat = Self.preferredCaptureFormat(
+            voiceProcessingEnabled: preparedVoiceProcessing,
+            inputBusFormat: engine.inputNode.inputFormat(forBus: 0),
+            outputBusFormat: engine.inputNode.outputFormat(forBus: 0)
+        )
         let tapSignature = AudioFormatSignature(tapFormat)
         guard tapSignature.isValid else { return }
         if KalamDiagnosticFlags.verboseAudio {

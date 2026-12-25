@@ -261,6 +261,38 @@ enum AudioDeviceDebug {
         let isVirtualLike: Bool
     }
 
+    struct PhysicalDeviceSignature: Hashable, Sendable {
+        let id: AudioDeviceID
+        let uid: String
+        let inputChannels: UInt32
+    }
+
+    /// Physical (non-virtual, non-aggregate, non-hidden) device snapshot used by
+    /// `AudioDeviceMonitor` to ignore transient `VPAUAggregateAudioDevice-*` churn
+    /// fired by `AUVoiceIO`. Returns `nil` when CoreAudio enumeration fails so
+    /// callers fail open rather than suppressing real topology changes.
+    static func physicalDeviceTopologySignature() -> Set<PhysicalDeviceSignature>? {
+        guard let ids = try? allDeviceIDs() else { return nil }
+        var signatures = Set<PhysicalDeviceSignature>()
+        for id in ids {
+            guard let uid = try? getCFString(id, selector: kAudioDevicePropertyDeviceUID) else { continue }
+            let name = try? getCFString(id, selector: kAudioObjectPropertyName)
+            let transportType = try? getScalar(
+                id,
+                selector: kAudioDevicePropertyTransportType,
+                scope: kAudioObjectPropertyScopeGlobal,
+                initial: UInt32(0)
+            )
+            if isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: transportType)
+                || isLikelyHiddenDevice(uid: uid, name: name) {
+                continue
+            }
+            let inputChannels = (try? getInputChannelCount(id)) ?? 0
+            signatures.insert(PhysicalDeviceSignature(id: id, uid: uid, inputChannels: inputChannels))
+        }
+        return signatures
+    }
+
     static func defaultInputDeviceID() -> (deviceID: AudioDeviceID, status: OSStatus) {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var addr = AudioObjectPropertyAddress(

@@ -262,6 +262,69 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertEqual(info.sampleRate, 16_000)
         XCTAssertEqual(info.channelCount, 4)
     }
+
+    func testPreferredCaptureFormatUsesMonoForVoiceProcessingAndRawInputOtherwise() throws {
+        let layout9 = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 9))
+        let vp9ch = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: layout9
+        )
+        let raw2ch = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: false
+        ))
+
+        let vpMono48k = AudioRecorder.preferredCaptureFormat(
+            voiceProcessingEnabled: true,
+            inputBusFormat: raw2ch,
+            outputBusFormat: vp9ch
+        )
+        XCTAssertEqual(vpMono48k.channelCount, 1)
+        XCTAssertEqual(vpMono48k.sampleRate, 48_000)
+        XCTAssertEqual(vpMono48k.commonFormat, .pcmFormatFloat32)
+        XCTAssertFalse(vpMono48k.isInterleaved)
+
+        let layout4 = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 4))
+        let vp4ch16k = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: layout4
+        )
+        let vpMono16k = AudioRecorder.preferredCaptureFormat(
+            voiceProcessingEnabled: true,
+            inputBusFormat: raw2ch,
+            outputBusFormat: vp4ch16k
+        )
+        XCTAssertEqual(vpMono16k.channelCount, 1)
+        XCTAssertEqual(vpMono16k.sampleRate, 16_000)
+
+        let rawSelected = AudioRecorder.preferredCaptureFormat(
+            voiceProcessingEnabled: false,
+            inputBusFormat: raw2ch,
+            outputBusFormat: vp9ch
+        )
+        XCTAssertEqual(rawSelected, raw2ch)
+
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession(maxSamples: nil)
+        XCTAssertTrue(exchange.prebuildConverter(inputFormat: vpMono48k, replaceIfIdle: true))
+
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: vpMono48k, frameCapacity: 960))
+        buffer.frameLength = 960
+        let ch = try XCTUnwrap(buffer.floatChannelData?[0])
+        for i in 0..<960 {
+            ch[i] = 0.25 * sinf(Float(i) * 2 * .pi * 440 / 48_000)
+        }
+        XCTAssertTrue(exchange.publish(buffer))
+        let samples = exchange.stopCapture()
+        let nonZeroCount = samples.filter { abs($0) > 0.0001 }.count
+        XCTAssertGreaterThan(nonZeroCount, 0)
+    }
 }
 
 private final class NoopCancellable: WarmEnginePoolCancellable {
