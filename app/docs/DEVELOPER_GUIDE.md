@@ -345,12 +345,29 @@ next recording.
    uncommitted audio and a ≥320 ms pause, tightening to ≥160 ms at ≥12 s. On
    Bluetooth/HFP it requires ≥6 s of uncommitted audio, a ≥600 ms pause, and
    ≥160 ms of trailing quiet. At ≥12 s the Bluetooth pause threshold drops to
-   ≥320 ms. Finalization decodes the remaining tail, joins the raw ASR text in
-   capture order, and runs cleanup, optional ITN, then dictionary replacement once
-   on the joined transcript. `KalamTextEngine` preserves aligned token pauses
-   within each decode and uses each decode's own clock. A chunk boundary alone
-   supplies no pause evidence. A failed sealed chunk falls back to whole-clip ASR.
-   See the [chunked text timing experiment](experiments/chunked-transcript/README.md).
+   ≥320 ms. Finalization uses `ChunkedSeamReDecoder` and `PauseSeamPlanner`
+   (modeled in `app/docs/specs/PauseChunkSeamRedecode.tla`) to keep contiguous
+   `SealedChunkResult` sample spans, repair `?` boundaries across adjacent chunks
+   (and across a trailing `?` chunk plus spoken tail), and fail closed to
+   whole-clip ASR on any failed chunk, empty/no-speech seam, or error. To keep
+   seam repair off the key-up critical path:
+   - When an interior sealed chunk finishes with `?` and its adjacent successor
+     is already sealed, `SpeculativeASRSession` schedules a bounded `.utility`
+     background pre-decode (`predecodedSeams`, up to 6 entries, ≤30 s each)
+     which `ChunkedSeamReDecoder` reuses on exact `Range<Int>` match with zero
+     key-up ASR.
+   - When the last sealed chunk ends in `?`, `SpeculativeASRSession` extends
+     speculative tail decoding from that chunk's `lowerBound` in a dedicated
+     `extendedPendingTail` slot (separate from plain `pendingTail`/`parkedTails`,
+     bounded by `PauseSeamPlanner.defaultMaxSeamSamples` = 30 s) so a clean
+     key-up skips both the tail probe and merged seam ASR.
+   `ChunkTranscriptJoiner` lowercases bogus mid-sentence chunk-start capitals
+   when joining chunks (`allowNLTaggerFallback: false`,
+   `guardTitleCaseFollower: true`, preserving acronyms, `I`, proper-noun
+   initials, and Custom Dictionary `protectedLeadingWords`). `KalamTextEngine`
+   preserves aligned token pauses within each decode and uses each decode's own
+   clock; a chunk boundary alone supplies no pause evidence. See the
+   [chunked text timing experiment](experiments/chunked-transcript/README.md).
 3. `BatchWindowReusePolicy` schedules previews at 16 seconds of uncommitted
    audio and then after each additional 13 seconds. The preview actor
    snapshots new PCM plus any incomplete 20 ms analysis window and retains RMS,

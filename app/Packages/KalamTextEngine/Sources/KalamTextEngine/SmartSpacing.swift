@@ -83,6 +83,9 @@ public enum SmartSpacing {
         "furthermore", "meanwhile", "otherwise", "instead", "almost", "nearly",
         "quite", "rather", "very", "too", "here", "there", "where", "when", "why", "how",
         "then", "now", "else", "again",
+        // Extra unambiguous continuation tokens safe for chunk-boundary joining
+        // without NLTagger fallback (where open-class sentence starters stay capped).
+        "no", "various", "yeah",
         // Contractions (normalized straight apostrophe; excludes `i'…`)
         "it's", "that's", "there's", "here's", "what's", "who's", "where's",
         "when's", "why's", "how's", "he's", "she's", "let's",
@@ -129,8 +132,9 @@ public enum SmartSpacing {
         let body = adjustMidSentenceCase(
             text,
             preceding: prefix,
-            protectedLeadingWords: protectedLeadingWords
-        )
+            protectedLeadingWords: protectedLeadingWords,
+            allowLeadingQuote: false
+        ).text
         return addSpace ? " " + body : body
     }
 
@@ -139,7 +143,7 @@ public enum SmartSpacing {
         needsLeadingSpace(after: previous, before: text, preceding: nil)
     }
 
-    private static func needsLeadingSpace(
+    static func needsLeadingSpace(
         after previous: Character,
         before text: String,
         preceding prefix: Substring?
@@ -197,47 +201,81 @@ public enum SmartSpacing {
         return protected
     }
 
-    private static func adjustMidSentenceCase(
+    static func adjustMidSentenceCase(
         _ text: String,
         preceding prefix: Substring,
-        protectedLeadingWords: Set<String>
-    ) -> String {
-        guard isMidSentencePreceding(prefix) else { return text }
-        guard let first = text.first, first.isLetter, first.isUppercase, isLatinCharacter(first) else {
-            return text
+        protectedLeadingWords: Set<String>,
+        allowLeadingQuote: Bool = false,
+        allowNLTaggerFallback: Bool = true,
+        guardTitleCaseFollower: Bool = false
+    ) -> (text: String, lowercasedUTF16Offset: Int?) {
+        guard isMidSentencePreceding(prefix), !text.isEmpty else {
+            return (text, nil)
         }
 
-        let token = leadingWordToken(in: text)
-        guard !token.isEmpty else { return text }
+        var wordStart = text.startIndex
+        var utf16Offset = 0
+        if allowLeadingQuote, let lead = text.first, lead == "\"" || lead == "“" || lead == "'" || lead == "‘" {
+            wordStart = text.index(after: wordStart)
+            utf16Offset = lead.utf16.count
+        }
+        guard wordStart < text.endIndex else {
+            return (text, nil)
+        }
+
+        let candidateSlice = text[wordStart...]
+        guard let first = candidateSlice.first, first.isLetter, first.isUppercase, isLatinCharacter(first) else {
+            return (text, nil)
+        }
+        let lowerFirst = String(first).lowercased()
+        // Require identical UTF-16 width so aligned TranscriptTiming offsets never shift.
+        guard lowerFirst.utf16.count == String(first).utf16.count else {
+            return (text, nil)
+        }
+
+        let candidateText = String(candidateSlice)
+        let token = leadingWordToken(in: candidateText)
+        guard !token.isEmpty else {
+            return (text, nil)
+        }
 
         // Only plain title-case words are candidates (skip ALL-CAPS acronyms and camelCase).
         for ch in token.dropFirst() where ch.isLetter && !ch.isLowercase {
-            return text
+            return (text, nil)
         }
 
         let lowerToken = token.lowercased().replacingOccurrences(of: "’", with: "'")
         let lowerBase = baseToken(from: lowerToken)
 
         if lowerBase == "i" {
-            return text
+            return (text, nil)
         }
         if protectedLeadingWords.contains(lowerToken) ||
             protectedLeadingWords.contains(lowerBase) ||
             builtInProtectedBrands.contains(lowerToken) ||
             builtInProtectedBrands.contains(lowerBase) {
-            return text
+            return (text, nil)
+        }
+
+        if guardTitleCaseFollower, hasTitleCaseFollower(in: candidateText, after: token) {
+            return (text, nil)
         }
 
         // Layer 1: fast path for unambiguous glue words and contractions.
         if unambiguousContinuationWords.contains(lowerToken) {
-            return lowercaseFirst(text)
+            let afterFirst = text.index(after: wordStart)
+            return (String(text[..<wordStart]) + lowerFirst + text[afterFirst...], utf16Offset)
+        }
+
+        guard allowNLTaggerFallback else {
+            return (text, nil)
         }
 
         // Layer 2: bounded in-process NLTagger context check.
         let beforeWindow = extractBeforeWindow(from: prefix)
-        guard !beforeWindow.isEmpty else { return text }
-        let afterWindow = extractAfterWindow(from: text)
-        guard !afterWindow.isEmpty else { return text }
+        guard !beforeWindow.isEmpty else { return (text, nil) }
+        let afterWindow = extractAfterWindow(from: candidateText)
+        guard !afterWindow.isEmpty else { return (text, nil) }
 
         let joined = beforeWindow + " " + afterWindow
         let targetIndex = joined.index(joined.startIndex, offsetBy: beforeWindow.count + 1)
@@ -248,15 +286,16 @@ public enum SmartSpacing {
 
         let (nameTag, _) = tagger.tag(at: targetIndex, unit: .word, scheme: .nameType)
         if nameTag == .personalName || nameTag == .organizationName || nameTag == .placeName {
-            return text
+            return (text, nil)
         }
 
         let (lemmaTag, _) = tagger.tag(at: targetIndex, unit: .word, scheme: .lemma)
         guard let lemma = lemmaTag?.rawValue, let lemmaFirst = lemma.first, lemmaFirst.isLowercase else {
-            return text
+            return (text, nil)
         }
 
-        return lowercaseFirst(text)
+        let afterFirst = text.index(after: wordStart)
+        return (String(text[..<wordStart]) + lowerFirst + text[afterFirst...], utf16Offset)
     }
 
     private static func isMidSentencePreceding(_ prefix: Substring) -> Bool {
@@ -359,6 +398,54 @@ public enum SmartSpacing {
         }
 
         return text[text.startIndex..<end].trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func hasTitleCaseFollower(in candidateText: String, after leadingToken: String) -> Bool {
+        guard let tokenEnd = candidateText.index(
+            candidateText.startIndex,
+            offsetBy: leadingToken.count,
+            limitedBy: candidateText.endIndex
+        ) else {
+            return false
+        }
+        let remainder = candidateText[tokenEnd...].split(whereSeparator: \.isWhitespace)
+        guard let rawNext1 = remainder.first else { return false }
+        let next1 = stripTokenEdgePunctuation(rawNext1)
+        if isSingleCapitalTitleWord(next1) {
+            return true
+        }
+        if (next1 == "the" || next1 == "a" || next1 == "an"), remainder.count >= 2 {
+            let next2 = stripTokenEdgePunctuation(remainder[remainder.index(after: remainder.startIndex)])
+            if isSingleCapitalTitleWord(next2) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripTokenEdgePunctuation(_ raw: Substring) -> String {
+        var slice = raw
+        while let first = slice.first, openingQuotesAndBrackets.contains(first) || first == "\"" || first == "'" {
+            slice = slice.dropFirst()
+        }
+        while let last = slice.last, closingNoSpacePunctuation.contains(last) || closingQuotesAndBrackets.contains(last) {
+            slice = slice.dropLast()
+        }
+        return String(slice)
+    }
+
+    private static func isSingleCapitalTitleWord(_ word: String) -> Bool {
+        guard word.count >= 2,
+              let first = word.first, first.isLetter, first.isUppercase, isLatinCharacter(first) else {
+            return false
+        }
+        let normalized = word.lowercased().replacingOccurrences(of: "’", with: "'")
+        if normalized == "i'm" || normalized == "i'll" || normalized == "i've" || normalized == "i'd" {
+            return false
+        }
+        return word.dropFirst().allSatisfy { ch in
+            (ch.isLetter && ch.isLowercase) || ch == "'" || ch == "’"
+        }
     }
 
     private static func leadingWordToken(in text: String) -> String {

@@ -99,6 +99,7 @@ Supporting cast:
 | `SilenceTrimmer.swift` | 309 | Energy-based endpointer (hysteresis, hangover, duration fallback) + peak normalization. Also exports `windowedEnergiesDb` / `percentile` used by SpeechQualityGuard. |
 | `PostRollDecision.swift` | 202 | Pure stop-timing policy: energy-polled early exit over a post-roll floor (+150 ms ceiling), SNR-aware extension (K-54). Headless-testable. |
 | `SpeechQualityGuard.swift` | 156 | Rejects noise/near-silence clips pre-ASR (Parakeet hallucinates "yeah" on boosted room tone). Requires sustained windows ≥ noise floor + 6 dB. Houses `CaptureHealthGuard` (capture-health paste gate). |
+| `ChunkedSeamReDecoder.swift` | 390 | `@MainActor`. Coordinates pause-chunk finalization, `?` seam planning (`PauseSeamPlanner`), background pre-decoded interior/`extendedPendingTail` seam reuse, and fail-closed whole-clip fallback matching `app/docs/specs/PauseChunkSeamRedecode.tla`. |
 | `ASRService.swift` | 305 | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
 | `ModelIntegrityVerifier.swift` | 410 | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `WarmEnginePool.swift` | 381 | Idle-prepared spare AVAudioEngine graph keyed by input-device UID; consumed by `prepare()`, rebuilt on device/wake events. Never `start()`s while idle (mic-indicator invariant). |
@@ -174,6 +175,8 @@ All deterministic pure-text logic; headless-testable (Swift Testing, no Xcode):
 | `DictionaryEntry.swift` | Codable entry model (whole-word + suffix matching enforced; legacy flags deleted in dead dictionary flags removal). |
 | `ReplacementCompiler.swift` | `ReplacementCompiler.compile(entries:)` → `CompiledReplacementEngine.apply(to:) -> (String, Int)`. Phrase rules first (longest first), then word rules. |
 | `ITNSpanProtector.swift` | `protect(_:)` / `restore(_:spans:)` around Nemo ITN so ranges, idioms, digit sequences survive (ITN span protection). |
+| `PauseSeamPlanner.swift` | Pure `?` seam planner (`plan`, `needsTailSpeechProbe`, `endsInQuestion`) enforcing disjoint, bounded (≤30 s) seam windows matching `app/docs/specs/PauseChunkSeamRedecode.tla`. |
+| `ChunkTranscriptJoiner.swift` | Joins chunk transcripts and lowercases bogus mid-sentence chunk-start capitals (`allowNLTaggerFallback: false`, `guardTitleCaseFollower: true`, preserving acronyms, `I`, proper-noun initials, and `protectedLeadingWords`). |
 | `CaseHelper.swift` | Case mimicry helpers (Title Case vs Mixed Case brands like iPad). |
 
 Tests mirror these files under `Tests/KalamTextEngineTests/` (4 suites, run by
@@ -200,6 +203,7 @@ Test-file highlights: `PasteServiceTests` (clipboard guard), `PTTStateMachineTes
 |---|---|
 | `app/docs/DEVELOPER_GUIDE.md` | Architecture/runtime source of truth. Keep in sync when the pipeline or configuration changes. |
 | `app/docs/SECURITY.md` | Threat posture: sandbox, no network entitlement, logging policy (counts/timings only, never transcript/audio). |
+| `app/docs/specs/PauseChunkSeamRedecode.tla` | TLA+ spec (with Swift BFS checker in `PauseChunkSeamModelTests.swift`) modeling pause-chunk `?` seam re-decoding, background interior seam pre-decode, and `?`-extended `pendingTail`. |
 
 ### Offline HTML design mock-ups (local, gitignored in `app/docs/plans/`)
 

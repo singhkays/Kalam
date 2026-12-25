@@ -23,50 +23,21 @@ public struct TranscriptInput: Sendable {
         segments = [(text.trimmingCharacters(in: .whitespacesAndNewlines), timings, "")]
     }
 
-    public init(chunks: [(text: String, timings: [TranscriptTiming])]) {
-        let nonEmpty: [(text: String, timings: [TranscriptTiming])] = chunks.compactMap { chunk in
-            let text = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? nil : (text, chunk.timings)
-        }
+    public init(
+        chunks: [(text: String, timings: [TranscriptTiming])],
+        protectedLeadingWords: Set<String> = []
+    ) {
+        let joined = ChunkTranscriptJoiner.join(chunks, protectedLeadingWords: protectedLeadingWords)
+        text = joined.text
         var built: [(text: String, timings: [TranscriptTiming], trailingSeparator: String)] = []
-        built.reserveCapacity(nonEmpty.count)
-        for index in nonEmpty.indices {
-            let separator: String
-            if index + 1 < nonEmpty.count {
-                separator = Self.shouldJoinWithoutSpace(
-                    previous: nonEmpty[index].text,
-                    next: nonEmpty[index + 1].text
-                ) ? "" : " "
-            } else {
-                separator = ""
-            }
-            built.append((nonEmpty[index].text, nonEmpty[index].timings, separator))
+        built.reserveCapacity(joined.segments.count)
+        for index in joined.segments.indices {
+            let trailing = index + 1 < joined.segments.count
+                ? joined.segments[index + 1].separatorBefore
+                : ""
+            built.append((joined.segments[index].text, joined.segments[index].timings, trailing))
         }
         segments = built
-        text = built.map { $0.text + $0.trailingSeparator }.joined()
-    }
-
-    private static func shouldJoinWithoutSpace(previous: String, next: String) -> Bool {
-        guard let last = previous.unicodeScalars.last,
-              let first = next.unicodeScalars.first else {
-            return false
-        }
-        return isSpacelessCJKScalar(last) && isSpacelessCJKScalar(first)
-    }
-
-    private static func isSpacelessCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x4E00...0x9FFF, // CJK Unified Ideographs
-             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
-             0xF900...0xFAFF, // CJK Compatibility Ideographs
-             0x3040...0x309F, // Hiragana
-             0x30A0...0x30FF, // Katakana
-             0x3001...0x303F, // CJK Symbols & Punctuation (excludes 0x3000 ideographic space)
-             0xFF01...0xFFEF: // Halfwidth and Fullwidth Forms
-            return true
-        default:
-            return false
-        }
     }
 }
 

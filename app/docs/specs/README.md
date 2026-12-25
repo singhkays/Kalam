@@ -1,6 +1,10 @@
-# Kalam Formal Lifecycle Specification (TLA+)
+# Kalam Formal Specifications (TLA+)
 
-This directory holds the formal TLA+ model for Kalam's cross-component dictation lifecycle, bridging four Swift components whose individual unit tests did not previously cover their concurrent interleavings:
+This directory holds formal TLA+ models for Kalam's cross-component state machines. Each `.tla` model is paired with an exhaustive Swift BFS state-space checker inside the automated test suite so CI verifies every invariant with zero external dependencies (no Java/TLC required).
+
+## 1. Dictation Lifecycle (`KalamLifecycle.tla`)
+
+Bridges four Swift components whose individual unit tests did not previously cover their concurrent interleavings:
 
 | TLA+ Variable / Action | Swift Source |
 |---|---|
@@ -9,7 +13,7 @@ This directory holds the formal TLA+ model for Kalam's cross-component dictation
 | `overlayVis`, `overlayGen`, `hideGen`, `staleFadePending`, `presentedState`, `animationsActive` | [`DictationOverlayController.swift`](../../Kalam/DictationOverlayController.swift), [`IndicatorPresentationState.swift`](../../Kalam/IndicatorPresentationState.swift), [`IndicatorSurfaces.swift`](../../Kalam/IndicatorSurfaces.swift) |
 | `engineRunning`, `startInFlight`, `stopInFlight`, `warmPoolRecordingActive`, `escapeMonitorInstalled` | [`AudioRecorder.swift`](../../Kalam/Services/AudioRecorder.swift), [`WarmEnginePool.swift`](../../Kalam/Services/WarmEnginePool.swift), [`KalamApp.swift`](../../Kalam/KalamApp.swift) |
 
-## What Invariants It Enforces
+### Invariants
 
 1. **`IdleQuietInvariant`** — When `overlayVis = "hidden"`, `presentedState = "idle"` and `animationsActive = FALSE`. When `overlayVis = "fadingOut"`, `animationsActive = FALSE`. Prevents the ~10% idle CPU leak from retained `TimelineView(.animation)` / `.repeatForever` SwiftUI surfaces inside an ordered-out `NSWindow`.
 2. **`RecordingVisibleInvariant`** — While `lifecycle = "recording"`, `overlayVis = "visible"` and `presentedState = "recording"`. Prevents a stale 0.18 s fade-out completion callback (`StaleHideFadeCompleted`) from calling `orderOut(nil)` on a newly started recording capsule.
@@ -17,12 +21,36 @@ This directory holds the formal TLA+ model for Kalam's cross-component dictation
 4. **`WarmPoolGateInvariant`** — `warmPoolRecordingActive` stays `TRUE` throughout `startInFlight`, `recording`, and `stopInFlight`, preventing a finishing teardown from releasing the pool while a rapid re-record is pending.
 5. **`IdleResourcesReleasedInvariant`** — At rest (`RestingLifecycles`, `pttState = "idle"`, no audio start/stop in flight), `engineRunning`, `warmPoolRecordingActive`, and `escapeMonitorInstalled` are all `FALSE`.
 
-## Running TLC
+Verified automatically by `IdleQuietAndLifecycleInvariantTests.testBFSProductStateMachineInvariants`.
 
-If you have the TLA+ Toolbox / `tla2tools.jar` installed locally:
+## 2. Pause-Chunk `?` Seam Re-Decoding (`PauseChunkSeamRedecode.tla`)
+
+Models long-form chunk sealing, background speculative interior `?` seam pre-decoding, `?`-extended `pendingTail` speculation, seam window planning/merging, tail speech probing, stale `pendingTail` discard vs reuse, whole-clip fallback, cancellation, and temporary PCM buffer wiping across:
+
+| TLA+ Component | Swift Source |
+|---|---|
+| `chunks`, `committedEnd`, `pendingTail` (`extendedQ`), `predecodedInterior` | [`SpeculativeASR.swift`](../../Kalam/Services/SpeculativeASR.swift) |
+| `CandidateWindows`, `MergeCandidates`, `LastSpokenTouchesCommittedEnd` | [`PauseSeamPlanner.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/PauseSeamPlanner.swift) |
+| `ResolveTailStatus`, `RedecodeNextInteriorSeam`, `DecodeTailOrMergedTail`, `RunFullClipFallback` | [`ChunkedSeamReDecoder.swift`](../../Kalam/Services/ChunkedSeamReDecoder.swift), [`DictationRuntime.swift`](../../Kalam/Services/DictationRuntime.swift) |
+
+### Invariants
+
+1. **`TypeOK`** — All variables remain within declared domains.
+2. **`NoDoubleCoverage`** — No spoken chunk or tail unit is emitted more than once (and `?`-extended tails are never reused as plain tails).
+3. **`NoSilentSpeechLoss`** — Any `.committed` outcome covers every spoken chunk and spoken tail unit (empty/failing seam re-decodes fall back to full-clip ASR).
+4. **`OrderedContiguousSpans`** — Sealed chunks are contiguous, planned windows are disjoint/bounded by `MaxSeamUnits`, and emitted unit IDs are strictly increasing.
+5. **`NoUnresolvedQuestionSeam`** — No contiguous `?` seam remains unmerged on the chunked commit path unless merging would exceed `MaxSeamUnits`.
+6. **`NoCommitAfterCancel`** — Once cancelled, the session never commits output.
+7. **`NoUnwipedBuffersAtTerminal`** — All temporary PCM buffers are `secureZero()`'d before reaching any terminal state.
+8. **`NoStaleTailReuseAcrossSeam`** — A plain pre-decoded `pendingTail` is never reused when a merged tail seam window absorbs the tail.
+
+Verified automatically by `PauseChunkSeamModelTests` (via `./scripts/test-engine.sh`), including 3 fault-injection pins (`NoSilentSpeechLoss`, `NoStaleTailReuseAcrossSeam`, and `NoDoubleCoverage`).
+
+## Optional Local TLC Invocation
+
+If you happen to have `tla2tools.jar` installed locally:
 
 ```bash
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config KalamLifecycle.cfg KalamLifecycle.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config PauseChunkSeamRedecode.cfg PauseChunkSeamRedecode.tla
 ```
-
-`MaxGen = 3` keeps the generation counter finite so TLC exhaustively checks all reachable states in seconds. An equivalent exhaustive BFS state-space check is also compiled into the Xcode test suite (`IdleQuietAndLifecycleInvariantTests.testBFSProductStateMachineInvariants`) so CI runs it automatically without requiring Java/TLC.
