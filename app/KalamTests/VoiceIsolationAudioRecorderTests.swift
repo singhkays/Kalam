@@ -242,6 +242,26 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertEqual(snap.voiceProcessingMode, .fallback)
         XCTAssertEqual(snap.voiceProcessingFallbackReason, .deviceHijacked)
     }
+
+    func testDevicePropertyElementUsesInputBusForVoiceProcessing() {
+        XCTAssertEqual(AudioRecorder.devicePropertyElement(voiceProcessingEnabled: false), 0)
+        XCTAssertEqual(AudioRecorder.devicePropertyElement(voiceProcessingEnabled: true), 1)
+    }
+
+    func testPrebuildConverterSupportsFourChannelVoiceProcessingFormat() throws {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 4))
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            interleaved: false,
+            channelLayout: layout
+        )
+        let exchange = AudioCaptureExchange()
+        XCTAssertTrue(exchange.prebuildConverter(inputFormat: format, replaceIfIdle: true))
+        let info = try XCTUnwrap(exchange.converterFormatInfo)
+        XCTAssertEqual(info.sampleRate, 16_000)
+        XCTAssertEqual(info.channelCount, 4)
+    }
 }
 
 private final class NoopCancellable: WarmEnginePoolCancellable {

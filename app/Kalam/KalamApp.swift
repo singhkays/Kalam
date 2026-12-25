@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     private var statusItem: NSStatusItem!
     private var heldTranscriptMenuSection: HeldTranscriptMenuSection!
     private var setupMenuItem: NSMenuItem!
+    private var voiceIsolationMenuItem: NSMenuItem!
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
 
     private var settingsWC: NSWindowController?
@@ -138,6 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
+        voiceIsolationMenuItem = NSMenuItem(title: "Voice Isolation (Experiment)", action: #selector(toggleVoiceIsolationExperiment), keyEquivalent: "")
+        voiceIsolationMenuItem.target = self
+        voiceIsolationMenuItem.state = VoiceIsolationConfiguration.isEnabled() ? .on : .off
+        menu.addItem(voiceIsolationMenuItem)
         let latestReleaseItem = NSMenuItem(title: "View Latest Release…", action: #selector(openLatestRelease), keyEquivalent: "")
         latestReleaseItem.target = self
         menu.addItem(latestReleaseItem)
@@ -319,6 +324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     
     @objc private func openSettings() {
         openSettingsWindow()
+    }
+
+    @objc private func toggleVoiceIsolationExperiment() {
+        let next = !VoiceIsolationConfiguration.isEnabled()
+        UserDefaults.standard.set(next, forKey: VoiceIsolationConfiguration.enabledKey)
+        voiceIsolationMenuItem?.state = next ? .on : .off
+        dictation.voiceIsolationSettingDidChange()
     }
 
     @objc private func openLatestRelease() {
@@ -724,6 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     func menuWillOpen(_ menu: NSMenu) {
         if menu === statusItem?.menu {
             syncHeldTranscriptMenu()
+            voiceIsolationMenuItem?.state = VoiceIsolationConfiguration.isEnabled() ? .on : .off
         }
     }
 

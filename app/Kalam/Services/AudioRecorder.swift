@@ -832,13 +832,14 @@ final class AudioRecorder: @unchecked Sendable {
                             )
 
                         var resolvedDefaultDeviceID: AudioDeviceID?
+                        let vpInputElement = Self.devicePropertyElement(voiceProcessingEnabled: true)
                         if let preferredInputDeviceID, let audioUnit = input.audioUnit {
                             var id = preferredInputDeviceID
                             let status = AudioUnitSetProperty(
                                 audioUnit,
                                 kAudioOutputUnitProperty_CurrentDevice,
                                 kAudioUnitScope_Global,
-                                0,
+                                vpInputElement,
                                 &id,
                                 UInt32(MemoryLayout<AudioDeviceID>.size)
                             )
@@ -861,7 +862,7 @@ final class AudioRecorder: @unchecked Sendable {
                                         audioUnit,
                                         kAudioOutputUnitProperty_CurrentDevice,
                                         kAudioUnitScope_Global,
-                                        0,
+                                        vpInputElement,
                                         &id,
                                         UInt32(MemoryLayout<AudioDeviceID>.size)
                                     )
@@ -872,7 +873,7 @@ final class AudioRecorder: @unchecked Sendable {
                             }
                         }
 
-                        let boundDeviceID = currentInputDeviceID() ?? resolvedDefaultDeviceID
+                        let boundDeviceID = Self.currentInputDeviceID(of: engine, voiceProcessingEnabled: true) ?? resolvedDefaultDeviceID
                         timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: boundDeviceID))
 
                         let vpFormat = input.outputFormat(forBus: 0)
@@ -1126,8 +1127,7 @@ final class AudioRecorder: @unchecked Sendable {
         attachedSinkFormat = sinkSignature
 
         let prebuilt = exchange.prebuildConverter(
-            inputSampleRate: sinkFormat.sampleRate,
-            inputChannelCount: sinkFormat.channelCount,
+            inputFormat: sinkFormat,
             replaceIfIdle: true
         )
         if KalamDiagnosticFlags.verboseAudio {
@@ -1151,8 +1151,7 @@ final class AudioRecorder: @unchecked Sendable {
         attachedTapFormat = tapSignature
 
         let prebuilt = exchange.prebuildConverter(
-            inputSampleRate: tapFormat.sampleRate,
-            inputChannelCount: tapFormat.channelCount,
+            inputFormat: tapFormat,
             replaceIfIdle: true
         )
         if KalamDiagnosticFlags.verboseAudio {
@@ -1547,17 +1546,24 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
-    private static func currentInputDeviceID(of engine: AVAudioEngine) -> AudioDeviceID? {
+    /// On macOS, AUHAL binds input on element 0 whereas AUVoiceIO binds output
+    /// on element 0 and input on element 1.
+    nonisolated static func devicePropertyElement(voiceProcessingEnabled: Bool) -> AudioUnitElement {
+        voiceProcessingEnabled ? 1 : 0
+    }
+
+    private static func currentInputDeviceID(of engine: AVAudioEngine, voiceProcessingEnabled: Bool = false) -> AudioDeviceID? {
         guard let unit = engine.inputNode.audioUnit else { return nil }
         var device = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let element = Self.devicePropertyElement(voiceProcessingEnabled: voiceProcessingEnabled)
         guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
-                                   0, &device, &size) == noErr, device != kAudioObjectUnknown else { return nil }
+                                   element, &device, &size) == noErr, device != kAudioObjectUnknown else { return nil }
         return device
     }
 
     private func currentInputDeviceID() -> AudioDeviceID? {
-        Self.currentInputDeviceID(of: engine)
+        Self.currentInputDeviceID(of: engine, voiceProcessingEnabled: preparedVoiceProcessing)
     }
     /// Reallocate render resources once for the graph stopped by this capture.
     /// Never rebuild a graph, change device settings or start input here.

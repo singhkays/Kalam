@@ -462,6 +462,10 @@ final class DictationRuntime {
         microphoneCandidatesCache.invalidate()
     }
 
+    func voiceIsolationSettingDidChange() {
+        audio.syncVoiceIsolationEnabled(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
+    }
+
     func hotkeyConfigurationDidChange() {
         if pressedHotkeyActivationMode == nil {
             pttState.resetForConfigurationChange()
