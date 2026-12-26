@@ -112,9 +112,32 @@ public struct ValidationGate: Sendable {
             return .reject(reason: "containment:\(String(format: "%.2f", metrics.tokenContainment))<\(thresholds.containmentFloor)")
         }
         if let trig = metrics.trigramOverlap, trig < thresholds.trigramFloor {
-            return .reject(reason: "trigram:\(String(format: "%.2f", trig))<\(thresholds.trigramFloor)")
+            if !isShortOrderPreservingEdit(raw: raw, cleaned: cleaned, metrics: metrics) {
+                return .reject(reason: "trigram:\(String(format: "%.2f", trig))<\(thresholds.trigramFloor)")
+            }
         }
         return .accept
+    }
+
+    private static func isShortOrderPreservingEdit(
+        raw: String,
+        cleaned: String,
+        metrics: GateMetrics
+    ) -> Bool {
+        guard metrics.tokenContainment >= 0.65,
+              (0.65...1.35).contains(metrics.lengthRatio) else {
+            return false
+        }
+        let rawTokens = tokenize(raw)
+        let cleanedTokens = tokenize(cleaned)
+        guard rawTokens.count <= 5, cleanedTokens.count <= 6 else {
+            return false
+        }
+        let rawSet = Set(rawTokens)
+        let cleanedSet = Set(cleanedTokens)
+        let sharedRaw = rawTokens.filter { cleanedSet.contains($0) }
+        let sharedCleaned = cleanedTokens.filter { rawSet.contains($0) }
+        return sharedRaw.count >= 2 && sharedRaw == sharedCleaned
     }
 
     // MARK: - Tokenization helpers

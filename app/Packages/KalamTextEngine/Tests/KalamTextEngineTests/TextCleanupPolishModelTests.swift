@@ -13,8 +13,8 @@ struct TextCleanupPolishModelTests {
         case backtrack
         case boundaryRepair
         case punctuation
+        case asrFormat
         case properNoun
-        case grammar
         case converged
         case recheck
         case done
@@ -63,6 +63,7 @@ struct TextCleanupPolishModelTests {
         let shortGap: Bool
         var cased: WordCase
         var punctDirty: Bool
+        var asrFormatDirty: Bool = false
     }
 
     private struct TrackedSpan: Hashable {
@@ -82,6 +83,8 @@ struct TextCleanupPolishModelTests {
         case blockProperNounOnDateSpan
         case skipRepairInvalidationOnDelete
         case skipSpanShiftOnDelete
+        case asrFormatMutatesProtectedSpan
+        case asrFormatIgnoresConfigGate
     }
 
     private struct ModelState: Hashable {
@@ -257,6 +260,34 @@ struct TextCleanupPolishModelTests {
                     copy.editCount += 1
                     return [copy]
                 }
+                copy.phase = .asrFormat
+                return [copy]
+
+            case .asrFormat:
+                if fault == .asrFormatIgnoresConfigGate,
+                   let idx = tokens.firstIndex(where: { $0.asrFormatDirty && !$0.protectedKind.blocksProperNoun }) {
+                    if !punctuationEnabled || !polishEnabled {
+                        copy.configViolated = true
+                    }
+                    copy.tokens[idx].asrFormatDirty = false
+                    copy.editCount += 1
+                    return [copy]
+                }
+                if punctuationEnabled && polishEnabled,
+                   let idx = tokens.firstIndex(where: { token in
+                       guard token.asrFormatDirty else { return false }
+                       if fault == .asrFormatMutatesProtectedSpan {
+                           return true
+                       }
+                       return !token.protectedKind.blocksProperNoun
+                   }) {
+                    if tokens[idx].protectedKind.blocksProperNoun {
+                        copy.properNounBlockedHit = true
+                    }
+                    copy.tokens[idx].asrFormatDirty = false
+                    copy.editCount += 1
+                    return [copy]
+                }
                 copy.phase = .properNoun
                 return [copy]
 
@@ -274,10 +305,6 @@ struct TextCleanupPolishModelTests {
                     copy.editCount += 1
                     return [copy]
                 }
-                copy.phase = .grammar
-                return [copy]
-
-            case .grammar:
                 copy.phase = .converged
                 return [copy]
 
@@ -290,13 +317,16 @@ struct TextCleanupPolishModelTests {
                 let hasFiller = tokens.contains { $0.kind == .filler }
                 let hasCue = tokens.contains { $0.kind == .cue }
                 let hasPunct = punctuationEnabled && tokens.contains { $0.punctDirty && !$0.protectedKind.isHardProtected }
+                let hasAsrFormat = punctuationEnabled && polishEnabled && tokens.contains { token in
+                    token.asrFormatDirty && !token.protectedKind.blocksProperNoun
+                }
                 let hasPN = polishEnabled && tokens.contains { token in
                     (token.kind == .properNounCandidate || token.kind == .dateProperNoun)
                         && token.cased == .lower
                         && !token.protectedKind.blocksProperNoun
                 }
                 let hasRepair = punctuationEnabled && polishEnabled && !pendingRepairs.isEmpty
-                copy.recheckEditCount = (hasFiller || hasCue || hasPunct || hasPN || hasRepair) ? 1 : 0
+                copy.recheckEditCount = (hasFiller || hasCue || hasPunct || hasAsrFormat || hasPN || hasRepair) ? 1 : 0
                 copy.phase = .done
                 return [copy]
 
@@ -399,6 +429,13 @@ struct TextCleanupPolishModelTests {
             Token(id: 3, kind: .word, protectedKind: .none, hasPauseDot: true, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false),
             Token(id: 4, kind: .word, protectedKind: .none, hasPauseDot: false, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false),
         ])
+        // 8. ASR formatting dirty tokens: date (allowed), plain (allowed), link (blocked), dict (blocked)
+        streams.append([
+            Token(id: 1, kind: .word, protectedKind: .date, hasPauseDot: false, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false, asrFormatDirty: true),
+            Token(id: 2, kind: .word, protectedKind: .none, hasPauseDot: false, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false, asrFormatDirty: true),
+            Token(id: 3, kind: .word, protectedKind: .link, hasPauseDot: false, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false, asrFormatDirty: true),
+            Token(id: 4, kind: .word, protectedKind: .dict, hasPauseDot: false, sameChunk: true, shortGap: true, cased: .lower, punctDirty: false, asrFormatDirty: true),
+        ])
         return streams
     }
 
@@ -460,7 +497,7 @@ struct TextCleanupPolishModelTests {
         let result = Self.runBFS(fault: .none)
         #expect(result.violation == nil, "Unexpected invariant violation: \(result.violation ?? "")")
         #expect(result.visited > 100)
-        #expect(result.terminalCount == 56)
+        #expect(result.terminalCount == 64)
     }
 
     @Test("Fault injection: blocking proper nouns on .date spans violates DateSpanSelectiveExclusion")
@@ -479,5 +516,17 @@ struct TextCleanupPolishModelTests {
     func faultSkipSpanOffsetShift() {
         let result = Self.runBFS(fault: .skipSpanShiftOnDelete)
         #expect(result.violation == "SpanOffsetAlignment")
+    }
+
+    @Test("Fault injection: ASRFormatPolish mutating link/phone/dict violates ProtectedSpanImmutability")
+    func faultASRFormatMutatesProtectedSpan() {
+        let result = Self.runBFS(fault: .asrFormatMutatesProtectedSpan)
+        #expect(result.violation == "ProtectedSpanImmutability")
+    }
+
+    @Test("Fault injection: ASRFormatPolish ignoring config gate violates ConfigGateIsolation")
+    func faultASRFormatIgnoresConfigGate() {
+        let result = Self.runBFS(fault: .asrFormatIgnoresConfigGate)
+        #expect(result.violation == "ConfigGateIsolation")
     }
 }

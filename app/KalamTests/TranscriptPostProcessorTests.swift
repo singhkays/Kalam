@@ -244,4 +244,24 @@ final class TranscriptPostProcessorTests: XCTestCase {
         let input = "let's meet monday in tokyo. We are looking for. A better approach."
         XCTAssertEqual(makeProcessor(config: config).process(input).text, input)
     }
+
+    func testProductionPipelineAppliesASRFormatFixesWithITNIntact() {
+        let processor = makeProcessor()
+
+        let dottedTime = processor.process("Meet on December 24 at 10.30 a.m. or call 415-555-0192")
+        XCTAssertEqual(dottedTime.text, "Meet on December 24 at 10:30 a.m. or call 415-555-0192")
+        XCTAssertFalse(dottedTime.gateRawFallback)
+
+        let compactTime = processor.process("The stand-up is at 9.15am on Tuesday in London")
+        XCTAssertEqual(compactTime.text, "The stand-up is at 9:15 am on Tuesday in London")
+        XCTAssertFalse(compactTime.gateRawFallback)
+
+        let honorific = processor.process("Nor is mister Quilter's manner less interesting than his matter.")
+        XCTAssertEqual(honorific.text, "Nor is Mr. Quilter's manner less interesting than his matter.")
+        XCTAssertFalse(honorific.gateRawFallback)
+
+        let pauseComma = processor.process("It failed because, the cache expired")
+        XCTAssertEqual(pauseComma.text, "It failed because the cache expired")
+        XCTAssertFalse(pauseComma.gateRawFallback)
+    }
 }

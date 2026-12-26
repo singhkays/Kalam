@@ -6,6 +6,7 @@
  *
  * Bridges:
  *   - ProtectedSpanDetector.swift  (typed .link / .date / .phoneNumber spans)
+ *   - ASRFormatPolish.swift        (pause commas, clock times, honorifics; skips .link/.phone/.dict)
  *   - ProperNounRestorer.swift     (selective .date exclusion; protects .link/.phone/.dict)
  *   - SentenceBoundaryRepair.swift (dangling-word pause-period repair & invalidation)
  *   - TranscriptTiming.swift       (TranscriptPauses offset shifting & chunk/pause guards)
@@ -27,8 +28,8 @@ Phases == {
     "backtrack",
     "boundaryRepair",
     "punctuation",
+    "asrFormat",
     "properNoun",
-    "grammar",
     "converged",
     "recheck",
     "done",
@@ -40,10 +41,10 @@ TokenKinds == {"word", "filler", "cue", "properNounCandidate", "dateProperNoun"}
 ProtectedKinds == {"none", "link", "date", "phone", "dict"}
 Cases == {"lower", "upper"}
 
-(* Token kinds whose punctuation/boundary/grammar content must stay untouched *)
+(* Token kinds whose punctuation/boundary content must stay untouched *)
 HardProtectedKinds == {"link", "date", "phone"}
 
-(* Protected kinds skipped by ProperNounRestorer (deliberately excludes "date") *)
+(* Protected kinds skipped by ASRFormatPolish & ProperNounRestorer (deliberately excludes "date") *)
 ProperNounBlockedKinds == {"link", "phone", "dict"}
 
 VARIABLES
@@ -58,8 +59,8 @@ VARIABLES
     polishEnabled,         \* TextCleanupEngine.production polish flags
     editCount,             \* Total edits performed across primary passes
     recheckEditCount,      \* Edits performed during fixpoint re-check
-    hardProtectedMutated,  \* TRUE if link/date/phone mutated by punct/boundary/grammar
-    properNounBlockedHit,  \* TRUE if link/phone/dict mutated by properNoun pass
+    hardProtectedMutated,  \* TRUE if link/date/phone mutated by punct/boundary
+    properNounBlockedHit,  \* TRUE if link/phone/dict mutated by asrFormat/properNoun pass
     illegalBoundaryApplied,\* TRUE if repair crossed chunk/pause/invalid/protected boundary
     configViolated,        \* TRUE if an edit ran while its gating config flag was FALSE
     nonDisjointRepair      \* TRUE if two applied boundary repairs overlapped
@@ -79,7 +80,8 @@ TokenShape == [
     sameChunk : BOOLEAN,
     shortGap : BOOLEAN,
     cased : Cases,
-    punctDirty : BOOLEAN
+    punctDirty : BOOLEAN,
+    asrFormatDirty : BOOLEAN
 ]
 
 SpanShape == [index : Nat, kind : ProtectedKinds]
@@ -247,6 +249,28 @@ RunPunctuation ==
                               recheckEditCount, hardProtectedMutated,
                               properNounBlockedHit, illegalBoundaryApplied,
                               configViolated, nonDisjointRepair>>
+       ELSE /\ phase' = "asrFormat"
+            /\ UNCHANGED <<tokens, trackedSpans, pendingRepairs, appliedRepairIndices,
+                           snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
+                           editCount, recheckEditCount, hardProtectedMutated,
+                           properNounBlockedHit, illegalBoundaryApplied,
+                           configViolated, nonDisjointRepair>>
+
+(* Normalize ASR formatting (pause commas, clock times, honorifics):
+   gated on punctuationEnabled /\ polishEnabled; skips link/phone/dict, allows date *)
+RunASRFormat ==
+    /\ phase = "asrFormat"
+    /\ IF punctuationEnabled /\ polishEnabled /\ \E i \in 1..Len(tokens) :
+            tokens[i].asrFormatDirty /\ tokens[i].protectedKind \notin ProperNounBlockedKinds
+       THEN LET i == CHOOSE k \in 1..Len(tokens) :
+                tokens[k].asrFormatDirty /\ tokens[k].protectedKind \notin ProperNounBlockedKinds
+            IN /\ tokens' = [tokens EXCEPT ![i].asrFormatDirty = FALSE]
+               /\ editCount' = editCount + 1
+               /\ UNCHANGED <<phase, trackedSpans, pendingRepairs, appliedRepairIndices,
+                              snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
+                              recheckEditCount, hardProtectedMutated,
+                              properNounBlockedHit, illegalBoundaryApplied,
+                              configViolated, nonDisjointRepair>>
        ELSE /\ phase' = "properNoun"
             /\ UNCHANGED <<tokens, trackedSpans, pendingRepairs, appliedRepairIndices,
                            snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
@@ -272,21 +296,12 @@ RunProperNoun ==
                               recheckEditCount, hardProtectedMutated,
                               properNounBlockedHit, illegalBoundaryApplied,
                               configViolated, nonDisjointRepair>>
-       ELSE /\ phase' = "grammar"
+       ELSE /\ phase' = "converged"
             /\ UNCHANGED <<tokens, trackedSpans, pendingRepairs, appliedRepairIndices,
                            snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
                            editCount, recheckEditCount, hardProtectedMutated,
                            properNounBlockedHit, illegalBoundaryApplied,
                            configViolated, nonDisjointRepair>>
-
-RunGrammar ==
-    /\ phase = "grammar"
-    /\ phase' = "converged"
-    /\ UNCHANGED <<tokens, trackedSpans, pendingRepairs, appliedRepairIndices,
-                   snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
-                   editCount, recheckEditCount, hardProtectedMutated,
-                   properNounBlockedHit, illegalBoundaryApplied,
-                   configViolated, nonDisjointRepair>>
 
 SnapshotConverged ==
     /\ phase = "converged"
@@ -305,12 +320,14 @@ RunRecheck ==
            hasCue == \E i \in 1..Len(tokens) : tokens[i].kind = "cue"
            hasPunct == punctuationEnabled /\ \E i \in 1..Len(tokens) :
                tokens[i].punctDirty /\ tokens[i].protectedKind \notin HardProtectedKinds
+           hasAsrFormat == punctuationEnabled /\ polishEnabled /\ \E i \in 1..Len(tokens) :
+               tokens[i].asrFormatDirty /\ tokens[i].protectedKind \notin ProperNounBlockedKinds
            hasPN == polishEnabled /\ \E i \in 1..Len(tokens) :
                tokens[i].kind \in {"properNounCandidate", "dateProperNoun"}
                /\ tokens[i].cased = "lower"
                /\ tokens[i].protectedKind \notin ProperNounBlockedKinds
            hasRepair == punctuationEnabled /\ polishEnabled /\ Len(pendingRepairs) > 0
-       IN recheckEditCount' = (IF hasFiller \/ hasCue \/ hasPunct \/ hasPN \/ hasRepair THEN 1 ELSE 0)
+       IN recheckEditCount' = (IF hasFiller \/ hasCue \/ hasPunct \/ hasAsrFormat \/ hasPN \/ hasRepair THEN 1 ELSE 0)
     /\ phase' = "done"
     /\ UNCHANGED <<tokens, trackedSpans, pendingRepairs, appliedRepairIndices,
                    snapshotTokens, cleanupEnabled, punctuationEnabled, polishEnabled,
@@ -339,41 +356,47 @@ Init ==
     /\ polishEnabled \in BOOLEAN
     /\ tokens \in {
            <<
-               [id |-> 1, kind |-> "dateProperNoun", protectedKind |-> "date", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE],
-               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE],
-               [id |-> 3, kind |-> "properNounCandidate", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE]
+               [id |-> 1, kind |-> "dateProperNoun", protectedKind |-> "date", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "properNounCandidate", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "filler", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "properNounCandidate", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE]
+               [id |-> 1, kind |-> "filler", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "properNounCandidate", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "filler", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE]
+               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "filler", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "cue", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "word", protectedKind |-> "link", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE],
-               [id |-> 4, kind |-> "word", protectedKind |-> "phone", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE]
+               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "cue", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "link", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE, asrFormatDirty |-> FALSE],
+               [id |-> 4, kind |-> "word", protectedKind |-> "phone", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "properNounCandidate", protectedKind |-> "dict", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "dateProperNoun", protectedKind |-> "date", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "word", protectedKind |-> "link", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE]
+               [id |-> 1, kind |-> "properNounCandidate", protectedKind |-> "dict", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "dateProperNoun", protectedKind |-> "date", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "link", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> TRUE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> FALSE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> FALSE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE]
+               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> FALSE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> FALSE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE]
            >>,
            <<
-               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE],
-               [id |-> 4, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE]
+               [id |-> 1, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> TRUE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE],
+               [id |-> 4, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> FALSE]
+           >>,
+           <<
+               [id |-> 1, kind |-> "word", protectedKind |-> "date", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> TRUE],
+               [id |-> 2, kind |-> "word", protectedKind |-> "none", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> TRUE],
+               [id |-> 3, kind |-> "word", protectedKind |-> "link", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> TRUE],
+               [id |-> 4, kind |-> "word", protectedKind |-> "dict", hasPauseDot |-> FALSE, sameChunk |-> TRUE, shortGap |-> TRUE, cased |-> "lower", punctDirty |-> FALSE, asrFormatDirty |-> TRUE]
            >>
        }
     /\ trackedSpans = ExpectedSpans(tokens)
@@ -394,8 +417,8 @@ Next ==
     \/ RunBacktrack
     \/ RunBoundaryRepair
     \/ RunPunctuation
+    \/ RunASRFormat
     \/ RunProperNoun
-    \/ RunGrammar
     \/ SnapshotConverged
     \/ RunRecheck
     \/ Stutter

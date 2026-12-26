@@ -111,6 +111,7 @@ Core files:
 - `Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` / `TextCleanupConfiguration.swift`
   - Deterministic low-latency transcript cleanup pipeline (`TextCleanupEngine.production(...)` enables §2.4 polish in `TranscriptPostProcessor`; default `init()` keeps opt-in flags `false`)
   - `ProtectedSpanDetector.swift` — typed `NSDataDetector` spans (`.link`, `.date`, `.phoneNumber`) behind a fast UTF-8 trigger pre-filter
+  - `ASRFormatPolish.swift` — removes dangling pause commas after unambiguous conjunctions (protecting parenthetical asides), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.`/`9.15am`/`10 30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames)
   - `ProperNounRestorer.swift` — O(1) allowlist (days, 9 unambiguous months, unambiguous languages) + bounded `NLTagger` `.placeName` verifier (skips `.link`/`.phoneNumber`/code/case-sensitive dictionary triggers; deliberately excludes `.date`)
   - `SentenceBoundaryRepair.swift` — clause patterns, infinitive `to.`, and `NLTagger`-guarded dangling-word pause-period repair with `SmartSpacing` mid-sentence casing reuse
   - `LinguisticHelpers.swift` — shared ICU `CFStringTransform` diacritic/script folding (`foldForMatching`) and bounded `NLTagger` screen-vocabulary extraction (`extractScreenVocabulary`) (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
@@ -538,11 +539,13 @@ and logs `ValidationGate verdict=` with the transcription summary.
 - `hexCleanupEnabled`
   - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
 - Always-on production polish (`TextCleanupEngine.production(...)`, §2.4)
-  - `ProtectedSpanDetector` preserves `.link`, `.date`, and `.phoneNumber` spans across punctuation normalization, leading sentence capitalization, and boundary repair; `.date` is deliberately excluded from `ProperNounRestorer`'s block list so `"monday"` / `"january"` still restore cleanly.
+  - `ProtectedSpanDetector` preserves `.link`, `.date`, and `.phoneNumber` spans across punctuation normalization, leading sentence capitalization, and boundary repair; `.date` is deliberately excluded from `ASRFormatPolish` clock-time normalization and `ProperNounRestorer`'s block list so `"10.30 a.m."` and `"monday"` / `"january"` still normalize cleanly.
+  - `ASRFormatPolish` removes dangling pause commas after unambiguous conjunctions (guarding parenthetical asides and discourse starters), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.` → `10:30 a.m.`, `9.15am` → `9:15 am`, `10 30 a.m.` → `10:30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames → `Mr.`/`Mrs.`). Gated on `configuration.punctuation && linguisticPolish`; skips `.link`/`.phoneNumber`/case-sensitive custom dictionary triggers.
   - `ProperNounRestorer` restores unambiguous lowercase days, 9 unambiguous months, unambiguous languages, and `NLTagger`-verified places (`properNounEdits`, included in `totalEdits`), skipping `.link`, `.phoneNumber`, code/paths, personal names, ambiguous words (`march`, `may`, `august`, `turkey`, `china`, `polish`), and case-sensitive custom dictionary triggers.
   - Expanded `SentenceBoundaryRepair` merges false mid-sentence pause periods after unambiguous prepositions, determiners/possessives, and conjunctions while blocking phrasal-verb particles, wh-question stranding, auxiliary ellipsis, protected spans, chunk boundaries, and acoustic pauses `>= 0.35 s`.
-  - Shares a single lazy local `NLTagger` per `clean(...)` call and reuses shifted `ProtectedSpan`s across passes (`~0.54 ms` Release / `~0.61 ms` Debug p50).
-  - Formal model: `docs/specs/TextCleanupPolish.tla` / `.cfg`, exhaustively verified by `TextCleanupPolishModelTests`.
+  - `ValidationGate` allows short (`<= 5` raw tokens) order-preserving single-token edits with high containment (`>= 0.65`) and tight length ratio (`0.65...1.35`) so honorific/time fixes in 3–5 word utterances are not falsely vetoed on trigrams.
+  - Shares a single lazy local `NLTagger` per `clean(...)` call and reuses shifted `ProtectedSpan`s across passes (`~0.57 ms` Release / `~0.60 ms` Debug p50).
+  - Formal model: `docs/specs/TextCleanupPolish.tla` / `.cfg`, exhaustively verified by `TextCleanupPolishModelTests` (64 terminal states, 5 fault-injection pins).
 
 ### Cleanup examples
 

@@ -53,22 +53,23 @@ Models the multi-pass deterministic cleanup + §2.4 polish pipeline over a bound
 | TLA+ Component | Swift Source |
 |---|---|
 | `trackedSpans`, `HardProtectedKinds`, `ProperNounBlockedKinds` | [`ProtectedSpanDetector.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ProtectedSpanDetector.swift) |
+| `RunASRFormat` | [`ASRFormatPolish.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ASRFormatPolish.swift) |
 | `RunProperNoun` | [`ProperNounRestorer.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ProperNounRestorer.swift) |
 | `pendingRepairs`, `UpdateRepairsOnDelete`, `RunBoundaryRepair` | [`SentenceBoundaryRepair.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/SentenceBoundaryRepair.swift), [`TranscriptTiming.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/TranscriptTiming.swift) |
-| `RunFillers`, `RunBacktrack`, `RunPunctuation`, `RunGrammar` | [`TextCleanupEngine.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift) |
+| `RunFillers`, `RunBacktrack`, `RunPunctuation` | [`TextCleanupEngine.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift) |
 
 ### Invariants
 
 1. **`TypeOK`** — All variables remain within declared domains.
-2. **`ProtectedSpanImmutability`** — `.link`, `.date`, and `.phoneNumber` spans are untouched by punctuation, boundary repair, and grammar; `.link`, `.phoneNumber`, and case-sensitive dictionary spans are untouched by proper-noun restoration.
-3. **`DateSpanSelectiveExclusion`** — A `.date` span does not block proper-noun restoration of unambiguous weekdays/months (`"monday"`, `"january"`).
+2. **`ProtectedSpanImmutability`** — `.link`, `.date`, and `.phoneNumber` spans are untouched by punctuation and boundary repair; `.link`, `.phoneNumber`, and case-sensitive dictionary spans are untouched by ASR format polish and proper-noun restoration.
+3. **`DateSpanSelectiveExclusion`** — A `.date` span does not block proper-noun restoration of unambiguous weekdays/months (`"monday"`, `"january"`) or clock-time normalization (`"10.30 a.m."` → `"10:30 a.m."`).
 4. **`SpanOffsetAlignment`** — Every tracked protected span points to an in-bounds token with matching kind across deletions.
 5. **`NoCrossBoundaryOrLongPauseRepair`** — No applied boundary repair crosses a chunk boundary, long pause (`>= 0.35 s`), protected span, or edit-invalidated context.
 6. **`NonOverlappingDisjointEdits`** — Applied boundary repairs never share or overlap token indices.
 7. **`IdempotenceAtFixpoint`** — Re-running the pipeline at fixpoint performs 0 edits and leaves the token sequence unchanged.
-8. **`ConfigGateIsolation`** — Disabled cleanup performs 0 edits; disabled punctuation skips boundary repair and punctuation normalization.
+8. **`ConfigGateIsolation`** — Disabled cleanup performs 0 edits; disabled punctuation skips boundary repair, punctuation normalization, and ASR format polish.
 
-Verified automatically by `TextCleanupPolishModelTests` (via `./scripts/test-engine.sh`), including 3 fault-injection pins.
+Verified automatically by `TextCleanupPolishModelTests` (via `./scripts/test-engine.sh`), including 5 fault-injection pins.
 
 ## Optional Local TLC Invocation
 

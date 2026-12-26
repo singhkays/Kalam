@@ -123,6 +123,16 @@ public struct TextCleanupEngine: Sendable {
             cachedProtectedSpans = spans
         }
 
+        if configuration.punctuation && linguisticPolish {
+            let (updated, count) = ASRFormatPolish.apply(
+                in: out,
+                protectedSpans: &cachedProtectedSpans,
+                protectedLowercaseTerms: protectedLowercaseTerms
+            )
+            out = updated
+            stats.punctuationEdits += count
+        }
+
         if restoreProperNouns {
             let protected = cachedProtectedSpans ?? ProtectedSpanDetector.detect(in: out, kinds: [.link, .phoneNumber])
             let (updated, count) = ProperNounRestorer.restore(

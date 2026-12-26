@@ -6,9 +6,10 @@ import Testing
 /// - `ProtectedSpanDetector` (20 cases: 10 protection + 10 prose punctuation controls)
 /// - `ProperNounRestorer` (50 cases: 25 positive + 25 adversarial negative controls)
 /// - `SentenceBoundaryRepair` dangling-word & infinitive repair (50 cases: 25 positive + 25 adversarial negative controls)
+/// - `ASRFormatPolish` pause commas, clock times & honorifics (36 cases: 18 positive + 18 adversarial negative controls)
 ///
 /// Also verifies fixpoint idempotence (`clean(clean(x)) == clean(x)`) and zero
-/// `ValidationGate` false rejections across all 120 cases.
+/// `ValidationGate` false rejections across all 156 cases.
 @Suite("NaturalLanguagePolishQualityBenchmarkTests")
 struct NaturalLanguagePolishQualityBenchmarkTests {
     private struct Case {
@@ -207,7 +208,48 @@ struct NaturalLanguagePolishQualityBenchmarkTests {
         Case(input: "I want to. REVIEW the changes.", expected: "I want to. REVIEW the changes.", isPositive: false),
     ]
 
-    @Test("Labeled precision/recall/F1 benchmark across all 3 §2.4 transforms (120 cases)")
+    private static let asrFormatCases: [Case] = [
+        // 18 positive cases (6 dangling pause commas, 6 clock times, 6 honorifics)
+        Case(input: "It failed because, the cache expired", expected: "It failed because the cache expired", isPositive: true),
+        Case(input: "We shipped the fix and, the tests passed.", expected: "We shipped the fix and the tests passed.", isPositive: true),
+        Case(input: "Wait until, Tuesday morning.", expected: "Wait until Tuesday morning.", isPositive: true),
+        Case(input: "Do you want tea or, coffee?", expected: "Do you want tea or coffee?", isPositive: true),
+        Case(input: "He tried, but, the server timed out.", expected: "He tried, but the server timed out.", isPositive: true),
+        Case(input: "We can ship unless, the build fails.", expected: "We can ship unless the build fails.", isPositive: true),
+        Case(input: "Meet on December 24 at 10.30 a.m. or call 415-555-0192", expected: "Meet on December 24 at 10:30 a.m. or call 415-555-0192", isPositive: true),
+        Case(input: "The stand-up is at 9.15am on Tuesday in London", expected: "The stand-up is at 9:15 am on Tuesday in London", isPositive: true),
+        Case(input: "Meet on December 24 at 10 30 a.m. or call 415-555-0192.", expected: "Meet on December 24 at 10:30 a.m. or call 415-555-0192.", isPositive: true),
+        Case(input: "The stand-up is at 9.15 a.m. on Tuesday in London.", expected: "The stand-up is at 9:15 a.m. on Tuesday in London.", isPositive: true),
+        Case(input: "Call between 9 30 a.m. and 12.45 p.m.", expected: "Call between 9:30 a.m. and 12:45 p.m.", isPositive: true),
+        Case(input: "Alarm set for 7.05pm.", expected: "Alarm set for 7:05 pm.", isPositive: true),
+        Case(input: "mister Quilter is the Apostle of the Middle Classes.", expected: "Mr. Quilter is the Apostle of the Middle Classes.", isPositive: true),
+        Case(input: "Nor is mister Quilter's manner less interesting than his matter.", expected: "Nor is Mr. Quilter's manner less interesting than his matter.", isPositive: true),
+        Case(input: "Ask missus Smith about the schedule.", expected: "Ask Mrs. Smith about the schedule.", isPositive: true),
+        Case(input: "Ask Mister O'Connor and Missus McDonald.", expected: "Ask Mr. O'Connor and Mrs. McDonald.", isPositive: true),
+        Case(input: "Send the draft to mister Patel.", expected: "Send the draft to Mr. Patel.", isPositive: true),
+        Case(input: "Call missus Alvarez tomorrow.", expected: "Call Mrs. Alvarez tomorrow.", isPositive: true),
+        // 18 adversarial negative controls (6 comma guards, 6 number/time guards, 6 honorific/span/dict guards)
+        Case(input: "We shipped the fix and, honestly, the tests passed.", expected: "We shipped the fix and, honestly, the tests passed.", isPositive: false),
+        Case(input: "It failed because, as we expected, the cache expired.", expected: "It failed because, as we expected, the cache expired.", isPositive: false),
+        Case(input: "and, if it agrees with you, then we can proceed.", expected: "and, if it agrees with you, then we can proceed.", isPositive: false),
+        Case(input: "We tried, but, in fact, it worked.", expected: "We tried, but, in fact, it worked.", isPositive: false),
+        Case(input: "Stay a while, the food is almost ready.", expected: "Stay a while, the food is almost ready.", isPositive: false),
+        Case(input: "It's paid for, the receipt is here.", expected: "It's paid for, the receipt is here.", isPositive: false),
+        Case(input: "It costs $3.50 today.", expected: "It costs $3.50 today.", isPositive: false),
+        Case(input: "It costs $3.50 am.", expected: "It costs $3.50 am.", isPositive: false),
+        Case(input: "Release v2.50 am build.", expected: "Release v2.50 am build.", isPositive: false),
+        Case(input: "Invalid 13.30 pm and 0.30 am and 9.65 am.", expected: "Invalid 13.30 pm and 0.30 am and 9.65 am.", isPositive: false),
+        Case(input: "The 10.30 amp fuse blew.", expected: "The 10.30 amp fuse blew.", isPositive: false),
+        Case(input: "Meeting at 10:30 a.m. and 9:15 am.", expected: "Meeting at 10:30 a.m. and 9:15 am.", isPositive: false),
+        Case(input: "Hey mister, wait!", expected: "Hey mister, wait!", isPositive: false),
+        Case(input: "My mister is here.", expected: "My mister is here.", isPositive: false),
+        Case(input: "The mister I met yesterday.", expected: "The mister I met yesterday.", isPositive: false),
+        Case(input: "He works for mister NASA.", expected: "He works for mister NASA.", isPositive: false),
+        Case(input: "Visit https://example.com/10.30am today.", expected: "Visit https://example.com/10.30am today.", isPositive: false),
+        Case(input: "mister Quilter", expected: "mister Quilter", isPositive: false, protectedLowercaseTerms: ["mister"]),
+    ]
+
+    @Test("Labeled precision/recall/F1 benchmark across all 4 §2.4 transforms (156 cases)")
     func labeledQualityBenchmark() {
         let config = TextCleanupConfiguration.defaults
         var failures: [String] = []
@@ -270,8 +312,23 @@ struct NaturalLanguagePolishQualityBenchmarkTests {
             }
         }
 
-        print("=== §2.4 Labeled Quality Benchmark (120 cases) ===")
-        for stats in [spanStats, pnStats, brStats] {
+        // 4. ASRFormatPolish (36 cases)
+        var asrStats = Confusion(name: "ASRFormatPolish")
+        for c in Self.asrFormatCases {
+            let engine = TextCleanupEngine.production(protectedLowercaseTerms: c.protectedLowercaseTerms)
+            let first = engine.clean(c.input, configuration: config)
+            let second = engine.clean(first.text, configuration: config)
+            let passed = first.text == c.expected
+            asrStats.record(isPositive: c.isPositive, passed: passed, changed: first.text != c.input)
+            if !passed { failures.append("[ASRFormat] '\(c.input)' -> '\(first.text)' (expected '\(c.expected)')") }
+            if second.text != first.text { nonIdempotent.append("[ASRFormat] '\(first.text)' -> '\(second.text)'") }
+            if case .reject(let reason) = ValidationGate.verdict(raw: c.input, cleaned: first.text) {
+                gateRejects.append("[ASRFormat] \(reason): '\(c.input)'")
+            }
+        }
+
+        print("=== §2.4 Labeled Quality Benchmark (156 cases) ===")
+        for stats in [spanStats, pnStats, brStats, asrStats] {
             print(stats.summary)
         }
         if !failures.isEmpty {
@@ -294,7 +351,10 @@ struct NaturalLanguagePolishQualityBenchmarkTests {
         #expect(pnStats.recall >= 0.95, "ProperNounRestorer R=\(pnStats.recall) (expected >= 0.95)")
         #expect(brStats.fp == 0, "SentenceBoundaryRepair FP=\(brStats.fp)")
         #expect(brStats.fn == 0, "SentenceBoundaryRepair FN=\(brStats.fn)")
-        #expect(nonIdempotent.isEmpty, "Expected fixpoint idempotence across all 120 cases")
+        #expect(asrStats.fp == 0, "ASRFormatPolish FP=\(asrStats.fp)")
+        #expect(asrStats.fpr == 0.0, "ASRFormatPolish FPR=\(asrStats.fpr)")
+        #expect(asrStats.recall >= 0.95, "ASRFormatPolish R=\(asrStats.recall) (expected >= 0.95)")
+        #expect(nonIdempotent.isEmpty, "Expected fixpoint idempotence across all 156 cases")
         #expect(gateRejects.isEmpty, "Expected 0 ValidationGate false rejections")
     }
 }
