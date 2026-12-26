@@ -110,3 +110,4 @@ This repo lives on a shared VirtIOFS mount; **other agent sessions may commit/ed
 - The `hf download` command shown in the Models UI is **copy-paste only** — the app never executes it.
 - Models are user-provisioned; the app validates required `.mlmodelc` directory presence, not content integrity (documented in `SECURITY.md`).
 - `app/docs/DEVELOPER_GUIDE.md` is the architecture source of truth — keep it in sync when the pipeline or configuration changes.
+- When manually signing or re-signing any sandboxed local test `.app` (`codesign --entitlements` or `signing-check/sign.sh`), always ensure the entitlements plist includes `com.apple.security.files.user-selected.read-only = true` alongside `com.apple.security.files.bookmarks.app-scope = true`, and verify both in `codesign -d --entitlements -` before launching (missing `user-selected.read-only` silently breaks `NSOpenPanel` / "Choose Folder…" in onboarding and Settings).

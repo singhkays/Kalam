@@ -166,6 +166,101 @@ final class AudioDeviceMonitorTests: XCTestCase {
         await fulfillment(of: [deviceChanged], timeout: 1.0)
     }
 
+    func testDevicesChangedWithUnchangedPhysicalTopologyDoesNotFire() async throws {
+        var devicesBlock: AudioObjectPropertyListenerBlock?
+        let topology: Set<AudioDeviceDebug.PhysicalDeviceSignature> = [
+            .init(id: 80, uid: "BuiltInMicrophoneDevice", inputChannels: 1)
+        ]
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, address, block in
+                if address.mSelector == kAudioHardwarePropertyDevices {
+                    devicesBlock = block
+                }
+                return noErr
+            },
+            remove: { _, _, _ in },
+            defaultInput: { 80 },
+            deviceTopology: { topology }
+        )
+        let monitor = AudioDeviceMonitor(debounceInterval: 0.02, properties: properties)
+        let unexpected = expectation(description: "unchanged physical topology must not trigger refresh")
+        unexpected.isInverted = true
+        monitor.start(onDeviceChange: { unexpected.fulfill() }, onWake: {})
+        defer { monitor.stop() }
+
+        let listener = try XCTUnwrap(devicesBlock)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        listener(1, &addr)
+        await fulfillment(of: [unexpected], timeout: 0.15)
+    }
+
+    func testDevicesChangedWithUpdatedPhysicalTopologyFires() async throws {
+        var devicesBlock: AudioObjectPropertyListenerBlock?
+        var topology: Set<AudioDeviceDebug.PhysicalDeviceSignature> = [
+            .init(id: 80, uid: "BuiltInMicrophoneDevice", inputChannels: 1)
+        ]
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, address, block in
+                if address.mSelector == kAudioHardwarePropertyDevices {
+                    devicesBlock = block
+                }
+                return noErr
+            },
+            remove: { _, _, _ in },
+            defaultInput: { 80 },
+            deviceTopology: { topology }
+        )
+        let monitor = AudioDeviceMonitor(debounceInterval: 0.02, properties: properties)
+        let fired = expectation(description: "updated physical topology must trigger refresh")
+        monitor.start(onDeviceChange: { fired.fulfill() }, onWake: {})
+        defer { monitor.stop() }
+
+        topology.insert(.init(id: 97, uid: "USB-C920", inputChannels: 2))
+        let listener = try XCTUnwrap(devicesBlock)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        listener(1, &addr)
+        await fulfillment(of: [fired], timeout: 1.0)
+    }
+
+    func testDefaultInputChangeFiresEvenWhenPhysicalTopologyIsUnchanged() async throws {
+        var defaultInputBlock: AudioObjectPropertyListenerBlock?
+        let topology: Set<AudioDeviceDebug.PhysicalDeviceSignature> = [
+            .init(id: 80, uid: "BuiltInMicrophoneDevice", inputChannels: 1)
+        ]
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, address, block in
+                if address.mSelector == kAudioHardwarePropertyDefaultInputDevice {
+                    defaultInputBlock = block
+                }
+                return noErr
+            },
+            remove: { _, _, _ in },
+            defaultInput: { 80 },
+            deviceTopology: { topology }
+        )
+        let monitor = AudioDeviceMonitor(debounceInterval: 0.02, properties: properties)
+        let fired = expectation(description: "default input change must always trigger refresh")
+        monitor.start(onDeviceChange: { fired.fulfill() }, onWake: {})
+        defer { monitor.stop() }
+
+        let listener = try XCTUnwrap(defaultInputBlock)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        listener(1, &addr)
+        await fulfillment(of: [fired], timeout: 1.0)
+    }
+
     private func makeMonitor(debounceInterval: TimeInterval) -> AudioDeviceMonitor {
         AudioDeviceMonitor(debounceInterval: debounceInterval, properties: .init(
             add: { _, _, _ in noErr },

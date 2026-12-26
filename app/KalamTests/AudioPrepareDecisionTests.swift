@@ -23,6 +23,25 @@ final class AudioPrepareDecisionTests: XCTestCase {
         XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: true))
     }
 
+    func testReconfiguresWhenVoiceProcessingModeChanges() {
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: false,
+            lastVoiceProcessing: false, wantedVoiceProcessing: true
+        ))
+        XCTAssertTrue(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: false,
+            lastVoiceProcessing: true, wantedVoiceProcessing: false
+        ))
+        XCTAssertFalse(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: false,
+            lastVoiceProcessing: true, wantedVoiceProcessing: true
+        ))
+        XCTAssertFalse(AudioPrepareDecision.shouldReconfigure(
+            isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: false,
+            lastVoiceProcessing: false, wantedVoiceProcessing: false
+        ))
+    }
+
     func testInvalidateFlipsFlagOnRecorder() {
         let recorder = AudioRecorder()
         XCTAssertFalse(recorder.isPreparedStateInvalidatedForTesting)

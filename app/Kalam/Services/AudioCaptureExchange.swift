@@ -470,7 +470,27 @@ final class AudioCaptureExchange: @unchecked Sendable {
         inputChannelCount: AVAudioChannelCount,
         replaceIfIdle: Bool = false
     ) -> Bool {
-        lock.withLock { state in
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: inputSampleRate,
+            channels: inputChannelCount,
+            interleaved: false
+        ) else {
+            return false
+        }
+        return prebuildConverter(inputFormat: format, replaceIfIdle: replaceIfIdle)
+    }
+
+    /// Prebuilds a converter directly from a live `AVAudioFormat` (preserving
+    /// channel layouts required when `channels > 2`, e.g. 4-channel `AUVoiceIO`).
+    @discardableResult
+    func prebuildConverter(
+        inputFormat: AVAudioFormat,
+        replaceIfIdle: Bool = false
+    ) -> Bool {
+        let inputSampleRate = inputFormat.sampleRate
+        let inputChannelCount = inputFormat.channelCount
+        return lock.withLock { state in
             if let converter = state.converter {
                 let matches = converter.inputFormat.sampleRate == inputSampleRate &&
                     converter.inputFormat.channelCount == inputChannelCount
@@ -482,13 +502,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     return false
                 }
             }
-            guard let format = AVAudioFormat(
-                    commonFormat: .pcmFormatFloat32,
-                    sampleRate: inputSampleRate,
-                    channels: inputChannelCount,
-                    interleaved: false
-                ),
-                let converter = AVAudioConverter(from: format, to: targetFormat) else {
+            guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
                 return false
             }
             state.converter = converter

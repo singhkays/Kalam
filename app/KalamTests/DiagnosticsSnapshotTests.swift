@@ -28,6 +28,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: KalamDiagnosticFlags.verboseAudioKey)
         defaults.set(true, forKey: "internal.latency.enableStageTiming")
+        defaults.set(true, forKey: VoiceIsolationConfiguration.enabledKey)
 
         let trigger = "synthetic private dictionary trigger"
         let replacement = "synthetic private replacement"
@@ -44,7 +45,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         let lines = bundle.components(separatedBy: "\n")
         XCTAssertEqual(lines.first, "Kalam diagnostics")
         XCTAssertEqual(lines.dropFirst().map { $0.components(separatedBy: "=")[0] }, [
-            "app", "os", "model", "engine", "verboseAudio", "stageTiming", "startStageTiming",
+            "app", "os", "model", "engine", "verboseAudio", "stageTiming", "startStageTiming", "voiceIsolationFlag",
             "duckEnabled", "muteOtherAudio", "cleanupEnabled", "hexCleanupEnabled", "hexCleanupModel",
             "dictionaryTotal", "dictionaryEnabled",
             "micPermission", "usableInputs", "connectedTransport", "connectedChannels",
@@ -53,6 +54,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
             "axTrusted", "sandbox", "audioInput", "accessibilityEntitlement", "outgoingNetwork",
         ])
         for expected in ["model=ultra", "engine=verified manifest=1/2", "verboseAudio=true", "stageTiming=true",
+                         "voiceIsolationFlag=true",
                          "dictionaryTotal=2", "dictionaryEnabled=1", "usableInputs=1", "connectedTransport=usb",
                          "connectedChannels=2", "activationMode=toggle", "hotkeySet=true"] {
             XCTAssertTrue(lines.contains(expected), expected)
@@ -63,15 +65,28 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         }
     }
 
-    func testExportOmitsUntrackedFailuresAndClassifiesUnknownTransport() {
+    func testExportOmitsUntrackedFailuresAndClassifiesUnknownTransport() throws {
+        let suite = "DiagnosticsSnapshotTests.defaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
         let unexpected = "Synthetic private transport name"
         let store = InMemorySettingsStore()
         store.microphones = [Microphone(id: "fixture", name: "fixture", isConnected: true, transportTag: unexpected)]
-        let bundle = DiagnosticsSnapshot.makeBundle(model: SettingsModel(store: store), dictionaryEntries: [])
+        let bundle = DiagnosticsSnapshot.makeBundle(
+            model: SettingsModel(store: store), dictionaryEntries: [], defaults: defaults
+        )
         XCTAssertTrue(bundle.contains("connectedTransport=unknown"))
+        XCTAssertTrue(bundle.contains("voiceIsolationFlag=true"))
         XCTAssertFalse(bundle.contains(unexpected))
         for field in ["lastASRInitError", "lastAudioError", "lastPasteError"] {
             XCTAssertFalse(bundle.contains("\(field)="), "\(field) is not tracked")
         }
+
+        defaults.set(false, forKey: VoiceIsolationConfiguration.enabledKey)
+        let disabledBundle = DiagnosticsSnapshot.makeBundle(
+            model: SettingsModel(store: store), dictionaryEntries: [], defaults: defaults
+        )
+        XCTAssertTrue(disabledBundle.contains("voiceIsolationFlag=false"))
     }
 }

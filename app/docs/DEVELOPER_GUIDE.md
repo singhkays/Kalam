@@ -68,7 +68,11 @@ Core files:
 - `IndicatorPresentationState.swift`
   - The single state published once per transition; the indicator's only state source
 - `Services/AudioRecorder.swift`
-  - AVAudioEngine capture, 16 kHz mono resample, secureZero'd audio buffers, `AudioRecorderError`
+  - AVAudioEngine capture (Apple Voice Processing / `AUVoiceIO` ON by default for non-Bluetooth inputs, raw capture on Bluetooth or fallback), 16 kHz mono resample, secureZero'd audio buffers, `AudioRecorderError`
+- `Services/VoiceIsolationPolicy.swift`
+  - Pure state machine + `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, default ON kill-switch) mirroring `app/docs/specs/VoiceIsolation.tla`; skips Bluetooth transport, latches per-device raw fallback on failure or `>3` config changes in `30 s`
+- `Services/ObjCExceptionBridge.swift` / `Services/ObjCExceptionCatcher.{h,m}`
+  - Minimal Obj-C `@try/@catch` shim converting `AVAudioEngine` / `AUVoiceIO` `NSException`s into recoverable Swift errors (never logs `NSException.reason`)
 - `Services/SilenceTrimmer.swift`
   - Energy-based endpointer (hysteresis, hangover, duration-aware fallback) + `normalizePeak`
 - `Services/AudioCaptureExchange.swift`
@@ -212,6 +216,7 @@ timings only), gated by `LatencyTuningOptions.startStageTimingKey` and now appen
 `pttDownToFirstBufferMs` / `engineStartToFirstBufferMs` fields on the paired
 `Recording timing` line (`SessionTimingMarks`). The engine stops after each session so the macOS mic indicator turns off (`kAudioDevicePropertyDeviceIsRunningSomewhere == 0`).
 Non-Bluetooth inputs use a rate-aware HAL buffer target (`AudioRecorder.targetRingBufferFrames`): `128` frames for ≤24 kHz inputs (e.g. C920 at 16 kHz, 8 ms slices) and `256` frames for >24 kHz inputs (e.g. built-in at 48 kHz, 5.3 ms slices); Bluetooth leaves the device default untouched.
+Non-Bluetooth inputs enable Apple Voice Processing (`AUVoiceIO`) by default (`VoiceIsolationConfiguration.defaultEnabled = true`; kill-switch: `defaults write singhkays.Kalam internal.audio.voiceIsolationEnabled -bool NO`). This activates Apple's AEC, beamformer, dereverb, and keystroke suppressor and unlocks macOS Control Center's per-app Voice Isolation mode (the user selects Voice Isolation once in Control Center while recording; macOS does not allow apps to flip it programmatically). Bluetooth transports stay on raw capture (`VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`) because `AUVoiceIO` forces idle AirPods into mono HFP/SCO, triggers stream-wait timeouts/`configChangeLoop` storms, and duplicates hardware ECNR (`HwHasVP = 1`). Key `AUVoiceIO` hardenings: input device binding/read-back uses Element `1` (`AUHAL` uses Element `0`), the mono `AVAudioSinkNode` attaches before `engine.prepare()` so bus 0 does not lock to 9ch/4ch discrete layouts, `WarmEnginePool` stays strictly raw-only, `AudioDeviceMonitor` ignores virtual/aggregate-only `kAudioHardwarePropertyDevices` churn (`VPAUAggregateAudioDevice-*`), and any failure/Obj-C exception/device hijack/`configChangeLoop` latches per-device fallback to raw capture with `vp=` / `vpFallback=` telemetry.
 After a successful paste, including a successful retry of the latest held transcript,
 the runtime checks for pending or active capture on the main actor. The recorder
 reserves the stopped graph for its capture generation (skipping Bluetooth transports).

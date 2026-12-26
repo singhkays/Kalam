@@ -804,6 +804,7 @@ final class DictationRuntime {
     }
 
     private func prepareAudioForRecording() throws -> String? {
+        audio.syncVoiceIsolationEnabled(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
         if inputRefreshPending {
             audio.invalidatePreparedState()
             microphoneCandidatesCache.invalidate()
@@ -2369,7 +2370,12 @@ final class DictationRuntime {
         session.startProbe?.mark(.indicatorShown)
         if settings.startTimingEnabled,
            let line = session.startProbe?.summaryLine() {
-            logger.info("Recording start latency \(line, privacy: .public) transport=\(self.audio.lastSessionTiming.transportTag, privacy: .public)")
+            let timing = self.audio.lastSessionTiming
+            if let vpFallback = timing.voiceProcessingFallbackReason {
+                logger.info("Recording start latency \(line, privacy: .public) transport=\(timing.transportTag, privacy: .public) vp=\(timing.voiceProcessingMode.rawValue, privacy: .public) vpFallback=\(vpFallback.rawValue, privacy: .public)")
+            } else {
+                logger.info("Recording start latency \(line, privacy: .public) transport=\(timing.transportTag, privacy: .public) vp=\(timing.voiceProcessingMode.rawValue, privacy: .public)")
+            }
         }
         session.startProbe = nil
         if !isBluetoothStart {
