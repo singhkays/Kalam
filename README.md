@@ -164,6 +164,9 @@ Yes. MIT licensed, no subscriptions, no usage limits, no premium tier. Download 
 **What happens when I go quiet?**
 Nothing gets cut. While you're silent the indicator drops to a low meter so you know it's still listening. Kalam processes the whole take when you stop talking, trimming silence at the edges.
 
+**Why does Kalam sometimes skip a space in VS Code?**
+The default VS Code editor can report an empty field even when the cursor follows a word. Without that context, Kalam pastes your transcription as written. You may need to add a space yourself. No settings change is required for dictation. If you already use VS Code’s screen reader mode, smart spacing can work when the editor exposes the surrounding text.
+
 **Why won't Kalam paste into my password field?**
 On purpose. It refuses secure text fields and any app with secure input active, so your transcript never lands on the pasteboard by accident.
 

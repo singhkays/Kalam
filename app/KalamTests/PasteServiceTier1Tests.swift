@@ -13,6 +13,115 @@ final class PasteServiceTier1Tests: XCTestCase {
         NSPasteboard(name: NSPasteboard.Name("Tier1Tests.\(UUID().uuidString)"))
     }
 
+    func testCaretContextModel() async throws {
+        let board = isolatedPasteboard()
+        for field in ["ordinary", "search", "secure"] {
+            for full in [false, true] {
+                for caret in [0, 1, 79, 80, 81, 1000, NSNotFound, -1] {
+                    for reply in ["exact", "short", "unsupported"] {
+                        var backend = AccessibilityWorker.Backend()
+                        let readable = field != "secure"
+                        let eligible = caret > 0 && caret != NSNotFound
+                        let prefix = String(repeating: "a", count: eligible ? caret : 0)
+                        backend.elementValue = { _ in
+                            XCTAssertTrue(readable)
+                            return full ? prefix : nil
+                        }
+                        backend.elementSelection = { _ in
+                            XCTAssertTrue(readable)
+                            return NSRange(location: caret, length: 0)
+                        }
+                        backend.stringForRange = { _, range in
+                            XCTAssertFalse(Thread.isMainThread)
+                            XCTAssertTrue(readable && !full && eligible)
+                            XCTAssertEqual(range, NSRange(location: max(0, caret - 80), length: min(80, caret)))
+                            switch reply {
+                            case "exact": return String(prefix.suffix(80))
+                            case "short": return String(prefix.suffix(80).dropLast())
+                            default: return nil
+                            }
+                        }
+                        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+                        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+                        strategies.getElementValue = nil
+                        strategies.getSelection = nil
+                        strategies.getElementSubrole = { _ in
+                            switch field {
+                            case "search": return kAXSearchFieldSubrole
+                            case "secure": return kAXSecureTextFieldSubrole
+                            default: return nil
+                            }
+                        }
+                        let spaced = eligible && (full || reply == "exact")
+                        let expected = (spaced ? " and more" : "And more") + (field == "search" ? "" : ".")
+                        strategies.axSetSelectedText = { _, text in
+                            XCTAssertTrue(readable)
+                            XCTAssertEqual(text, expected)
+                            return .attributeUnsupported
+                        }
+                        strategies.postUnicodeText = { text in
+                            XCTAssertEqual(text, expected)
+                            return true
+                        }
+                        do {
+                            try await PasteService(strategies: strategies).paste("And more.", preferPid: 42, pidPostingEnabled: false)
+                            XCTAssertTrue(readable)
+                        } catch PasteServiceError.secureField {
+                            XCTAssertFalse(readable)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testWebEditorWithEmptyValueAndZeroOffsetPreservesTranscription() async throws {
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        strategies.isWebContentElement = { _ in true }
+        strategies.getElementValue = { _ in "" }
+        strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, _ in XCTFail("No range precedes offset zero"); return nil }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+        strategies.axSetSelectedText = { _, _ in XCTFail("Unexpected web AX write"); return .failure }
+        var posted: [String] = []
+        strategies.postUnicodeText = { posted.append($0); return true }
+
+        try await PasteService(strategies: strategies).paste("And more.", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(posted, ["And more."])
+    }
+
+    func testWebSearchUsesRangeWhenValueUnavailable() async throws {
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        strategies.isWebContentElement = { _ in true }
+        strategies.getElementSubrole = { _ in kAXSearchFieldSubrole }
+        strategies.getElementValue = { _ in nil }
+        strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, _ in "We should" }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+        strategies.axSetSelectedText = { _, _ in XCTFail("Unexpected web AX write"); return .failure }
+        strategies.postUnicodeText = { text in
+            XCTAssertEqual(text, " and more")
+            return true
+        }
+        try await PasteService(strategies: strategies).paste("And more.", preferPid: 42, pidPostingEnabled: false)
+    }
+
+    func testSearchFieldFormatsAXAndUnicodeFallback() async throws {
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        strategies.getElementSubrole = { _ in kAXSearchFieldSubrole }
+        strategies.axSetSelectedText = { _, text in
+            XCTAssertEqual(text, "quarterly budget 2026")
+            return .attributeUnsupported
+        }
+        strategies.postUnicodeText = { text in
+            XCTAssertEqual(text, "quarterly budget 2026")
+            return true
+        }
+        try await PasteService(strategies: strategies).paste("quarterly budget 2026.", preferPid: 42, pidPostingEnabled: false)
+    }
+
     func testUnreadableInitialValueStopsAfterSuccessfulWrite() async throws {
         let board = isolatedPasteboard()
         let originalChangeCount = board.changeCount
@@ -23,14 +132,29 @@ final class PasteServiceTier1Tests: XCTestCase {
             reads += 1
             return reads == 1 ? nil : "updated"
         }
-        strategies.getSelection = { _ in XCTFail("Selection cannot verify an unreadable original"); return nil }
-        strategies.axSetSelectedText = { _, _ in writes += 1; return .success }
+        var selectionReads = 0
+        strategies.getSelection = { _ in
+            selectionReads += 1
+            return NSRange(location: 3, length: 0)
+        }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, range in
+            XCTAssertEqual(range, NSRange(location: 0, length: 3))
+            return "😀a"
+        }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+        strategies.axSetSelectedText = { _, text in
+            XCTAssertEqual(text, " updated")
+            writes += 1
+            return .success
+        }
         strategies.sleepMilliseconds = { _ in XCTFail("Cannot verify without the original value") }
 
         do {
             try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
             XCTFail("Delivery must remain unconfirmed")
         } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(selectionReads, 1)
         XCTAssertEqual(writes, 1)
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(board.changeCount, originalChangeCount)

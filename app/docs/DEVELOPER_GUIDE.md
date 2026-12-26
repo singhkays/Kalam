@@ -474,9 +474,15 @@ Kalam rechecks the destination before posting events, including after the clipbo
 The optional PID-posted Cmd+V path can fall back to a global post after a refusal.
 Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
-**Smart spacing and mid-sentence continuation casing.** Always-on and zero extra AX IPC:
+**Smart spacing and mid-sentence continuation casing.** Readable values require no extra AX calls.
 `PasteService.insertAndVerify` reuses the `(value, selection)` baseline already fetched by
 `AccessibilityWorker.prepareInsert` and calls `SmartSpacing.adjust` (in `KalamTextEngine`).
+Both native and web delivery use the same formatting. If the value is unavailable,
+the worker requests up to 80 UTF-16 units before a collapsed caret via
+`AXStringForRange`. Unsupported or wrong-length replies skip spacing. A prefix
+cannot verify a write. The validated search subrole triggers removal of a single
+final period, preserving ellipses and a standalone period.
+
 At a collapsed caret (`selection.length == 0`, `location > 0`), it inserts one leading space
 when the preceding character is a letter, digit, emoji, sentence/closing punctuation, or
 closing quote (with CJK-aware boundary rules) and the dictated text does not begin with
@@ -490,6 +496,16 @@ brand list, and capitalized Custom Dictionary replacement words (precomputed in
 `TranscriptPostProcessor.protectedLeadingWords`). On definitive AX refusal, the adjusted text
 carries into Unicode/Cmd+V fallbacks without re-reading AX; late `axFallback` and
 `HeldTranscript.deliver` retries always start from raw `text` so spacing is never double-applied.
+
+**VS Code editor limitation.** In VS Code 1.151.1 on macOS 27.3, the default
+editor exposed an empty `AXValue` and a collapsed selection at offset zero at
+columns 1, 7 and 20. This is indistinguishable from an empty editor. Preserve
+the transcription without adding a space or changing its first word. Never
+infer a prefix from earlier dictations or change the user's editor settings.
+The Find field and a separate editor profile with `editor.accessibilitySupport`
+set to `on` exposed usable context. Apply the same per-field checks there.
+`testWebEditorWithEmptyValueAndZeroOffsetPreservesTranscription` covers the
+default editor response.
 
 **AX verification and recovery.** Kalam sets `kAXSelectedTextAttribute` and compares the
 full document readback to the expected edit when the UTF-16 selection range is
