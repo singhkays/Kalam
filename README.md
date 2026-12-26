@@ -116,6 +116,8 @@ Pick the destination folder in **Settings &rarr; The engine** first, then copy t
 | Parakeet Ultra | 25 European languages | ~630 MB | Multilingual |
 | Parakeet TDT-CTC 110M | English | ~220 MB | Fastest, lowest memory (3.6% WER) |
 
+With Ultra active, choose **Settings → The engine → Dictation languages** to filter out unwanted scripts. **All languages (Auto)** is the default. Latin letters and numbers always pass through. Languages that share an alphabet stay together. If filtering leaves only punctuation, Kalam skips the paste.
+
 If you previously selected Parakeet TDT v3, Kalam selects Ultra and keeps your existing model files. To add Ultra, copy its download command from **Settings → The engine** and run it in Terminal.
 
 ## Trigger modes

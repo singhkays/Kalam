@@ -1,0 +1,16 @@
+fixture,expected,raw,restored,prepared,positionsMatch
+sigma_end,1,0,1,1,1
+sigma_neuter,0,0,0,0,1
+sigma_next,0,0,0,0,1
+sigma_noun,2,0,2,2,1
+sigma_object,0,0,0,0,1
+sigma_plural,1,0,1,1,1
+el,3,0,3,3,1
+mixed_el,3,0,3,3,1
+reverse_el,3,0,3,3,1
+interior_el,6,0,6,6,1
+continuous_el,6,0,6,6,1
+first_el,3,0,3,3,1
+last_el,3,0,3,3,1
+innerLocal_el,3,0,3,3,1
+joinedLocal_el,3,0,3,3,1

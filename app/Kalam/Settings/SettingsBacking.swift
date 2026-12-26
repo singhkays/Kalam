@@ -67,6 +67,7 @@ protocol SettingsBacking: AnyObject {
     func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool
     var installedModelVersions: [ASRModelVersion] { get }
     var activeModelVersion: ASRModelVersion { get set }
+    var ultraLanguages: Set<String> { get set }
     var ultraAlternateChunking: Bool { get set }
     var activeModelIntegrity: ModelIntegrityStatus { get }
     func verifyActiveModelIntegrity() async

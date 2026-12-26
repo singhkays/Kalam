@@ -141,16 +141,54 @@ Core files:
    - Deliver to the recording’s destination or hold the transcript for explicit retry
    - Clipboard restore (if unchanged externally)
 
+Ultra sometimes omits English phrases during a language switch. Before filtering,
+`UltraGapRecovery` scans the union of timed tokens for a single uncovered interval
+or two uncovered outer edges. Each gap must be at least 1.5 seconds, with at
+most 12 seconds total. This budget bounds the extra decode work. Speech must
+pass the speech-quality guard and exceed −38 dB for 500 ms in aggregate.
+A 160 ms quiet run below −48 dB near the join or four energy peaks crossing
+−22 dB and resetting below −32 dB distinguish separated and continuous speech
+from steady sound. These cutoffs are heuristics tested on synthetic fixtures.
+
+The service decodes eligible intervals right to left with fresh state and no
+window reuse. `UltraGapInsertion` inserts only timed Latin phrases with at
+least two letter runs, verifies the original word boundary against token pieces
+and shifts timestamps into the recording timeline. A failed or inconclusive
+retry leaves the entire first pass intact. Cancellation propagates, temporary
+PCM is wiped, and cache priming and other models skip recovery.
+
+If Ultra has no planned gap retry, `UltraGreekReview` can check Greek speech
+before or after Latin words using the same two-slice, 12-second budget. It
+requires at least three words, one second of audio and mean token confidence
+below 0.96. The isolated decode must score at least 0.97 and improve by at
+least 0.03. These are heuristic thresholds from a synthetic replay.
+`GreekSpelling` allows only one unstressed η/υ or αι/ε interchange per changed
+word of at least four letters. The whole Greek span must align. It leaves
+punctuation, other scripts, token boundaries in time and the word count intact.
+Each slice is wiped independently.
+
+After Ultra recovery and before cleanup, `GreekFinalSigma` checks Greek vowel
+endings against aligned token pieces. `GreekSibilant` examines the original
+16 kHz audio in 10 ms frames at a 5 ms stride. A fourth difference emphasizes
+high frequencies. Four consecutive frames must meet both absolute and relative
+energy thresholds. The search extends from 40 ms before the token end to at
+most 240 ms after it. Adjacent candidates cannot reuse an accepted interval.
+Existing ς, a competing nearby sibilant onset, or missing alignment prevents
+insertion. The text and timing pieces change together, without another decode.
+These thresholds are heuristic and were tested with one synthetic Greek voice.
+
+See the [Ultra replay results](experiments/language-allowlist/README.md) and [TLA+ models](specs/README.md#ultra-language-allowlist-languageallowlisttla).
+
 Current ordering in code:
 
-1. ASR returns text and optional batch token timings.
+1. ASR returns text and optional batch token timings. For Ultra, Settings → Engine → Dictation languages saves a selection in `models.ultraLanguages` (empty or absent means unrestricted Auto). Each recording freezes the selection. `LanguageAllowlist` removes ASR letters outside Latin and the selected scripts before holding a transcript for later paste or starting either cleanup path. Greek adds Greek, and Bulgarian, Russian or Ukrainian add Cyrillic. The filter preserves numbers and cannot distinguish languages sharing an alphabet. If removing letters leaves only whitespace and punctuation, the result is empty and Kalam skips recovery and paste. Input that already contains only punctuation passes through the filter unchanged. Edited input drops invalidated token timings. Unchanged input retains chunk boundaries and timings.
 2. When **Smart cleanup (Hex)** is off (default), non-English (gated by `HexLanguageGate`), or unavailable/unverified, `TextCleanupEngine.clean(...)` runs deterministic cleanup (fillers → pause-aware backtracks → lists → punctuation).
    When **Smart cleanup (Hex)** is opted in, verified against the upstream-pinned SHA-256 manifest (`cleanup-v3/` in the user's models folder), and the transcript is eligible English text:
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` prefix mode, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
    - Deterministic numbered-list formatting, punctuation/spacing normalization, leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands), and `EnglishSentencePolish.afterHex` question/fragment repair run on the tagger output.
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
-3. `ValidationGate` verifies raw vs. cleanup output (with the `backtrackEdits > 0` exemption).
+3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). Rejection returns the filtered input and skips ITN and dictionary processing.
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection).
 5. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`) apply last.
 6. Paste into the frontmost app (`PasteService`).
@@ -653,6 +691,7 @@ UserDefaults keys include:
 - `pttHotkey.key`
 - `pttHotkey.modifiers`
 - `models.asrVersion`
+- `models.ultraLanguages` stores selected Ultra languages. Empty means Auto. Changes take effect on the next recording without reloading the model.
 - `models.ultraAlternateChunking` defaults to off. It reloads the active Ultra manager with FluidAudio's alternate chunking probes for long no-mel batch decodes. The probes can add processing time.
 - `models.modelLibraryBookmark` (security-scoped bookmark for local model library folder)
 - `internal.latency.enableStageTiming` (`Bool`, default `true`)

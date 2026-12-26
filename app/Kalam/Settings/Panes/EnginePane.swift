@@ -18,6 +18,10 @@ struct EnginePane: View {
                 EngineActiveCard(model: model)
                     .padding(.top, 18)
 
+                if model.activeSelection == .ultra {
+                    languageCard.padding(.top, 14)
+                }
+
                 EngineModelFolderCard(model: model)
                     .padding(.top, 14)
 
@@ -42,6 +46,38 @@ struct EnginePane: View {
         // reuses it. An appear-time rescan would wipe the memo and force a
         // second full cold evaluation on every entry. Fresh disk truth comes
         // from Check again, folder change, and config notifications instead.
+    }
+
+    private var languageCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SettingsCardHeader(title: "Dictation languages")
+            Menu {
+                Button("All languages (Auto)") { model.ultraLanguages = [] }
+                Divider()
+                ForEach(ASRModelVersion.ultraSupportedLanguages, id: \.self) { language in
+                    Toggle(language, isOn: Binding(
+                        get: { model.ultraLanguages.contains(language) },
+                        set: { selected in
+                            if selected { model.ultraLanguages.insert(language) }
+                            else { model.ultraLanguages.remove(language) }
+                        }
+                    ))
+                }
+            } label: {
+                Text(model.ultraLanguages.isEmpty ? "All languages (Auto)" :
+                     model.ultraLanguages.sorted().joined(separator: ", "))
+                    .lineLimit(1)
+            }
+            .accessibilityLabel("Dictation languages")
+            .padding(.horizontal, 18)
+            Text("Choose languages to filter out other alphabets after transcription. Latin letters and numbers always stay. If filtering leaves only punctuation, Kalam skips the paste. Languages that share an alphabet stay together.")
+                .font(SettingsFont.body(12.5))
+                .foregroundStyle(Color.kInk2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 14)
+        }
+        .settingsCard()
     }
 
     private var whyCard: some View {

@@ -41,11 +41,12 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                                             │
                      stop: SilenceTrimmer → SpeechQualityGuard (reject noise)
                                             │
-                     ASRService.transcribe(samples)      [actor]
+                     ASRService.transcribe(samples)      [actor, includes Ultra recovery]
                                             │
-                     DictationStateMachine applies session identity and recovery rules
+                     Filter Ultra text before holding it for session recovery
                                             │
                      TranscriptPostProcessor.process     [Sendable, off-main] (off-main post-processing)
+                       ├─ LanguageAllowlist.filter       [Ultra, before either cleanup path]
                        ├─ TextCleanupEngine.clean        [KalamTextEngine]
                        ├─ ITN via NemoTextProcessing + ITNSpanProtector (ITN span protection)
                        │    ITN answers to cleanup master switch (cleanup master toggle gating ITN);
@@ -102,11 +103,14 @@ Supporting cast:
 | `PostRollDecision.swift` | 202 | Pure stop-timing policy: energy-polled early exit over a post-roll floor (+150 ms ceiling), SNR-aware extension (K-54). Headless-testable. |
 | `SpeechQualityGuard.swift` | 156 | Rejects noise/near-silence clips pre-ASR (Parakeet hallucinates "yeah" on boosted room tone). Requires sustained windows ≥ noise floor + 6 dB. Houses `CaptureHealthGuard` (capture-health paste gate). |
 | `ChunkedSeamReDecoder.swift` | 390 | `@MainActor`. Coordinates pause-chunk finalization, `?` seam planning (`PauseSeamPlanner`), background pre-decoded interior/`extendedPendingTail` seam reuse, and fail-closed whole-clip fallback matching `app/docs/specs/PauseChunkSeamRedecode.tla`. |
-| `ASRService.swift` | 305 | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
+| `UltraGapRecovery.swift` | 97 | Checks uncovered audio and retries up to two slices with fresh decoder state. |
+| `UltraGreekReview.swift` | 68 | Rechecks low-confidence Greek spans when no gap retry is planned. |
+| `GreekSibilant.swift` | 30 | Detects acoustic evidence for a missing final sigma. |
+| `ASRService.swift` | 1030 | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
 | `ModelIntegrityVerifier.swift` | 410 | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `WarmEnginePool.swift` | 381 | Idle-prepared spare AVAudioEngine graph keyed by input-device UID; consumed by `prepare()`, rebuilt on device/wake events. Never `start()`s while idle (mic-indicator invariant). |
-| `RecordingProcessingConfiguration.swift` | 20 | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
-| `TranscriptPostProcessor.swift` | 162 | off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
+| `RecordingProcessingConfiguration.swift` | 28 | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
+| `TranscriptPostProcessor.swift` | 226 | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
 | `PasteService.swift` | 990 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AppActivationWaiter.swift` | 310 | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
 | `AudioDeviceMonitor.swift` | 177 | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
@@ -172,6 +176,9 @@ All deterministic pure-text logic; headless-testable (Swift Testing, no Xcode):
 
 | Source | Public surface |
 |---|---|
+| `LanguageAllowlist.swift` | Filters ASR letters by script and suppresses punctuation left after removing all letters. |
+| `UltraGapInsertion.swift`, `UltraScriptEvidence.swift` | Validate and insert timed Latin phrases into a first pass. |
+| `GreekSpelling.swift`, `GreekFinalSigma.swift` | Align Greek spelling changes and final sigma with token timings. |
 | `TextCleanupEngine.swift` | `TextCleanupEngine.clean(_:configuration:) -> TextCleanupResult` (+stats). Fillers, backtrack cues, spoken list formatting, punctuation, and hybrid Hex pre/post stages. |
 | `TextCleanupConfiguration.swift` | Cleanup flag struct (`enabled`, `removeFillers`, `backtrack`, `listFormatting`, `punctuation`, `hexCleanupEnabled`); UserDefaults save/load. |
 | `DictionaryEntry.swift` | Codable entry model (whole-word + suffix matching enforced; legacy flags deleted in dead dictionary flags removal). |

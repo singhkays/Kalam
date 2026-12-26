@@ -20,6 +20,7 @@ struct RecordingProcessingConfiguration: Sendable {
             cleanupConfig: cleanupConfig,
             dictionaryEngine: dictionaryEngine,
             defaults: defaults,
+            modelVersion: model.selection.version,
             isEnglishOnlyModel: !model.selection.version.isMultilingual,
             libraryURL: model.selection.library
         )

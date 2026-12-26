@@ -100,6 +100,7 @@ final class InMemorySettingsStore: SettingsBacking {
     private var _installed: [ASRModelVersion] = []
     var installedModelVersions: [ASRModelVersion] { _installed }
     var activeModelVersion: ASRModelVersion = .v2 { didSet { ping() } }
+    var ultraLanguages: Set<String> = [] { didSet { ping() } }
     var ultraAlternateChunking = false { didSet { ping() } }
     var activeModelIntegrity: ModelIntegrityStatus = .unavailable { didSet { ping() } }
 

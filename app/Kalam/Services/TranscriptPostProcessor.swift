@@ -22,6 +22,7 @@ struct TranscriptPostProcessor: Sendable {
         let gateRawFallback: Bool
     }
 
+    let languageAllowlist: LanguageAllowlist
     private let cleanupConfig: TextCleanupConfiguration
     private let dictionaryEngine: CompiledReplacementEngine
     private let itnSpanLimit: UInt32
@@ -35,10 +36,16 @@ struct TranscriptPostProcessor: Sendable {
         cleanupConfig: TextCleanupConfiguration,
         dictionaryEngine: CompiledReplacementEngine,
         defaults: UserDefaults = .standard,
+        modelVersion: ASRModelVersion? = nil,
         isEnglishOnlyModel: Bool = true,
         libraryURL: URL? = nil,
         hexCleaner: (@Sendable (String, [String]) async -> String?)? = nil
     ) {
+        let languages = ASRModelVersion.ultraLanguages(from: defaults)
+        languageAllowlist = LanguageAllowlist(
+            languages: !languages.isEmpty && (modelVersion ?? ModelsConfiguration.load(from: defaults).asrVersion) == .ultra
+                ? languages : []
+        )
         self.cleanupConfig = cleanupConfig
         self.dictionaryEngine = dictionaryEngine
         self.itnSpanLimit = Self.itnSpanTokens(from: defaults)
@@ -69,7 +76,7 @@ struct TranscriptPostProcessor: Sendable {
     }
 
     nonisolated func processOffMain(_ transcript: TranscriptInput) async -> Output {
-        let rawInput = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (transcript, rawInput) = permittedInput(transcript, raw: transcript.text.trimmingCharacters(in: .whitespacesAndNewlines))
         guard let hexCleaner else {
             return process(transcript, rawInput: rawInput)
         }
@@ -84,7 +91,14 @@ struct TranscriptPostProcessor: Sendable {
     }
 
     func process(_ input: String, timings: [TranscriptTiming] = []) -> Output {
-        process(TranscriptInput(text: input, timings: timings), rawInput: input)
+        let (transcript, rawInput) = permittedInput(TranscriptInput(text: input, timings: timings), raw: input)
+        return process(transcript, rawInput: rawInput)
+    }
+
+    private func permittedInput(_ input: TranscriptInput, raw: String) -> (TranscriptInput, String) {
+        let filtered = languageAllowlist.filter(raw)
+        // Edits invalidate recognizer offsets. Keep chunk timing on untouched input.
+        return (filtered == raw ? input : TranscriptInput(text: filtered), filtered)
     }
 
     private func process(_ input: TranscriptInput, rawInput: String) -> Output {

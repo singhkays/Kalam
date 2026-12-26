@@ -125,6 +125,12 @@ public enum ASRModelVersion: String, CaseIterable, Identifiable, Sendable {
         engineFamily == .parakeetTDT
     }
 
+    static let ultraLanguagesKey = "models.ultraLanguages"
+
+    static func ultraLanguages(from defaults: UserDefaults) -> Set<String> {
+        Set(defaults.stringArray(forKey: ultraLanguagesKey) ?? []).intersection(ultraSupportedLanguages)
+    }
+
     public var requiredModelDirectoryNames: [String] {
         switch self {
         case .v2:

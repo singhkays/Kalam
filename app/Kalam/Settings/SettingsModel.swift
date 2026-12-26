@@ -245,6 +245,11 @@ final class SettingsModel {
         set { store.activeModelVersion = newValue }
     }
 
+    var ultraLanguages: Set<String> {
+        get { _ = revision; return store.ultraLanguages }
+        set { store.ultraLanguages = newValue }
+    }
+
     var ultraAlternateChunking: Bool {
         get { _ = revision; return store.ultraAlternateChunking }
         set { store.ultraAlternateChunking = newValue }

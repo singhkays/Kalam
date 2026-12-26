@@ -130,3 +130,51 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config TextCleanupP
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config VoiceIsolation.cfg VoiceIsolation.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config DictionarySoundAlike.cfg DictionarySoundAlike.tla
 ```
+
+## Ultra language allowlist (`LanguageAllowlist.tla`)
+
+Run `java -cp /path/to/tla2tools.jar tlc2.TLC LanguageAllowlist.tla` in this directory.
+The model explores both model modes, all subsets of five representative languages
+(English represents Latin-only selections), and ordered pairs of six character
+classes. It checks that cleanup, fallback and held recovery receive the same
+ordered subsequence of permitted input, with exact passthrough when disabled.
+The model separates punctuation from numbers and symbols. If removing letters
+leaves only punctuation, `NoOrphan` requires empty output. Original punctuation-only
+input passes through. Whitespace is implicit between classes.
+The scope ends at the input to cleanup. Curated dictionary output is unrestricted.
+
+TLC checked 11,520 distinct states. The old rule violated `NoOrphan` on a punctuation/Greek pair. Substituting raw input on fallback violates
+`Safe` for a Latin/Greek pair. The Swift `languageAllowlistModel` test checks
+the engine against all 2,304 input combinations. Xcode tests cover persistence,
+recording snapshots and forced validation rejection.
+
+## Ultra bilingual gap recovery (`UltraGapRecovery.tla`)
+
+Run `java -cp /path/to/tla2tools.jar tlc2.TLC UltraGapRecovery.tla` here.
+The model covers prefix, suffix, interior and paired outer gaps, with paused,
+continuous or rejected audio. It checks retry bounds, retention and order of
+the original segments, all-or-nothing fallback, and cancellation. Paired retries
+run right to left so insertion indices remain valid. Disabling interior or paired
+recovery violates `Recover`. TLC visited 1,170 states. `UltraGapRecoveryTests`
+exercises all 540 input combinations against Swift. Acoustic classification
+and word accuracy are outside the model. See the [Ultra replay](../experiments/language-allowlist/README.md).
+
+## Ultra Greek spelling review (`UltraGreekReview.tla`)
+
+Run `java -cp /path/to/tla2tools.jar tlc2.TLC UltraGreekReview.tla` here.
+The model checks eligibility, a two-attempt bound, independent acceptance
+of strong aligned candidates, and no committed edits on cancellation.
+Candidate quality and vowel alignment are abstract inputs. TLC visited 287
+states. Suppressing all changes violates `Complete`. The Swift test
+`UltraGreekReviewTests.testGreekReviewModel` covers all 98 input combinations.
+
+## Greek final sigma (`GreekFinalSigma.tla`)
+
+Run `java -cp /path/to/tla2tools.jar tlc2.TLC GreekFinalSigma.tla` here.
+The model checks two adjacent boundaries over two passes. It treats burst
+detection and word eligibility as inputs. TLC visited 2,880 states from 576
+initial cases. Disabling restoration violated `Restored` in the single-boundary
+model. Allowing shared evidence violated `NoReuse` in the two-boundary model.
+`GreekFinalSigmaTests` covers text alignment, competing onsets, punctuation,
+timing preservation and idempotence. The [replay](../experiments/language-allowlist/sigma.csv)
+checks the acoustic detector separately.
