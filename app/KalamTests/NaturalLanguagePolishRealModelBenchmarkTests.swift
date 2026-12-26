@@ -61,7 +61,7 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let clips = try buildTierAClips() + buildTierBClips(in: tempDir)
+        let clips = try buildTierAClips() + buildTierBClips(in: tempDir) + buildTierCClips(in: tempDir)
         XCTAssertFalse(clips.isEmpty, "Expected at least one benchmark clip.")
 
         let decodedClips = try clips.map { clip in
@@ -75,7 +75,15 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         reportLines.append("Clips: \(clips.count)")
         reportLines.append("")
 
-        let candidateVersions: [ASRModelVersion] = [.v2, .ultra, .cohere2Nano]
+        let candidateVersions: [ASRModelVersion]
+        if let rawFilter = ProcessInfo.processInfo.environment["KALAM_NL_POLISH_MODELS"], !rawFilter.isEmpty {
+            let requested = Set(rawFilter.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
+            candidateVersions = [ASRModelVersion.v2, .ultra, .cohere2Nano].filter {
+                requested.contains($0.rawValue.lowercased())
+            }
+        } else {
+            candidateVersions = [.v2, .ultra, .cohere2Nano]
+        }
         var testedModels = 0
 
         for version in candidateVersions {
@@ -215,6 +223,32 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
             proc.waitUntilExit()
             XCTAssertEqual(proc.terminationStatus, 0, "say failed for \(spec.id)")
             clips.append(Clip(tier: "B", id: spec.id, url: wavURL, note: spec.note))
+        }
+        return clips
+    }
+
+    private func buildTierCClips(in dir: URL) throws -> [Clip] {
+        let specs: [(id: String, text: String, note: String)] = [
+            ("pause-for-700", "We are looking for [[slnc 700]] a better approach.", "dangling prep 700ms"),
+            ("pause-for-1000", "We are looking for [[slnc 1000]] a better approach.", "dangling prep 1000ms"),
+            ("pause-for-1400", "We are looking for [[slnc 1400]] a better approach.", "dangling prep 1400ms"),
+            ("pause-to-inf-1000", "I need to [[slnc 1000]] update the spec before Friday.", "infinitive to 1000ms"),
+            ("pause-with-1000", "We were working with [[slnc 1000]] a great team in Seattle.", "dangling with 1000ms"),
+            ("pause-and-1000", "We shipped the fix and [[slnc 1000]] the tests passed.", "dangling and 1000ms"),
+            ("pause-because-1000", "It failed because [[slnc 1000]] the cache expired.", "dangling because 1000ms"),
+            ("pause-because-1400", "It failed because [[slnc 1400]] the cache expired.", "dangling because 1400ms"),
+        ]
+
+        var clips: [Clip] = []
+        for spec in specs {
+            let wavURL = dir.appendingPathComponent("\(spec.id).wav")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            proc.arguments = ["-o", wavURL.path, "--data-format=LEI16@16000", spec.text]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "say failed for \(spec.id)")
+            clips.append(Clip(tier: "C", id: spec.id, url: wavURL, note: spec.note))
         }
         return clips
     }

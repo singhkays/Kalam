@@ -111,10 +111,35 @@ public enum ProperNounRestorer {
                 return true
             }
 
-            for candidate in placeCandidates {
-                if isVerifiedPlaceName(candidate.range, word: candidate.word, in: text, using: sharedTagger) {
-                    replacements.append((candidate.nsRange, capitalizeFirst(candidate.word)))
+            var pending = placeCandidates
+            var acceptedAnyInPass = true
+            var workingText = text
+            while acceptedAnyInPass && !pending.isEmpty {
+                acceptedAnyInPass = false
+                var stillPending: [(range: Range<String.Index>, nsRange: NSRange, word: String)] = []
+                var newlyAccepted: [(nsRange: NSRange, capitalized: String)] = []
+                for candidate in pending {
+                    if let currentRange = Range(candidate.nsRange, in: workingText),
+                       isVerifiedPlaceName(currentRange, word: candidate.word, in: workingText, using: sharedTagger) {
+                        newlyAccepted.append((candidate.nsRange, capitalizeFirst(candidate.word)))
+                        acceptedAnyInPass = true
+                    } else {
+                        stillPending.append(candidate)
+                    }
                 }
+                if !newlyAccepted.isEmpty {
+                    replacements.append(contentsOf: newlyAccepted)
+                    if !stillPending.isEmpty {
+                        // Re-check rejected place candidates with newly accepted places capitalized
+                        // so lists like "india brazil canada australia" converge in one call (idempotent).
+                        let buffer = NSMutableString(string: workingText)
+                        for item in newlyAccepted.sorted(by: { $0.nsRange.location > $1.nsRange.location }) {
+                            buffer.replaceCharacters(in: item.nsRange, with: item.capitalized)
+                        }
+                        workingText = String(buffer)
+                    }
+                }
+                pending = stillPending
             }
         }
 
