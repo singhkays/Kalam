@@ -8,10 +8,12 @@ Kalam is a privacy-first local dictation application. All audio processing, tran
 
 Kalam treats App Sandbox as the intended security posture. The checked-in entitlement file enables `com.apple.security.app-sandbox`, `com.apple.security.device.audio-input`, `com.apple.security.accessibility`, and `com.apple.security.files.bookmarks.app-scope` (alongside Xcode's `ENABLE_USER_SELECTED_FILES = readonly` for persistent read-only access to the user-selected local model library folder), while deliberately omitting `com.apple.security.network.client`. Outgoing network access is therefore disabled for the sandboxed app.
 
+It also declares `com.apple.security.temporary-exception.mach-lookup.local-name` and `com.apple.security.temporary-exception.mach-lookup.global-name` scoped exclusively to `com.apple.axserver` so macOS App Sandbox allows Accessibility API (`AXUIElement`) IPC for Tier-1 AX insertion and focused-window screen vocabulary while keeping App Sandbox enabled and outgoing network access disabled.
+
 Runtime behavior still depends on macOS permission grants and target-app support:
 
 - **Global Hotkey Detection** uses the sandbox-compatible Carbon HotKey path where possible.
-- **Text Injection** attempts selected-text Accessibility insertion, CGEvent Unicode, then a clipboard-backed Cmd+V. A definitive refusal can allow a fallback. An uncertain write stops automatic delivery and holds the transcript for explicit retry to the original app. Secure fields and global secure input block insertion.
+- **Text Injection** attempts selected-text Accessibility insertion, CGEvent Unicode, then a clipboard-backed Cmd+V. A definitive refusal can allow a fallback. An uncertain write stops automatic delivery and holds the transcript for explicit retry to the original app. Secure fields and global secure input block insertion. Web, Chromium, and Electron elements (detected structurally via `AXDOMClassList`, `AXDOMIdentifier`, `ChromeAXNodeId`, or an `AXWebArea` ancestor) skip Tier-1 AX writes and route directly to CGEvent Unicode → Cmd+V while preserving read-only AX `SmartSpacing` and `AXSecureTextField` blocking; explicit retries of `deliveryUnconfirmed` held transcripts also skip Tier-1 AX.
 - **System Audio Ducking** uses manual CoreAudio output-volume changes. The app now inspects runtime entitlements and logs capability status because sandboxed/manual CoreAudio behavior can vary by OS and output device. If ducking cannot be performed safely, recording continues without ducking.
 - **Models** are user-provisioned from a local folder selected by the user. The app does not download models itself in the sandboxed runtime.
 
@@ -40,6 +42,11 @@ Runtime behavior still depends on macOS permission grants and target-app support
   - **App termination**
 - Users can also discard held text immediately via the overlay **Discard** button or the menu bar **Discard Held Transcript** item
 - On delivery, expiration, or discard, Kalam releases the in-memory `HeldTranscript`, cancels any in-flight retry task, dismisses the held-transcript overlay banner, hides the menu bar recovery items, and logs only the fixed clear reason (`privacy: .public`) with no transcript text or destination identity
+
+### Focused-Window Screen Vocabulary
+- On hotkey press, `ScreenVocabularyWorker` performs a single bounded (`400 ms` wall-clock, `0.25 s` per-message timeout, max depth `6`, max `48` nodes, max `12,000` chars) off-main Accessibility read on an isolated `.utility` serial queue to extract up to **24** filenames, code identifiers, acronyms, and uncommon proper nouns for that dictation only.
+- **Fail-closed secure exclusion:** Capture aborts before any AX IPC when `SecureInput.isSecureEventInputEnabled()` is true or `SecureInput.secureInputOwnerPID()` is non-zero; inspects the focused element's role/subrole first and aborts the entire window read if `AXSecureTextField` (or any `"secure"` subrole); and prunes any secure descendant subtree before reading its attributes.
+- **Strict per-dictation lifetime & privacy:** Terms are generation-tagged, held strictly in memory on the active `Session`, taken and cleared at key-up finalization, never persisted to disk, never carried into `HeldTranscript` retries, and cleared on commit, Escape cancel, supersede, screen lock, screen sleep, session resignation, wake, and app termination. `.info` diagnostics log integer counts and timings only (`screenVocabTerms`, `screenVocabMatches`, and `ScreenVocabulary capture` counts/timings).
 
 ### Logging
 - The app logs timing and performance metrics for debugging

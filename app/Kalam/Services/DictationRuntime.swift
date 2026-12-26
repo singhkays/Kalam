@@ -185,6 +185,8 @@ final class DictationRuntime {
     private let audioPreparation = AudioPreparation()
     private let warmPool = WarmEnginePool()
     private let accessibilityWorker: AccessibilityWorker
+    private let screenVocabularyWorker: ScreenVocabularyWorker
+    private var nextScreenVocabularyGeneration: UInt64 = 0
     let overlay: DictationOverlayController
     private let paster: PasteService
     private let activationWaiter: AppActivationWaiter
@@ -219,6 +221,9 @@ final class DictationRuntime {
         var committedText: String?
         var startTask: Task<Void, Never>?
         var focusCaptureTask: Task<Void, Never>?
+        let screenVocabularyGeneration: UInt64
+        var screenVocabulary: ScreenVocabularySnapshot?
+        var screenVocabularyTask: Task<Void, Never>?
         var presentationTask: Task<Void, Never>?
         var transcriptionTask: Task<Void, Never>?
         var drainTask: Task<CapturedPCM, Never>?
@@ -229,12 +234,36 @@ final class DictationRuntime {
         var duckingTask: Task<Void, Never>?
         let settings: SessionSettings
 
-        init(pressedAt: ContinuousClock.Instant, defaults: UserDefaults = .standard) {
+        init(
+            pressedAt: ContinuousClock.Instant,
+            defaults: UserDefaults = .standard,
+            screenVocabularyGeneration: UInt64 = 0
+        ) {
             self.pressedAt = pressedAt
+            self.screenVocabularyGeneration = screenVocabularyGeneration
             self.settings = SessionSettings(defaults: defaults)
             var probe = RecordingStartLatencyProbe()
             probe.markWithTime(.hotkeyReceived, pressedAt)
             startProbe = probe
+        }
+
+        func clearScreenVocabulary() {
+            screenVocabularyTask?.cancel()
+            screenVocabularyTask = nil
+            screenVocabulary = nil
+        }
+
+        /// Cancels any overdue capture without waiting, then moves out and clears
+        /// the session snapshot if and only if its generation matches this session.
+        func takeScreenVocabularyForFinalization() -> ScreenVocabularySnapshot? {
+            screenVocabularyTask?.cancel()
+            screenVocabularyTask = nil
+            let snapshot = screenVocabulary
+            screenVocabulary = nil
+            guard let snapshot, snapshot.generation == screenVocabularyGeneration else {
+                return nil
+            }
+            return snapshot
         }
     }
 
@@ -387,6 +416,7 @@ final class DictationRuntime {
         paster: PasteService = PasteService(),
         overlay: DictationOverlayController? = nil,
         accessibilityWorker: AccessibilityWorker? = nil,
+        screenVocabularyWorker: ScreenVocabularyWorker = .shared,
         activationWaiter: AppActivationWaiter = AppActivationWaiter(),
         heldTranscriptTimeout: Duration = SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout,
         heldTranscriptSleep: (@Sendable (Duration) async throws -> Void)? = nil,
@@ -400,6 +430,7 @@ final class DictationRuntime {
         self.paster = paster
         let worker = accessibilityWorker ?? paster.accessibilityWorker
         self.accessibilityWorker = worker
+        self.screenVocabularyWorker = screenVocabularyWorker
         self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
         self.heldTranscriptTimeout = heldTranscriptTimeout
@@ -489,6 +520,7 @@ final class DictationRuntime {
         wakeWarmUpTask = nil
         cancelPendingStartIfActive(reason: "terminate")
         activeSession?.focusCaptureTask?.cancel()
+        activeSession?.clearScreenVocabulary()
         activeSession?.presentationTask?.cancel()
         activeSession?.overlayWatchdogTask?.cancel()
         pendingPreservation?.transcriptionTask?.cancel()
@@ -724,6 +756,7 @@ final class DictationRuntime {
         stopRecordingDucking(activeSession)
         if isRecording || lifecycle.isActive {
             activeSession?.focusCaptureTask?.cancel()
+            activeSession?.clearScreenVocabulary()
             activeSession?.presentationTask?.cancel()
             activeSession?.transcriptionTask?.cancel()
             overlay.hide()
@@ -785,7 +818,7 @@ final class DictationRuntime {
                 wakeWarmUpTask = nil
                 if !isRecording { abandonEarlyRecording() }
                 pendingStart?.startTask?.cancel()
-                let session = Session(pressedAt: now, defaults: defaults)
+                let session = makeSession(pressedAt: now)
                 pendingStart = session
                 // Latch pending synchronously so a release can abandon a bounded start.
                 pttState.beginPending(triggerMode)
@@ -1096,9 +1129,45 @@ final class DictationRuntime {
             session.destination = PasteService.Destination(frontmost)
             if let appSnapshot = AccessibilityAppSnapshot(application: frontmost) {
                 startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
+                startScreenVocabularyCapture(for: session, appSnapshot: appSnapshot)
             }
         }
         return true
+    }
+
+    private func makeSession(pressedAt: ContinuousClock.Instant) -> Session {
+        nextScreenVocabularyGeneration += 1
+        return Session(
+            pressedAt: pressedAt,
+            defaults: defaults,
+            screenVocabularyGeneration: nextScreenVocabularyGeneration
+        )
+    }
+
+    private func startScreenVocabularyCapture(for session: Session, appSnapshot: AccessibilityAppSnapshot) {
+        let sessionID = session.id
+        let generation = session.screenVocabularyGeneration
+        session.clearScreenVocabulary()
+        session.screenVocabularyTask = Task(priority: .utility) { [weak self, weak session] in
+            guard let self, let session else { return }
+            defer {
+                if session.screenVocabularyGeneration == generation {
+                    session.screenVocabularyTask = nil
+                }
+            }
+            let snapshot = await self.screenVocabularyWorker.capture(
+                appSnapshot: appSnapshot,
+                generation: generation
+            )
+            guard !Task.isCancelled,
+                  let snapshot,
+                  !snapshot.isEmpty,
+                  snapshot.generation == generation,
+                  self.activeSession === session,
+                  self.lifecycle.session == sessionID,
+                  case .recording = self.lifecycle.phase else { return }
+            session.screenVocabulary = snapshot
+        }
     }
 
     private func startRecordingFocusCapture(for session: Session, appSnapshot: AccessibilityAppSnapshot) {
@@ -1392,6 +1461,11 @@ final class DictationRuntime {
         let postProcessor = processing?.postProcessor
             ?? session.fallbackPostProcessor
             ?? settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
+        let activeScreenVocabulary = session.takeScreenVocabularyForFinalization()
+        defer { session.clearScreenVocabulary() }
+        let effectiveProtectedLeadingWords = postProcessor.effectiveProtectedLeadingWords(
+            screenVocabulary: activeScreenVocabulary
+        )
         let stageTimingEnabled = settings.stageTimingEnabled
         let pipelineStart = ContinuousClock.now
         var mark = pipelineStart
@@ -1401,6 +1475,8 @@ final class DictationRuntime {
         var audioPrepMs = 0
         var asrStageMs = 0
         var postProcessMs = 0
+        let screenVocabTermsCount = activeScreenVocabulary?.terms.count ?? 0
+        var screenVocabMatchesCount = 0
         let pasteMetrics = PasteService.PasteMetricsCollector()
         var speculativeMode: InteractionStageMetrics.SpeculativeMode = speculativeSession == nil ? .off : .miss
         var stageRecovery: InteractionStageMetrics.Recovery = .none
@@ -1456,11 +1532,13 @@ final class DictationRuntime {
                 tailMaxDb: postRollDiagnostics.tailMaxDb,
                 quietResetCount: postRollDiagnostics.quietResetCount,
                 specReason: specReason,
-                specDetailDb: specDetailDb
+                specDetailDb: specDetailDb,
+                screenVocabTerms: screenVocabTermsCount,
+                screenVocabMatches: screenVocabMatchesCount
             )
             self.lastInteractionStageMetrics = metrics
             if stageTimingEnabled {
-                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public) postRollExit=\(metrics.postRollExit.rawValue, privacy: .public) keyUpSnrDb=\(metrics.keyUpSnrDb, privacy: .public) keyUpQuietMs=\(metrics.keyUpQuietMs, privacy: .public) tailFloorDb=\(metrics.tailFloorDb, privacy: .public) tailMaxDb=\(metrics.tailMaxDb, privacy: .public) quietResetCount=\(metrics.quietResetCount, privacy: .public) specReason=\(metrics.specReason.rawValue, privacy: .public) specDetailDb=\(metrics.specDetailDb, privacy: .public)")
+                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public) postRollExit=\(metrics.postRollExit.rawValue, privacy: .public) keyUpSnrDb=\(metrics.keyUpSnrDb, privacy: .public) keyUpQuietMs=\(metrics.keyUpQuietMs, privacy: .public) tailFloorDb=\(metrics.tailFloorDb, privacy: .public) tailMaxDb=\(metrics.tailMaxDb, privacy: .public) quietResetCount=\(metrics.quietResetCount, privacy: .public) specReason=\(metrics.specReason.rawValue, privacy: .public) specDetailDb=\(metrics.specDetailDb, privacy: .public) screenVocabTerms=\(screenVocabTermsCount, privacy: .public) screenVocabMatches=\(screenVocabMatchesCount, privacy: .public)")
             }
         }
 
@@ -1652,7 +1730,7 @@ final class DictationRuntime {
                     sealedChunks: sealedChunkResults,
                     pendingTailResult: pendingTailResult,
                     windowReuseContext: tailReuse,
-                    protectedLeadingWords: postProcessor.protectedLeadingWords,
+                    protectedLeadingWords: effectiveProtectedLeadingWords,
                     predecodedInteriorSeam: { range in
                         await session.predecodedSeamResult(for: range, padMs: padMs)
                     },
@@ -1871,7 +1949,8 @@ final class DictationRuntime {
             let postProcessStart = ContinuousClock.now
             let prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?
             let post: TranscriptPostProcessor.Output
-            if let precomputedPostProcess {
+            let hasActiveScreenVocab = activeScreenVocabulary.map { !$0.isEmpty } ?? false
+            if let precomputedPostProcess, !hasActiveScreenVocab {
                 post = precomputedPostProcess
                 prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                     textUTF16Count: trimmedText.utf16.count,
@@ -1879,7 +1958,10 @@ final class DictationRuntime {
                     destinationPID: destination?.pid
                 )
             } else {
-                async let postResult = postProcessor.processOffMain(transcriptInput)
+                async let postResult = postProcessor.processOffMain(
+                    transcriptInput,
+                    screenVocabulary: activeScreenVocabulary
+                )
                 prefetchedClipboard = self.paster.prefetchClipboardSnapshotIfLikelyCmdV(
                     textUTF16Count: trimmedText.utf16.count,
                     targetElement: session.targetElement,
@@ -1888,6 +1970,7 @@ final class DictationRuntime {
                 post = await postResult
             }
             postProcessMs = elapsedMs(from: postProcessStart, to: .now)
+            screenVocabMatchesCount = post.screenVocabMatches
             guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
             stageMark("cleanup+itn+dictionary")
             if post.gateRawFallback && stageRecovery == .none {
@@ -1911,7 +1994,7 @@ final class DictationRuntime {
                 self.logger.debug("ValidationGate verdict=\(gateReason, privacy: .public) fallback=\(post.gateRawFallback, privacy: .public) lengthRatio=\(String(format: "%.2f", post.gateMetrics.lengthRatio), privacy: .public) containment=\(String(format: "%.2f", post.gateMetrics.tokenContainment), privacy: .public) trigram=\(post.gateMetrics.trigramOverlap.map { String(format: "%.2f", $0) } ?? "nil", privacy: .public) rawLen=\(trimmedText.count, privacy: .public) cleanedLen=\(post.text.count, privacy: .public)")
             }
             if KalamDiagnosticFlags.verboseAudio {
-                self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) speculative=\(usedSpeculative, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
+                self.logger.debug("Transcription completed outputLength=\(post.text.count, privacy: .public) asrMs=\(asrMs, privacy: .public) asrInputMs=\(asrInputMs, privacy: .public) speculative=\(usedSpeculative, privacy: .public) cleanupEdits=\(post.stats.totalEdits, privacy: .public) cleanupMs=\(Int(post.stats.durationMs), privacy: .public) itnSpansMasked=\(post.itnSpansMasked, privacy: .public) itnEnabled=\(post.itnEnabled, privacy: .public) itnAvailable=\(post.itnAvailable, privacy: .public) itnChanged=\(post.itnChanged, privacy: .public) itnMs=\(post.itnMs, privacy: .public) replacements=\(post.replacements, privacy: .public) screenVocabTermsCount=\(screenVocabTermsCount, privacy: .public) screenVocabMatchesCount=\(screenVocabMatchesCount, privacy: .public) segmentEstimateMs=\(segmentEstimateMs, privacy: .public) gateFallback=\(post.gateRawFallback, privacy: .public)")
             }
 
             session.committedText = post.text
@@ -1952,7 +2035,8 @@ final class DictationRuntime {
                 elapsedSinceKeyUpMs: elapsedSinceKeyUpMs,
                 pidPostingEnabled: settings.pidPostingEnabled,
                 prefetchedClipboard: prefetchedClipboard,
-                protectedLeadingWords: postProcessor.protectedLeadingWords,
+                protectedLeadingWords: effectiveProtectedLeadingWords,
+                heldProtectedLeadingWords: postProcessor.protectedLeadingWords,
                 metrics: pasteMetrics
             )
             finalOutcome = deliveryOutcome
@@ -1981,6 +2065,7 @@ final class DictationRuntime {
         pidPostingEnabled: Bool,
         prefetchedClipboard: PasteService.PrefetchedClipboardSnapshot?,
         protectedLeadingWords: Set<String> = [],
+        heldProtectedLeadingWords: Set<String>? = nil,
         metrics: PasteService.PasteMetricsCollector? = nil
     ) async -> InteractionStageMetrics.Outcome {
         do {
@@ -2052,7 +2137,7 @@ final class DictationRuntime {
                 text: text,
                 destination: destination,
                 holdReason: holdReason,
-                protectedLeadingWords: protectedLeadingWords
+                protectedLeadingWords: heldProtectedLeadingWords ?? protectedLeadingWords
             )
             if lifecycle.session == stopSessionID, !Task.isCancelled {
                 setHeldTranscript(held)
@@ -2207,6 +2292,7 @@ final class DictationRuntime {
         lifecycle = transition.next
         if let starting {
             previous?.focusCaptureTask?.cancel()
+            previous?.clearScreenVocabulary()
             previous?.overlayWatchdogTask?.cancel()
             activeSession = starting
         }
@@ -2226,6 +2312,7 @@ final class DictationRuntime {
             case .cancelWork(let ids):
                 if let previous, ids.contains(previous.id) {
                     previous.focusCaptureTask?.cancel()
+                    previous.clearScreenVocabulary()
                     previous.presentationTask?.cancel()
                     previous.transcriptionTask?.cancel()
                 }
@@ -2234,7 +2321,10 @@ final class DictationRuntime {
             }
         }
 
-        if !lifecycle.isActive { activeSession = nil }
+        if !lifecycle.isActive {
+            previous?.clearScreenVocabulary()
+            activeSession = nil
+        }
 
         if diagnostics {
             logger.info("Lifecycle ctx=\(context, privacy: .public) \(before, privacy: .public) -> \(self.lifecycle, privacy: .public) effects=\(transition.effects.count, privacy: .public)")
@@ -2358,10 +2448,12 @@ final class DictationRuntime {
         let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
+                    self?.activeSession?.clearScreenVocabulary()
                     self?.clearHeldTranscript(reason: reason, clearPendingPreservation: true)
                 }
             } else {
                 Task { @MainActor [weak self] in
+                    self?.activeSession?.clearScreenVocabulary()
                     self?.clearHeldTranscript(reason: reason, clearPendingPreservation: true)
                 }
             }
@@ -2526,7 +2618,7 @@ extension DictationRuntime {
     }
 
     private func beginTestSession(phase: DictationPhase, pressedAt: ContinuousClock.Instant) -> Session {
-        let session = Session(pressedAt: pressedAt, defaults: defaults)
+        let session = makeSession(pressedAt: pressedAt)
         dispatchLifecycle(.keyDown(session: session.id), context: "test", starting: session)
         dispatchLifecycle(.captureStarted(session: session.id, locked: false), context: "test")
         if phase == .finalizing || phase == .transcribing {
@@ -2704,6 +2796,19 @@ extension DictationRuntime {
     func beginRecordingFocusCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {
         guard let session = activeSession, session.id == id else { return }
         startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
+    }
+
+    var activeSessionScreenVocabularyForTesting: ScreenVocabularySnapshot? {
+        activeSession?.screenVocabulary
+    }
+
+    var screenVocabularyCaptureForTesting: Task<Void, Never>? {
+        activeSession?.screenVocabularyTask
+    }
+
+    func beginScreenVocabularyCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {
+        guard let session = activeSession, session.id == id else { return }
+        startScreenVocabularyCapture(for: session, appSnapshot: appSnapshot)
     }
 }
 #endif

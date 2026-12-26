@@ -100,6 +100,7 @@ final class PasteService {
         var resolveFocusedElement: ((NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError>)? = nil
         var resolveFocusedElementWithoutDescendantSearch: ((NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError>)? = nil
         var isElementFocused: ((AXUIElement) -> Bool)? = nil
+        var isWebContentElement: ((AXUIElement) -> Bool)? = nil
         var sleepMilliseconds: (Int) async throws -> Void = {
             try await Task.sleep(for: .milliseconds($0))
         }
@@ -370,7 +371,8 @@ final class PasteService {
                 text,
                 destination: guarded,
                 bringToFront: bringToFront,
-                protectedLeadingWords: protectedLeadingWords
+                protectedLeadingWords: protectedLeadingWords,
+                skipInitialAX: holdReason == .deliveryUnconfirmed
             )
         }
     }
@@ -473,6 +475,7 @@ final class PasteService {
         expectedElement: AXUIElement? = nil,
         bringToFront: (Destination) async -> Bool,
         protectedLeadingWords: Set<String> = [],
+        skipInitialAX: Bool = false,
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
@@ -493,6 +496,7 @@ final class PasteService {
         try await performPaste(text, preferPid: destination.pid, pidPostingEnabled: false,
                                targetIsAlive: destination.isAlive, expectedElement: expectedElement,
                                protectedLeadingWords: protectedLeadingWords,
+                               skipInitialAX: skipInitialAX,
                                metrics: metrics)
         if activated, let metrics, metrics.recovery == .none {
             metrics.recovery = .activatedApp
@@ -608,6 +612,7 @@ final class PasteService {
         keyEventSettleDelayMs: Int = 0,
         keyEventSettleElapsedMs: Int = 0,
         protectedLeadingWords: Set<String> = [],
+        skipInitialAX: Bool = false,
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
@@ -704,8 +709,16 @@ final class PasteService {
         var deliveryText = text
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: preferPid.flatMap(strategies.bundleIDForPID))
-        let attemptedInitialAX = element != nil && !forcePaste
-        if let element, !forcePaste {
+        let webContent: Bool
+        if let element, !forcePaste, !skipInitialAX {
+            webContent = await isWebContentElement(element)
+            try Task.checkCancellation()
+        } else {
+            webContent = false
+        }
+        let skipAXWrite = forcePaste || skipInitialAX || webContent
+        let attemptedInitialAX = element != nil && !skipAXWrite
+        if let element, !skipAXWrite {
             switch try await insertAndVerify(
                 into: element,
                 text: text,
@@ -720,6 +733,14 @@ final class PasteService {
             case .declined(let adjustedText):
                 deliveryText = adjustedText
             }
+        } else if let element, webContent {
+            deliveryText = await adjustTextWithSmartSpacing(
+                for: element,
+                text: text,
+                protectedLeadingWords: protectedLeadingWords,
+                metrics: metrics
+            )
+            try Task.checkCancellation()
         }
 
         let settleStart = metrics?.mark() ?? 0
@@ -867,7 +888,10 @@ final class PasteService {
         if !focusResolvedAfterWrite {
             currentElement = try await resolveAndValidateFocus()
         }
-        if let currentElement, forcePaste || element.map({ CFEqual($0, currentElement) }) != true {
+        if !skipInitialAX,
+           let currentElement,
+           forcePaste || element.map({ CFEqual($0, currentElement) }) != true,
+           !(await isWebContentElement(currentElement)) {
             if case .inserted(let count) = try await insertAndVerify(
                 into: currentElement,
                 text: text,
@@ -905,7 +929,8 @@ final class PasteService {
         let initialMetadata = try await validate()
         if let metrics { metrics.addAxResolve(since: validateStart) }
         let pid = destination?.pid ?? initialMetadata.pid
-        guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)) else {
+        guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)),
+              !(await isWebContentElement(element)) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
         }
         switch try await insertAndVerify(
@@ -944,6 +969,18 @@ final class PasteService {
             return customIsFocused(element)
         }
         return await strategies.accessibilityWorker.elementIsFocused(AXElementToken(element))
+    }
+
+    private func isWebContentElement(_ element: AXUIElement) async -> Bool {
+        if let custom = strategies.isWebContentElement {
+            return custom(element)
+        }
+        // Keep existing headless tests isolated from live AX IPC when they inject custom AX hooks
+        // without setting isWebContentElement.
+        if strategies.axSetSelectedText != nil || strategies.getElementRole != nil {
+            return false
+        }
+        return await strategies.accessibilityWorker.elementIsWebContent(AXElementToken(element))
     }
 
     @discardableResult
@@ -1265,6 +1302,71 @@ final class PasteService {
         case declined(adjustedText: String)
     }
 
+    private func readInsertBaseline(
+        for element: AXUIElement,
+        timeoutOverrideSeconds: Float?
+    ) async -> AccessibilityInsertBaseline {
+        let token = AXElementToken(element)
+        if strategies.setMessagingTimeout == nil
+            && strategies.getElementValue == nil
+            && strategies.getSelection == nil {
+            return await strategies.accessibilityWorker.prepareInsert(
+                token: token,
+                timeoutOverrideSeconds: timeoutOverrideSeconds
+            )
+        }
+        if let timeoutOverrideSeconds {
+            if let customSetTimeout = strategies.setMessagingTimeout {
+                customSetTimeout(element, timeoutOverrideSeconds)
+            } else {
+                await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeoutOverrideSeconds)
+            }
+        }
+        let beforeValue: String?
+        if let customGetValue = strategies.getElementValue {
+            beforeValue = customGetValue(element)
+        } else {
+            beforeValue = await strategies.accessibilityWorker.elementValue(token)
+        }
+        let selectedRange: NSRange?
+        if beforeValue != nil {
+            if let customGetSelection = strategies.getSelection {
+                selectedRange = customGetSelection(element)
+            } else {
+                selectedRange = await strategies.accessibilityWorker.elementSelection(token)
+            }
+        } else {
+            selectedRange = nil
+        }
+        if var contiguousBefore = beforeValue {
+            if selectedRange != nil { Self.makeAXValueContiguous(&contiguousBefore) }
+            return AccessibilityInsertBaseline(value: contiguousBefore, selection: selectedRange)
+        }
+        return AccessibilityInsertBaseline(value: nil, selection: selectedRange)
+    }
+
+    private func adjustTextWithSmartSpacing(
+        for element: AXUIElement,
+        text: String,
+        protectedLeadingWords: Set<String>,
+        metrics: PasteMetricsCollector?
+    ) async -> String {
+        let preReadStart = metrics?.mark() ?? 0
+        defer {
+            if let metrics { metrics.addVerifiedInsert(since: preReadStart) }
+        }
+        let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: nil)
+        guard let before = baseline.value, let selected = baseline.selection else {
+            return text
+        }
+        return SmartSpacing.adjust(
+            text,
+            in: before,
+            selection: selected,
+            protectedLeadingWords: protectedLeadingWords
+        )
+    }
+
     /// A successful SET with uncertain readback or a messaging failure
     /// may already have inserted. Only definitive refusals can fall through.
     private func insertAndVerify(
@@ -1279,45 +1381,7 @@ final class PasteService {
         let timeoutOverrideSeconds: Float? = overrideMs > 0 ? Float(overrideMs) / 1000 : nil
         let token = AXElementToken(element)
 
-        let baseline: AccessibilityInsertBaseline
-        if strategies.setMessagingTimeout == nil
-            && strategies.getElementValue == nil
-            && strategies.getSelection == nil {
-            baseline = await strategies.accessibilityWorker.prepareInsert(
-                token: token,
-                timeoutOverrideSeconds: timeoutOverrideSeconds
-            )
-        } else {
-            if let timeoutOverrideSeconds {
-                if let customSetTimeout = strategies.setMessagingTimeout {
-                    customSetTimeout(element, timeoutOverrideSeconds)
-                } else {
-                    await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeoutOverrideSeconds)
-                }
-            }
-            let beforeValue: String?
-            if let customGetValue = strategies.getElementValue {
-                beforeValue = customGetValue(element)
-            } else {
-                beforeValue = await strategies.accessibilityWorker.elementValue(token)
-            }
-            let selectedRange: NSRange?
-            if beforeValue != nil {
-                if let customGetSelection = strategies.getSelection {
-                    selectedRange = customGetSelection(element)
-                } else {
-                    selectedRange = await strategies.accessibilityWorker.elementSelection(token)
-                }
-            } else {
-                selectedRange = nil
-            }
-            if var contiguousBefore = beforeValue {
-                if selectedRange != nil { Self.makeAXValueContiguous(&contiguousBefore) }
-                baseline = AccessibilityInsertBaseline(value: contiguousBefore, selection: selectedRange)
-            } else {
-                baseline = AccessibilityInsertBaseline(value: nil, selection: selectedRange)
-            }
-        }
+        let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: timeoutOverrideSeconds)
 
         try Task.checkCancellation()
         try await validate()

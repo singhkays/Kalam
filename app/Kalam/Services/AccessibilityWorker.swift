@@ -46,6 +46,9 @@ actor AccessibilityWorker {
         var elementSubrole: @Sendable (AXElementToken) -> String? = { token in
             AccessibilityWorker.stringAttribute(kAXSubroleAttribute, of: token.element)
         }
+        var elementIsWebContent: @Sendable (AXElementToken) -> Bool = { token in
+            AccessibilityWorker.isWebContentElement(token.element)
+        }
         var elementIsFocused: @Sendable (AXElementToken) -> Bool = { token in
             AccessibilityWorker.boolAttribute(kAXFocusedAttribute, of: token.element) == true
         }
@@ -131,6 +134,10 @@ actor AccessibilityWorker {
 
     func elementSubrole(_ token: AXElementToken) -> String? {
         backend.elementSubrole(token)
+    }
+
+    func elementIsWebContent(_ token: AXElementToken) -> Bool {
+        backend.elementIsWebContent(token)
     }
 
     func elementIsFocused(_ token: AXElementToken) -> Bool {
@@ -229,5 +236,74 @@ actor AccessibilityWorker {
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { return nil }
         return pid
+    }
+
+    private static let webContentAttributeNames: Set<String> = [
+        "AXDOMClassList",
+        "AXDOMIdentifier",
+        "ChromeAXNodeId"
+    ]
+
+    private static let webAncestorStopRoles: Set<String> = [
+        kAXWindowRole,
+        kAXApplicationRole,
+        kAXSheetRole,
+        kAXDrawerRole,
+        kAXPopoverRole
+    ]
+
+    nonisolated static func isWebContentElement(
+        attributeNames: [String]?,
+        roleAtDepth: (Int) -> String?,
+        maxAncestorDepth: Int = 10
+    ) -> Bool {
+        if let attributeNames, !webContentAttributeNames.isDisjoint(with: attributeNames) {
+            return true
+        }
+        for depth in 0...maxAncestorDepth {
+            guard let role = roleAtDepth(depth) else { return false }
+            if role == "AXWebArea" { return true }
+            if depth > 0 && webAncestorStopRoles.contains(role) { return false }
+        }
+        return false
+    }
+
+    nonisolated static func isWebContentElement(
+        _ element: AXUIElement,
+        maxAncestorDepth: Int = 10
+    ) -> Bool {
+        let names = attributeNames(of: element)
+        var current: AXUIElement? = element
+        var currentDepth = 0
+        return isWebContentElement(
+            attributeNames: names,
+            roleAtDepth: { depth in
+                while currentDepth < depth, let node = current {
+                    current = parentElement(of: node)
+                    currentDepth += 1
+                }
+                guard let node = current else { return nil }
+                return stringAttribute(kAXRoleAttribute, of: node)
+            },
+            maxAncestorDepth: maxAncestorDepth
+        )
+    }
+
+    nonisolated static func attributeNames(of element: AXUIElement) -> [String]? {
+        var namesRef: CFArray?
+        guard AXUIElementCopyAttributeNames(element, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return nil
+        }
+        return names
+    }
+
+    nonisolated static func parentElement(of element: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (value as! AXUIElement)
     }
 }

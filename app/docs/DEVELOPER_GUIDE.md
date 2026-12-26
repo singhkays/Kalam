@@ -83,6 +83,8 @@ Core files:
   - Captures one frozen `RecordingModel`, `ASRTranscriptionOptions` (such as Cohere `.clean`/`.verbatim` mode derived from filler removal), and `TranscriptPostProcessor` (cleanup configuration, ITN span limit, and compiled dictionary) when a recording commits so mid-recording edits apply on the next recording
 - `Services/TranscriptPostProcessor.swift`
   - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots (with frozen ITN span limit), off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
+- `Services/ScreenVocabularyWorker.swift`
+  - Dedicated `.utility` serial-queue actor performing bounded (`400 ms` wall-clock, `0.25 s` per-message timeout, max depth `6`, max `48` nodes, max `12,000` chars), fail-closed Accessibility reads for per-dictation focused-window screen vocabulary (§2.1); never persists or logs extracted text
 - `Services/AudioDeviceMonitor.swift`
   - CoreAudio input listeners defer graph rebuilds during recording and finish captured audio if the active input stops
 - `Services/SystemAudioDucker.swift`
@@ -190,8 +192,9 @@ Current ordering in code:
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
 3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). Rejection returns the filtered input and skips ITN and dictionary processing.
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection).
-5. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`) apply last.
-6. Paste into the frontmost app (`PasteService`).
+5. `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
+6. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`, including §2.2 sound-alike/split-compound matching) apply last.
+7. Paste into the frontmost app (`PasteService` skips Tier-1 AX writes on web/Chromium/Electron elements detected by `AccessibilityWorker.isWebContentElement` while preserving read-only `SmartSpacing`, and bypasses Tier-1 AX on explicit `deliveryUnconfirmed` retries; `HeldTranscript` excludes screen vocabulary).
 
 ## Recording Start Latency
 

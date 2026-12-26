@@ -340,4 +340,107 @@ final class TranscriptPostProcessorTests: XCTestCase {
             " HiveMind cache"
         )
     }
+
+    // MARK: - Screen Vocabulary (§2.1)
+
+    private func makeScreenVocab(generation: UInt64 = 1) -> ScreenVocabularySnapshot {
+        ScreenVocabularyExtractor.extract(
+            from: .init(
+                documentPathOrURL: "file:///repo/DictationRuntime.swift",
+                filename: nil,
+                windowTitle: "AccessibilityWorker.swift",
+                visibleTextFragments: ["Use AccessibilityWorker with GRPC and Supabase"]
+            ),
+            generation: generation
+        )
+    }
+
+    func testScreenVocabularyRestoresSplitIdentifiersAndAcronyms() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let vocab = makeScreenVocab()
+        let out = makeProcessor(config: config).process(
+            "open accessibility worker with grpc",
+            screenVocabulary: vocab
+        )
+        XCTAssertEqual(out.text, "open AccessibilityWorker with GRPC")
+        XCTAssertEqual(out.screenVocabMatches, 2)
+    }
+
+    func testCustomDictionaryTakesPrecedenceOverScreenVocabulary() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let vocab = makeScreenVocab()
+        let entry = DictionaryEntry(
+            trigger: "accessibility worker",
+            replacement: "AXWorker",
+            caseInsensitive: true,
+            preserveCase: false
+        )
+        let out = makeProcessor(entries: [entry], config: config).process(
+            "open accessibility worker",
+            screenVocabulary: vocab
+        )
+        XCTAssertEqual(out.text, "open AXWorker")
+        XCTAssertEqual(out.replacements, 1)
+    }
+
+    func testScreenVocabularyNilParityAndEffectiveLeadingWords() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let vocab = makeScreenVocab()
+        let processor = makeProcessor(
+            entries: [DictionaryEntry(trigger: "acme", replacement: "AcmeCorp")],
+            config: config
+        )
+        let withoutVocab = processor.process("open accessibility worker")
+        let nilVocab = processor.process("open accessibility worker", screenVocabulary: nil)
+        XCTAssertEqual(nilVocab.text, withoutVocab.text)
+        XCTAssertEqual(nilVocab.screenVocabMatches, 0)
+
+        let merged = processor.effectiveProtectedLeadingWords(screenVocabulary: vocab)
+        XCTAssertTrue(merged.contains("acmecorp"))
+        XCTAssertTrue(merged.contains("supabase"))
+        XCTAssertTrue(merged.contains("dictation"))
+    }
+
+    func testHexCleanerReceivesScreenVocabularyAfterDictionaryProtectedTerms() async {
+        final class CaptureBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String] = []
+
+            func set(_ terms: [String]) {
+                lock.lock()
+                defer { lock.unlock() }
+                storage = terms
+            }
+
+            func get() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+        }
+        let box = CaptureBox()
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = true
+        let vocab = makeScreenVocab()
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: config,
+            dictionaryEngine: ReplacementCompiler.compile(entries: [
+                DictionaryEntry(trigger: "acme", replacement: "AcmeCorp")
+            ]),
+            hexCleaner: { text, terms in
+                box.set(terms)
+                return text
+            }
+        )
+        _ = await processor.processOffMain("open accessibility worker with acme", screenVocabulary: vocab)
+        let terms = box.get()
+        guard let dictIdx = terms.firstIndex(of: "AcmeCorp"),
+              let screenIdx = terms.firstIndex(of: "AccessibilityWorker") else {
+            return XCTFail("Expected both dictionary and screen vocab terms in \(terms)")
+        }
+        XCTAssertLessThan(dictIdx, screenIdx, "Dictionary terms must precede screen vocab terms for first-write-wins precedence")
+    }
 }
