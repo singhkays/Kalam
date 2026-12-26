@@ -75,6 +75,22 @@ final class PasteServiceTier1Tests: XCTestCase {
         }
     }
 
+    func testWebEditorWithEmptyValueAndZeroOffsetPreservesTranscription() async throws {
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        strategies.isWebContentElement = { _ in true }
+        strategies.getElementValue = { _ in "" }
+        strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, _ in XCTFail("No range precedes offset zero"); return nil }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+        strategies.axSetSelectedText = { _, _ in XCTFail("Unexpected web AX write"); return .failure }
+        var posted: [String] = []
+        strategies.postUnicodeText = { posted.append($0); return true }
+
+        try await PasteService(strategies: strategies).paste("And more.", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(posted, ["And more."])
+    }
+
     func testWebSearchUsesRangeWhenValueUnavailable() async throws {
         var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
         strategies.isWebContentElement = { _ in true }

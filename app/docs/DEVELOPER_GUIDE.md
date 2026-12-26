@@ -497,6 +497,16 @@ brand list, and capitalized Custom Dictionary replacement words (precomputed in
 carries into Unicode/Cmd+V fallbacks without re-reading AX; late `axFallback` and
 `HeldTranscript.deliver` retries always start from raw `text` so spacing is never double-applied.
 
+**VS Code editor limitation.** In VS Code 1.151.1 on macOS 27.3, the default
+editor exposed an empty `AXValue` and a collapsed selection at offset zero at
+columns 1, 7 and 20. This is indistinguishable from an empty editor. Preserve
+the transcription without adding a space or changing its first word. Never
+infer a prefix from earlier dictations or change the user's editor settings.
+The Find field and a separate editor profile with `editor.accessibilitySupport`
+set to `on` exposed usable context. Apply the same per-field checks there.
+`testWebEditorWithEmptyValueAndZeroOffsetPreservesTranscription` covers the
+default editor response.
+
 **AX verification and recovery.** Kalam sets `kAXSelectedTextAttribute` and compares the
 full document readback to the expected edit when the UTF-16 selection range is
 available. It compares the original prefix, inserted text, and original suffix
