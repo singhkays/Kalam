@@ -363,6 +363,12 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
             XCTAssertTrue(error is ObjCExceptionError)
         }
     }
+
+    func testBluetoothTransportNeverConsultsVoiceProcessing() {
+        XCTAssertFalse(AudioRecorder.supportsVoiceProcessing(transportTag: "bluetooth"))
+        XCTAssertTrue(AudioRecorder.supportsVoiceProcessing(transportTag: "builtin"))
+        XCTAssertTrue(AudioRecorder.supportsVoiceProcessing(transportTag: "usb"))
+    }
 }
 
 private final class NoopCancellable: WarmEnginePoolCancellable {

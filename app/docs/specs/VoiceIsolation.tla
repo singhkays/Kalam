@@ -101,13 +101,15 @@ WarmPoolInvalidate ==
         attemptOutcome, fallbackUsedInAttempt
     >>
 
-(* 4. Begin a bounded start attempt using VoiceIsolationPolicy resolution *)
+(* 4. Begin a bounded start attempt using VoiceIsolationPolicy resolution.
+   Bluetooth ("bt") is excluded so AUVoiceIO never hijacks idle A2DP playback
+   into HFP/SCO or triggers SCO stream-wait timeouts and configChangeLoop storms. *)
 BeginStart ==
     /\ engineState = "idle"
     /\ attemptOutcome' = "none"
     /\ boundDevice' = "none"
     /\ fallbackUsedInAttempt' = FALSE
-    /\ IF flag /\ vpPolicy = "active" /\ (policyDevice = "none" \/ policyDevice = targetDevice) THEN
+    /\ IF flag /\ targetDevice /= "bt" /\ vpPolicy = "active" /\ (policyDevice = "none" \/ policyDevice = targetDevice) THEN
            /\ engineState' = "starting_vp"
            /\ preparedGraph' = "vp"
            /\ preparedDevice' = targetDevice
@@ -293,5 +295,8 @@ ConfigStormBoundsRetries ==
 
 BoundedSingleFallbackRetry ==
     fallbackUsedInAttempt => (engineState /= "starting_vp" /\ engineState /= "running_vp")
+
+BluetoothNeverUsesVP ==
+    (targetDevice = "bt") => (engineState \notin {"starting_vp", "running_vp"})
 
 =============================================================================

@@ -92,6 +92,7 @@ Models `VoiceIsolationPolicy`, raw-only `WarmEnginePool` interaction, post-`engi
 7. **`NoUnattendedRunningEngine`** — Timed-out, failed, or superseded attempts never leave the engine running.
 8. **`ConfigStormBoundsRetries`** — Exceeding `MaxReconfigures` (`3`) in the 30 s sliding window latches `vpPolicy = "fallback"`.
 9. **`BoundedSingleFallbackRetry`** — At most one inline VP → raw fallback retry occurs per bounded start attempt.
+10. **`BluetoothNeverUsesVP`** — Bluetooth inputs (`"bt"`) always stay on raw capture to avoid idle A2DP→SCO degradation, SCO stream timeouts, and redundant software DSP on ECNR-equipped headsets.
 
 Verified automatically by `VoiceIsolationTLAInvariantTests` (exhaustive BFS + Swift `VoiceIsolationPolicy` refinement + fault-injection checks) with zero external dependencies.
 

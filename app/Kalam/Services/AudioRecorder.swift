@@ -694,9 +694,24 @@ final class AudioRecorder: @unchecked Sendable {
         // bound device, default input, attached sink format, or hardware nominal
         // sample rate drifted since the graph was prepared.
         let deviceKey = preferredUID ?? preferredInputDeviceID.map { "id:\($0)" } ?? "default"
-        let desiredPath = voiceIsolationPolicy.withLock { $0.resolveDesiredPath(for: deviceKey) }
+        let targetTransportDeviceID: AudioDeviceID? = {
+            if let preferredInputDeviceID { return preferredInputDeviceID }
+            let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
+            return (status == noErr && def != kAudioObjectUnknown) ? def : nil
+        }()
+        let targetTransportTag = AudioTransportTag.label(forDeviceID: targetTransportDeviceID)
+        let vpSupportedForTransport = Self.supportsVoiceProcessing(transportTag: targetTransportTag)
+        let desiredPath = voiceIsolationPolicy.withLock {
+            $0.resolveDesiredPath(for: deviceKey, transportTag: targetTransportTag)
+        }
         let wantedVP = (desiredPath == .voiceProcessing)
-        syncVoiceIsolationTimingMarks()
+        if vpSupportedForTransport {
+            syncVoiceIsolationTimingMarks()
+        } else {
+            // Report honest `vp=off` telemetry on Bluetooth instead of leaking
+            // the global policy state (`.active` or another mic's fallback).
+            timingMarks.setVoiceProcessingTelemetry(mode: .off, fallbackReason: nil)
+        }
 
         let expectedBoundDeviceID: AudioDeviceID? = {
             if let preferredInputDeviceID { return preferredInputDeviceID }
@@ -1038,6 +1053,14 @@ final class AudioRecorder: @unchecked Sendable {
     func invalidatePreparedState() {
         preparedStateInvalidated = true
         stoppedGeneration = nil
+    }
+
+    /// Whether Apple Voice Processing (`AUVoiceIO`) should run for this transport.
+    /// Skips Bluetooth headsets for the same HFP/SCO stability reasons as
+    /// `targetRingBufferFrames` and `shouldPrepareAfterDelivery` (see
+    /// `VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`).
+    nonisolated static func supportsVoiceProcessing(transportTag: String?) -> Bool {
+        VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: transportTag)
     }
 
     /// Rate-aware HAL input buffer target (~5-8 ms) for non-Bluetooth devices.

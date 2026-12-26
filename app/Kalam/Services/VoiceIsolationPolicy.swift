@@ -1,12 +1,20 @@
 import Foundation
 
-/// Persisted experimental flag for Apple Voice Processing / Voice Isolation (§1.1).
-/// Default OFF so behavior is unchanged until hardware A/B measurements decide a default.
+/// Persisted kill-switch for Apple Voice Processing (`AUVoiceIO`) on non-Bluetooth
+/// inputs. Defaults ON for built-in and USB mics; Bluetooth headsets stay on raw
+/// capture (see `VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`).
+///
+/// Override locally with:
+/// `defaults write singhkays.Kalam internal.audio.voiceIsolationEnabled -bool NO`
 enum VoiceIsolationConfiguration {
     static let enabledKey = "internal.audio.voiceIsolationEnabled"
+    static let defaultEnabled = true
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: enabledKey)
+        guard defaults.object(forKey: enabledKey) != nil else {
+            return defaultEnabled
+        }
+        return defaults.bool(forKey: enabledKey)
     }
 }
 
@@ -103,7 +111,34 @@ struct VoiceIsolationPolicy: Sendable, Equatable {
         mode = enabled ? .active(deviceKey: nil, reconfigureTimestampsMs: []) : .off
     }
 
-    mutating func resolveDesiredPath(for deviceKey: String?) -> VoiceIsolationDesiredPath {
+    /// Whether Apple Voice Processing (`AUVoiceIO`) should be used for a given
+    /// CoreAudio transport tag.
+    ///
+    /// Bluetooth is intentionally excluded (matching `targetRingBufferFrames` and
+    /// `shouldPrepareAfterDelivery` in `AudioRecorder.swift`):
+    /// 1. Instantiating `AUVoiceIO` during idle `prepare()` builds a full-duplex
+    ///    mic+speaker aggregate that immediately switches AirPods/BT output into
+    ///    mono `BluetoothFormatSCO` (HFP), degrading A2DP playback before the
+    ///    hotkey is even pressed.
+    /// 2. Live A2DP↔SCO stream negotiation triggers `AUVPAggregate` stream-wait
+    ///    timeouts and `AVAudioEngineConfigurationChange` storms (`configChangeLoop`),
+    ///    causing multi-second start/stop stalls on the first press.
+    /// 3. AirPods/BT headsets already perform hardware ECNR (`HwHasVP = 1`), so
+    ///    raw capture already delivers a ~`-60 dB` noise floor at `40–54 ms` start
+    ///    latency while keeping A2DP stereo audio intact while idle.
+    static func supportsVoiceProcessing(transportTag: String?) -> Bool {
+        transportTag != "bluetooth"
+    }
+
+    mutating func resolveDesiredPath(
+        for deviceKey: String?,
+        transportTag: String? = nil
+    ) -> VoiceIsolationDesiredPath {
+        // Bypass Bluetooth without latching fallback or clearing state tracked
+        // for other microphones, so switching back to built-in/USB resumes VP.
+        guard Self.supportsVoiceProcessing(transportTag: transportTag) else {
+            return .raw
+        }
         switch mode {
         case .off:
             return .raw

@@ -135,6 +135,11 @@ final class VoiceIsolationTLAInvariantTests: XCTestCase {
             violations.append("BoundedSingleFallbackRetry")
         }
 
+        // 10. BluetoothNeverUsesVP
+        if s.targetDevice == "bt" && (s.engineState == .startingVP || s.engineState == .runningVP) {
+            violations.append("BluetoothNeverUsesVP")
+        }
+
         return violations
     }
 
@@ -183,7 +188,7 @@ final class VoiceIsolationTLAInvariantTests: XCTestCase {
             n.attemptOutcome = .none
             n.boundDevice = nil
             n.fallbackUsedInAttempt = false
-            if s.flag && s.vpPolicy == .active && (s.policyDevice == nil || s.policyDevice == s.targetDevice) {
+            if s.flag && s.targetDevice != "bt" && s.vpPolicy == .active && (s.policyDevice == nil || s.policyDevice == s.targetDevice) {
                 n.engineState = .startingVP
                 n.preparedGraph = .vp
                 n.preparedDevice = s.targetDevice
@@ -385,25 +390,33 @@ final class VoiceIsolationTLAInvariantTests: XCTestCase {
             }
         }
 
-        // From every idle latched fallback state, switching device OR toggling flag re-enables starting_vp.
+        // From every idle latched fallback state, switching to a non-BT device OR toggling flag re-enables starting_vp;
+        // Bluetooth always stays on raw capture.
         let idleFallbackStates = states.filter { $0.engineState == .idle && $0.vpPolicy == .fallback }
         XCTAssertFalse(idleFallbackStates.isEmpty)
         for s in idleFallbackStates {
             let recoveryMoves = Self.nextStates(from: s).filter { $0.0 == .switchDevice }
             XCTAssertFalse(recoveryMoves.isEmpty)
             for (_, switched) in recoveryMoves {
-                let canStartVP = Self.nextStates(from: switched).contains { $0.0 == .beginStart && $0.1.engineState == .startingVP }
-                XCTAssertTrue(canStartVP, "Switching away from latched device must allow starting_vp")
+                if switched.targetDevice == "bt" {
+                    let startsRaw = Self.nextStates(from: switched).contains { $0.0 == .beginStart && $0.1.engineState == .startingRaw }
+                    XCTAssertTrue(startsRaw, "Bluetooth must always start raw even after switching from a latched device")
+                } else {
+                    let canStartVP = Self.nextStates(from: switched).contains { $0.0 == .beginStart && $0.1.engineState == .startingVP }
+                    XCTAssertTrue(canStartVP, "Switching away from latched device to non-BT must allow starting_vp")
+                }
             }
 
             let toggled = Self.nextStates(from: s).first { $0.0 == .toggleFlag }?.1
             XCTAssertNotNil(toggled)
             let retoggled = toggled.flatMap { Self.nextStates(from: $0).first { $0.0 == .toggleFlag }?.1 }
             XCTAssertNotNil(retoggled)
-            let canStartVPAfterToggle = retoggled.map { r in
-                Self.nextStates(from: r).contains { $0.0 == .beginStart && $0.1.engineState == .startingVP }
-            } ?? false
-            XCTAssertTrue(canStartVPAfterToggle, "Toggling flag off/on must allow starting_vp")
+            if s.targetDevice != "bt" {
+                let canStartVPAfterToggle = retoggled.map { r in
+                    Self.nextStates(from: r).contains { $0.0 == .beginStart && $0.1.engineState == .startingVP }
+                } ?? false
+                XCTAssertTrue(canStartVPAfterToggle, "Toggling flag off/on must allow starting_vp on non-BT devices")
+            }
         }
     }
 
@@ -652,5 +665,8 @@ final class VoiceIsolationTLAInvariantTests: XCTestCase {
 
         var doubleRetry = base; doubleRetry.fallbackUsedInAttempt = true; doubleRetry.engineState = .startingVP
         XCTAssertTrue(Self.invariantViolations(for: doubleRetry).contains("BoundedSingleFallbackRetry"))
+
+        var btVP = base; btVP.targetDevice = "bt"; btVP.engineState = .startingVP
+        XCTAssertTrue(Self.invariantViolations(for: btVP).contains("BluetoothNeverUsesVP"))
     }
 }

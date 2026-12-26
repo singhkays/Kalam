@@ -40,7 +40,7 @@ enum DiagnosticsSnapshot {
             // These keys mirror AppDelegate.LatencyTuningOptions.
             "stageTiming=\(defaults.bool(forKey: "internal.latency.enableStageTiming"))",
             "startStageTiming=\(defaults.bool(forKey: "internal.latency.startStageTiming"))",
-            "voiceIsolationFlag=\(defaults.bool(forKey: VoiceIsolationConfiguration.enabledKey))",
+            "voiceIsolationFlag=\(VoiceIsolationConfiguration.isEnabled(defaults: defaults))",
             "duckEnabled=\(defaults.bool(forKey: "duckEnabled"))",
             "muteOtherAudio=\(model.muteOtherAudio)",
             "cleanupEnabled=\(model.cleanupEnabled)",

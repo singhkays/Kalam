@@ -2,19 +2,39 @@ import XCTest
 @testable import Kalam_test
 
 final class VoiceIsolationPolicyTests: XCTestCase {
-    func testConfigurationDefaultsFalseAndReadsIsolatedDefaults() throws {
+    func testConfigurationDefaultsTrueAndHonorsExplicitKillSwitch() throws {
         let suite = "VoiceIsolationPolicyTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         XCTAssertEqual(VoiceIsolationConfiguration.enabledKey, "internal.audio.voiceIsolationEnabled")
-        XCTAssertFalse(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
-
-        defaults.set(true, forKey: VoiceIsolationConfiguration.enabledKey)
+        XCTAssertTrue(VoiceIsolationConfiguration.defaultEnabled)
         XCTAssertTrue(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
 
         defaults.set(false, forKey: VoiceIsolationConfiguration.enabledKey)
         XCTAssertFalse(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
+
+        defaults.set(true, forKey: VoiceIsolationConfiguration.enabledKey)
+        XCTAssertTrue(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
+    }
+
+    func testSupportsVoiceProcessingSkipsBluetoothOnly() {
+        XCTAssertTrue(VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: "builtin"))
+        XCTAssertTrue(VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: "usb"))
+        XCTAssertTrue(VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: "unknown"))
+        XCTAssertTrue(VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: nil))
+        XCTAssertFalse(VoiceIsolationPolicy.supportsVoiceProcessing(transportTag: "bluetooth"))
+    }
+
+    func testResolveDesiredPathBypassesBluetoothWithoutLatchingFallback() {
+        var policy = VoiceIsolationPolicy(enabled: true)
+        XCTAssertEqual(policy.resolveDesiredPath(for: "airpods", transportTag: "bluetooth"), .raw)
+        XCTAssertFalse(policy.isFallbackLatched)
+        XCTAssertNil(policy.fallbackReason)
+
+        XCTAssertEqual(policy.resolveDesiredPath(for: "builtin", transportTag: "builtin"), .voiceProcessing)
+        XCTAssertFalse(policy.isFallbackLatched)
+        XCTAssertEqual(policy.telemetryMode, .active)
     }
 
     func testDisabledPolicyResolvesRawAndIgnoresFailuresAndConfigChanges() {

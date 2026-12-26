@@ -65,16 +65,28 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         }
     }
 
-    func testExportOmitsUntrackedFailuresAndClassifiesUnknownTransport() {
+    func testExportOmitsUntrackedFailuresAndClassifiesUnknownTransport() throws {
+        let suite = "DiagnosticsSnapshotTests.defaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
         let unexpected = "Synthetic private transport name"
         let store = InMemorySettingsStore()
         store.microphones = [Microphone(id: "fixture", name: "fixture", isConnected: true, transportTag: unexpected)]
-        let bundle = DiagnosticsSnapshot.makeBundle(model: SettingsModel(store: store), dictionaryEntries: [])
+        let bundle = DiagnosticsSnapshot.makeBundle(
+            model: SettingsModel(store: store), dictionaryEntries: [], defaults: defaults
+        )
         XCTAssertTrue(bundle.contains("connectedTransport=unknown"))
-        XCTAssertTrue(bundle.contains("voiceIsolationFlag=false"))
+        XCTAssertTrue(bundle.contains("voiceIsolationFlag=true"))
         XCTAssertFalse(bundle.contains(unexpected))
         for field in ["lastASRInitError", "lastAudioError", "lastPasteError"] {
             XCTAssertFalse(bundle.contains("\(field)="), "\(field) is not tracked")
         }
+
+        defaults.set(false, forKey: VoiceIsolationConfiguration.enabledKey)
+        let disabledBundle = DiagnosticsSnapshot.makeBundle(
+            model: SettingsModel(store: store), dictionaryEntries: [], defaults: defaults
+        )
+        XCTAssertTrue(disabledBundle.contains("voiceIsolationFlag=false"))
     }
 }
