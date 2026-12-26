@@ -66,8 +66,10 @@ struct ASRServiceStatus: Sendable {
 struct ASRTranscript: Sendable {
     let text: String
     let timings: [TranscriptTiming]
+    let confidences: [Float]
 
-    init(text: String, timings: [TranscriptTiming] = []) {
+    init(text: String, timings: [TranscriptTiming] = [], confidences: [Float] = []) {
+        self.confidences = confidences
         self.text = text
         self.timings = timings
     }
@@ -77,8 +79,11 @@ struct ASRTranscript: Sendable {
         guard let tokenTimings, duration.isFinite, duration > 0,
               tokenTimings.allSatisfy({ $0.startTime <= duration }) else {
             timings = []
+            confidences = []
             return
         }
+        confidences = text.utf8.allSatisfy { $0 < 128 } || text.range(of: #"\p{Greek}"#, options: .regularExpression) == nil
+            ? [] : tokenTimings.map(\.confidence)
         timings = tokenTimings.map {
             TranscriptTiming(
                 piece: $0.token.replacingOccurrences(of: "▁", with: " "),
@@ -129,6 +134,13 @@ enum ASRWarmUpPolicy {
 }
 
 struct ASRTranscriptionOptions: Equatable, Sendable {
+    var isPriming = false
+    static let priming: Self = {
+        var options = Self()
+        options.isPriming = true
+        return options
+    }()
+
     let cohereTranscriptMode: CohereAsrConfig.TranscriptMode
 
     init(cohereTranscriptMode: CohereAsrConfig.TranscriptMode = .verbatim) {
@@ -156,7 +168,10 @@ final class ParakeetASRBackend: ASRBackend {
     private let manager: AsrManager
     let supportsBatchWindowReuse = true
 
-    init(manager: AsrManager) {
+    private let version: ASRModelVersion
+
+    init(manager: AsrManager, version: ASRModelVersion = .v2) {
+        self.version = version
         self.manager = manager
     }
 
@@ -175,12 +190,9 @@ final class ParakeetASRBackend: ASRBackend {
     func transcribe(
         pcm: [Float],
         reuse: BatchWindowReuseContext?,
-        options _: ASRTranscriptionOptions
+        options: ASRTranscriptionOptions
     ) async throws -> ASRTranscript {
-        var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        try Task.checkCancellation()
-        let result = try await manager.transcribe(pcm, decoderState: &decoderState, reuse: reuse)
-        return ASRTranscript(text: result.text, duration: result.duration, tokenTimings: result.tokenTimings)
+        try await ASRService.decode(pcm, with: manager, version: options.isPriming ? nil : version, reuse: reuse)
     }
 }
 
@@ -785,7 +797,7 @@ actor ASRService {
                 )
             }
 
-            return ParakeetASRBackend(manager: AsrManager(config: asrConfig, models: models))
+            return ParakeetASRBackend(manager: AsrManager(config: asrConfig, models: models), version: version)
 
         case .cohereTranscribe:
             let models: CoherePipeline.LoadedModels = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
@@ -964,7 +976,7 @@ actor ASRService {
             return
         }
         guard let backend, backend.supportsBatchWindowReuse else { return }
-        _ = try? await recognize(samples, with: backend, reuse: context, options: .default)
+        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming)
     }
 
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel) async {
@@ -974,7 +986,7 @@ actor ASRService {
             return
         }
         guard let backend = await recordingModel.backend, backend.supportsBatchWindowReuse else { return }
-        _ = try? await recognize(samples, with: backend, reuse: context, options: .default)
+        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming)
     }
 
     private func recognize(
@@ -992,5 +1004,27 @@ actor ASRService {
         let transcript = try await backend.transcribe(pcm: pcm, reuse: reuse, options: options)
         lastActiveAt = .now
         return transcript
+    }
+
+    static func decode(
+        _ pcm: [Float], with manager: AsrManager, version: ASRModelVersion?, reuse: BatchWindowReuseContext? = nil
+    ) async throws -> ASRTranscript {
+        @Sendable func pass(_ samples: [Float], reuse: BatchWindowReuseContext?) async throws -> ASRTranscript {
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            try Task.checkCancellation()
+            let result = try await manager.transcribe(samples, decoderState: &state, reuse: reuse)
+            return ASRTranscript(text: result.text, duration: result.duration, tokenTimings: result.tokenTimings)
+        }
+
+        let base = try await pass(pcm, reuse: reuse)
+        // A slice has a new time origin. Never reuse full-clip encoder windows.
+        let recovered = try await UltraGapRecovery.recover(base, samples: pcm, version: version) { edge in
+            try await pass(edge, reuse: nil)
+        }
+        guard version == .ultra,
+              let restored = GreekFinalSigma.restore(text: recovered.text, timings: recovered.timings, hasSibilant: {
+                  GreekSibilant.detected(in: pcm, windowSeconds: $0)
+              }) else { return recovered }
+        return ASRTranscript(text: restored.text, timings: restored.timings, confidences: recovered.confidences)
     }
 }

@@ -30,6 +30,24 @@ final class LiveSettingsBackingTests: XCTestCase {
         super.tearDown()
     }
 
+    func testUltraLanguageSelectionIsPersistedAndFrozenForRecording() {
+        let model = SettingsModel(store: makeBacking())
+        XCTAssertTrue(model.ultraLanguages.isEmpty)
+        model.ultraLanguages = ["Greek", "Unknown"]
+        XCTAssertEqual(makeBacking().ultraLanguages, ["Greek"])
+        func processor(_ version: ASRModelVersion) -> TranscriptPostProcessor {
+            TranscriptPostProcessor(cleanupConfig: .defaults, dictionaryEngine: ReplacementCompiler.compile(entries: []),
+                                    defaults: suite, modelVersion: version)
+        }
+        let frozen = processor(.ultra)
+        model.ultraLanguages = ["English"]
+        XCTAssertEqual(frozen.process("hello κόσμε").text, "hello κόσμε")
+        XCTAssertEqual(processor(.ultra).process("hello κόσμε").text, "hello")
+        XCTAssertEqual(processor(.v2).process("hello κόσμε").text, "hello κόσμε")
+        model.ultraLanguages = []
+        XCTAssertEqual(processor(.ultra).process("hello κόσμε").text, "hello κόσμε")
+    }
+
     private func makeBacking(
         register: SyntheticHotkeyRegistrar = SyntheticHotkeyRegistrar(),
         wakeExecutor: @escaping @Sendable (String) async -> Bool = { _ in false }

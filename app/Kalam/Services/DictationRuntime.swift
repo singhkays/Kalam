@@ -1773,7 +1773,9 @@ final class DictationRuntime {
                     asrStageMs = elapsedMs(from: asrStart, to: asrEnd)
                 }
             }
-            let trimmedText = transcriptInput.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // A superseding session can preserve this text before cleanup finishes.
+            let recoverableText = postProcessor.languageAllowlist.filter(transcriptInput.text)
+            let trimmedText = recoverableText.trimmingCharacters(in: .whitespacesAndNewlines)
             // Empty/whitespace-only ASR output is NOT committed: committing it
             // would enter `inserting` with no paste leg to rest it, leaving the
             // machine stuck in inserting and causing the next start to preserve
@@ -1788,7 +1790,7 @@ final class DictationRuntime {
             }
             // This task is already MainActor-isolated. Commit and check
             // delivery eligibility together before the next suspension.
-            guard self.acceptTranscribedText(transcriptInput.text, for: session) else { return }
+            guard self.acceptTranscribedText(recoverableText, for: session) else { return }
             stageMark("asr")
 
             let postProcessStart = ContinuousClock.now

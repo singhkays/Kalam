@@ -556,6 +556,15 @@ final class LiveSettingsBacking: SettingsBacking {
         }
     }
 
+    var ultraLanguages: Set<String> {
+        get { ASRModelVersion.ultraLanguages(from: defaults) }
+        set {
+            defaults.set(newValue.intersection(ASRModelVersion.ultraSupportedLanguages).sorted(),
+                         forKey: ASRModelVersion.ultraLanguagesKey)
+            ping()
+        }
+    }
+
     var ultraAlternateChunking: Bool {
         get { loadedConfig().ultraAlternateChunking }
         set {
