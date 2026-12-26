@@ -373,6 +373,7 @@ final class DictationRuntime {
     private var pttState = PTTStateMachine.State()
 
     private var audioMonitor: AudioDeviceMonitor?
+    private var idleAudioRefreshTask: Task<Void, Never>?
     private var inputRefreshPending = false
     private var microphoneCandidatesCache = MicrophoneCandidatesCache()
     static let recordingCueURL = URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff")
@@ -482,6 +483,8 @@ final class DictationRuntime {
         // Deliberately no engine.stop() here: the audio stack is the one thing
         // that can hang, and process death reclaims the mic indicator anyway.
         deliveryPreparation?.cancel()
+        idleAudioRefreshTask?.cancel()
+        idleAudioRefreshTask = nil
         wakeWarmUpTask?.cancel()
         wakeWarmUpTask = nil
         cancelPendingStartIfActive(reason: "terminate")
@@ -576,16 +579,24 @@ final class DictationRuntime {
         if microphoneAuthorization != .authorized {
             audioState = .preparing
         } else if !isRecording, !audio.engineIsBusy, drainingSession?.drainTask == nil {
-            do {
-                // Same candidate walk as press time so preparedInputDeviceID already
-                // matches the device the first press will request (early-return path).
-                _ = try prepareAudioForRecording()
+            let prepareResult = await prepareAudioForRecordingOffMain(
+                deadline: .now + .milliseconds(AudioStartPolicy.idlePrepareTimeoutMs)
+            )
+            switch prepareResult {
+            case .completed:
                 audioState = .ready
-                // Task-1: fill the spare so the next press hits the pool.
-                warmPool.prewarmNext()
-            } catch {
+            case .failed(let error):
                 audioState = .failed
                 logger.warning("Audio prepare failed code=\((error as NSError).code, privacy: .public)")
+            case .timedOut:
+                audioState = .failed
+                logger.warning("Audio prepare timed out")
+            case .busy, .cancelled:
+                break
+            }
+            if inputRefreshPending, !isRecording, !pttState.isPending,
+               !audio.engineIsBusy, drainingSession?.drainTask == nil {
+                refreshDeferredInputWhenIdle()
             }
         }
 
@@ -648,18 +659,42 @@ final class DictationRuntime {
     private func refreshDeferredInputWhenIdle() {
         guard inputRefreshPending, !isRecording, !pttState.isPending,
               !audio.engineIsBusy, drainingSession?.drainTask == nil else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            inputRefreshPending = false
+            audioState = .preparing
+            ui?.dictationReadinessChanged()
+            return
+        }
         let loaded = MicrophonePriorityConfiguration.load()
         let normalized = MicrophoneDeviceService.normalize(config: loaded)
         if normalized != loaded { normalized.save() }
 
-        do {
-            _ = try prepareAudioForRecording()
-            audioState = .ready
-        } catch {
-            audioState = .failed
-            logger.warning("Audio refresh after device change failed code=\((error as NSError).code, privacy: .public)")
+        idleAudioRefreshTask?.cancel()
+        idleAudioRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.idleAudioRefreshTask = nil }
+            let result = await self.prepareAudioForRecordingOffMain(
+                deadline: .now + .milliseconds(AudioStartPolicy.idlePrepareTimeoutMs)
+            )
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .completed:
+                self.audioState = .ready
+            case .failed(let error):
+                self.audioState = .failed
+                self.logger.warning("Audio refresh after device change failed code=\((error as NSError).code, privacy: .public)")
+            case .timedOut:
+                self.audioState = .failed
+                self.logger.warning("Audio refresh after device change timed out")
+            case .busy, .cancelled:
+                break
+            }
+            self.ui?.dictationReadinessChanged()
+            if self.inputRefreshPending, !self.isRecording, !self.pttState.isPending,
+               !self.audio.engineIsBusy, self.drainingSession?.drainTask == nil {
+                self.refreshDeferredInputWhenIdle()
+            }
         }
-        ui?.dictationReadinessChanged()
     }
 
     /// microphone recovery after sleep or device change: system woke. Two failure modes to clear:
@@ -778,7 +813,7 @@ final class DictationRuntime {
         }
     }
 
-    private func resolvePriorityOrderedMicrophones() -> [MicrophoneDeviceDescriptor] {
+    nonisolated private static func resolvePriorityOrderedMicrophones() -> [MicrophoneDeviceDescriptor] {
         // Hot path (every press): single enumeration. Config normalization
         // (which itself enumerates) stays on the infrequent device-change path
         // so one press doesn't cost 2-3 full CoreAudio sweeps + log bursts.
@@ -787,11 +822,16 @@ final class DictationRuntime {
             .filter(\.isAvailable)
     }
 
-    private func tryBindCandidate(_ candidate: MicrophoneDeviceDescriptor) -> String? {
+    nonisolated private static func tryBindCandidate(
+        _ candidate: MicrophoneDeviceDescriptor,
+        recorder: AudioRecorder,
+        warmPool: WarmEnginePool,
+        logger: Logger
+    ) -> String? {
         do {
             // K-61: pass the already-resolved UID so the pool consult costs
             // zero extra CoreAudio enumerations (single sweep per press).
-            try audio.prepare(preferredInputDeviceID: candidate.deviceID, preferredUID: candidate.uid, warmPool: warmPool)
+            try recorder.prepare(preferredInputDeviceID: candidate.deviceID, preferredUID: candidate.uid, warmPool: warmPool)
             // Last-used convergence: a prepare that misses the spare
             // schedules nothing by itself, so nudge toward the just-used
             // device (no-op when fresh or when a refill is in flight).
@@ -803,34 +843,58 @@ final class DictationRuntime {
         }
     }
 
-    private func prepareAudioForRecording() throws -> String? {
+    private func prepareAudioForRecordingOffMain(
+        deadline: ContinuousClock.Instant?
+    ) async -> AudioRecorder.PrepareOffMainResult<String?> {
         audio.syncVoiceIsolationEnabled(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
         if inputRefreshPending {
             audio.invalidatePreparedState()
             microphoneCandidatesCache.invalidate()
             inputRefreshPending = false
         }
-        var (candidates, fromCache) = microphoneCandidatesCache.resolve {
-            resolvePriorityOrderedMicrophones()
+        let (initialCandidates, fromCache) = microphoneCandidatesCache.resolve {
+            Self.resolvePriorityOrderedMicrophones()
         }
-        for candidate in candidates {
-            if let bound = tryBindCandidate(candidate) {
-                return bound
-            }
-        }
-        if fromCache {
-            (candidates, _) = microphoneCandidatesCache.resolve(forceRefresh: true) {
-                resolvePriorityOrderedMicrophones()
-            }
-            for candidate in candidates {
-                if let bound = tryBindCandidate(candidate) {
-                    return bound
+        let recorder = self.audio
+        let pool = self.warmPool
+        let logger = self.logger
+
+        let result = await recorder.runOnEngineOpQueue(deadline: deadline) { () throws -> (boundUID: String?, refreshedCandidates: [MicrophoneDeviceDescriptor]?) in
+            for candidate in initialCandidates {
+                if let bound = Self.tryBindCandidate(candidate, recorder: recorder, warmPool: pool, logger: logger) {
+                    return (bound, nil)
                 }
             }
+            var refreshedCandidates: [MicrophoneDeviceDescriptor]?
+            if fromCache {
+                let fresh = Self.resolvePriorityOrderedMicrophones()
+                refreshedCandidates = fresh
+                for candidate in fresh {
+                    if let bound = Self.tryBindCandidate(candidate, recorder: recorder, warmPool: pool, logger: logger) {
+                        return (bound, fresh)
+                    }
+                }
+            }
+            try recorder.prepare(preferredInputDeviceID: nil, preferredUID: nil, warmPool: pool)
+            pool.ensureSpare(for: nil)
+            return (nil, refreshedCandidates)
         }
-        try audio.prepare(preferredInputDeviceID: nil, preferredUID: nil, warmPool: warmPool)
-        warmPool.ensureSpare(for: nil)
-        return nil
+
+        switch result {
+        case .completed(let payload):
+            if let refreshed = payload.refreshedCandidates {
+                microphoneCandidatesCache.store(refreshed)
+            }
+            return .completed(payload.boundUID)
+        case .failed(let error):
+            return .failed(error)
+        case .busy:
+            return .busy
+        case .timedOut:
+            return .timedOut
+        case .cancelled:
+            return .cancelled
+        }
     }
 
     /// Failed-start contract: the generation-guarded task above rolls the
@@ -895,6 +959,8 @@ final class DictationRuntime {
         session.startProbe?.mark(.guardsCompleted)
 
         let deadline = ContinuousClock.now + .milliseconds(AudioStartPolicy.timeoutMs)
+        idleAudioRefreshTask?.cancel()
+        idleAudioRefreshTask = nil
         // Finish the previous capture before preparing a new graph. Its PCM
         // and destination remain available to the previous transcription.
         if let stopTask = drainingSession?.drainTask {
@@ -917,10 +983,19 @@ final class DictationRuntime {
         }
 
         let pickedUID: String?
-        do {
-            pickedUID = try prepareAudioForRecording()
+        let prepareResult = await prepareAudioForRecordingOffMain(deadline: deadline)
+        switch prepareResult {
+        case .completed(let uid):
+            guard pendingStart === session, !Task.isCancelled else { return false }
+            pickedUID = uid
             session.startProbe?.mark(.audioPrepared)
-        } catch {
+        case .cancelled:
+            return false
+        case .timedOut, .busy:
+            logger.warning("Audio input setup unavailable before recording")
+            overlay.showError("Microphone unavailable", action: .openMicrophoneSettings, autoHideAfter: 4.0)
+            return false
+        case .failed(let error):
             logger.warning("Audio input setup failed before recording code=\((error as NSError).code, privacy: .public)")
             overlay.showError("Microphone setup failed", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             return false

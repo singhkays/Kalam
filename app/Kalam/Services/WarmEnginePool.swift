@@ -34,6 +34,10 @@ struct MicrophoneCandidatesCache {
         return (fresh, false)
     }
 
+    mutating func store(_ candidates: [MicrophoneDeviceDescriptor]) {
+        cached = candidates
+    }
+
     mutating func invalidate() {
         cached = nil
     }

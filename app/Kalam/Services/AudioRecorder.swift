@@ -377,6 +377,9 @@ enum AudioStartPolicy {
     /// the margin.
     static let timeoutMs: Int = 2000
 
+    /// Hard deadline for idle launch / device-change audio graph preparation.
+    static let idlePrepareTimeoutMs: Int = 5000
+
     /// Poll cadence while waiting for a still-in-flight previous attempt to
     /// clear the engine (supersede path). Short enough that a superseding
     /// press feels immediate; cheap by construction.
@@ -1505,9 +1508,197 @@ final class AudioRecorder: @unchecked Sendable {
     var isStartInFlight: Bool { startFlightLock.withLock { activeStart != nil } }
 
     @MainActor private var preparingForReuse = false
+    @MainActor private var activePrepareToken: AnyObject?
     @MainActor private var preparationWaiters: [UUID: Task<Void, Never>] = [:]
 
     @MainActor var engineIsBusy: Bool { preparingForReuse || isStartInFlight }
+
+    enum PrepareOffMainResult<Value: Sendable>: Sendable {
+        case completed(Value)
+        case failed(Error)
+        case busy
+        case timedOut
+        case cancelled
+    }
+
+    private final class BoundedPrepareState<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: PrepareOffMainResult<Value>?
+        private var waiter: CheckedContinuation<PrepareOffMainResult<Value>, Never>?
+        private var workerFinished = false
+        private var released = false
+
+        func wait(_ continuation: CheckedContinuation<PrepareOffMainResult<Value>, Never>) {
+            let immediate: PrepareOffMainResult<Value>? = lock.withLock {
+                if let result { return result }
+                waiter = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            }
+        }
+
+        @discardableResult
+        func resolve(_ proposed: PrepareOffMainResult<Value>) -> Bool {
+            let toResume: CheckedContinuation<PrepareOffMainResult<Value>, Never>? = lock.withLock {
+                guard result == nil else { return nil }
+                result = proposed
+                let currentWaiter = waiter
+                waiter = nil
+                return currentWaiter
+            }
+            guard let toResume else { return false }
+            toResume.resume(returning: proposed)
+            return true
+        }
+
+        /// Records worker completion and returns `true` if the caller waiter was
+        /// already resolved (timeout/cancel) so the worker must schedule an
+        /// async `@MainActor` release of `preparingForReuse`.
+        func finishWorker(with proposed: PrepareOffMainResult<Value>) -> Bool {
+            let outcome: (waiter: CheckedContinuation<PrepareOffMainResult<Value>, Never>?, needsAsyncRelease: Bool) = lock.withLock {
+                workerFinished = true
+                if result == nil {
+                    result = proposed
+                    let currentWaiter = waiter
+                    waiter = nil
+                    return (currentWaiter, false)
+                }
+                return (nil, !released)
+            }
+            if let waiter = outcome.waiter {
+                waiter.resume(returning: proposed)
+            }
+            return outcome.needsAsyncRelease
+        }
+
+        func markSkippedWorkerFinished() -> Bool {
+            lock.withLock {
+                workerFinished = true
+                return !released
+            }
+        }
+
+        var isResolved: Bool {
+            lock.withLock { result != nil }
+        }
+
+        var isWorkerFinished: Bool {
+            lock.withLock { workerFinished }
+        }
+
+        func claimRelease() -> Bool {
+            lock.withLock {
+                guard workerFinished, !released else { return false }
+                released = true
+                return true
+            }
+        }
+    }
+
+    @MainActor
+    private func releasePrepareIfClaimed<Value: Sendable>(_ state: BoundedPrepareState<Value>) {
+        guard state.claimRelease(), activePrepareToken === state else { return }
+        activePrepareToken = nil
+        preparingForReuse = false
+        let waiters = Array(preparationWaiters.values)
+        preparationWaiters.removeAll()
+        for timeout in waiters {
+            timeout.cancel()
+        }
+    }
+
+    nonisolated private static func makePrepareDeadlineItem<Value: Sendable>(
+        for state: BoundedPrepareState<Value>
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            state.resolve(.timedOut)
+        }
+    }
+
+    nonisolated private static func enqueuePrepareWork<Value: Sendable>(
+        on queue: DispatchQueue,
+        state: BoundedPrepareState<Value>,
+        work: @escaping @Sendable () throws -> Value,
+        onLateFinish: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            guard !state.isResolved else {
+                if state.markSkippedWorkerFinished() {
+                    onLateFinish()
+                }
+                return
+            }
+            let proposed: PrepareOffMainResult<Value>
+            do {
+                proposed = .completed(try work())
+            } catch {
+                proposed = .failed(error)
+            }
+            if state.finishWorker(with: proposed) {
+                onLateFinish()
+            }
+        }
+    }
+
+    /// Runs stopped-graph preparation work on `engineOpQueue` without blocking `@MainActor`.
+    /// On normal completion or failure, `preparingForReuse` is cleared synchronously before
+    /// returning so an immediate `startCollectingBounded` sees the slot free. On timeout or
+    /// cancellation, `preparingForReuse` stays `true` until the worker block exits.
+    @MainActor
+    func runOnEngineOpQueue<Value: Sendable>(
+        deadline: ContinuousClock.Instant? = nil,
+        work: @escaping @Sendable () throws -> Value
+    ) async -> PrepareOffMainResult<Value> {
+        guard !Task.isCancelled else { return .cancelled }
+        guard !engineIsBusy else { return .busy }
+        if let deadline, .now >= deadline { return .timedOut }
+
+        let state = BoundedPrepareState<Value>()
+        preparingForReuse = true
+        activePrepareToken = state
+
+        let deadlineItem: DispatchWorkItem?
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let ms = remaining.components.seconds * 1_000 + remaining.components.attoseconds / 1_000_000_000_000_000
+            let item = Self.makePrepareDeadlineItem(for: state)
+            deadlineItem = item
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + .milliseconds(Int(max(0, ms + 1))),
+                execute: item
+            )
+        } else {
+            deadlineItem = nil
+        }
+
+        let onLateFinish: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.releasePrepareIfClaimed(state)
+            }
+        }
+
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<PrepareOffMainResult<Value>, Never>) in
+                state.wait(continuation)
+                Self.enqueuePrepareWork(
+                    on: engineOpQueue,
+                    state: state,
+                    work: work,
+                    onLateFinish: onLateFinish
+                )
+            }
+        } onCancel: {
+            state.resolve(.cancelled)
+        }
+
+        deadlineItem?.cancel()
+        if state.isWorkerFinished {
+            releasePrepareIfClaimed(state)
+        }
+        return outcome
+    }
 
     private func releaseStart(_ attempt: BoundedAudioStart) {
         startFlightLock.withLock {
