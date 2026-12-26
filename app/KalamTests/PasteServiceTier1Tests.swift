@@ -926,4 +926,139 @@ final class PasteServiceTier1Tests: XCTestCase {
         XCTAssertEqual(setPayloads, [" ship it.", " ship it."])
         XCTAssertEqual(document, "We should ship it.")
     }
+
+    func testWebContentElementSkipsTier1AXWriteAppliesSmartSpacingAndUsesUnicode() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var axSetCalls = 0
+        var postedUnicode: String?
+        strategies.isWebContentElement = { _ in true }
+        strategies.getElementValue = { _ in "We should" }
+        strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
+        strategies.axSetSelectedText = { _, _ in
+            axSetCalls += 1
+            XCTFail("Web/Electron elements must skip Tier-1 AX write")
+            return .success
+        }
+        strategies.postUnicodeText = { text in
+            postedUnicode = text
+            return true
+        }
+        strategies.postCmdV = { _ in
+            XCTFail("Unexpected Cmd+V")
+            return false
+        }
+
+        try await PasteService(strategies: strategies).paste("Ship it.", preferPid: 42, pidPostingEnabled: false)
+        XCTAssertEqual(axSetCalls, 0)
+        XCTAssertEqual(postedUnicode, " ship it.")
+    }
+
+    func testWebContentCapturedElementDeclinesAXSoCallerFallsBack() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var axSetCalls = 0
+        strategies.isWebContentElement = { _ in true }
+        strategies.axSetSelectedText = { _, _ in
+            axSetCalls += 1
+            XCTFail("Web/Electron captured element must skip Tier-1 AX write")
+            return .success
+        }
+
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        do {
+            try await PasteService(strategies: strategies).paste(into: element, text: "hello", destination: destination)
+            XCTFail("Expected pasteExecutionFailed so caller falls back")
+        } catch PasteServiceError.pasteExecutionFailed {}
+        XCTAssertEqual(axSetCalls, 0)
+    }
+
+    func testDeliveryUnconfirmedHeldTranscriptRetrySkipsTier1AXAndUsesUnicode() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var axSetCalls = 0
+        var unicodeCalls = 0
+        var postedUnicode: String?
+        strategies.axSetSelectedText = { _, _ in
+            axSetCalls += 1
+            XCTFail("deliveryUnconfirmed retry must skip Tier-1 AX write")
+            return .success
+        }
+        strategies.postUnicodeText = { text in
+            unicodeCalls += 1
+            postedUnicode = text
+            return true
+        }
+        strategies.postCmdV = { _ in
+            XCTFail("Unexpected Cmd+V")
+            return false
+        }
+
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        let held = PasteService.HeldTranscript(
+            session: UUID(),
+            text: "hello",
+            destination: destination,
+            holdReason: .deliveryUnconfirmed
+        )
+        try await held.deliver(using: PasteService(strategies: strategies), bringToFront: { _ in true })
+        XCTAssertEqual(axSetCalls, 0)
+        XCTAssertEqual(unicodeCalls, 1)
+        XCTAssertEqual(postedUnicode, "hello")
+    }
+
+    func testIsWebContentElementDetectionRules() {
+        XCTAssertTrue(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: ["AXRole", "AXDOMClassList"],
+                roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
+            )
+        )
+        XCTAssertTrue(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: ["AXDOMIdentifier"],
+                roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
+            )
+        )
+        XCTAssertTrue(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: ["ChromeAXNodeId"],
+                roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
+            )
+        )
+        XCTAssertTrue(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: nil,
+                roleAtDepth: { depth in
+                    switch depth {
+                    case 0: return "AXTextArea"
+                    case 1: return "AXGroup"
+                    case 2: return "AXWebArea"
+                    default: return nil
+                    }
+                }
+            )
+        )
+        XCTAssertFalse(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: nil,
+                roleAtDepth: { depth in
+                    switch depth {
+                    case 0: return "AXTextArea"
+                    case 1: return "AXScrollArea"
+                    case 2: return kAXWindowRole
+                    case 3: return "AXWebArea"
+                    default: return nil
+                    }
+                }
+            )
+        )
+        XCTAssertFalse(
+            AccessibilityWorker.isWebContentElement(
+                attributeNames: nil,
+                roleAtDepth: { _ in "AXGroup" },
+                maxAncestorDepth: 3
+            )
+        )
+    }
 }

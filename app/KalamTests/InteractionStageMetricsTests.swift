@@ -112,7 +112,9 @@ final class InteractionStageMetricsTests: XCTestCase {
             tailMaxDb: -39,
             quietResetCount: 2,
             specReason: .rejectSuffixPeak,
-            specDetailDb: -28
+            specDetailDb: -28,
+            screenVocabTerms: 7,
+            screenVocabMatches: 2
         )
         let summary = metrics.summaryLine()
         for expected in [
@@ -140,6 +142,8 @@ final class InteractionStageMetricsTests: XCTestCase {
             "quietResetCount=2",
             "specReason=reject-suffix-peak",
             "specDetailDb=-28",
+            "screenVocabTerms=7",
+            "screenVocabMatches=2",
         ] {
             XCTAssertTrue(summary.contains(expected), "Missing \(expected) in \(summary)")
         }

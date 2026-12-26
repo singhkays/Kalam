@@ -82,6 +82,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
     var quietResetCount: Int
     var specReason: SpeculativeDiagnosticReason
     var specDetailDb: Int
+    var screenVocabTerms: Int
+    var screenVocabMatches: Int
     var transportTag: String { transport }
 
     private static let allowedTransports: Set<String> = [
@@ -112,7 +114,9 @@ struct InteractionStageMetrics: Sendable, Equatable {
         tailMaxDb: Int = -120,
         quietResetCount: Int = 0,
         specReason: SpeculativeDiagnosticReason = .none,
-        specDetailDb: Int = -120
+        specDetailDb: Int = -120,
+        screenVocabTerms: Int = 0,
+        screenVocabMatches: Int = 0
     ) {
         self.captureDrainedMs = max(0, captureDrainedMs)
         self.modelWaitMs = max(0, modelWaitMs)
@@ -138,6 +142,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
         self.quietResetCount = max(0, quietResetCount)
         self.specReason = specReason
         self.specDetailDb = specDetailDb
+        self.screenVocabTerms = max(0, screenVocabTerms)
+        self.screenVocabMatches = max(0, screenVocabMatches)
     }
 
     func summaryLine() -> String {
@@ -166,6 +172,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
             "quietResetCount=\(quietResetCount)",
             "specReason=\(specReason.rawValue)",
             "specDetailDb=\(specDetailDb)",
+            "screenVocabTerms=\(screenVocabTerms)",
+            "screenVocabMatches=\(screenVocabMatches)",
         ].joined(separator: " ")
     }
 }

@@ -119,6 +119,25 @@ Models Kalam's two-phase dictionary replacement pipeline (`exactPass` → `prote
 
 Verified automatically by `DictionarySoundAlikeModelTests` (via `./scripts/test-engine.sh`), including 6 fault-injection tests and a parity test pinning `SoundAlikeMatcher` to the model transition relation.
 
+## 6. Focused-Window Screen Vocabulary (`ScreenVocabulary.tla`)
+
+Models generation-tagged off-main AX screen vocabulary capture, fail-closed `SecureInput` / `AXSecureTextField` exclusion, non-blocking key-up cancellation, stale worker unwinding across superseded generations, speculative `precomputedPostProcess` invalidation, and zero post-session retention across:
+
+| TLA+ Component | Swift Source |
+|---|---|
+| `PressStart`, `WorkerComplete`, `WorkerTimeout`, `LateStaleWorkerComplete` | [`ScreenVocabularyWorker.swift`](../../Kalam/Services/ScreenVocabularyWorker.swift) |
+| `KeyUpBeginFinalize`, `CommitFinalization`, `AbortSession`, `SpeculativePreprocess` | [`DictationRuntime.swift`](../../Kalam/Services/DictationRuntime.swift), [`TranscriptPostProcessor.swift`](../../Kalam/Services/TranscriptPostProcessor.swift) |
+
+### Invariants
+
+1. **`TypeOK`** — All variables remain within declared domains.
+2. **`NoCrossSessionLeakage`** — A stored or committed snapshot always matches `activeGen` and is never carried across generations or after a session ends.
+3. **`NoSecureFieldRead`** — Any press observing global `SecureInput` or a focused `AXSecureTextField` performs zero window reads, extracts zero terms, and never influences a commit.
+4. **`NoPostSessionRetention`** — Resting phases (`idle`, `committed`, `aborted`) retain zero stored screen vocabulary (including after Escape, screen lock/sleep, session resign, or terminate).
+5. **`NoStaleSpeculativeCommit`** — Whenever valid screen vocabulary arrived for `activeGen`, a speculative `precomputedPostProcess` produced without vocabulary is discarded and never committed as final output.
+
+Verified automatically by `ScreenVocabularyModelTests` (via `./scripts/test-engine.sh`), including 4 fault-injection tests confirming each safety invariant catches a broken transition.
+
 ## Optional Local TLC Invocation
 
 If you happen to have `tla2tools.jar` installed locally:
@@ -129,6 +148,7 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config PauseChunkSe
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config TextCleanupPolish.cfg TextCleanupPolish.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config VoiceIsolation.cfg VoiceIsolation.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config DictionarySoundAlike.cfg DictionarySoundAlike.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config ScreenVocabulary.cfg ScreenVocabulary.tla
 ```
 
 ## Ultra language allowlist (`LanguageAllowlist.tla`)
