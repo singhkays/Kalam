@@ -264,4 +264,80 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(pauseComma.text, "It failed because the cache expired")
         XCTAssertFalse(pauseComma.gateRawFallback)
     }
+
+    // MARK: - Sound-Alike & Split-Compound (§2.2)
+
+    func testSoundAlikeAndSplitCompoundRunThroughPostProcessor() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let processor = makeProcessor(
+            entries: [
+                DictionaryEntry(trigger: "stacey", replacement: "Stacey"),
+                DictionaryEntry(trigger: "geoff", replacement: "Geoff"),
+                DictionaryEntry(trigger: "hivemind", replacement: "HiveMind"),
+                DictionaryEntry(trigger: "kubectl", replacement: "kubectl"),
+                DictionaryEntry(trigger: "mandy", replacement: "Mandy"),
+            ],
+            config: config
+        )
+        let out = processor.process("um I met Stacy and Jeff on Monday to deploy hive mind with cube cuttle")
+        XCTAssertEqual(out.text, "I met Stacey and Geoff on Monday to deploy HiveMind with kubectl")
+        XCTAssertEqual(out.replacements, 4)
+        XCTAssertFalse(out.gateRawFallback)
+    }
+
+    func testProperNounRestorerAndSoundAlikeCoexistCleanly() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let processor = makeProcessor(
+            entries: [
+                DictionaryEntry(trigger: "mandy", replacement: "Mandy"),
+                DictionaryEntry(trigger: "landon", replacement: "Landon"),
+                DictionaryEntry(trigger: "geoff", replacement: "Geoff"),
+            ],
+            config: config
+        )
+        let out = processor.process("let's meet monday in london with Jeff")
+        XCTAssertEqual(out.text, "let's meet Monday in London with Geoff")
+        XCTAssertEqual(out.stats.properNounEdits, 2)
+        XCTAssertEqual(out.replacements, 1)
+    }
+
+    func testSoundAlikeOutputsStayProtectedInSmartSpacing() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let processor = makeProcessor(
+            entries: [
+                DictionaryEntry(trigger: "zofiee", replacement: "Žofie"),
+                DictionaryEntry(trigger: "hivemind", replacement: "HiveMind"),
+            ],
+            config: config
+        )
+        XCTAssertTrue(processor.protectedLeadingWords.contains("žofie"))
+        XCTAssertTrue(processor.protectedLeadingWords.contains("hivemind"))
+
+        let zofieOut = processor.process("Zofie about it").text
+        XCTAssertEqual(zofieOut, "Žofie about it")
+        XCTAssertEqual(
+            SmartSpacing.adjust(
+                zofieOut,
+                in: "ask",
+                selection: NSRange(location: 3, length: 0),
+                protectedLeadingWords: processor.protectedLeadingWords
+            ),
+            " Žofie about it"
+        )
+
+        let hiveOut = processor.process("hive mind cache").text
+        XCTAssertEqual(hiveOut, "HiveMind cache")
+        XCTAssertEqual(
+            SmartSpacing.adjust(
+                hiveOut,
+                in: "check",
+                selection: NSRange(location: 5, length: 0),
+                protectedLeadingWords: processor.protectedLeadingWords
+            ),
+            " HiveMind cache"
+        )
+    }
 }

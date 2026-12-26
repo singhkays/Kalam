@@ -8,13 +8,17 @@ public struct CompiledRule: @unchecked Sendable {
 
 public struct CompiledReplacementEngine: @unchecked Sendable {
     public var rules: [CompiledRule] = []
+    public let soundAlikeIndex: SoundAlikeIndex
     private let rulesByAnchorToken: [String: [Int]]
     private let alwaysCheckRuleIndices: [Int]
 
-    public static let empty = CompiledReplacementEngine(rules: [])
+    public static let empty = CompiledReplacementEngine(rules: [], soundAlikeIndex: .empty)
 
-    public init(rules: [CompiledRule] = []) {
+    public init(rules: [CompiledRule] = [], soundAlikeIndex: SoundAlikeIndex? = nil) {
         self.rules = rules
+        self.soundAlikeIndex = soundAlikeIndex ?? (
+            rules.isEmpty ? .empty : SoundAlikeIndex.compile(entries: rules.map(\.entry))
+        )
         var byToken: [String: [Int]] = [:]
         var alwaysCheck: [Int] = []
         byToken.reserveCapacity(rules.count)
@@ -30,31 +34,134 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
     }
 
     public func apply(to text: String) -> (String, Int) {
-        guard !rules.isEmpty, !text.isEmpty else { return (text, 0) }
+        guard !text.isEmpty, (!rules.isEmpty || !soundAlikeIndex.isEmpty) else { return (text, 0) }
         var total = 0
         var out = text
-        var input = MatchInput(out)
-        var minIndex = 0
+        var lockedRanges: [NSRange] = []
 
-        while minIndex < rules.count {
-            let candidates = candidateRuleIndices(for: input.normalized, minIndex: minIndex)
-            var mutated = false
-            for idx in candidates {
-                let rule = rules[idx]
-                if let (updated, count) = Self.apply(rule: rule, to: input) {
-                    out = updated
-                    total += count
-                    input = MatchInput(out)
-                    minIndex = idx + 1
-                    mutated = true
+        if !rules.isEmpty {
+            var input = MatchInput(out)
+            var minIndex = 0
+
+            while minIndex < rules.count {
+                let candidates = candidateRuleIndices(for: input.normalized, minIndex: minIndex)
+                var mutated = false
+                for idx in candidates {
+                    let rule = rules[idx]
+                    if let (updated, count, edits) = Self.apply(rule: rule, to: input) {
+                        out = updated
+                        total += count
+                        if !soundAlikeIndex.isEmpty {
+                            lockedRanges = Self.shiftAndLockRanges(lockedRanges, edits: edits)
+                        }
+                        input = MatchInput(out)
+                        minIndex = idx + 1
+                        mutated = true
+                        break
+                    }
+                }
+                if !mutated {
                     break
                 }
             }
-            if !mutated {
-                break
+        }
+
+        if !soundAlikeIndex.isEmpty {
+            let (fuzzyOut, fuzzyCount) = SoundAlikeMatcher.apply(
+                index: soundAlikeIndex,
+                to: out,
+                lockedRanges: lockedRanges
+            )
+            return (fuzzyOut, total + fuzzyCount)
+        }
+
+        return (out, total)
+    }
+
+    private struct AppliedEdit {
+        let originalRange: NSRange
+        let replacementLength: Int
+    }
+
+    private static func shiftAndLockRanges(_ existing: [NSRange], edits: [AppliedEdit]) -> [NSRange] {
+        guard !edits.isEmpty else { return existing }
+
+        var outputEdits: [(orig: NSRange, out: NSRange, delta: Int)] = []
+        outputEdits.reserveCapacity(edits.count)
+        var cumDelta = 0
+        for edit in edits {
+            let outRange = NSRange(location: edit.originalRange.location + cumDelta, length: edit.replacementLength)
+            let delta = edit.replacementLength - edit.originalRange.length
+            outputEdits.append((orig: edit.originalRange, out: outRange, delta: delta))
+            cumDelta += delta
+        }
+
+        var merged: [NSRange] = []
+        merged.reserveCapacity(existing.count + outputEdits.count)
+
+        for r in existing {
+            let rStart = r.location
+            let rEnd = NSMaxRange(r)
+            var newStart = rStart
+            var newEnd = rEnd
+            var startShift = 0
+            var endShift = 0
+            var startClamped = false
+            var endClamped = false
+
+            for e in outputEdits {
+                let eStart = e.orig.location
+                let eEnd = NSMaxRange(e.orig)
+
+                if !startClamped {
+                    if eEnd <= rStart {
+                        startShift += e.delta
+                    } else if eStart < rStart && eEnd > rStart {
+                        newStart = e.out.location
+                        startClamped = true
+                    }
+                }
+
+                if !endClamped {
+                    if eEnd <= rEnd {
+                        endShift += e.delta
+                    } else if eStart < rEnd && eEnd > rEnd {
+                        newEnd = NSMaxRange(e.out)
+                        endClamped = true
+                    }
+                }
+            }
+
+            let finalStart = startClamped ? newStart : (rStart + startShift)
+            let finalEnd = endClamped ? newEnd : (rEnd + endShift)
+            if finalEnd > finalStart {
+                merged.append(NSRange(location: finalStart, length: finalEnd - finalStart))
             }
         }
-        return (out, total)
+
+        for e in outputEdits where e.out.length > 0 {
+            merged.append(e.out)
+        }
+
+        guard merged.count > 1 else { return merged }
+        merged.sort { lhs, rhs in
+            if lhs.location != rhs.location { return lhs.location < rhs.location }
+            return lhs.length < rhs.length
+        }
+
+        var compact: [NSRange] = [merged[0]]
+        compact.reserveCapacity(merged.count)
+        for next in merged.dropFirst() {
+            let last = compact[compact.count - 1]
+            let lastEnd = NSMaxRange(last)
+            if next.location <= lastEnd {
+                let end = max(lastEnd, NSMaxRange(next))
+                compact[compact.count - 1] = NSRange(location: last.location, length: end - last.location)
+            } else {
+                compact.append(next)
+            }
+        }
+        return compact
     }
 
     @inline(__always)
@@ -183,7 +290,7 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
         }
     }
 
-    private static func apply(rule: CompiledRule, to input: MatchInput) -> (String, Int)? {
+    private static func apply(rule: CompiledRule, to input: MatchInput) -> (String, Int, [AppliedEdit])? {
         let nsText = input.original
         let matches = rule.regex.matches(in: input.normalized, range: input.searchRange)
         guard !matches.isEmpty else { return nil }
@@ -192,6 +299,8 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
         var result = String()
         var lastLocation = 0
         var count = 0
+        var edits: [AppliedEdit] = []
+        edits.reserveCapacity(matches.count)
 
         for match in matches {
             guard let matchRange = input.originalRange(match.range) else { continue }
@@ -224,13 +333,14 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
             let before = NSRange(location: lastLocation, length: matchRange.location - lastLocation)
             result.append(nsText.substring(with: before))
             result.append(replacement)
+            edits.append(AppliedEdit(originalRange: matchRange, replacementLength: replacement.utf16.count))
             count += 1
             lastLocation = NSMaxRange(matchRange)
         }
 
         guard count > 0 else { return nil }
         result.append(nsText.substring(from: lastLocation))
-        return (result, count)
+        return (result, count, edits)
     }
 }
 
@@ -262,11 +372,12 @@ public enum ReplacementCompiler {
         let words = deduped.filter { !$0.isPhrase }.sorted { $0.trigger.count > $1.trigger.count }
 
         let rules = phrases.compactMap(compilePhraseRule) + words.compactMap(compileWordRule)
+        let soundAlikeIndex = SoundAlikeIndex.compile(entries: deduped)
 
         // Per-compile logging removed: compile() runs on every transcription
         // (via TranscriptPostProcessor), so one line per dictation. Rule counts
         // are derivable from the compiled engine when debugging.
-        return CompiledReplacementEngine(rules: rules)
+        return CompiledReplacementEngine(rules: rules, soundAlikeIndex: soundAlikeIndex)
     }
 
     private static func compilePhraseRule(_ e: DictionaryEntry) -> CompiledRule? {

@@ -96,6 +96,29 @@ Models `VoiceIsolationPolicy`, raw-only `WarmEnginePool` interaction, post-`engi
 
 Verified automatically by `VoiceIsolationTLAInvariantTests` (exhaustive BFS + Swift `VoiceIsolationPolicy` refinement + fault-injection checks) with zero external dependencies.
 
+## 5. Sound-Alike & Split-Compound Dictionary Matching (`DictionarySoundAlike.tla`)
+
+Models Kalam's two-phase dictionary replacement pipeline (`exactPass` → `protectScan` → single-pass `fuzzyPass` → `done`) across:
+
+| TLA+ Component | Swift Source |
+|---|---|
+| `RunExactPass`, `locked`, `rewrittenCount` | [`ReplacementCompiler.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ReplacementCompiler.swift) |
+| `RunProtectScan`, `FuzzyStep`, `EligibleSplit4`, `EligibleSplit3`, `EligibleSplit2`, `EligibleSingleTier1`, `EligibleSingleTier2` | [`SoundAlikeMatcher.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/SoundAlikeMatcher.swift), [`PhoneticEncoder.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/PhoneticEncoder.swift) |
+
+### Invariants
+
+1. **`TypeOK`** — All variables remain within declared domains.
+2. **`ProtectedImmunity`** — No fuzzy rewrite (`split4`, `split3`, `split2`, `singleTier1`, `singleTier2`) ever touches a protected input token (URL, email, path, handle, identifier, digits) or a Phase 1 `locked` exact-replacement span.
+3. **`NoDoubleRewrite`** — Every input position is rewritten at most once across Phase 1 and Phase 2 combined.
+4. **`LowercaseProseImmunity`** — Single-word sound-alike rewrites (`singleTier1`, `singleTier2`) never modify ordinary lowercase prose tokens.
+5. **`SentenceStartGuard`** — Fuzzy phonetic (`singleTier2`) rewrites never modify sentence-initial tokens (0-edit Tier 1 exact diacritic matches remain allowed for capitalized proper-noun shape).
+6. **`KnownEntityImmunity`** — Fuzzy phonetic (`singleTier2`) rewrites never modify known calendar days/months, major cities/countries/languages, or well-known tech brands.
+7. **`AmbiguityFailClosed`** — Ambiguous 4-word, 3-word, 2-word, or 1-word candidates emit verbatim without falling through to shorter/lower-tier rewrites.
+8. **`DisjointOrderedCoverage`** — Emitted spans are strictly contiguous, non-overlapping, ordered, and cover `1..Len(tokens)` at termination.
+9. **`LongestSplitPriority`** — Eligible unique 4-word exact split compounds beat 3-word splits, which beat 2-word splits, which beat single-word rewrites (unless blocked by a higher-length ambiguity).
+
+Verified automatically by `DictionarySoundAlikeModelTests` (via `./scripts/test-engine.sh`), including 6 fault-injection tests and a parity test pinning `SoundAlikeMatcher` to the model transition relation.
+
 ## Optional Local TLC Invocation
 
 If you happen to have `tla2tools.jar` installed locally:
@@ -105,4 +128,5 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config KalamLifecyc
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config PauseChunkSeamRedecode.cfg PauseChunkSeamRedecode.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config TextCleanupPolish.cfg TextCleanupPolish.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config VoiceIsolation.cfg VoiceIsolation.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config DictionarySoundAlike.cfg DictionarySoundAlike.tla
 ```
