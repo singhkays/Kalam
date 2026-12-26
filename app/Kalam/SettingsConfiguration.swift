@@ -92,7 +92,7 @@ struct MicrophonePriorityConfiguration: Equatable {
     }
 }
 
-struct MicrophoneDeviceDescriptor: Identifiable, Equatable {
+struct MicrophoneDeviceDescriptor: Identifiable, Equatable, Sendable {
     var id: String { uid }
     let uid: String
     let name: String
@@ -234,6 +234,7 @@ enum MicrophoneDeviceService {
     private static func shouldFilterPersistedUnavailableDevice(uid: String, name: String?) -> Bool {
         AudioDeviceDebug.isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: nil)
             || AudioDeviceDebug.isLikelyHiddenDevice(uid: uid, name: name)
+            || AudioDeviceDebug.isLikelyNonMicrophoneDevice(uid: uid, name: name, transportType: nil)
     }
 }
 
@@ -267,13 +268,122 @@ enum AudioDeviceDebug {
         let inputChannels: UInt32
     }
 
+    struct RawDeviceSnapshot: Sendable {
+        let id: AudioDeviceID
+        let uid: String
+        let name: String?
+        let transportType: UInt32?
+        let rawInputChannels: UInt32
+        let outputChannels: UInt32
+        let inputStreamTerminalTypes: [UInt32]
+    }
+
+    static func isOutputOnlyStreamTerminalType(_ terminalType: UInt32) -> Bool {
+        switch terminalType {
+        case kAudioStreamTerminalTypeSpeaker,
+             kAudioStreamTerminalTypeHeadphones,
+             kAudioStreamTerminalTypeLFESpeaker,
+             kAudioStreamTerminalTypeReceiverSpeaker,
+             kAudioStreamTerminalTypeHDMI,
+             kAudioStreamTerminalTypeDisplayPort:
+            return true
+        case 0x0300...0x03FF:
+            // USB Audio Class output terminal types (speaker, headphones, HMD, etc.)
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isLikelyNonMicrophoneDevice(
+        uid: String,
+        name: String?,
+        transportType: UInt32?,
+        inputStreamTerminalTypes: [UInt32] = []
+    ) -> Bool {
+        if let transportType {
+            switch transportType {
+            case kAudioDeviceTransportTypeDisplayPort,
+                 kAudioDeviceTransportTypeHDMI,
+                 kAudioDeviceTransportTypeAirPlay:
+                return true
+            default:
+                break
+            }
+        }
+        let loweredUID = uid.lowercased()
+        if loweredUID.hasSuffix(":output") || uid == "BuiltInSpeakerDevice" {
+            return true
+        }
+        if !inputStreamTerminalTypes.isEmpty && inputStreamTerminalTypes.allSatisfy(isOutputOnlyStreamTerminalType) {
+            return true
+        }
+        return false
+    }
+
+    static func effectiveMicrophoneInputChannels(
+        rawInputChannels: UInt32,
+        outputChannels: UInt32,
+        uid: String,
+        name: String?,
+        transportType: UInt32?,
+        inputStreamTerminalTypes: [UInt32],
+        captureDeviceUIDs: () -> Set<String>
+    ) -> UInt32 {
+        guard rawInputChannels > 0 else { return 0 }
+        if isLikelyNonMicrophoneDevice(
+            uid: uid,
+            name: name,
+            transportType: transportType,
+            inputStreamTerminalTypes: inputStreamTerminalTypes
+        ) {
+            return 0
+        }
+        guard outputChannels > 0 else { return rawInputChannels }
+        return captureDeviceUIDs().contains(uid) ? rawInputChannels : 0
+    }
+
+    static func physicalDeviceTopologySignature(
+        from devices: [RawDeviceSnapshot],
+        captureDeviceUIDs: () -> Set<String>
+    ) -> Set<PhysicalDeviceSignature> {
+        var cachedCaptureUIDs: Set<String>?
+        let lazyCaptureUIDs: () -> Set<String> = {
+            if let cached = cachedCaptureUIDs { return cached }
+            let resolved = captureDeviceUIDs()
+            cachedCaptureUIDs = resolved
+            return resolved
+        }
+
+        var signatures = Set<PhysicalDeviceSignature>()
+        for device in devices {
+            if isLikelyVirtualOrAggregate(uid: device.uid, name: device.name, transportType: device.transportType)
+                || isLikelyHiddenDevice(uid: device.uid, name: device.name) {
+                continue
+            }
+            let inputChannels = effectiveMicrophoneInputChannels(
+                rawInputChannels: device.rawInputChannels,
+                outputChannels: device.outputChannels,
+                uid: device.uid,
+                name: device.name,
+                transportType: device.transportType,
+                inputStreamTerminalTypes: device.inputStreamTerminalTypes,
+                captureDeviceUIDs: lazyCaptureUIDs
+            )
+            signatures.insert(PhysicalDeviceSignature(id: device.id, uid: device.uid, inputChannels: inputChannels))
+        }
+        return signatures
+    }
+
     /// Physical (non-virtual, non-aggregate, non-hidden) device snapshot used by
-    /// `AudioDeviceMonitor` to ignore transient `VPAUAggregateAudioDevice-*` churn
-    /// fired by `AUVoiceIO`. Returns `nil` when CoreAudio enumeration fails so
-    /// callers fail open rather than suppressing real topology changes.
+    /// `AudioDeviceMonitor` to ignore transient `VPAUAggregateAudioDevice-*` and
+    /// output-device AEC tap-stream churn fired by `AUVoiceIO`. Returns `nil`
+    /// when CoreAudio enumeration fails so callers fail open rather than
+    /// suppressing real topology changes.
     static func physicalDeviceTopologySignature() -> Set<PhysicalDeviceSignature>? {
         guard let ids = try? allDeviceIDs() else { return nil }
-        var signatures = Set<PhysicalDeviceSignature>()
+        var snapshots: [RawDeviceSnapshot] = []
+        snapshots.reserveCapacity(ids.count)
         for id in ids {
             guard let uid = try? getCFString(id, selector: kAudioDevicePropertyDeviceUID) else { continue }
             let name = try? getCFString(id, selector: kAudioObjectPropertyName)
@@ -283,14 +393,29 @@ enum AudioDeviceDebug {
                 scope: kAudioObjectPropertyScopeGlobal,
                 initial: UInt32(0)
             )
-            if isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: transportType)
-                || isLikelyHiddenDevice(uid: uid, name: name) {
-                continue
-            }
-            let inputChannels = (try? getInputChannelCount(id)) ?? 0
-            signatures.insert(PhysicalDeviceSignature(id: id, uid: uid, inputChannels: inputChannels))
+            let rawInputChannels = (try? getInputChannelCount(id)) ?? 0
+            let outputChannels = rawInputChannels > 0 ? getOutputChannelCount(id) : 0
+            let terminalTypes = rawInputChannels > 0 ? getInputStreamTerminalTypes(id) : []
+            snapshots.append(RawDeviceSnapshot(
+                id: id,
+                uid: uid,
+                name: name,
+                transportType: transportType,
+                rawInputChannels: rawInputChannels,
+                outputChannels: outputChannels,
+                inputStreamTerminalTypes: terminalTypes
+            ))
         }
-        return signatures
+        return physicalDeviceTopologySignature(from: snapshots, captureDeviceUIDs: activeCaptureDeviceUIDs)
+    }
+
+    static func activeCaptureDeviceUIDs() -> Set<String> {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio,
+            position: .unspecified
+        )
+        return Set(session.devices.map(\.uniqueID))
     }
 
     static func defaultInputDeviceID() -> (deviceID: AudioDeviceID, status: OSStatus) {
@@ -410,10 +535,18 @@ enum AudioDeviceDebug {
 
     static func allInputDeviceInfos() throws -> [DeviceInfo] {
         let ids = try allDeviceIDs()
+        var cachedCaptureUIDs: Set<String>?
+        let lazyCaptureUIDs: () -> Set<String> = {
+            if let cached = cachedCaptureUIDs { return cached }
+            let resolved = activeCaptureDeviceUIDs()
+            cachedCaptureUIDs = resolved
+            return resolved
+        }
+
         let infos = ids.compactMap { id -> DeviceInfo? in
             do {
-                let channels = try getInputChannelCount(id)
-                guard channels > 0 else {
+                let rawChannels = try getInputChannelCount(id)
+                guard rawChannels > 0 else {
                     // Drop-reason diagnostics: Bluetooth headsets idle in A2DP expose
                     // NO input stream (mic not live) even though System Settings
                     // lists them as a selectable input. Gated + deduped: same id
@@ -434,6 +567,20 @@ enum AudioDeviceDebug {
                 let name = try getCFString(id, selector: kAudioObjectPropertyName)
                 let uid = try getCFString(id, selector: kAudioDevicePropertyDeviceUID)
                 let transportType = try? getScalar(id, selector: kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0))
+                let outputChannels = getOutputChannelCount(id)
+                let terminalTypes = getInputStreamTerminalTypes(id)
+                let channels = effectiveMicrophoneInputChannels(
+                    rawInputChannels: rawChannels,
+                    outputChannels: outputChannels,
+                    uid: uid,
+                    name: name,
+                    transportType: transportType,
+                    inputStreamTerminalTypes: terminalTypes,
+                    captureDeviceUIDs: lazyCaptureUIDs
+                )
+                guard channels > 0 else {
+                    return nil
+                }
                 let isHiddenLike = isLikelyHiddenDevice(uid: uid, name: name)
                 let isVirtualLike = isLikelyVirtualOrAggregate(uid: uid, name: name, transportType: transportType)
                 return DeviceInfo(
@@ -545,21 +692,29 @@ enum AudioDeviceDebug {
     }
     
     private static func getInputChannelCount(_ deviceID: AudioDeviceID) throws -> UInt32 {
+        try getChannelCount(deviceID, scope: kAudioDevicePropertyScopeInput)
+    }
+
+    private static func getOutputChannelCount(_ deviceID: AudioDeviceID) -> UInt32 {
+        (try? getChannelCount(deviceID, scope: kAudioDevicePropertyScopeOutput)) ?? 0
+    }
+
+    private static func getChannelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) throws -> UInt32 {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
         var status = AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size)
         guard status == noErr else { throw error(status) }
-        
+
         let ablPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { ablPtr.deallocate() }
-        
+
         status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, ablPtr)
         guard status == noErr else {
-            if status == -10877 {
+            if scope == kAudioDevicePropertyScopeInput, status == -10877 {
                 if KalamDiagnosticFlags.verboseAudio {
                     logger.debug("Non-fatal invalid property (-10877) for input channels; assuming default (2)")
                 }
@@ -567,18 +722,44 @@ enum AudioDeviceDebug {
             }
             throw error(status)
         }
-        
+
         let abl = ablPtr.bindMemory(to: AudioBufferList.self, capacity: 1).pointee
         var count: UInt32 = 0
-        
+
         withUnsafePointer(to: abl) { ptr in
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: ptr))
             for i in 0 ..< buffers.count {
                 count += buffers[i].mNumberChannels
             }
         }
-        
+
         return count
+    }
+
+    private static func getInputStreamTerminalTypes(_ deviceID: AudioDeviceID) -> [UInt32] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr, size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioStreamID>.size
+        guard count > 0 else { return [] }
+        var streamIDs = [AudioStreamID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &streamIDs) == noErr else {
+            return []
+        }
+        return streamIDs.compactMap { streamID in
+            try? getScalar(
+                streamID,
+                selector: kAudioStreamPropertyTerminalType,
+                scope: kAudioObjectPropertyScopeGlobal,
+                initial: UInt32(0)
+            )
+        }
     }
     
     private static func error(_ status: OSStatus) -> NSError {

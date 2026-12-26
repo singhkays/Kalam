@@ -261,6 +261,307 @@ final class AudioDeviceMonitorTests: XCTestCase {
         await fulfillment(of: [fired], timeout: 1.0)
     }
 
+    func testIsLikelyNonMicrophoneDeviceRejectsOutputOnlyAndAcceptsRealMics() {
+        // Output-only display/wireless transports
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "1E6D9A5B-0000-0000-0121-0104B53C2278",
+            name: "27GN950",
+            transportType: kAudioDeviceTransportTypeDisplayPort
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "HDMI-DISPLAY-1",
+            name: "Studio Monitor",
+            transportType: kAudioDeviceTransportTypeHDMI
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "AIRPLAY-1",
+            name: "Living Room",
+            transportType: kAudioDeviceTransportTypeAirPlay
+        ))
+
+        // Output-only endpoints by UID
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "3C-4D-BE-8E-5D-7A:output",
+            name: "Headphones",
+            transportType: kAudioDeviceTransportTypeBluetooth
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "BuiltInSpeakerDevice",
+            name: "MacBook Pro Speakers",
+            transportType: kAudioDeviceTransportTypeBuiltIn
+        ))
+
+        // Input streams that are all output terminal types (AEC loopback tap streams)
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-dac-1",
+            name: "USB Audio DAC",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeSpeaker]
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-hp-1",
+            name: "USB Headphones",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeHeadphones]
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-lfe-1",
+            name: "USB Sub",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeLFESpeaker]
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-rspk-1",
+            name: "USB Receiver",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeReceiverSpeaker]
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-hdmi-1",
+            name: "Capture Box",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeHDMI]
+        ))
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-dp-1",
+            name: "Display Audio",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeDisplayPort]
+        ))
+        // USB Audio output terminal range 0x0300...0x03FF
+        XCTAssertTrue(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "usb-out-term",
+            name: "USB Output",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [0x0301]
+        ))
+
+        // Real microphones must be accepted
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "BuiltInMicrophoneDevice",
+            name: "MacBook Pro Microphone",
+            transportType: kAudioDeviceTransportTypeBuiltIn,
+            inputStreamTerminalTypes: [0x0201]
+        ))
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "AppleUSBAudioEngine:Unknown Manufacturer:HD Pro Webcam C920:35C379AF:3",
+            name: "HD Pro Webcam C920",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeMicrophone]
+        ))
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "AppleUSBAudioEngine:Burr-Brown from TI:USB audio CODEC:20200000:2",
+            name: "USB audio CODEC",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeMicrophone]
+        ))
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "3C-4D-BE-8E-5D-7A:input",
+            name: "Headset",
+            transportType: kAudioDeviceTransportTypeBluetooth,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeHeadsetMicrophone]
+        ))
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "line-in-1",
+            name: "Line In",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeLine]
+        ))
+        XCTAssertFalse(AudioDeviceDebug.isLikelyNonMicrophoneDevice(
+            uid: "generic-mic-1",
+            name: "Generic Mic",
+            transportType: kAudioDeviceTransportTypeUSB,
+            inputStreamTerminalTypes: [0]
+        ))
+    }
+
+    func testEffectiveMicrophoneInputChannelsFiltersTapStreamsAndKeepsRealMics() {
+        var captureLookups = 0
+        let captureSet: () -> Set<String> = {
+            captureLookups += 1
+            return ["duplex-interface:1", "BuiltInMicrophoneDevice"]
+        }
+
+        // DisplayPort monitor with AUVP tap stream
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 2,
+                outputChannels: 2,
+                uid: "1E6D9A5B-0000-0000-0121-0104B53C2278",
+                name: "27GN950",
+                transportType: kAudioDeviceTransportTypeDisplayPort,
+                inputStreamTerminalTypes: [kAudioStreamTerminalTypeDisplayPort],
+                captureDeviceUIDs: captureSet
+            ),
+            0
+        )
+        // Bluetooth :output with AUVP tap stream
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 2,
+                outputChannels: 2,
+                uid: "3C-4D-BE-8E-5D-7A:output",
+                name: "AirPods",
+                transportType: kAudioDeviceTransportTypeBluetooth,
+                inputStreamTerminalTypes: [],
+                captureDeviceUIDs: captureSet
+            ),
+            0
+        )
+        // Built-in speakers with AUVP tap stream
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 2,
+                outputChannels: 2,
+                uid: "BuiltInSpeakerDevice",
+                name: "MacBook Pro Speakers",
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                inputStreamTerminalTypes: [],
+                captureDeviceUIDs: captureSet
+            ),
+            0
+        )
+        XCTAssertEqual(captureLookups, 0, "Pure CoreAudio filters should reject output devices before AVCaptureDevice lookup")
+
+        // USB DAC output with AUVP tap stream (not in captureDeviceUIDs)
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 2,
+                outputChannels: 2,
+                uid: "AppleUSBAudioEngine:Burr-Brown from TI:USB audio CODEC:20200000:1",
+                name: "USB audio CODEC",
+                transportType: kAudioDeviceTransportTypeUSB,
+                inputStreamTerminalTypes: [],
+                captureDeviceUIDs: captureSet
+            ),
+            0
+        )
+        XCTAssertEqual(captureLookups, 1)
+
+        // Pure microphone (outputChannels == 0) is accepted even when absent from captureDeviceUIDs
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 2,
+                outputChannels: 0,
+                uid: "pure-usb-mic",
+                name: "HD Pro Webcam C920",
+                transportType: kAudioDeviceTransportTypeUSB,
+                inputStreamTerminalTypes: [kAudioStreamTerminalTypeMicrophone],
+                captureDeviceUIDs: { XCTFail("Pure mics must not require AVCaptureDevice lookup"); return [] }
+            ),
+            2
+        )
+
+        // Full-duplex interface present in captureDeviceUIDs keeps its input channels
+        XCTAssertEqual(
+            AudioDeviceDebug.effectiveMicrophoneInputChannels(
+                rawInputChannels: 4,
+                outputChannels: 2,
+                uid: "duplex-interface:1",
+                name: "Audio Interface",
+                transportType: kAudioDeviceTransportTypeUSB,
+                inputStreamTerminalTypes: [kAudioStreamTerminalTypeLine],
+                captureDeviceUIDs: captureSet
+            ),
+            4
+        )
+    }
+
+    func testPhysicalDeviceTopologySignatureIgnoresOutputTapChurnAndDetectsRealMicChanges() {
+        let mic = AudioDeviceDebug.RawDeviceSnapshot(
+            id: 97,
+            uid: "AppleUSBAudioEngine:Unknown Manufacturer:HD Pro Webcam C920:35C379AF:3",
+            name: "HD Pro Webcam C920",
+            transportType: kAudioDeviceTransportTypeUSB,
+            rawInputChannels: 2,
+            outputChannels: 0,
+            inputStreamTerminalTypes: [kAudioStreamTerminalTypeMicrophone]
+        )
+        let builtInMic = AudioDeviceDebug.RawDeviceSnapshot(
+            id: 82,
+            uid: "BuiltInMicrophoneDevice",
+            name: "MacBook Pro Microphone",
+            transportType: kAudioDeviceTransportTypeBuiltIn,
+            rawInputChannels: 1,
+            outputChannels: 0,
+            inputStreamTerminalTypes: [0x0201]
+        )
+
+        func makeDevices(tapChannels: UInt32, includeExtraMic: Bool = false, micChannels: UInt32 = 2) -> [AudioDeviceDebug.RawDeviceSnapshot] {
+            var list = [
+                AudioDeviceDebug.RawDeviceSnapshot(
+                    id: 101,
+                    uid: "1E6D9A5B-0000-0000-0121-0104B53C2278",
+                    name: "27GN950",
+                    transportType: kAudioDeviceTransportTypeDisplayPort,
+                    rawInputChannels: tapChannels,
+                    outputChannels: 2,
+                    inputStreamTerminalTypes: []
+                ),
+                AudioDeviceDebug.RawDeviceSnapshot(
+                    id: 116,
+                    uid: "3C-4D-BE-8E-5D-7A:output",
+                    name: "Headphones",
+                    transportType: kAudioDeviceTransportTypeBluetooth,
+                    rawInputChannels: tapChannels,
+                    outputChannels: 2,
+                    inputStreamTerminalTypes: []
+                ),
+                AudioDeviceDebug.RawDeviceSnapshot(
+                    id: 75,
+                    uid: "BuiltInSpeakerDevice",
+                    name: "MacBook Pro Speakers",
+                    transportType: kAudioDeviceTransportTypeBuiltIn,
+                    rawInputChannels: tapChannels,
+                    outputChannels: 2,
+                    inputStreamTerminalTypes: []
+                ),
+                AudioDeviceDebug.RawDeviceSnapshot(
+                    id: 91,
+                    uid: "AppleUSBAudioEngine:Burr-Brown from TI:USB audio CODEC:20200000:1",
+                    name: "USB audio CODEC",
+                    transportType: kAudioDeviceTransportTypeUSB,
+                    rawInputChannels: tapChannels,
+                    outputChannels: 2,
+                    inputStreamTerminalTypes: []
+                ),
+                AudioDeviceDebug.RawDeviceSnapshot(
+                    id: mic.id,
+                    uid: mic.uid,
+                    name: mic.name,
+                    transportType: mic.transportType,
+                    rawInputChannels: micChannels,
+                    outputChannels: mic.outputChannels,
+                    inputStreamTerminalTypes: mic.inputStreamTerminalTypes
+                ),
+                builtInMic
+            ]
+            if includeExtraMic {
+                list.append(AudioDeviceDebug.RawDeviceSnapshot(
+                    id: 87,
+                    uid: "AppleUSBAudioEngine:Burr-Brown from TI:USB audio CODEC:20200000:2",
+                    name: "USB audio CODEC",
+                    transportType: kAudioDeviceTransportTypeUSB,
+                    rawInputChannels: 1,
+                    outputChannels: 0,
+                    inputStreamTerminalTypes: [kAudioStreamTerminalTypeMicrophone]
+                ))
+            }
+            return list
+        }
+
+        let captureUIDs: () -> Set<String> = { [mic.uid, builtInMic.uid] }
+        let beforeTap = AudioDeviceDebug.physicalDeviceTopologySignature(from: makeDevices(tapChannels: 0), captureDeviceUIDs: captureUIDs)
+        let duringTap = AudioDeviceDebug.physicalDeviceTopologySignature(from: makeDevices(tapChannels: 2), captureDeviceUIDs: captureUIDs)
+        XCTAssertEqual(beforeTap, duringTap, "AUVP output tap streams toggling 0 <-> 2 channels must not alter topology signature")
+
+        let addedMic = AudioDeviceDebug.physicalDeviceTopologySignature(from: makeDevices(tapChannels: 0, includeExtraMic: true), captureDeviceUIDs: captureUIDs)
+        XCTAssertNotEqual(beforeTap, addedMic, "Adding a real microphone must alter topology signature")
+
+        let changedMicChannels = AudioDeviceDebug.physicalDeviceTopologySignature(from: makeDevices(tapChannels: 0, micChannels: 1), captureDeviceUIDs: captureUIDs)
+        XCTAssertNotEqual(beforeTap, changedMicChannels, "Changing a real microphone's channel count must alter topology signature")
+    }
+
     private func makeMonitor(debounceInterval: TimeInterval) -> AudioDeviceMonitor {
         AudioDeviceMonitor(debounceInterval: debounceInterval, properties: .init(
             add: { _, _, _ in noErr },
