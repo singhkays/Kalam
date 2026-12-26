@@ -101,6 +101,14 @@ public enum SmartSpacing {
     private static let maxWindowCharacters = 80
     private static let maxWindowWords = 8
 
+    /// Keep ellipses and punctuation-only dictations intact.
+    public static func searchQuery(_ text: String) -> String {
+        guard text.last == "." else { return text }
+        let query = text.dropLast()
+        guard query.last != ".", query.contains(where: { !$0.isWhitespace }) else { return text }
+        return String(query)
+    }
+
     /// Adjusts `text` for insertion at a collapsed caret in `document` given by UTF-16 `selection`.
     /// Returns `text` unchanged for non-empty selections, document start, or invalid/mid-surrogate ranges.
     public static func adjust(

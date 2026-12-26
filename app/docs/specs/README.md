@@ -198,3 +198,14 @@ model. Allowing shared evidence violated `NoReuse` in the two-boundary model.
 `GreekFinalSigmaTests` covers text alignment, competing onsets, punctuation,
 timing preservation and idempotence. The [replay](../experiments/language-allowlist/sigma.csv)
 checks the acoustic detector separately.
+
+
+## Caret context and search formatting (`CaretContext.tla`)
+
+Run `java -jar /path/to/tla2tools.jar CaretContext` from this directory.
+The model counts value, selection and range reads after metadata validation.
+It checks secure refusal, the 80 UTF-16 unit cap, reuse of readable values,
+search formatting and the requirement for a full baseline before verification.
+`PasteServiceTier1Tests.testCaretContextModel` exercises the input combinations
+against the worker and definitive refusal path. The unreadable-value success
+test checks that a usable slice still leaves delivery unconfirmed.

@@ -474,9 +474,15 @@ Kalam rechecks the destination before posting events, including after the clipbo
 The optional PID-posted Cmd+V path can fall back to a global post after a refusal.
 Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
-**Smart spacing and mid-sentence continuation casing.** Always-on and zero extra AX IPC:
+**Smart spacing and mid-sentence continuation casing.** Readable values require no extra AX calls.
 `PasteService.insertAndVerify` reuses the `(value, selection)` baseline already fetched by
 `AccessibilityWorker.prepareInsert` and calls `SmartSpacing.adjust` (in `KalamTextEngine`).
+Both native and web delivery use the same formatting. If the value is unavailable,
+the worker requests up to 80 UTF-16 units before a collapsed caret via
+`AXStringForRange`. Unsupported or wrong-length replies skip spacing. A prefix
+cannot verify a write. The validated search subrole triggers removal of a single
+final period, preserving ellipses and a standalone period.
+
 At a collapsed caret (`selection.length == 0`, `location > 0`), it inserts one leading space
 when the preceding character is a letter, digit, emoji, sentence/closing punctuation, or
 closing quote (with CJK-aware boundary rules) and the dictated text does not begin with

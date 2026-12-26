@@ -58,6 +58,15 @@ actor AccessibilityWorker {
         var elementSelection: @Sendable (AXElementToken) -> NSRange? = { token in
             AccessibilityWorker.selectedRange(token.element)
         }
+        var stringForRange: @Sendable (AXElementToken, NSRange) -> String? = { token, range in
+            var requested = CFRange(location: range.location, length: range.length)
+            var result: CFTypeRef?
+            guard let parameter = AXValueCreate(.cfRange, &requested),
+                  AXUIElementCopyParameterizedAttributeValue(
+                    token.element, kAXStringForRangeParameterizedAttribute as CFString, parameter, &result
+                  ) == .success else { return nil }
+            return result as? String
+        }
         var setSelectedText: @Sendable (AXElementToken, String) -> AXError = { token, text in
             AXUIElementSetAttributeValue(token.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
         }
@@ -164,13 +173,24 @@ actor AccessibilityWorker {
             backend.setMessagingTimeout(token, timeoutOverrideSeconds)
         }
         guard var before = backend.elementValue(token) else {
-            return AccessibilityInsertBaseline(value: nil, selection: nil)
+            return AccessibilityInsertBaseline(value: nil, selection: backend.elementSelection(token))
         }
         let selection = backend.elementSelection(token)
         if selection != nil {
             PasteService.makeAXValueContiguous(&before)
         }
         return AccessibilityInsertBaseline(value: before, selection: selection)
+    }
+
+    /// AX offsets are UTF-16 units. A truncated reply may end before the caret.
+    func caretPrefix(_ token: AXElementToken, selection: NSRange?) -> String? {
+        guard let selection, selection.length == 0,
+              selection.location > 0, selection.location != NSNotFound else { return nil }
+        let length = min(selection.location, 80)
+        let range = NSRange(location: selection.location - length, length: length)
+        guard let prefix = backend.stringForRange(token, range),
+              prefix.utf16.count == length else { return nil }
+        return prefix
     }
 
     func setSelectedText(token: AXElementToken, text: String) -> AXError {

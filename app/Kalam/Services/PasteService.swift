@@ -624,6 +624,7 @@ final class PasteService {
             guard strategies.frontmostPID() == expectedPID else { throw PasteServiceError.frontmostChanged }
         }
 
+        var focusedSubrole: String?
         var pinnedElement = expectedElement
         var pinnedResolutionStrategy: String?
 
@@ -633,7 +634,7 @@ final class PasteService {
         ) async throws -> AXUIElement? {
             let element = resolution?.element
             if let element {
-                try await validateElement(element, expectedPID: expectedPID)
+                focusedSubrole = try await validateElement(element, expectedPID: expectedPID).subrole
                 try Task.checkCancellation()
             }
             if let pinnedElement {
@@ -644,7 +645,7 @@ final class PasteService {
                 } else if pinnedResolutionStrategy == "focused window descendant search",
                           await isElementFocused(pinnedElement) {
                     try Task.checkCancellation()
-                    try await validateElement(pinnedElement, expectedPID: expectedPID)
+                    focusedSubrole = try await validateElement(pinnedElement, expectedPID: expectedPID).subrole
                     try Task.checkCancellation()
                     return pinnedElement
                 } else {
@@ -722,6 +723,7 @@ final class PasteService {
             switch try await insertAndVerify(
                 into: element,
                 text: text,
+                subrole: focusedSubrole,
                 validate: validateFrontmost,
                 protectedLeadingWords: protectedLeadingWords,
                 metrics: metrics
@@ -734,12 +736,13 @@ final class PasteService {
                 deliveryText = adjustedText
             }
         } else if let element, webContent {
+            let start = metrics?.mark() ?? 0
+            let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: nil)
             deliveryText = await adjustTextWithSmartSpacing(
-                for: element,
-                text: text,
-                protectedLeadingWords: protectedLeadingWords,
-                metrics: metrics
+                for: element, baseline: baseline, subrole: focusedSubrole,
+                text: text, protectedLeadingWords: protectedLeadingWords
             )
+            metrics?.addVerifiedInsert(since: start)
             try Task.checkCancellation()
         }
 
@@ -895,6 +898,7 @@ final class PasteService {
             if case .inserted(let count) = try await insertAndVerify(
                 into: currentElement,
                 text: text,
+                subrole: focusedSubrole,
                 validate: validateFrontmost,
                 protectedLeadingWords: protectedLeadingWords,
                 metrics: metrics
@@ -936,6 +940,7 @@ final class PasteService {
         switch try await insertAndVerify(
             into: element,
             text: text,
+            subrole: initialMetadata.subrole,
             validate: { _ = try await validate() },
             protectedLeadingWords: protectedLeadingWords,
             metrics: metrics
@@ -1329,14 +1334,10 @@ final class PasteService {
             beforeValue = await strategies.accessibilityWorker.elementValue(token)
         }
         let selectedRange: NSRange?
-        if beforeValue != nil {
-            if let customGetSelection = strategies.getSelection {
-                selectedRange = customGetSelection(element)
-            } else {
-                selectedRange = await strategies.accessibilityWorker.elementSelection(token)
-            }
+        if let customGetSelection = strategies.getSelection {
+            selectedRange = customGetSelection(element)
         } else {
-            selectedRange = nil
+            selectedRange = await strategies.accessibilityWorker.elementSelection(token)
         }
         if var contiguousBefore = beforeValue {
             if selectedRange != nil { Self.makeAXValueContiguous(&contiguousBefore) }
@@ -1347,22 +1348,23 @@ final class PasteService {
 
     private func adjustTextWithSmartSpacing(
         for element: AXUIElement,
+        baseline: AccessibilityInsertBaseline,
+        subrole: String?,
         text: String,
-        protectedLeadingWords: Set<String>,
-        metrics: PasteMetricsCollector?
+        protectedLeadingWords: Set<String>
     ) async -> String {
-        let preReadStart = metrics?.mark() ?? 0
-        defer {
-            if let metrics { metrics.addVerifiedInsert(since: preReadStart) }
+        let formatted = subrole == kAXSearchFieldSubrole ? SmartSpacing.searchQuery(text) : text
+        guard let selection = baseline.selection else { return formatted }
+        if let value = baseline.value {
+            return SmartSpacing.adjust(formatted, in: value, selection: selection,
+                                       protectedLeadingWords: protectedLeadingWords)
         }
-        let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: nil)
-        guard let before = baseline.value, let selected = baseline.selection else {
-            return text
-        }
+        // A partial prefix can guide formatting but cannot verify an AX write.
+        guard !Task.isCancelled, let prefix = await strategies.accessibilityWorker.caretPrefix(
+            AXElementToken(element), selection: selection
+        ) else { return formatted }
         return SmartSpacing.adjust(
-            text,
-            in: before,
-            selection: selected,
+            formatted, in: prefix, selection: NSRange(location: prefix.utf16.count, length: 0),
             protectedLeadingWords: protectedLeadingWords
         )
     }
@@ -1372,6 +1374,7 @@ final class PasteService {
     private func insertAndVerify(
         into element: AXUIElement,
         text: String,
+        subrole: String?,
         validate: () async throws -> Void,
         protectedLeadingWords: Set<String> = [],
         metrics: PasteMetricsCollector? = nil
@@ -1384,19 +1387,13 @@ final class PasteService {
         let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: timeoutOverrideSeconds)
 
         try Task.checkCancellation()
+        let effectiveText = await adjustTextWithSmartSpacing(
+            for: element, baseline: baseline, subrole: subrole,
+            text: text, protectedLeadingWords: protectedLeadingWords
+        )
+        try Task.checkCancellation()
         try await validate()
         try Task.checkCancellation()
-        let effectiveText: String
-        if let before = baseline.value, let selected = baseline.selection {
-            effectiveText = SmartSpacing.adjust(
-                text,
-                in: before,
-                selection: selected,
-                protectedLeadingWords: protectedLeadingWords
-            )
-        } else {
-            effectiveText = text
-        }
         if let metrics { metrics.addVerifiedInsert(since: preReadStart) }
 
         let setStart = metrics?.mark() ?? 0

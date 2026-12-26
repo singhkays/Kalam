@@ -4,6 +4,14 @@ import Testing
 
 @Suite("SmartSpacingTests")
 struct SmartSpacingTests {
+    @Test("Search fields drop one final period without erasing punctuation-only input")
+    func searchQuery() {
+        #expect(SmartSpacing.searchQuery("version 1.2.") == "version 1.2")
+        for query in ["", ".", " .", "wait...", "where?", "file.txt", "done!"] {
+            #expect(SmartSpacing.searchQuery(query) == query)
+        }
+    }
+
     private func adjustAtEnd(_ before: String, _ text: String, protected: Set<String> = []) -> String {
         SmartSpacing.adjust(
             text,
