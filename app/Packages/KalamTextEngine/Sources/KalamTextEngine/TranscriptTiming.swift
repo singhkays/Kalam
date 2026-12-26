@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 /// A recognizer text piece, including any leading word separator, on the audio timeline.
 public struct TranscriptTiming: Sendable {
@@ -6,10 +7,14 @@ public struct TranscriptTiming: Sendable {
     public let start: TimeInterval
     public let end: TimeInterval
 
-    public init(piece: String, start: TimeInterval, end: TimeInterval) {
+    /// Optional acoustic silence in seconds immediately before this piece.
+    public let silenceBefore: TimeInterval?
+
+    public init(piece: String, start: TimeInterval, end: TimeInterval, silenceBefore: TimeInterval? = nil) {
         self.piece = piece
         self.start = start
         self.end = end
+        self.silenceBefore = silenceBefore
     }
 }
 
@@ -47,17 +52,43 @@ struct TranscriptPauses {
     private static let maximumJoinGap: TimeInterval = 0.35
 
     private var offsets: [Int] = []
+    private var repairs: [SentenceBoundaryRepair] = []
 
-    init(alignedTo input: TranscriptInput, enabled: Bool) {
-        guard enabled else { return }
+    init(
+        alignedTo input: TranscriptInput,
+        enabled: Bool,
+        repairBoundaries: Bool = false,
+        linguisticPolish: Bool = false,
+        protectedLeadingWords: Set<String> = [],
+        tagger: inout NLTagger?
+    ) {
+        guard enabled || repairBoundaries else { return }
         var baseOffset = 0
         // Each ASR decode uses its own trimmed audio timeline. Only within-chunk
         // pauses have timestamps on a shared clock.
         for segment in input.segments {
+            let scan = repairBoundaries && segment.text.contains(". ")
             let alignment = Self.alignedOffsets(in: segment.text, timings: segment.timings)
-            offsets.append(contentsOf: alignment.pauses.lazy.map { baseOffset + $0 })
+            if enabled {
+                offsets.append(contentsOf: alignment.pauses.lazy.map { baseOffset + $0 })
+            }
+            if scan {
+                repairs += SentenceBoundaryRepair.candidates(
+                    in: segment.text,
+                    baseOffset: baseOffset,
+                    shortGaps: segment.timings.isEmpty ? nil : alignment.shortGaps,
+                    linguisticPolish: linguisticPolish,
+                    protectedLeadingWords: protectedLeadingWords,
+                    tagger: &tagger
+                )
+            }
             baseOffset += segment.text.utf16.count + segment.trailingSeparator.utf16.count
         }
+    }
+
+    init(alignedTo input: TranscriptInput, enabled: Bool) {
+        var tagger: NLTagger? = nil
+        self.init(alignedTo: input, enabled: enabled, tagger: &tagger)
     }
 
     /// Nil permits untimed, single-segment joins. Never reuse offsets after
@@ -116,7 +147,8 @@ struct TranscriptPauses {
                 if gap >= Self.minimumPause {
                     result.pauses.append(wordStart)
                 }
-                if gap < Self.maximumJoinGap {
+                let silence = timing.silenceBefore ?? 0
+                if gap < Self.maximumJoinGap, silence >= 0, silence < Self.maximumJoinGap {
                     result.shortGaps.insert(wordStart)
                 }
             }
@@ -131,12 +163,26 @@ struct TranscriptPauses {
     }
 
     mutating func replace(_ range: NSRange, withLength length: Int) {
+        repairs.removeAll { NSIntersectionRange($0.context, range).length > 0 }
         let end = NSMaxRange(range)
+        for index in repairs.indices where repairs[index].context.location >= end {
+            repairs[index].context.location += length - range.length
+        }
         offsets = offsets.compactMap { offset in
             if offset <= range.location { return offset }
             if offset >= end { return offset + length - range.length }
             return nil
         }
+    }
+
+    func repairBoundaries(in text: inout String) -> Int {
+        guard !repairs.isEmpty else { return 0 }
+        let updated = NSMutableString(string: text)
+        for repair in repairs.reversed() {
+            updated.replaceCharacters(in: repair.range, with: repair.replacement)
+        }
+        text = String(updated)
+        return repairs.count
     }
 
     mutating func removeCorrection(_ range: NSRange) {

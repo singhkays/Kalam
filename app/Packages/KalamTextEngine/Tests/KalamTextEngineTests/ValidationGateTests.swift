@@ -153,3 +153,9 @@ private enum GoldenCorpus {
     #expect(metrics.trigramOverlap == 1)
     #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned, metrics: metrics) == .accept)
 }
+
+@Test func shortOrderPreservingSingleEditAcceptsWhileScrambleRejects() {
+    #expect(ValidationGate.verdict(raw: "Call missus Alvarez tomorrow.", cleaned: "Call Mrs. Alvarez tomorrow.") == .accept)
+    #expect(ValidationGate.verdict(raw: "Meet at 9.15am today.", cleaned: "Meet at 9:15 am today.") == .accept)
+    #expect(ValidationGate.verdict(raw: "a b c d", cleaned: "d c b a") != .accept)
+}

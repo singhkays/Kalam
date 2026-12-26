@@ -109,7 +109,12 @@ Core files:
   - Typography (settings v1.2 visual alignment, 2026-08-13; supersedes the earlier web-font stack): the v1.2 locked design — **Instrument Serif display-only** (map hero 36 / dive display 34 / updates figure 48, bundled under `Resources/Fonts/`, lazy-registered once per process by `SettingsFont.ensureBrandFontRegistered()`), **New York** (`SettingsFont.book`) for small serif roles (map card titles, map foot, model name), body = SF Pro, kickers/states = SF Mono. CSS→AppKit weight mapping is anchor-piecewise (`nsWeight` in `SettingsTokens.swift`; probe-verified — the linear formula renders 500→476, 640→682). SF Symbols stay on the system font (icons are not typography)
   - Window presentation: AppDelegate `openSettingsWindow` hosts `SettingsRoot` (menu-bar "Settings…"); `.selectModelsSettingsTab` deep-links to the Engine dive
 - `Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` / `TextCleanupConfiguration.swift`
-  - Deterministic low-latency transcript cleanup pipeline (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
+  - Deterministic low-latency transcript cleanup pipeline (`TextCleanupEngine.production(...)` enables §2.4 polish in `TranscriptPostProcessor`; default `init()` keeps opt-in flags `false`)
+  - `ProtectedSpanDetector.swift` — typed `NSDataDetector` spans (`.link`, `.date`, `.phoneNumber`) behind a fast UTF-8 trigger pre-filter
+  - `ASRFormatPolish.swift` — removes dangling pause commas after unambiguous conjunctions (protecting parenthetical asides), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.`/`9.15am`/`10 30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames)
+  - `ProperNounRestorer.swift` — O(1) allowlist (days, 9 unambiguous months, unambiguous languages) + bounded `NLTagger` `.placeName` verifier (skips `.link`/`.phoneNumber`/code/case-sensitive dictionary triggers; deliberately excludes `.date`)
+  - `SentenceBoundaryRepair.swift` — clause patterns, infinitive `to.`, and `NLTagger`-guarded dangling-word pause-period repair with `SmartSpacing` mid-sentence casing reuse
+  - `LinguisticHelpers.swift` — shared ICU `CFStringTransform` diacritic/script folding (`foldForMatching`) and bounded `NLTagger` screen-vocabulary extraction (`extractScreenVocabulary`) (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
 - `app/Kalam/SettingsConfiguration.swift` — `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration`, and `MicrophoneDeviceService` all live here (no separate mic files; the old `SettingsUI.swift` tabbed shell was deleted in the settings redesign)
 
 ## Runtime Flow
@@ -533,6 +538,14 @@ and logs `ValidationGate verdict=` with the transcription summary.
   - Fixes spacing around punctuation and collapses repeated punctuation
 - `hexCleanupEnabled`
   - Opt-in hybrid Hex `CleanupTaggerV3` neural cleanup for English text when the pinned model is verified in `cleanup-v3/`
+- Always-on production polish (`TextCleanupEngine.production(...)`, §2.4)
+  - `ProtectedSpanDetector` preserves `.link`, `.date`, and `.phoneNumber` spans across punctuation normalization, leading sentence capitalization, and boundary repair; `.date` is deliberately excluded from `ASRFormatPolish` clock-time normalization and `ProperNounRestorer`'s block list so `"10.30 a.m."` and `"monday"` / `"january"` still normalize cleanly.
+  - `ASRFormatPolish` removes dangling pause commas after unambiguous conjunctions (guarding parenthetical asides and discourse starters), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.` → `10:30 a.m.`, `9.15am` → `9:15 am`, `10 30 a.m.` → `10:30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames → `Mr.`/`Mrs.`). Gated on `configuration.punctuation && linguisticPolish`; skips `.link`/`.phoneNumber`/case-sensitive custom dictionary triggers.
+  - `ProperNounRestorer` restores unambiguous lowercase days, 9 unambiguous months, unambiguous languages, and `NLTagger`-verified places (`properNounEdits`, included in `totalEdits`), skipping `.link`, `.phoneNumber`, code/paths, personal names, ambiguous words (`march`, `may`, `august`, `turkey`, `china`, `polish`), and case-sensitive custom dictionary triggers.
+  - Expanded `SentenceBoundaryRepair` merges false mid-sentence pause periods after unambiguous prepositions, determiners/possessives, and conjunctions while blocking phrasal-verb particles, wh-question stranding, auxiliary ellipsis, protected spans, chunk boundaries, and acoustic pauses `>= 0.35 s`.
+  - `ValidationGate` allows short (`<= 5` raw tokens) order-preserving single-token edits with high containment (`>= 0.65`) and tight length ratio (`0.65...1.35`) so honorific/time fixes in 3–5 word utterances are not falsely vetoed on trigrams.
+  - Shares a single lazy local `NLTagger` per `clean(...)` call and reuses shifted `ProtectedSpan`s across passes (`~0.57 ms` Release / `~0.60 ms` Debug p50).
+  - Formal model: `docs/specs/TextCleanupPolish.tla` / `.cfg`, exhaustively verified by `TextCleanupPolishModelTests` (64 terminal states, 5 fault-injection pins).
 
 ### Cleanup examples
 

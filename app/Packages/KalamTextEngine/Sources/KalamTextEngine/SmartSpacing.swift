@@ -209,6 +209,27 @@ public enum SmartSpacing {
         allowNLTaggerFallback: Bool = true,
         guardTitleCaseFollower: Bool = false
     ) -> (text: String, lowercasedUTF16Offset: Int?) {
+        var tagger: NLTagger? = nil
+        return adjustMidSentenceCase(
+            text,
+            preceding: prefix,
+            protectedLeadingWords: protectedLeadingWords,
+            allowLeadingQuote: allowLeadingQuote,
+            allowNLTaggerFallback: allowNLTaggerFallback,
+            guardTitleCaseFollower: guardTitleCaseFollower,
+            tagger: &tagger
+        )
+    }
+
+    static func adjustMidSentenceCase(
+        _ text: String,
+        preceding prefix: Substring,
+        protectedLeadingWords: Set<String>,
+        allowLeadingQuote: Bool = false,
+        allowNLTaggerFallback: Bool = true,
+        guardTitleCaseFollower: Bool = false,
+        tagger sharedTagger: inout NLTagger?
+    ) -> (text: String, lowercasedUTF16Offset: Int?) {
         guard isMidSentencePreceding(prefix), !text.isEmpty else {
             return (text, nil)
         }
@@ -280,7 +301,11 @@ public enum SmartSpacing {
         let joined = beforeWindow + " " + afterWindow
         let targetIndex = joined.index(joined.startIndex, offsetBy: beforeWindow.count + 1)
 
-        let tagger = NLTagger(tagSchemes: [.nameType, .lemma])
+        let tagger = sharedTagger ?? {
+            let created = NLTagger(tagSchemes: [.lemma, .nameType, .nameTypeOrLexicalClass])
+            sharedTagger = created
+            return created
+        }()
         tagger.string = joined
         tagger.setLanguage(.english, range: joined.startIndex..<joined.endIndex)
 

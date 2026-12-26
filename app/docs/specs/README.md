@@ -46,6 +46,31 @@ Models long-form chunk sealing, background speculative interior `?` seam pre-dec
 
 Verified automatically by `PauseChunkSeamModelTests` (via `./scripts/test-engine.sh`), including 3 fault-injection pins (`NoSilentSpeechLoss`, `NoStaleTailReuseAcrossSeam`, and `NoDoubleCoverage`).
 
+## 3. Text Cleanup & Linguistic Polish (`TextCleanupPolish.tla`)
+
+Models the multi-pass deterministic cleanup + §2.4 polish pipeline over a bounded token stream with typed protected spans (`link`, `date`, `phone`, `dict`), timing/chunk guards, span offset shifting, pending boundary-repair invalidation, and fixpoint idempotence:
+
+| TLA+ Component | Swift Source |
+|---|---|
+| `trackedSpans`, `HardProtectedKinds`, `ProperNounBlockedKinds` | [`ProtectedSpanDetector.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ProtectedSpanDetector.swift) |
+| `RunASRFormat` | [`ASRFormatPolish.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ASRFormatPolish.swift) |
+| `RunProperNoun` | [`ProperNounRestorer.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/ProperNounRestorer.swift) |
+| `pendingRepairs`, `UpdateRepairsOnDelete`, `RunBoundaryRepair` | [`SentenceBoundaryRepair.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/SentenceBoundaryRepair.swift), [`TranscriptTiming.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/TranscriptTiming.swift) |
+| `RunFillers`, `RunBacktrack`, `RunPunctuation` | [`TextCleanupEngine.swift`](../../Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift) |
+
+### Invariants
+
+1. **`TypeOK`** — All variables remain within declared domains.
+2. **`ProtectedSpanImmutability`** — `.link`, `.date`, and `.phoneNumber` spans are untouched by punctuation and boundary repair; `.link`, `.phoneNumber`, and case-sensitive dictionary spans are untouched by ASR format polish and proper-noun restoration.
+3. **`DateSpanSelectiveExclusion`** — A `.date` span does not block proper-noun restoration of unambiguous weekdays/months (`"monday"`, `"january"`) or clock-time normalization (`"10.30 a.m."` → `"10:30 a.m."`).
+4. **`SpanOffsetAlignment`** — Every tracked protected span points to an in-bounds token with matching kind across deletions.
+5. **`NoCrossBoundaryOrLongPauseRepair`** — No applied boundary repair crosses a chunk boundary, long pause (`>= 0.35 s`), protected span, or edit-invalidated context.
+6. **`NonOverlappingDisjointEdits`** — Applied boundary repairs never share or overlap token indices.
+7. **`IdempotenceAtFixpoint`** — Re-running the pipeline at fixpoint performs 0 edits and leaves the token sequence unchanged.
+8. **`ConfigGateIsolation`** — Disabled cleanup performs 0 edits; disabled punctuation skips boundary repair, punctuation normalization, and ASR format polish.
+
+Verified automatically by `TextCleanupPolishModelTests` (via `./scripts/test-engine.sh`), including 5 fault-injection pins.
+
 ## Optional Local TLC Invocation
 
 If you happen to have `tla2tools.jar` installed locally:
@@ -53,4 +78,5 @@ If you happen to have `tla2tools.jar` installed locally:
 ```bash
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config KalamLifecycle.cfg KalamLifecycle.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config PauseChunkSeamRedecode.cfg PauseChunkSeamRedecode.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config TextCleanupPolish.cfg TextCleanupPolish.tla
 ```
