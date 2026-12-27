@@ -39,6 +39,7 @@ struct TranscriptPostProcessor: Sendable {
         defaults: UserDefaults = .standard,
         modelVersion: ASRModelVersion? = nil,
         isEnglishOnlyModel: Bool = true,
+        hexAsrMode: CleanupV3Asr? = nil,
         libraryURL: URL? = nil,
         hexCleaner: (@Sendable (String, [String]) async -> String?)? = nil
     ) {
@@ -58,11 +59,12 @@ struct TranscriptPostProcessor: Sendable {
             .flatMap { [$0.entry.replacement, $0.entry.trigger] }
         self.protectedLeadingWords = SmartSpacing.protectedLeadingWords(from: dictionaryEngine)
         self.protectedLowercaseTerms = ProperNounRestorer.caseSensitiveTriggerWords(from: dictionaryEngine)
+        let resolvedHexAsrMode = hexAsrMode ?? (cleanupConfig.punctuation ? .parakeet : .qwen3)
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {
             self.hexCleaner = { text, terms in
-                await HexCleanupService.shared.clean(text, protectedTerms: terms, libraryURL: libraryURL)
+                await HexCleanupService.shared.clean(text, asr: resolvedHexAsrMode, protectedTerms: terms, libraryURL: libraryURL)
             }
         } else {
             self.hexCleaner = nil

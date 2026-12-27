@@ -65,15 +65,16 @@ final class HexRealModelValidationTests: XCTestCase {
         let warmed = await warmService.clean("Um, I think we should ship tomorrow.", protectedTerms: [], libraryURL: libraryDir)
         XCTAssertEqual(warmed, "I think we should ship tomorrow.")
 
-        // 3. Full hybrid pipeline through TranscriptPostProcessor.
+        // 3. Full hybrid pipeline through TranscriptPostProcessor (default .parakeet mode when punctuation is on).
         let hybridProcessor = TranscriptPostProcessor(
             cleanupConfig: config,
             dictionaryEngine: .empty,
             defaults: defaults,
             isEnglishOnlyModel: false,
+            hexAsrMode: .parakeet,
             libraryURL: libraryDir,
             hexCleaner: { text, terms in
-                await warmService.clean(text, protectedTerms: terms, libraryURL: libraryDir)
+                await warmService.clean(text, asr: .parakeet, protectedTerms: terms, libraryURL: libraryDir)
             }
         )
 
@@ -98,8 +99,73 @@ final class HexRealModelValidationTests: XCTestCase {
         let latencyOut = await hybridProcessor.processOffMain("Um, so I think we should, uh, ship the release tomorrow morning.")
         let elapsedMs = started.duration(to: .now).millisecondsDouble
         XCTAssertFalse(latencyOut.gateRawFallback)
-        XCTAssertEqual(latencyOut.text, "So I think we should ship the release tomorrow morning.")
+        XCTAssertEqual(latencyOut.text, "So, I think we should ship the release tomorrow morning.")
         XCTAssertLessThan(elapsedMs, 50.0, "Warm hybrid Hex latency exceeded 50 ms: \(elapsedMs)")
+
+        // 3e. Default re-punctuation with Hex (.parakeet mode, punctuation = true).
+        let repunctProcessor = TranscriptPostProcessor(
+            cleanupConfig: config,
+            dictionaryEngine: .empty,
+            defaults: defaults,
+            isEnglishOnlyModel: true,
+            hexAsrMode: .parakeet,
+            libraryURL: libraryDir,
+            hexCleaner: { text, terms in
+                await warmService.clean(text, asr: .parakeet, protectedTerms: terms, libraryURL: libraryDir)
+            }
+        )
+        let repunctCases: [(String, String)] = [
+            (
+                "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. Updating it.",
+                "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss updating it?"
+            ),
+            (
+                "Can we ship this today? With the new screens?",
+                "Can we ship this today with the new screens?"
+            ),
+            (
+                "Is there something going on with our hex cleanup model? Or some other model?",
+                "Is there something going on with our hex cleanup model or some other model?"
+            ),
+            (
+                "Did you check the logs? I think so.",
+                "Did you check the logs? I think so."
+            ),
+            (
+                "That costs $5.50. Should we refund it.",
+                "That costs $5.50. Should we refund it?"
+            ),
+        ]
+        for (raw, expected) in repunctCases {
+            let out = await repunctProcessor.processOffMain(raw)
+            XCTAssertFalse(out.gateRawFallback, "Unexpected ValidationGate fallback for: \(raw)")
+            XCTAssertEqual(out.text, expected)
+        }
+
+        // 3f. Escape hatch: punctuation = false routes to .qwen3 and preserves ASR punctuation verbatim.
+        var noPunctConfig = config
+        noPunctConfig.punctuation = false
+        let preservePunctProcessor = TranscriptPostProcessor(
+            cleanupConfig: noPunctConfig,
+            dictionaryEngine: .empty,
+            defaults: defaults,
+            isEnglishOnlyModel: true,
+            hexAsrMode: .qwen3,
+            libraryURL: libraryDir,
+            hexCleaner: { text, terms in
+                await warmService.clean(text, asr: .qwen3, protectedTerms: terms, libraryURL: libraryDir)
+            }
+        )
+        let preserved = await preservePunctProcessor.processOffMain(
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. Updating it."
+        )
+        XCTAssertFalse(preserved.gateRawFallback)
+        // Hex .qwen3 locks ASR's period; with punctuation = false neither HexRepunctuationPreparer
+        // nor EnglishSentencePolish runs, so "miss." stays intact (Hex still applies its casing head).
+        XCTAssertEqual(
+            preserved.text,
+            "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. updating it."
+        )
 
         // 4. Tampering 1 byte blocks loading and fails open cleanly.
         let modelFile = HexCleanupModelSupport.directory(in: libraryDir).appendingPathComponent("runtime.json")

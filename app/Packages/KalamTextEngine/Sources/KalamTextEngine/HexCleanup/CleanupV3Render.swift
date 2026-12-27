@@ -5,8 +5,14 @@ import Foundation
 /// Strict single-ITN posture: Kalam delegates all inverse text normalization to NeMo ITN
 /// + `ITNSpanProtector`, so this renderer omits span ITN and clock formatting.
 public enum CleanupV3Decoder {
+    private static let openingWrappers: Set<Unicode.Scalar> = [
+        "\"", "'", "(", "[", "{", "\u{201c}", "\u{2018}", "\u{00ab}",
+    ]
     private static let closingWrappers: Set<Unicode.Scalar> = [
         "\"", "'", "\u{201d}", "\u{2019}", ")", "]", "}",
+    ]
+    private static let sentenceEndClosingWrappers: Set<Unicode.Scalar> = [
+        "\"", "'", "\u{201d}", "\u{2019}", ")", "]", "}", "\u{00bb}",
     ]
     private static let trailingClauseMarks: Set<Unicode.Scalar> = [
         ",", ".", "?", "!", ";", ":", "\u{2014}", "\u{2013}",
@@ -17,6 +23,59 @@ public enum CleanupV3Decoder {
     private static let terminalMarks: Set<Unicode.Scalar> = [
         ".", "?", "!",
     ]
+    private static let proseEndMarks: Set<Unicode.Scalar> = [
+        ".", "?", "!", "。", "？", "！",
+    ]
+    private static let whWords: Set<String> = [
+        "what", "which", "who", "whom", "where", "whatever", "whichever",
+    ]
+    private static let danglingPrepositions: Set<String> = [
+        "about", "against", "among", "at", "between", "by", "despite", "during",
+        "for", "from", "in", "into", "of", "on", "onto", "through", "to",
+        "toward", "towards", "under", "upon", "via", "with", "within", "without",
+    ]
+    private static let danglingAuxiliaries: Set<String> = [
+        "am", "is", "are", "was", "were", "be",
+        "isn't", "aren't", "wasn't", "weren't",
+        "do", "does", "did", "don't", "doesn't", "didn't",
+        "have", "has", "had", "haven't", "hasn't", "hadn't",
+        "can", "can't", "cannot", "could", "couldn't",
+        "should", "shouldn't", "would", "wouldn't",
+        "will", "won't", "shall", "may", "might", "must",
+    ]
+
+    static func startsUppercaseLetter(_ word: String) -> Bool {
+        word.unicodeScalars
+            .drop(while: { openingWrappers.contains($0) })
+            .first?
+            .properties.isUppercase == true
+    }
+
+    static func preservesLowercaseSentenceStart(_ word: String) -> Bool {
+        let stripped = word.unicodeScalars.drop(while: { openingWrappers.contains($0) })
+        guard let first = stripped.first, first.properties.isLowercase else { return false }
+        return stripped.dropFirst().contains(where: { $0.properties.isUppercase })
+    }
+
+    /// Upstream `v3/render.rs::dangling_nonseam_terminal`: blocks non-seam `.`/`?` insertion
+    /// after articles or a preposition followed by an auxiliary verb in non-wh clauses.
+    static func danglingNonseamTerminal(
+        leftRaw: String,
+        atSentenceStart: Bool,
+        rightRaw: String,
+        clauseHasWh: Bool
+    ) -> Bool {
+        let left = CleanupV3Safety.norm(leftRaw)
+        if left == "the" || left == "an" || leftRaw == "a" || (atSentenceStart && leftRaw == "A") {
+            return true
+        }
+        if clauseHasWh {
+            return false
+        }
+        guard danglingPrepositions.contains(left) else { return false }
+        let right = CleanupV3Safety.norm(rightRaw).replacingOccurrences(of: "\u{2019}", with: "'")
+        return danglingAuxiliaries.contains(right)
+    }
 
     public static func decode(
         atoms: CleanupV3Atoms,
@@ -159,13 +218,21 @@ public enum CleanupV3Decoder {
             action.isDelete ? nil : index
         }
         var out = atoms.leading
+        var prevEndedSentence = true
+        var prevEndedProseSentence = true
+        var clauseHasWh = false
+        var prevSurvivorEnd: Int? = nil
 
         var m = 0
         while m < kept.count {
             let i = kept[m]
             let core = atoms.items[i].core
             let atom = atoms.items[i]
+            if whWords.contains(CleanupV3Safety.norm(core)) {
+                clauseHasWh = true
+            }
             let next = (m + 1 < kept.count) ? kept[m + 1] : nil
+            let nextCore = next.map { atoms.items[$0].core }
             let right = next ?? actions.count
             let seam = right > i + 1
 
@@ -220,10 +287,40 @@ public enum CleanupV3Decoder {
             let punctFloor = (asr.punctuated && !seam)
                 ? Double(decode.minNonseamPunctEditProb)
                 : decode.minPunctEditProb
-            let punctEdit = surfaceLocked ? 0 : winner(scores, floor: punctFloor)
+            var punctEdit = surfaceLocked ? 0 : winner(scores, floor: punctFloor)
+            if !seam,
+               !rawPunct,
+               punctEdit == 3 || punctEdit == 4,
+               let rightCore = nextCore,
+               danglingNonseamTerminal(
+                   leftRaw: atom.core,
+                   atSentenceStart: prevEndedSentence,
+                   rightRaw: rightCore,
+                   clauseHasWh: clauseHasWh
+               ) {
+                punctEdit = 0
+            }
 
             let caseLocked = CleanupV3Safety.caseLocked(core)
-            let caseEdit = caseLocked ? 0 : winner(logits[i].casing, floor: decode.minCaseEditProb)
+            let caseEdit: Int
+            if caseLocked {
+                caseEdit = 0
+            } else {
+                var edit = winner(logits[i].casing, floor: decode.minCaseEditProb)
+                let preservesLower = preservesLowercaseSentenceStart(core)
+                if (!prevEndedSentence || preservesLower) && edit == 1 {
+                    edit = 0
+                }
+                let deletedFrom = prevSurvivorEnd.map { $0 + 1 } ?? 0
+                if prevEndedProseSentence,
+                   deletedFrom < i,
+                   edit != 3,
+                   !preservesLower,
+                   atoms.items[deletedFrom..<i].contains(where: { startsUppercaseLetter($0.core) }) {
+                    edit = 1
+                }
+                caseEdit = edit
+            }
 
             let casedCore = casing(core, edit: caseEdit)
             let trailing = (next == nil && seam)
@@ -233,8 +330,16 @@ public enum CleanupV3Decoder {
                 core: casedCore,
                 sep: trailing,
                 edit: punctEdit,
-                next: next.map { atoms.items[$0].core }
+                next: nextCore
             )
+            let endedNewline = sep.contains("\n")
+            let stem = finalCore.unicodeScalars.reversed().drop(while: { sentenceEndClosingWrappers.contains($0) })
+            prevEndedProseSentence = endedNewline || (stem.first.map { proseEndMarks.contains($0) } ?? false)
+            prevEndedSentence = prevEndedProseSentence || (stem.first.map { $0 == ":" || $0 == "：" } ?? false)
+            if prevEndedSentence {
+                clauseHasWh = false
+            }
+            prevSurvivorEnd = i
             out.append(finalCore)
             out.append(sep)
             m += 1
