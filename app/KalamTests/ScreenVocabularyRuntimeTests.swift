@@ -102,7 +102,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         let windowToken = AXElementToken(AXUIElementCreateApplication(4103))
         let textToken = AXElementToken(AXUIElementCreateApplication(4104))
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -183,6 +183,8 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
 
         XCTAssertEqual(pasted.withLock { $0 }, "check AccessibilityWorker in DictationRuntime.swift")
         XCTAssertNil(runtime.activeSessionScreenVocabularyForTesting, "Screen vocabulary must be cleared after commit")
+        XCTAssertEqual(worker.lastCaptureDiagnosticsForTesting?.status, .ok)
+        XCTAssertEqual(worker.lastCaptureDiagnosticsForTesting?.fragmentsCount, 1)
         XCTAssertGreaterThan(runtime.lastInteractionStageMetrics?.screenVocabTerms ?? 0, 0)
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.screenVocabMatches, 2)
     }
@@ -194,7 +196,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
 
         let appToken = AXElementToken(AXUIElementCreateApplication(5101))
         let windowToken = AXElementToken(AXUIElementCreateApplication(5103))
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }

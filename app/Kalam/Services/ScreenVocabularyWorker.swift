@@ -129,6 +129,30 @@ actor ScreenVocabularyWorker {
         }
 
         init() {}
+
+        #if DEBUG
+        static func testingStub() -> Backend {
+            var backend = Backend()
+            backend.isProcessTrusted = { true }
+            backend.isSecureEventInputEnabled = { false }
+            backend.secureInputOwnerPID = { nil }
+            backend.now = { .now }
+            backend.makeAppElement = { pid in AXElementToken(AXUIElementCreateApplication(pid)) }
+            backend.focusedElement = { _ in nil }
+            backend.systemFocusedElement = { _ in nil }
+            backend.focusedWindow = { _ in nil }
+            backend.mainWindow = { _ in nil }
+            backend.elementWindow = { _ in nil }
+            backend.appWindows = { _ in [] }
+            backend.elementParent = { _ in nil }
+            backend.elementRole = { _ in nil }
+            backend.elementSubrole = { _ in nil }
+            backend.elementStringAttribute = { _, _ in nil }
+            backend.elementChildren = { _ in [] }
+            backend.setMessagingTimeout = { _, _ in }
+            return backend
+        }
+        #endif
     }
 
     private let serialQueue: DispatchSerialQueue

@@ -14,10 +14,11 @@ struct ScreenVocabularyExtractorTests {
         )
         let snapshot = ScreenVocabularyExtractor.extract(from: context, generation: 7)
         #expect(snapshot.generation == 7)
-        #expect(snapshot.terms.contains(where: { $0.text == "DictationRuntime.swift" && $0.kind == .filename }))
-        #expect(snapshot.terms.contains(where: {
-            $0.text == "DictationRuntime" && $0.kind == .identifier && $0.splitWords == ["dictation", "runtime"]
-        }))
+        let filenameTerm = snapshot.terms.first { $0.text == "DictationRuntime.swift" }
+        #expect(filenameTerm?.kind == .filename)
+        let stemTerm = snapshot.terms.first { $0.text == "DictationRuntime" }
+        #expect(stemTerm?.kind == .identifier)
+        #expect(stemTerm?.splitWords == ["dictation", "runtime"])
 
         let encoded = ScreenVocabularyExtractor.RawWindowContext(
             documentPathOrURL: "file:///Users/dev/Docs/Kalam%20Spec.md",
@@ -26,7 +27,8 @@ struct ScreenVocabularyExtractorTests {
             visibleTextFragments: []
         )
         let encodedSnap = ScreenVocabularyExtractor.extract(from: encoded, generation: 8)
-        #expect(encodedSnap.terms.contains(where: { $0.text == "Kalam Spec.md" && $0.kind == .filename }))
+        let encodedFilenameTerm = encodedSnap.terms.first { $0.text == "Kalam Spec.md" }
+        #expect(encodedFilenameTerm?.kind == .filename)
     }
 
     @Test("Ignores generic filenames")
@@ -52,9 +54,12 @@ struct ScreenVocabularyExtractorTests {
             visibleTextFragments: []
         )
         let snapshot = ScreenVocabularyExtractor.extract(from: context, generation: 2)
-        #expect(snapshot.terms.contains(where: { $0.text == "AccessibilityWorker.swift" && $0.kind == .filename }))
-        #expect(snapshot.terms.contains(where: { $0.text == "ScreenVocabularyWorker.swift" && $0.kind == .filename }))
-        #expect(snapshot.terms.contains(where: { $0.text == "Kalam" && $0.kind == .properNoun }))
+        let workerFileTerm = snapshot.terms.first { $0.text == "AccessibilityWorker.swift" }
+        #expect(workerFileTerm?.kind == .filename)
+        let vocabFileTerm = snapshot.terms.first { $0.text == "ScreenVocabularyWorker.swift" }
+        #expect(vocabFileTerm?.kind == .filename)
+        let kalamTerm = snapshot.terms.first { $0.text == "Kalam" }
+        #expect(kalamTerm?.kind == .properNoun)
     }
 
     @Test("Extracts camelCase, PascalCase, snake_case, and kebab-case identifiers with splitWords")

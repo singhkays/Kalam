@@ -36,7 +36,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
     func testGlobalSecureInputFailsClosedWithZeroAXCalls() async {
         let axCalls = LockedState(0)
         let appToken = makeAppElement()
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { true }
         backend.secureInputOwnerPID = { nil }
@@ -68,7 +68,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
     func testUntrustedProcessReturnsNilWithZeroAXCalls() async {
         let axCalls = LockedState(0)
         let appToken = makeAppElement()
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { false }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -89,7 +89,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         let focusedToken = makeDummyToken()
         let windowToken = makeWindowElement()
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -127,7 +127,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         let focusedToken = makeDummyToken()
         let windowToken = makeWindowElement()
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -164,7 +164,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
 
         let readSecureValues = LockedState(0)
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -220,7 +220,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         let windowToken = AXElementToken(AXUIElementCreateApplication(2003))
         let textNode = AXElementToken(AXUIElementCreateApplication(2004))
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -265,7 +265,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         let clock = LockedState(ContinuousClock.now)
         let visitedSecond = LockedState(false)
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -310,7 +310,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
     func testSlowBackendRunsOffMainWithoutStallingRunLoop() async {
         let ranOffMain = LockedState(true)
         let appToken = makeAppElement()
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = {
             if Thread.isMainThread { ranOffMain.withLock { $0 = false } }
             return true
@@ -363,7 +363,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         do {
             let appToken = AXElementToken(AXUIElementCreateApplication(4001))
             let mainWin = AXElementToken(AXUIElementCreateApplication(4002))
-            var backend = ScreenVocabularyWorker.Backend()
+            var backend = ScreenVocabularyWorker.Backend.testingStub()
             backend.isProcessTrusted = { true }
             backend.isSecureEventInputEnabled = { false }
             backend.secureInputOwnerPID = { nil }
@@ -399,7 +399,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
             let appToken = AXElementToken(AXUIElementCreateApplication(4011))
             let focused = AXElementToken(AXUIElementCreateApplication(4012))
             let ancestorWin = AXElementToken(AXUIElementCreateApplication(4013))
-            var backend = ScreenVocabularyWorker.Backend()
+            var backend = ScreenVocabularyWorker.Backend.testingStub()
             backend.isProcessTrusted = { true }
             backend.isSecureEventInputEnabled = { false }
             backend.secureInputOwnerPID = { nil }
@@ -432,7 +432,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         do {
             let appToken = AXElementToken(AXUIElementCreateApplication(4021))
             let firstWin = AXElementToken(AXUIElementCreateApplication(4022))
-            var backend = ScreenVocabularyWorker.Backend()
+            var backend = ScreenVocabularyWorker.Backend.testingStub()
             backend.isProcessTrusted = { true }
             backend.isSecureEventInputEnabled = { false }
             backend.secureInputOwnerPID = { nil }
@@ -473,7 +473,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
 
         let secureReads = LockedState(0)
 
-        var backend = ScreenVocabularyWorker.Backend()
+        var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = { true }
         backend.isSecureEventInputEnabled = { false }
         backend.secureInputOwnerPID = { nil }
@@ -526,7 +526,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
     func testCaptureDiagnosticsRecordStatuses() async {
         // Untrusted
         do {
-            var b = ScreenVocabularyWorker.Backend()
+            var b = ScreenVocabularyWorker.Backend.testingStub()
             b.isProcessTrusted = { false }
             let w = ScreenVocabularyWorker(backend: b)
             let res = await w.capture(appSnapshot: AccessibilityAppSnapshot(pid: 6001, localizedName: "A"), generation: 1)
@@ -535,7 +535,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         }
         // Global secure input
         do {
-            var b = ScreenVocabularyWorker.Backend()
+            var b = ScreenVocabularyWorker.Backend.testingStub()
             b.isProcessTrusted = { true }
             b.isSecureEventInputEnabled = { true }
             b.secureInputOwnerPID = { nil }
@@ -547,7 +547,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         // Focused secure field
         do {
             let f = AXElementToken(AXUIElementCreateApplication(6003))
-            var b = ScreenVocabularyWorker.Backend()
+            var b = ScreenVocabularyWorker.Backend.testingStub()
             b.isProcessTrusted = { true }
             b.isSecureEventInputEnabled = { false }
             b.secureInputOwnerPID = { nil }
@@ -561,7 +561,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         }
         // No window
         do {
-            var b = ScreenVocabularyWorker.Backend()
+            var b = ScreenVocabularyWorker.Backend.testingStub()
             b.isProcessTrusted = { true }
             b.isSecureEventInputEnabled = { false }
             b.secureInputOwnerPID = { nil }
@@ -578,7 +578,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         // Empty extracted vocabulary
         do {
             let win = AXElementToken(AXUIElementCreateApplication(6005))
-            var b = ScreenVocabularyWorker.Backend()
+            var b = ScreenVocabularyWorker.Backend.testingStub()
             b.isProcessTrusted = { true }
             b.isSecureEventInputEnabled = { false }
             b.secureInputOwnerPID = { nil }
