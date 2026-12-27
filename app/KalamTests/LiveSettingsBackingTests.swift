@@ -243,15 +243,16 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(backing.handleBacktracks)
         XCTAssertTrue(backing.formatLists)
         XCTAssertFalse(backing.normalizePunctuation)
-        XCTAssertFalse(backing.hexCleanupEnabled)
-
-        backing.hexCleanupEnabled = true
         XCTAssertTrue(backing.hexCleanupEnabled)
-        XCTAssertTrue(TextCleanupConfiguration.load(from: suite).hexCleanupEnabled)
+
+        backing.hexCleanupEnabled = false
+        XCTAssertFalse(backing.hexCleanupEnabled)
 
         backing.removeFillers = true
         let reloaded = ModelsConfiguration.load(from: suite).textCleanup
         XCTAssertTrue(reloaded.removeFillers)
+        XCTAssertFalse(reloaded.hexCleanupEnabled)
+        XCTAssertFalse(makeBacking().hexCleanupEnabled)
     }
 
     func testDefaultHotkeyIsRightOptionAndPreservesSavedShiftCommand() {

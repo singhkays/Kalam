@@ -49,8 +49,7 @@ final class HexRealModelValidationTests: XCTestCase {
         }
 
         let service = HexCleanupService(cacheRoot: cacheDir, verifier: verifier)
-        var config = TextCleanupConfiguration.defaults
-        config.hexCleanupEnabled = true
+        let config = TextCleanupConfiguration.load(from: defaults)
 
         // 1. Cold load + cache compiled .mlmodelc inside cacheDir (never leaks temp dir).
         let first = await service.clean("Um, hello there.", protectedTerms: [], libraryURL: libraryDir)
@@ -80,6 +79,7 @@ final class HexRealModelValidationTests: XCTestCase {
 
         // 3a. Currency single-ITN (no ValidationGate false reject).
         let money = await hybridProcessor.processOffMain("That costs five dollars and fifty cents.")
+        XCTAssertTrue(money.stats.hexCleanupApplied)
         XCTAssertFalse(money.gateRawFallback)
         XCTAssertEqual(money.text, "That costs $5.50.")
 

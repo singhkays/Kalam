@@ -116,12 +116,16 @@ final class SettingsModelTests: XCTestCase {
 
     func testCleanupMapTitleReflectsVerifiedHexMode() {
         let store = InMemorySettingsStore.fixtureSettled()
-        store.hexCleanupEnabled = true
         store.hexCleanupModelStatus = .missing
         XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "3 rules")
 
         store.hexCleanupModelStatus = .verified(manifestDigest: "abc")
         XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "Hex + 3 rules")
+
+        store.hexCleanupEnabled = false
+        store.hexCleanupModelStatus = .missing
+        store.hexCleanupModelStatus = .verified(manifestDigest: "reinstalled")
+        XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "3 rules")
 
         store.cleanupEnabled = false
         XCTAssertEqual(makeModel(store).mapCardTitle(for: .cleanup), "Off")

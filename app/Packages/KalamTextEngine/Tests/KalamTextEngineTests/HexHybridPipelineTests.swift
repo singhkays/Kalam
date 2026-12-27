@@ -2,23 +2,35 @@ import Foundation
 import Testing
 @testable import KalamTextEngine
 
-@Test func configurationDefaultsHexOffAndRoundTrips() throws {
+@Test func configurationDefaultsHexOnAndHonorsSavedOptOut() async throws {
     let suite = "HexConfigTests.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    #expect(TextCleanupConfiguration.defaults.hexCleanupEnabled == false)
-    #expect(TextCleanupConfiguration.load(from: defaults).hexCleanupEnabled == false)
+    var config = TextCleanupConfiguration.load(from: defaults)
+    #expect(config.hexCleanupEnabled)
+    config.hexCleanupEnabled = false
+    config.save(to: defaults)
 
-    var config = TextCleanupConfiguration.defaults
+    let reloaded = TextCleanupConfiguration.load(from: defaults)
+    #expect(!reloaded.hexCleanupEnabled)
+    let result = await HexHybridCleanupPipeline.clean(
+        TranscriptInput(text: "Um, ship it."), configuration: reloaded,
+        isEnglishOnlyModel: true, protectedTerms: []
+    ) { _, _ in
+        Issue.record("An explicit opt-out must bypass Hex")
+        return nil
+    }
+    #expect(result.text == TextCleanupEngine.production().clean("Um, ship it.", configuration: reloaded).text)
+    #expect(!result.stats.hexCleanupApplied)
+
     config.hexCleanupEnabled = true
     config.save(to: defaults)
-    #expect(TextCleanupConfiguration.load(from: defaults).hexCleanupEnabled == true)
+    #expect(TextCleanupConfiguration.load(from: defaults).hexCleanupEnabled)
 }
 
 @Test func hybridPipelineRunsBacktrackBeforeHexAndFormatsListsAfterHex() async {
-    var config = TextCleanupConfiguration.defaults
-    config.hexCleanupEnabled = true
+    let config = TextCleanupConfiguration.defaults
 
     actor Recorder {
         var seenInput: String?
@@ -80,8 +92,7 @@ import Testing
 }
 
 @Test func hybridPipelineSkipsHexOnGermanAndFailsOpenOnInvalidOutputs() async {
-    var config = TextCleanupConfiguration.defaults
-    config.hexCleanupEnabled = true
+    let config = TextCleanupConfiguration.defaults
 
     let german = "Hallo, wir sollten das Meeting morgen um drei Uhr nachmittags planen."
     let germanResult = await HexHybridCleanupPipeline.clean(
