@@ -4,6 +4,21 @@ import XCTest
 @testable import Kalam_test
 
 final class TranscriptPostProcessorHexTests: XCTestCase {
+    func testUnavailableHexPreservesProductionCleanup() async {
+        let entry = DictionaryEntry(trigger: "tokyo", replacement: "Tokyo-HQ", caseInsensitive: false, preserveCase: false)
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = true
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: config, dictionaryEngine: ReplacementCompiler.compile(entries: [entry]),
+            libraryURL: nil
+        )
+        let input = "meet in tokyo on monday"
+        let output = await processor.processOffMain(input)
+        XCTAssertFalse(output.stats.hexCleanupApplied)
+        XCTAssertEqual(output.text, processor.process(input).text)
+        XCTAssertEqual(output.text, "meet in Tokyo-HQ on Monday")
+    }
+
     func testSingleITNPreventsValidationGateRejectOnCurrency() async throws {
         try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing unavailable")
 

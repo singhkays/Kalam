@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import KalamTextEngine
 
 /// Preview / fixture store. Production binds the live app settings object instead.
 /// Contract (mirrors LiveSettingsBacking): every mutation pings `onChange`.
@@ -34,7 +35,7 @@ final class InMemorySettingsStore: SettingsBacking {
     ) { didSet { ping() } }
 
     var cleanupEnabled: Bool = true { didSet { ping() } }
-    var hexCleanupEnabled: Bool = false { didSet { ping() } }
+    var hexCleanupEnabled = TextCleanupConfiguration.defaults.hexCleanupEnabled { didSet { ping() } }
     var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus = .missing { didSet { ping() } }
     var hexCleanupInstallCommand: String {
         HexCleanupModelSupport.installCommand(libraryURL: modelFolder)

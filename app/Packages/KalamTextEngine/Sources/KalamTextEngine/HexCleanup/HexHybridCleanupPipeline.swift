@@ -13,9 +13,9 @@ public enum HexHybridCleanupPipeline {
         configuration: TextCleanupConfiguration,
         isEnglishOnlyModel: Bool,
         protectedTerms: [String],
+        engine: TextCleanupEngine = .production(),
         runHex: @Sendable (String, [String]) async -> String?
     ) async -> TextCleanupResult {
-        let engine = TextCleanupEngine()
         let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard configuration.enabled, !trimmed.isEmpty else {

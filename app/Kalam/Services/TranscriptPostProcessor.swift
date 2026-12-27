@@ -114,6 +114,7 @@ struct TranscriptPostProcessor: Sendable {
             configuration: cleanupConfig,
             isEnglishOnlyModel: isEnglishOnlyModel,
             protectedTerms: effectiveProtectedTerms(screenVocabulary: screenVocabulary),
+            engine: cleanupEngine(screenVocabulary: screenVocabulary),
             runHex: hexCleaner
         )
         return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
@@ -139,11 +140,15 @@ struct TranscriptPostProcessor: Sendable {
         rawInput: String,
         screenVocabulary: ScreenVocabularySnapshot?
     ) -> Output {
-        let cleanupResult = TextCleanupEngine.production(
+        let cleanupResult = cleanupEngine(screenVocabulary: screenVocabulary).clean(input, configuration: cleanupConfig)
+        return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
+    }
+
+    private func cleanupEngine(screenVocabulary: ScreenVocabularySnapshot?) -> TextCleanupEngine {
+        .production(
             protectedLeadingWords: effectiveProtectedLeadingWords(screenVocabulary: screenVocabulary),
             protectedLowercaseTerms: protectedLowercaseTerms
-        ).clean(input, configuration: cleanupConfig)
-        return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
+        )
     }
 
     private func finalize(

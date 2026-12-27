@@ -6,8 +6,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         removeFillers: true,
         backtrack: true,
         listFormatting: true,
-        punctuation: true,
-        hexCleanupEnabled: false
+        punctuation: true
     )
 
     public var enabled: Bool
@@ -15,6 +14,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
     public var backtrack: Bool
     public var listFormatting: Bool
     public var punctuation: Bool
+    /// Preference only. The model must also pass verification before use.
     public var hexCleanupEnabled: Bool
 
     public init(
@@ -23,7 +23,7 @@ public struct TextCleanupConfiguration: Equatable, Codable, Sendable {
         backtrack: Bool,
         listFormatting: Bool,
         punctuation: Bool,
-        hexCleanupEnabled: Bool = false
+        hexCleanupEnabled: Bool = true
     ) {
         self.enabled = enabled
         self.removeFillers = removeFillers
