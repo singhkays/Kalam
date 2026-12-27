@@ -199,7 +199,13 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
 
     @MainActor
     func testSnrAwareHighSnrRoomExitsFasterThanModerateSnrRoom() async throws {
-        func runCapture(noiseAmplitude: Float, speechAmplitude: Float) async -> Double {
+        // Widen quietToStopMs (260 ms vs 65 ms high-SNR tier) so CI VM scheduling
+        // jitter cannot invert the two tiers. Exact default constants (100 ms vs
+        // 65 ms) are pinned in PostRollDecisionTests.
+        var constants = PostRollDecision.ExtensionConstants()
+        constants.quietToStopMs = 260
+
+        func runCapture(noiseAmplitude: Float, speechAmplitude: Float) async -> (elapsedMs: Double, diagnostics: PostRollDecision.Diagnostics) {
             let recorder = AudioRecorder()
             recorder.beginCollectingForTesting()
             let generation = recorder.captureGeneration
@@ -208,9 +214,16 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
             recorder.process(buffer: buffer(seconds: 0.18, amplitude: speechAmplitude))
 
             let feeder = Task { [weak recorder] in
-                try? await Task.sleep(nanoseconds: 15_000_000)
+                let quietChunk = buffer(seconds: 0.03, amplitude: noiseAmplitude)
+                // Wait until stopWithEarlyExit reads the key-up ring snapshot so
+                // early quiet writes cannot race ahead of SNR estimation.
+                while recorder?.lastPostRollSNR == 0 {
+                    do { try await Task.sleep(for: .milliseconds(1)) }
+                    catch { return }
+                }
                 for _ in 0..<200 {
-                    recorder?.process(buffer: buffer(seconds: 0.03, amplitude: noiseAmplitude))
+                    if Task.isCancelled { return }
+                    recorder?.process(buffer: quietChunk)
                     try? await Task.sleep(nanoseconds: 8_000_000)
                 }
             }
@@ -218,25 +231,36 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
 
             let config = PostRollDecision.Config(
                 minMs: 60,
-                maxMs: 150,
-                extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
+                maxMs: 400,
+                extensionPolicy: .snrAware(constants)
             )
-            let start = CFAbsoluteTimeGetCurrent()
+            let start = ContinuousClock.now
             _ = await recorder.stopWithEarlyExit(
                 pinnedGeneration: generation,
                 config: config,
                 segmentEstimateMs: 2000
             )
-            return (CFAbsoluteTimeGetCurrent() - start) * 1000
+            return (
+                elapsedMs: start.duration(to: .now).millisecondsDouble,
+                diagnostics: recorder.lastPostRollDiagnostics
+            )
         }
 
         // High SNR (>= 18 dB) + deep-quiet tail (0.0 -> -120 dBFS <= -45 dBFS) uses 65 ms quiet target.
-        let highSnrMs = await runCapture(noiseAmplitude: 0.0, speechAmplitude: 0.4)
-        // Moderate SNR (~16.5 dB: 0.08 vs 0.012, tail -41.4 dBFS) keeps 100 ms quiet target.
-        let moderateSnrMs = await runCapture(noiseAmplitude: 0.012, speechAmplitude: 0.08)
+        let high = await runCapture(noiseAmplitude: 0.0, speechAmplitude: 0.4)
+        // Moderate SNR (~16.5 dB: 0.08 vs 0.012, tail -41.4 dBFS) keeps the 260 ms quiet target.
+        let moderate = await runCapture(noiseAmplitude: 0.012, speechAmplitude: 0.08)
 
-        XCTAssertGreaterThanOrEqual(moderateSnrMs, 95)
-        XCTAssertLessThan(highSnrMs + 15, moderateSnrMs)
+        XCTAssertEqual(high.diagnostics.exitReason, .quietSettled)
+        XCTAssertEqual(moderate.diagnostics.exitReason, .quietSettled)
+        XCTAssertGreaterThanOrEqual(Float(high.diagnostics.keyUpSnrDb), constants.highSnrDb)
+        XCTAssertLessThanOrEqual(Float(high.diagnostics.tailMaxDb), constants.highSnrTailPeakCapDb)
+        XCTAssertGreaterThanOrEqual(Float(moderate.diagnostics.keyUpSnrDb), constants.trustSnrDb)
+        XCTAssertLessThan(Float(moderate.diagnostics.keyUpSnrDb), constants.highSnrDb)
+        XCTAssertGreaterThan(Float(moderate.diagnostics.tailMaxDb), constants.highSnrTailPeakCapDb)
+
+        XCTAssertGreaterThanOrEqual(moderate.elapsedMs, 240)
+        XCTAssertLessThan(high.elapsedMs + 80, moderate.elapsedMs)
     }
 
     @MainActor
