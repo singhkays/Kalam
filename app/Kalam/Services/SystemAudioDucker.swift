@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import IOKit.audio
 import OSLog
 
 // Float clamp helper
@@ -18,9 +19,14 @@ final class SystemAudioDucker {
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "SystemAudioDucker")
     private let capabilitiesProvider: () -> RuntimeCapabilities
 
+    typealias RouteChange = @MainActor @Sendable () -> Void
+    typealias CancelObservation = @MainActor () -> Void
+
     struct VolumeIO {
         var defaultOutput: @MainActor () -> AudioDeviceID = SystemAudioDucker.getDefaultOutputDevice
         var uid: @MainActor (AudioDeviceID) -> String? = AudioDeviceDebug.deviceUID(for:)
+        var speakerSource: @MainActor (AudioDeviceID) -> UInt32? = SystemAudioDucker.getSpeakerSource
+        var observe: @MainActor (AudioDeviceID?, @escaping RouteChange) -> CancelObservation? = SystemAudioDucker.observeRoute
         var read: @MainActor (AudioDeviceID) -> Float? = SystemAudioDucker.getVirtualMainVolume
         var write: @MainActor (AudioDeviceID, Float) -> Bool = SystemAudioDucker.setVirtualMainVolume
     }
@@ -41,10 +47,15 @@ final class SystemAudioDucker {
     private struct DuckedOutput {
         let id: AudioDeviceID
         let uid: String
+        let source: UInt32
         let previousVolume: Float
     }
 
     private var duckedOutput: DuckedOutput?
+    private var isActive = false
+    private var observedDevice: AudioDeviceID?
+    private var cancelDefault: CancelObservation?
+    private var cancelSource: CancelObservation?
 
     func initialize() {
         let capabilities = capabilitiesProvider()
@@ -55,26 +66,134 @@ final class SystemAudioDucker {
     }
     
     func startDucking() {
-        guard duckedOutput == nil, isEnabled() else { return }
-        let device = volume.defaultOutput()
-        guard device != kAudioObjectUnknown,
-              let uid = volume.uid(device),
-              let previous = volume.read(device), previous > 0,
-              volume.write(device, 0) else { return }
+        guard !isActive, isEnabled() else { return }
+        isActive = true
+        cancelDefault = volume.observe(nil) { [weak self] in self?.refreshRoute() }
+        refreshRoute()
+    }
 
-        duckedOutput = DuckedOutput(id: device, uid: uid, previousVolume: previous)
+    private func refreshRoute() {
+        // Queued callbacks carry no device or volume from an earlier route.
+        guard isActive else { return }
+        let device = volume.defaultOutput()
+        if observedDevice != device {
+            cancelSource?()
+            cancelSource = nil
+            observedDevice = device
+            if device != kAudioObjectUnknown {
+                cancelSource = volume.observe(device) { [weak self] in self?.refreshRoute() }
+            }
+            restoreIfUnchanged()
+        }
+        // Duplicate notifications must not undo a user's volume change. Keep
+        // the saved level if a jack temporarily masks this device's speakers.
+        guard duckedOutput == nil, device != kAudioObjectUnknown,
+              let source = volume.speakerSource(device),
+              let uid = volume.uid(device),
+              let previous = volume.read(device), previous > 0 else { return }
+
+        let output = DuckedOutput(id: device, uid: uid, source: source, previousVolume: previous)
+        // HAL reads and writes are separate calls. Revalidate after reading the level.
+        guard volume.defaultOutput() == device, stillMatches(output), volume.write(device, 0) else { return }
+        duckedOutput = output
         if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Muted system volume for recording") }
     }
 
     func stopDucking() {
+        isActive = false
+        cancelDefault?()
+        cancelDefault = nil
+        cancelSource?()
+        cancelSource = nil
+        observedDevice = nil
+        restoreIfUnchanged()
+    }
+
+    private func restoreIfUnchanged() {
         guard let output = duckedOutput else { return }
         duckedOutput = nil
         // A reused or unavailable device ID and a user-adjusted volume
         // each invalidate the restore.
-        guard volume.uid(output.id) == output.uid, volume.read(output.id) == 0 else { return }
+        guard volume.read(output.id) == 0, stillMatches(output) else { return }
         if volume.write(output.id, output.previousVolume), KalamDiagnosticFlags.verboseAudio {
             Self.logger.debug("Restored system volume after recording")
         }
+    }
+
+    private func stillMatches(_ output: DuckedOutput) -> Bool {
+        volume.uid(output.id) == output.uid && volume.speakerSource(output.id) == output.source
+    }
+
+    // MARK: - Output routes
+
+    // Built-in also covers wired headphones. Prefer the selected output source
+    // and reject conflicting terminal evidence. Some drivers expose only a
+    // stream terminal, using either CoreAudio FourCCs or IOAudio USB codes.
+    private static let speakerTransports = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB]
+    private static let speakerTerminals = [
+        kAudioStreamTerminalTypeSpeaker, UInt32(OUTPUT_SPEAKER),
+        UInt32(OUTPUT_DESKTOP_SPEAKER), UInt32(OUTPUT_ROOM_SPEAKER)
+    ]
+
+    static func speakerSource(transport: UInt32, source: UInt32?, terminal: UInt32?) -> UInt32? {
+        guard speakerTransports.contains(transport) else { return nil }
+        if let terminal, terminal != kAudioStreamTerminalTypeUnknown, !speakerTerminals.contains(terminal) {
+            return nil
+        }
+        if let source {
+            guard source == UInt32(kIOAudioOutputPortSubTypeInternalSpeaker) ||
+                  source == UInt32(kIOAudioOutputPortSubTypeExternalSpeaker) else { return nil }
+            return source
+        }
+        guard let terminal, speakerTerminals.contains(terminal) else { return nil }
+        return terminal
+    }
+
+    private static func getSpeakerSource(_ device: AudioDeviceID) -> UInt32? {
+        let output = kAudioDevicePropertyScopeOutput
+        let global = kAudioObjectPropertyScopeGlobal
+        guard let transport = scalar(device, kAudioDevicePropertyTransportType, global),
+              speakerTransports.contains(transport) else { return nil }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource, mScope: output, mElement: 0)
+        let source: UInt32?
+        if AudioObjectHasProperty(device, &address) {
+            guard let selected = scalar(device, address.mSelector, output) else { return nil }
+            source = selected
+        } else {
+            source = nil
+        }
+        // A mixed or multi-stream device has no unambiguous speaker endpoint.
+        guard let stream = scalar(device, kAudioDevicePropertyStreams, output) else { return nil }
+        let terminal = scalar(stream, kAudioStreamPropertyTerminalType, global)
+        return speakerSource(transport: transport, source: source, terminal: terminal)
+    }
+
+    private static func scalar(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                               _ scope: AudioObjectPropertyScope) -> UInt32? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: 0)
+        var size: UInt32 = 0
+        var value: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr,
+              size == MemoryLayout<UInt32>.size,
+              AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr,
+              size == MemoryLayout<UInt32>.size else { return nil }
+        return value
+    }
+
+    // nil observes the system default. A device observes its output jack.
+    private static func observeRoute(_ device: AudioDeviceID?, changed: @escaping RouteChange) -> CancelObservation? {
+        let object = device ?? AudioObjectID(kAudioObjectSystemObject)
+        var address = AudioObjectPropertyAddress(
+            mSelector: device == nil ? kAudioHardwarePropertyDefaultOutputDevice : kAudioDevicePropertyDataSource,
+            mScope: device == nil ? kAudioObjectPropertyScopeGlobal : kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            Task { @MainActor in changed() }
+        }
+        guard AudioObjectHasProperty(object, &address),
+              AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr else { return nil }
+        return { AudioObjectRemovePropertyListenerBlock(object, &address, .main, block) }
     }
 
     // MARK: - CoreAudio Volume Helpers

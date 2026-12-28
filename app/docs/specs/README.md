@@ -209,3 +209,12 @@ search formatting and the requirement for a full baseline before verification.
 `PasteServiceTier1Tests.testCaretContextModel` exercises the input combinations
 against the worker and definitive refusal path. The unreadable-value success
 test checks that a usable slice still leaves delivery unconfirmed.
+
+## Speaker-only muting ([SpeakerDucking.tla](SpeakerDucking.tla))
+
+The model covers starting and stopping dictation, changing the output, and
+adjusting speaker volume manually. Only the speaker route may receive a volume
+write. Leaving it restores the saved level if the user has left it at zero.
+[SystemAudioDuckerTests](../../KalamTests/SystemAudioDuckerTests.swift) replay
+the model against the ducker and separately exercise jack changes, reused device
+IDs, failed writes, and notifications arriving after stop.

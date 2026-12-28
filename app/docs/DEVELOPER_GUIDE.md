@@ -88,7 +88,7 @@ Core files:
 - `Services/AudioDeviceMonitor.swift`
   - CoreAudio input listeners defer graph rebuilds during recording and finish captured audio if the active input stops
 - `Services/SystemAudioDucker.swift`
-  - CoreAudio virtual-main-volume ducking restores the original output only while it still has Kalam’s muted volume
+  - Follows the default output and its selected source during dictation. Mutes only confirmed speakers and respects manual volume changes.
 - `Services/HotkeyListener.swift` / `Services/CarbonHotkeyRegistrar.swift`
   - Exclusive Carbon registration for key chords, AppKit monitoring for modifier-only shortcuts, and balanced PTT press and release callbacks
 - `Services/HotkeyRegistrationController.swift`
@@ -245,6 +245,12 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    `currentTime < 0.16 s`) every 20 ms up to a total of 600 ms so `Pop.aiff`'s silent
    tail does not stall speaker ducking. Stopping cancels the wait. Bluetooth starts
    leave audio output untouched.
+   After the cue, Kalam checks the default output and watches for device and
+   source changes, including a headphone jack changing on the same device.
+   It mutes only built-in or USB outputs that CoreAudio identifies as speakers.
+   Headphones and ambiguous routes keep their volume. When leaving a speaker
+   or ending dictation, Kalam restores its saved level only if the device UID
+   and speaker source still match and the volume is still zero.
 
 While recording, Kalam watches the input device bound to the graph. A
 topology change leaves a live capture running. If the input stops, Kalam
