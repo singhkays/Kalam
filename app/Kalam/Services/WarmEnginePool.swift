@@ -84,7 +84,25 @@ final class WarmEnginePool: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _spare: PreparedGraph?
+    /// Retired graphs drained serially on `lifecycleQueue` outside `lock` so
+    /// framework teardown never blocks callers, holds `lock`, or deadlocks on
+    /// destructor re-entry. FIFO queue avoids single-slot traps under bursts.
+    private var retired: [PreparedGraph] = []
     private var pendingRebuild: WarmEnginePoolCancellable?
+    private var scheduleTicket: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private var request: BuildRequest?
+    private var workerQueued = false
+
+    private enum BuildRequest {
+        case resolve
+        case uid(String?)
+    }
+
+    private let lifecycleQueue = DispatchQueue(
+        label: "singhkays.Kalam.WarmEnginePool.lifecycle",
+        qos: .utility
+    )
 
     // MARK: - Recording gate (built-in stall hardening)
 
@@ -100,9 +118,127 @@ final class WarmEnginePool: @unchecked Sendable {
     /// Flushed by `setRecordingActive(false)` once the engine has stopped.
     private var _deferredRefillNeeded = false
 
-    private var spare: PreparedGraph? {
-        get { lock.lock(); defer { lock.unlock() }; return _spare }
-        set { lock.lock(); _spare = newValue; lock.unlock() }
+    deinit {
+        var cancel: WarmEnginePoolCancellable?
+        var leftover: [PreparedGraph] = []
+        lock.lock()
+        cancel = pendingRebuild
+        pendingRebuild = nil
+        leftover = retired
+        retired.removeAll()
+        if let current = _spare {
+            leftover.append(current)
+            _spare = nil
+        }
+        lock.unlock()
+        cancel?.cancel()
+        leftover.removeAll()
+    }
+
+    /// Must be called with `lock` held.
+    private func enqueueLocked() {
+        guard !workerQueued else { return }
+        workerQueued = true
+        lifecycleQueue.async { [self] in
+            while autoreleasepool(invoking: { self.processOne() }) {}
+        }
+    }
+
+    /// Runs exclusively on `lifecycleQueue`. Releases retired graphs before
+    /// constructing new ones, drops all displaced/rejected graphs outside
+    /// `lock`, and fences publication against `epoch` and `_isRecordingActive`.
+    private func processOne() -> Bool {
+        var dead: PreparedGraph?
+        lock.lock()
+        if !retired.isEmpty {
+            dead = retired.removeFirst()
+            lock.unlock()
+            dead = nil
+            return true
+        }
+        guard let next = request else {
+            workerQueued = false
+            lock.unlock()
+            return false
+        }
+        request = nil
+        let buildEpoch = epoch
+        if _isRecordingActive {
+            if _spare == nil { _deferredRefillNeeded = true }
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        guard permissionCheck() else {
+            if KalamDiagnosticFlags.verboseAudio {
+                logger.debug("WarmEnginePool build skipped: mic permission not authorized")
+            }
+            return true
+        }
+
+        let target: String?
+        switch next {
+        case .resolve:
+            target = currentDeviceProvider()
+        case .uid(let uid):
+            target = uid
+        }
+
+        lock.lock()
+        if buildEpoch != epoch || _isRecordingActive {
+            if _isRecordingActive && _spare == nil { _deferredRefillNeeded = true }
+            lock.unlock()
+            return true
+        }
+        if let current = _spare, current.deviceUID == target {
+            lock.unlock()
+            if KalamDiagnosticFlags.verboseAudio {
+                logger.debug("WarmEnginePool build skipped: matching spare already fresh")
+            }
+            return true
+        }
+        lock.unlock()
+
+        do {
+            let built = try graphFactory(target)
+            if built.engine.isRunning {
+                logger.warning("WarmEnginePool factory returned RUNNING engine — stopping (invariant violation)")
+                built.engine.stop()
+            }
+            guard permissionCheck() else {
+                withExtendedLifetime(built) {}
+                return true
+            }
+            var candidate: PreparedGraph? = PreparedGraph(
+                deviceUID: target,
+                engine: built.engine,
+                converter: built.converter,
+                converterInputSampleRate: built.converterInputSampleRate,
+                converterInputChannelCount: built.converterInputChannelCount,
+                boundDeviceID: built.boundDeviceID,
+                inputFormat: built.inputFormat,
+                inspectsLiveHardware: built.inspectsLiveHardware
+            )
+            var installed = false
+            lock.lock()
+            if buildEpoch == epoch && !_isRecordingActive {
+                swap(&_spare, &candidate)
+                _deferredRefillNeeded = false
+                installed = true
+            } else if _isRecordingActive && _spare == nil {
+                _deferredRefillNeeded = true
+            }
+            lock.unlock()
+            // Release any displaced old spare or rejected candidate outside `lock`.
+            candidate = nil
+            if installed && KalamDiagnosticFlags.verboseAudio {
+                logger.debug("WarmEnginePool spare READY")
+            }
+        } catch {
+            logger.warning("WarmEnginePool build failed code=\((error as NSError).code, privacy: .public)")
+        }
+        return true
     }
 
     // MARK: - Init
@@ -184,95 +320,68 @@ final class WarmEnginePool: @unchecked Sendable {
     /// session's ownership (the fire-time guard re-defers if a press wins the
     /// 250 ms debounce race anyway).
     func setRecordingActive(_ active: Bool) {
-        var shouldFlush = false
         lock.lock()
         _isRecordingActive = active
         if active {
-            if pendingRebuild != nil {
-                pendingRebuild?.cancel()
-                pendingRebuild = nil
-                if _spare == nil { _deferredRefillNeeded = true }
-            } else if _spare == nil {
-                _deferredRefillNeeded = true
-            }
-        } else {
-            if _deferredRefillNeeded && _spare == nil && pendingRebuild == nil {
-                _deferredRefillNeeded = false
-                shouldFlush = true
-            } else if _spare != nil {
-                _deferredRefillNeeded = false
-            }
+            epoch &+= 1
+            scheduleTicket &+= 1
+            request = nil
+            let cancel = pendingRebuild
+            pendingRebuild = nil
+            if _spare == nil { _deferredRefillNeeded = true }
+            lock.unlock()
+            cancel?.cancel()
+            return
+        }
+        let shouldFlush = _deferredRefillNeeded && _spare == nil && pendingRebuild == nil && request == nil
+        if shouldFlush || _spare != nil {
+            _deferredRefillNeeded = false
         }
         lock.unlock()
         if shouldFlush { scheduleRebuild() }
     }
 
-    /// Permission-gated prewarm for a specific UID. Synchronous on the caller
-    /// (MainActor) for test determinism; production factory does `prepare()` only.
+    /// Permission-gated prewarm for a specific UID. Enqueues serialized
+    /// construction on `lifecycleQueue` so callers never block on CoreAudio
+    /// graph creation or teardown.
     func prewarm(for deviceUID: String?) {
-        guard permissionCheck() else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm skipped: mic permission not authorized") }
-            return
-        }
-        let target = deviceUID ?? currentDeviceProvider()
         lock.lock()
-        let recording = _isRecordingActive
-        let alreadyFresh = _spare?.deviceUID == target
-        if recording && !alreadyFresh { _deferredRefillNeeded = true }
-        lock.unlock()
-        if recording {
+        if _isRecordingActive {
+            if deviceUID == nil || _spare?.deviceUID != deviceUID {
+                _deferredRefillNeeded = true
+            }
+            lock.unlock()
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm deferred: recording active") }
             return
         }
-        if let s = spare, s.deviceUID == target {
+        if let uid = deviceUID, _spare?.deviceUID == uid, request == nil {
+            lock.unlock()
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool prewarm skipped: matching spare already fresh") }
             return
         }
-        buildAndInstallSpare(for: target, context: "prewarm", successVerb: "spare READY")
-    }
-
-    private func buildAndInstallSpare(for target: String?, context: String, successVerb: String) {
-        do {
-            let built = try graphFactory(target)
-            if built.engine.isRunning {
-                logger.warning("WarmEnginePool factory returned RUNNING engine — stopping (invariant violation)")
-                built.engine.stop()
-            }
-            spare = PreparedGraph(
-                deviceUID: target,
-                engine: built.engine,
-                converter: built.converter,
-                converterInputSampleRate: built.converterInputSampleRate,
-                converterInputChannelCount: built.converterInputChannelCount,
-                boundDeviceID: built.boundDeviceID,
-                inputFormat: built.inputFormat,
-                inspectsLiveHardware: built.inspectsLiveHardware
-            )
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool \(successVerb, privacy: .public)") }
-        } catch {
-            logger.warning("WarmEnginePool \(context, privacy: .public) failed code=\((error as NSError).code, privacy: .public)")
-        }
+        epoch &+= 1
+        scheduleTicket &+= 1
+        let cancel = pendingRebuild
+        pendingRebuild = nil
+        request = deviceUID.map { .uid($0) } ?? .resolve
+        enqueueLocked()
+        lock.unlock()
+        cancel?.cancel()
     }
 
     func prewarmNext() {
-        prewarm(for: currentDeviceProvider())
+        prewarm(for: nil)
     }
 
     func isFresh(for deviceUID: String?) -> Bool {
-        spare?.deviceUID == deviceUID
+        lock.lock()
+        defer { lock.unlock() }
+        return _spare != nil && _spare?.deviceUID == deviceUID
     }
 
     @discardableResult
     func take(for deviceUID: String?) -> PreparedGraph? {
-        guard let s = spare else { return nil }
-        guard s.deviceUID == deviceUID else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool take skipped: spare does not match requested input") }
-            return nil
-        }
-        spare = nil
-        if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool consumed spare, scheduling refill") }
-        scheduleRebuild()
-        return s
+        takeIfFresh(for: deviceUID)
     }
 
     /// Single-resolution take for callers that already know the UID (K-61):
@@ -282,12 +391,18 @@ final class WarmEnginePool: @unchecked Sendable {
     /// previously silent) and the caller builds inline.
     @discardableResult
     func takeIfFresh(for uid: String?) -> PreparedGraph? {
-        let current = spare
-        guard let graph = current, graph.deviceUID == uid else {
-            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool miss: building inline hadSpare=\(current != nil, privacy: .public)") }
+        var adopted: PreparedGraph?
+        var hadSpare = false
+        lock.lock()
+        hadSpare = (_spare != nil)
+        if let current = _spare, current.deviceUID == uid {
+            swap(&_spare, &adopted)
+        }
+        lock.unlock()
+        guard let graph = adopted else {
+            if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool miss: building inline hadSpare=\(hadSpare, privacy: .public)") }
             return nil
         }
-        spare = nil
         if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool consumed spare, scheduling refill") }
         scheduleRebuild()
         return graph
@@ -300,12 +415,22 @@ final class WarmEnginePool: @unchecked Sendable {
     }
 
     func invalidate(reason: String) {
-        let hadSpare = spare != nil
-        spare = nil
+        var hadSpare = false
+        var cancel: WarmEnginePoolCancellable?
         lock.lock()
-        pendingRebuild?.cancel()
+        epoch &+= 1
+        scheduleTicket &+= 1
+        request = nil
+        cancel = pendingRebuild
         pendingRebuild = nil
+        if let current = _spare {
+            hadSpare = true
+            _spare = nil
+            retired.append(current)
+            enqueueLocked()
+        }
         lock.unlock()
+        cancel?.cancel()
         if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool invalidated reason=\(reason, privacy: .public) hadSpare=\(hadSpare, privacy: .public)") }
         scheduleRebuild()
     }
@@ -320,12 +445,10 @@ final class WarmEnginePool: @unchecked Sendable {
     /// used device (proven live 2026-10-01: second consecutive BT press still
     /// missed, spare still USB).
     func ensureSpare(for uid: String?) {
-        if spare?.deviceUID == uid { return }
         lock.lock()
-        let pending = pendingRebuild != nil
+        let needed = _spare != nil ? _spare?.deviceUID != uid : (pendingRebuild == nil && request == nil)
         lock.unlock()
-        if spare == nil && pending { return } // refill in flight — trust it
-        scheduleRebuild()
+        if needed { scheduleRebuild() }
     }
 
     // MARK: - Internals
@@ -335,19 +458,28 @@ final class WarmEnginePool: @unchecked Sendable {
         // Mid-hold deferral: never construct/bind a second engine on the live
         // device while it is streaming. Remember the need; the recording-end
         // flush (`setRecordingActive(false)`) rebuilds once the engine stops.
+        scheduleTicket &+= 1
+        let ticket = scheduleTicket
+        let previous = pendingRebuild
+        pendingRebuild = nil
         if _isRecordingActive {
             _deferredRefillNeeded = true
-            pendingRebuild?.cancel()
-            pendingRebuild = nil
             lock.unlock()
+            previous?.cancel()
             if KalamDiagnosticFlags.verboseAudio { logger.debug("WarmEnginePool rebuild deferred: recording active") }
             return
         }
-        pendingRebuild?.cancel()
         lock.unlock()
-        let c = scheduler(debounceInterval) { [weak self] in
+        previous?.cancel()
+
+        let scheduled = scheduler(debounceInterval) { [weak self] in
             guard let self else { return }
             self.lock.lock()
+            guard self.scheduleTicket == ticket else {
+                self.lock.unlock()
+                return
+            }
+            self.scheduleTicket &+= 1
             self.pendingRebuild = nil
             // Fire-time guard: a press won the debounce race (take flushed at
             // stop, new hold started within 250 ms). Re-defer instead of
@@ -357,18 +489,22 @@ final class WarmEnginePool: @unchecked Sendable {
                 self.lock.unlock()
                 return
             }
+            self.request = .resolve
+            self.enqueueLocked()
             self.lock.unlock()
-            guard self.permissionCheck() else {
-                if KalamDiagnosticFlags.verboseAudio { self.logger.debug("WarmEnginePool rebuild skipped: not authorized") }
-                return
-            }
-            let target = self.currentDeviceProvider()
-            if self.spare?.deviceUID == target { return }
-            self.buildAndInstallSpare(for: target, context: "rebuild", successVerb: "rebuilt spare")
         }
+
         lock.lock()
-        pendingRebuild = c
+        let stillCurrent = (scheduleTicket == ticket && !_isRecordingActive)
+        if stillCurrent {
+            pendingRebuild = scheduled
+        } else if _isRecordingActive && _spare == nil {
+            _deferredRefillNeeded = true
+        }
         lock.unlock()
+        if !stillCurrent {
+            scheduled.cancel()
+        }
     }
 
     // MARK: - UID mapping helper
@@ -543,8 +679,23 @@ final class WarmEnginePool: @unchecked Sendable {
 
     // MARK: - Test hooks
 
-    var spareForTesting: PreparedGraph? { spare }
+    var spareForTesting: PreparedGraph? { lock.lock(); defer { lock.unlock() }; return _spare }
     var hasPendingRebuildForTesting: Bool { lock.lock(); defer { lock.unlock() }; return pendingRebuild != nil }
     var deferredRefillNeededForTesting: Bool { lock.lock(); defer { lock.unlock() }; return _deferredRefillNeeded }
-    func setSpareForTesting(_ graph: PreparedGraph?) { spare = graph }
+    func setSpareForTesting(_ graph: PreparedGraph?) {
+        lock.lock()
+        epoch &+= 1
+        if let current = _spare {
+            _spare = nil
+            retired.append(current)
+            enqueueLocked()
+        }
+        _spare = graph
+        lock.unlock()
+    }
+    #if DEBUG
+    func waitForLifecycleIdleForTesting() {
+        lifecycleQueue.sync {}
+    }
+    #endif
 }

@@ -1,5 +1,7 @@
 import XCTest
 import AVFoundation
+import ObjectiveC
+import os
 @testable import Kalam_test
 
 // MARK: - Fake clock for WarmEnginePool coalescing tests
@@ -97,9 +99,18 @@ final class WarmEnginePoolTests: XCTestCase {
         return (pool, c, counter)
     }
 
-    private final class Counter {
-        var count = 0
-        var lastUID: String? = nil
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _count = 0
+        private var _lastUID: String? = nil
+        var count: Int {
+            get { lock.lock(); defer { lock.unlock() }; return _count }
+            set { lock.lock(); _count = newValue; lock.unlock() }
+        }
+        var lastUID: String? {
+            get { lock.lock(); defer { lock.unlock() }; return _lastUID }
+            set { lock.lock(); _lastUID = newValue; lock.unlock() }
+        }
     }
 
     // MARK: - take-invalidates
@@ -107,6 +118,7 @@ final class WarmEnginePoolTests: XCTestCase {
     func testTakeInvalidates() {
         let (pool, _, counter) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1)
         XCTAssertTrue(pool.isFresh(for: "A"))
 
@@ -123,6 +135,7 @@ final class WarmEnginePoolTests: XCTestCase {
     func testTakeStaleReturnsNilAndPreservesSpare() {
         let (pool, _, _) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertTrue(pool.isFresh(for: "A"))
 
         let stale = pool.take(for: "B")
@@ -140,6 +153,7 @@ final class WarmEnginePoolTests: XCTestCase {
     func testPermissionGatePrewarmNoOp() {
         let (pool, _, counter) = makePool(currentUID: "A", permission: false)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 0, "factory must not be called when not authorized")
         XCTAssertNil(pool.spareForTesting)
         XCTAssertFalse(pool.isFresh(for: "A"))
@@ -154,6 +168,7 @@ final class WarmEnginePoolTests: XCTestCase {
         XCTAssertNil(pool.spareForTesting, "invalidate must clear spare")
         XCTAssertEqual(c.pendingCount(), 1)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         // Factory must not have been called; spare stays nil
         XCTAssertEqual(counter.count, 0)
         XCTAssertNil(pool.spareForTesting)
@@ -177,11 +192,13 @@ final class WarmEnginePoolTests: XCTestCase {
         XCTAssertEqual(c.pendingCount(), 1, "burst must coalesce to one pending rebuild")
         XCTAssertEqual(counter.count, 0, "factory not yet called before debounce fires")
         c.advance(by: 0.10)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 0, "still within debounce window")
         // Invalidate again inside window should reschedule
         pool.invalidate(reason: "d")
         XCTAssertEqual(c.pendingCount(), 1)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "exactly one rebuild per burst")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -213,6 +230,7 @@ final class WarmEnginePoolTests: XCTestCase {
         }
         XCTAssertEqual(clock.pendingCount(), 1)
         clock.advance(by: 0.25)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "burst must produce exactly one rebuild, trailing edge")
         // After burst, a new burst should produce another single rebuild
         current = "C"
@@ -220,6 +238,7 @@ final class WarmEnginePoolTests: XCTestCase {
         pool.invalidate(reason: "next-burst-2")
         XCTAssertEqual(clock.pendingCount(), 1)
         clock.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 2, "second burst must produce exactly one more rebuild")
     }
 
@@ -227,14 +246,17 @@ final class WarmEnginePoolTests: XCTestCase {
         let clock = FakeClock()
         let (pool, c, counter) = makePool(currentUID: "A", clock: clock)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1)
         counter.count = 0
         _ = pool.take(for: "A")
         XCTAssertNil(pool.spareForTesting)
         XCTAssertEqual(c.pendingCount(), 1, "take must schedule a debounced refill")
         c.advance(by: 0.10)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 0)
         c.advance(by: 0.20)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "refill fires after debounce, exactly once")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -242,6 +264,7 @@ final class WarmEnginePoolTests: XCTestCase {
     func testMicIndicatorInvariant_NeverStartsEngineWhileIdle() {
         let (pool, _, _) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let spare = pool.spareForTesting
         XCTAssertNotNil(spare)
         XCTAssertFalse(spare!.engine.isRunning, "idle spare must never be running (mic glyph invariant)")
@@ -251,8 +274,10 @@ final class WarmEnginePoolTests: XCTestCase {
         let clock = FakeClock()
         let (pool2, c2, _) = makePool(currentUID: "A", clock: clock)
         pool2.prewarm(for: "A")
+        pool2.waitForLifecycleIdleForTesting()
         pool2.invalidate(reason: "test2")
         c2.advance(by: 0.30)
+        pool2.waitForLifecycleIdleForTesting()
         if let s2 = pool2.spareForTesting {
             XCTAssertFalse(s2.engine.isRunning)
         } else {
@@ -264,7 +289,9 @@ final class WarmEnginePoolTests: XCTestCase {
     func testPoolHoldsOneSpareOnly() {
         let (pool, _, _) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         pool.prewarm(for: "B")
+        pool.waitForLifecycleIdleForTesting()
         // Second prewarm should overwrite, not accumulate
         XCTAssertTrue(pool.isFresh(for: "B") || pool.isFresh(for: "A"), "pool holds one; second prewarm overwrites")
         XCTAssertNotNil(pool.spareForTesting)
@@ -307,9 +334,11 @@ final class WarmEnginePoolTests: XCTestCase {
     func testEnsureSpareNoOpWhenFresh() {
         let (pool, c, counter) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let builds = counter.count
         pool.ensureSpare(for: "A")
         c.advance(by: 1.0)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, builds, "fresh spare must not schedule a rebuild")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -319,8 +348,10 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "B", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         pool.ensureSpare(for: "B")
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.lastUID, "B", "rebuild must target the just-used device")
         XCTAssertTrue(pool.isFresh(for: "B"))
     }
@@ -329,10 +360,12 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         _ = pool.take(for: "A") // consumes; schedules refill (pending)
         let builds = counter.count
         pool.ensureSpare(for: "B") // spare nil + pending → trust it
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, builds + 1, "exactly one refill build, no double schedule")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -343,10 +376,12 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let builds = counter.count
         XCTAssertNotNil(pool.takeIfFresh(for: "A"))
         XCTAssertNil(pool.spareForTesting)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, builds + 1)
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -354,6 +389,7 @@ final class WarmEnginePoolTests: XCTestCase {
     func testTakeIfFreshMissPreservesSpareAndSchedulesNothing() {
         let (pool, _, _) = makePool(currentUID: "A")
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertNil(pool.takeIfFresh(for: "B"), "mismatch must miss")
         XCTAssertTrue(pool.isFresh(for: "A"), "miss must not consume the spare")
         XCTAssertFalse(pool.hasPendingRebuildForTesting, "miss schedules nothing (convergence is ensureSpare's job)")
@@ -377,6 +413,7 @@ final class WarmEnginePoolTests: XCTestCase {
             scheduler: { _, _ in FakeCancellable({}) }
         )
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertNotNil(pool.takeIfFresh(for: "A"))
         XCTAssertNil(pool.takeIfFresh(for: "A"), "second take: spare already consumed")
     }
@@ -387,16 +424,19 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1)
         pool.setRecordingActive(true)
         _ = pool.take(for: "A")
         XCTAssertNil(pool.spareForTesting)
         c.advance(by: 1.0)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "refill must not build while recording")
         XCTAssertTrue(pool.deferredRefillNeededForTesting)
         XCTAssertFalse(pool.hasPendingRebuildForTesting)
         pool.setRecordingActive(false)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 2, "idle flush must rebuild exactly once")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -405,13 +445,16 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         _ = pool.take(for: "A") // schedules refill while idle
         pool.setRecordingActive(true) // press lands inside the debounce window
         XCTAssertFalse(pool.hasPendingRebuildForTesting, "going active must cancel the pending refill")
         c.advance(by: 1.0)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "cancelled refill must never fire mid-hold")
         pool.setRecordingActive(false)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 2)
     }
 
@@ -420,10 +463,12 @@ final class WarmEnginePoolTests: XCTestCase {
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.setRecordingActive(true)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 0, "prewarm must not construct mid-hold")
         XCTAssertNil(pool.spareForTesting)
         pool.setRecordingActive(false)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, 1, "deferred prewarm flushes on idle")
         XCTAssertTrue(pool.isFresh(for: "A"))
     }
@@ -432,14 +477,17 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, counter) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let builds = counter.count
         pool.setRecordingActive(true)
         pool.invalidate(reason: "deviceChange")
         XCTAssertNil(pool.spareForTesting, "invalidate still clears the spare")
         c.advance(by: 1.0)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, builds, "rebuild must wait for idle")
         pool.setRecordingActive(false)
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertEqual(counter.count, builds + 1)
     }
 
@@ -448,6 +496,7 @@ final class WarmEnginePoolTests: XCTestCase {
         let c = FakeClock()
         let (pool, _, _) = makePool(currentUID: "A", clock: c)
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let recorder = AudioRecorder()
 
         // 1. Initial prepare (isPrepared == false) adopts the fresh spare.
@@ -456,6 +505,7 @@ final class WarmEnginePoolTests: XCTestCase {
 
         // Refill the spare while idle.
         c.advance(by: 0.30)
+        pool.waitForLifecycleIdleForTesting()
         XCTAssertTrue(pool.isFresh(for: "A"))
 
         // 2. Steady-state same-device prepare skips reconfigure and leaves spare intact.
@@ -562,6 +612,7 @@ final class WarmEnginePoolTests: XCTestCase {
                 scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
             )
             pool.prewarm(for: "usb-c920")
+            pool.waitForLifecycleIdleForTesting()
             let recorder = AudioRecorder()
             XCTAssertThrowsError(
                 try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool),
@@ -589,6 +640,7 @@ final class WarmEnginePoolTests: XCTestCase {
                 scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
             )
             pool.prewarm(for: "usb-c920")
+            pool.waitForLifecycleIdleForTesting()
             let recorder = AudioRecorder()
             XCTAssertThrowsError(
                 try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool),
@@ -616,9 +668,315 @@ final class WarmEnginePoolTests: XCTestCase {
                 scheduler: { delay, work in clock.scheduler(delay: delay, work: work) }
             )
             pool.prewarm(for: "usb-c920")
+            pool.waitForLifecycleIdleForTesting()
             let recorder = AudioRecorder()
             try recorder.prepare(preferredInputDeviceID: nonexistentDeviceID, preferredUID: "usb-c920", warmPool: pool)
             XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, nonexistentDeviceID)
         }
+    }
+
+    // MARK: - Concurrency & lifecycle hardening regressions (Build 18 lifecycle audit)
+
+    private nonisolated(unsafe) static var deinitProbeKey: UInt8 = 0
+
+    private final class DeinitProbe {
+        private let onDeinit: () -> Void
+        init(_ onDeinit: @escaping () -> Void) { self.onDeinit = onDeinit }
+        deinit { onDeinit() }
+    }
+
+    private func attachDeinitProbe(to engine: AVAudioEngine, _ onDeinit: @escaping () -> Void) {
+        let probe = DeinitProbe(onDeinit)
+        withUnsafePointer(to: &Self.deinitProbeKey) { key in
+            objc_setAssociatedObject(engine, key, probe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+    }
+
+    private final class ConcurrentScheduler: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "WarmEnginePoolTests.scheduler", qos: .utility, attributes: .concurrent)
+
+        func schedule(delay: TimeInterval, work: @escaping () -> Void) -> WarmEnginePoolCancellable {
+            let item = DispatchWorkItem(block: work)
+            queue.async(execute: item)
+            return item
+        }
+    }
+
+    func testInvalidateDoesNotBlockCallerOrDeadlockOnReentryDuringEngineDeinit() {
+        let deinitEntered = DispatchSemaphore(value: 0)
+        let allowDeinitFinish = DispatchSemaphore(value: 0)
+        let invalidateReturned = DispatchSemaphore(value: 0)
+        let isFreshReturned = DispatchSemaphore(value: 0)
+        let reentrySucceeded = OSAllocatedUnfairLock(initialState: false)
+
+        let pool = WarmEnginePool(
+            debounceInterval: 0.25,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in AVAudioEngine() },
+            scheduler: { _, _ in FakeCancellable({}) }
+        )
+
+        let engineFactory: () -> AVAudioEngine = {
+            autoreleasepool {
+                let e = AVAudioEngine()
+                self.attachDeinitProbe(to: e) { [weak pool] in
+                    deinitEntered.signal()
+                    // Re-entering pool read during teardown deadlocks when the spare
+                    // setter drops the displaced engine while holding `lock`.
+                    _ = pool?.isFresh(for: "A")
+                    reentrySucceeded.withLock { $0 = true }
+                    _ = allowDeinitFinish.wait(timeout: .now() + 2.0)
+                }
+                return e
+            }
+        }
+        autoreleasepool {
+            pool.setSpareForTesting(WarmEnginePool.PreparedGraph(deviceUID: "A", engine: engineFactory()))
+        }
+
+        // Always invoke on a helper thread so the broken implementation fails
+        // fast on timeout instead of hanging the test runner.
+        DispatchQueue.global(qos: .userInitiated).async {
+            pool.invalidate(reason: "deviceChange")
+            invalidateReturned.signal()
+        }
+
+        XCTAssertEqual(deinitEntered.wait(timeout: .now() + 2.0), .success, "displaced engine must begin deinit")
+        let invalidateResult = invalidateReturned.wait(timeout: .now() + 0.25)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = pool.isFresh(for: "A")
+            isFreshReturned.signal()
+        }
+        let freshResult = isFreshReturned.wait(timeout: .now() + 0.25)
+
+        allowDeinitFinish.signal()
+
+        XCTAssertEqual(invalidateResult, .success, "invalidate must not block on engine deinit")
+        XCTAssertEqual(freshResult, .success, "concurrent pool read must not block on engine deinit")
+        XCTAssertTrue(reentrySucceeded.withLock { $0 }, "pool read inside engine deinit must not deadlock")
+    }
+
+    func testStaleInFlightRefillCannotOverwriteNewerDeviceAfterInvalidate() {
+        let scheduler = ConcurrentScheduler()
+        let currentUID = OSAllocatedUnfairLock(initialState: "A")
+        let startedA = DispatchSemaphore(value: 0)
+        let releaseA = DispatchSemaphore(value: 0)
+        let finishedA = DispatchSemaphore(value: 0)
+        let builtB = DispatchSemaphore(value: 0)
+
+        let pool = WarmEnginePool(
+            debounceInterval: 0.0,
+            permissionCheck: { true },
+            currentDeviceProvider: { currentUID.withLock { $0 } },
+            engineFactory: { uid in
+                if uid == "A" {
+                    startedA.signal()
+                    _ = releaseA.wait(timeout: .now() + 2.0)
+                    finishedA.signal()
+                } else if uid == "B" {
+                    builtB.signal()
+                }
+                return AVAudioEngine()
+            },
+            scheduler: { delay, work in scheduler.schedule(delay: delay, work: work) }
+        )
+
+        // Start slow build for "A".
+        pool.invalidate(reason: "startA")
+        XCTAssertEqual(startedA.wait(timeout: .now() + 2.0), .success)
+
+        // Switch target to "B" and invalidate while "A" is paused mid-factory.
+        currentUID.withLock { $0 = "B" }
+        pool.invalidate(reason: "switchToB")
+
+        // Give "B" time to finish (on the serialized design "B" waits until "A"
+        // exits and then builds; on the broken design "B" finishes first and
+        // stale "A" later overwrites it).
+        let bBuiltBeforeRelease = (builtB.wait(timeout: .now() + 0.1) == .success)
+        Thread.sleep(forTimeInterval: 0.05)
+
+        releaseA.signal()
+        XCTAssertEqual(finishedA.wait(timeout: .now() + 2.0), .success)
+        if !bBuiltBeforeRelease {
+            XCTAssertEqual(builtB.wait(timeout: .now() + 2.0), .success)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+
+        XCTAssertTrue(pool.isFresh(for: "B"), "newer device B must remain installed")
+        XCTAssertFalse(pool.isFresh(for: "A"), "stale refill for A must not overwrite B")
+    }
+
+    func testInFlightRefillCannotPublishAfterRecordingStarts() {
+        let scheduler = ConcurrentScheduler()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+
+        let pool = WarmEnginePool(
+            debounceInterval: 0.0,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in
+                started.signal()
+                _ = release.wait(timeout: .now() + 2.0)
+                defer { finished.signal() }
+                return AVAudioEngine()
+            },
+            scheduler: { delay, work in scheduler.schedule(delay: delay, work: work) }
+        )
+
+        pool.invalidate(reason: "fill")
+        XCTAssertEqual(started.wait(timeout: .now() + 2.0), .success)
+
+        // Press begins while factory is mid-build.
+        pool.setRecordingActive(true)
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 2.0), .success)
+        Thread.sleep(forTimeInterval: 0.1)
+
+        XCTAssertNil(pool.spareForTesting, "in-flight refill must not publish after recording starts")
+        XCTAssertTrue(pool.deferredRefillNeededForTesting, "recording start must keep deferred refill armed")
+    }
+
+    func testOverlappingRebuildsSerializeToSingleConcurrentFactoryAndCoalesce() {
+        let scheduler = ConcurrentScheduler()
+        let firstStarted = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        struct Stats {
+            var inFlight = 0
+            var maxInFlight = 0
+            var totalCalls = 0
+            var blockedOnce = false
+        }
+        let stats = OSAllocatedUnfairLock(initialState: Stats())
+
+        let pool = WarmEnginePool(
+            debounceInterval: 0.0,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in
+                let shouldBlock = stats.withLock { s -> Bool in
+                    s.inFlight += 1
+                    s.totalCalls += 1
+                    s.maxInFlight = max(s.maxInFlight, s.inFlight)
+                    if !s.blockedOnce {
+                        s.blockedOnce = true
+                        return true
+                    }
+                    return false
+                }
+                defer {
+                    stats.withLock { $0.inFlight -= 1 }
+                }
+                if shouldBlock {
+                    firstStarted.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 2.0)
+                }
+                return AVAudioEngine()
+            },
+            scheduler: { delay, work in scheduler.schedule(delay: delay, work: work) }
+        )
+
+        pool.invalidate(reason: "burst-0")
+        XCTAssertEqual(firstStarted.wait(timeout: .now() + 2.0), .success)
+
+        for i in 1...5 {
+            pool.invalidate(reason: "burst-\(i)")
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+
+        releaseFirst.signal()
+        Thread.sleep(forTimeInterval: 0.15)
+
+        let finalStats = stats.withLock { $0 }
+        XCTAssertEqual(finalStats.maxInFlight, 1, "graph factories must never overlap concurrently")
+        XCTAssertLessThanOrEqual(finalStats.totalCalls, 2, "burst invalidations must coalesce to at most one follow-up build")
+    }
+
+    func testConcurrentTakeIfFreshHandsOutSpareAtMostOnce() {
+        let pool = WarmEnginePool(
+            debounceInterval: 0.25,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in AVAudioEngine() },
+            scheduler: { _, _ in FakeCancellable({}) }
+        )
+
+        for round in 0..<50 {
+            pool.setSpareForTesting(WarmEnginePool.PreparedGraph(deviceUID: "A", engine: AVAudioEngine()))
+            let adopted = OSAllocatedUnfairLock(initialState: 0)
+            DispatchQueue.concurrentPerform(iterations: 16) { _ in
+                if pool.takeIfFresh(for: "A") != nil {
+                    adopted.withLock { $0 += 1 }
+                }
+            }
+            XCTAssertEqual(adopted.withLock { $0 }, 1, "round \(round): spare must be adopted by exactly one caller")
+        }
+    }
+
+    func testMultipleRetiredGraphsAndScheduleTicketCancellationNeverTrap() {
+        // Part A: retiring a second graph while the first is still blocked in deinit
+        // must queue FIFO instead of trapping or blocking.
+        let deinitEntered1 = DispatchSemaphore(value: 0)
+        let allowFinish1 = DispatchSemaphore(value: 0)
+        let deinitDone1 = DispatchSemaphore(value: 0)
+        let deinitDone2 = DispatchSemaphore(value: 0)
+
+        let pool = WarmEnginePool(
+            debounceInterval: 0.25,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in AVAudioEngine() },
+            scheduler: { _, _ in FakeCancellable({}) }
+        )
+
+        autoreleasepool {
+            let engine1 = AVAudioEngine()
+            attachDeinitProbe(to: engine1) {
+                deinitEntered1.signal()
+                _ = allowFinish1.wait(timeout: .now() + 2.0)
+                deinitDone1.signal()
+            }
+            pool.setSpareForTesting(WarmEnginePool.PreparedGraph(deviceUID: "A", engine: engine1))
+        }
+        pool.invalidate(reason: "retire1")
+        XCTAssertEqual(deinitEntered1.wait(timeout: .now() + 2.0), .success)
+
+        autoreleasepool {
+            let engine2 = AVAudioEngine()
+            attachDeinitProbe(to: engine2) {
+                deinitDone2.signal()
+            }
+            pool.setSpareForTesting(WarmEnginePool.PreparedGraph(deviceUID: "A", engine: engine2))
+        }
+        pool.invalidate(reason: "retire2")
+
+        allowFinish1.signal()
+        XCTAssertEqual(deinitDone1.wait(timeout: .now() + 2.0), .success, "first retired engine must finish deinit")
+        XCTAssertEqual(deinitDone2.wait(timeout: .now() + 2.0), .success, "second retired engine must finish deinit")
+
+        // Part B: if recording starts synchronously inside scheduler(...) before it
+        // returns, the returned cancellable must be cancelled immediately.
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        var racedPool: WarmEnginePool?
+        let racePool = WarmEnginePool(
+            debounceInterval: 0.25,
+            permissionCheck: { true },
+            currentDeviceProvider: { "A" },
+            engineFactory: { _ in AVAudioEngine() },
+            scheduler: { _, _ in
+                racedPool?.setRecordingActive(true)
+                return FakeCancellable {
+                    cancelledFlag.withLock { $0 = true }
+                }
+            }
+        )
+        racedPool = racePool
+        racePool.invalidate(reason: "ticketRace")
+
+        XCTAssertTrue(cancelledFlag.withLock { $0 }, "stale scheduled cancellable must be cancelled immediately")
+        XCTAssertFalse(racePool.hasPendingRebuildForTesting, "stale rebuild must not remain registered after recording starts")
     }
 }
