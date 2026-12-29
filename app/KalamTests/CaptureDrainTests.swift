@@ -76,7 +76,10 @@ final class CaptureDrainTests: XCTestCase {
             $0.delivered = start + .microseconds(1500)
         }
         XCTAssertEqual(trace.fields(received: start + .microseconds(1800)),
-            "entryUs=120 submitUs=100 queueUs=20 setupUs=30 freshUs=250 rollUs=1000 finishQueueUs=50 finishUs=100 handoffUs=200 receiveUs=300 deferredFrames=0 converterFrames=0 quietRetries=0")
+            .init(entryUs: 120, submitUs: 100, queueUs: 20,
+                  setupUs: 30, freshUs: 250, rollUs: 1000, finishQueueUs: 50,
+                  finishUs: 100, handoffUs: 200, receiveUs: 300, deferredFrames: 0,
+                  converterFrames: 0, quietRetries: 0))
     }
 
     func testCancelledDrainCompletesOnceAndCannotConsumeANewerGeneration() async throws {
@@ -180,7 +183,8 @@ final class CaptureDrainTests: XCTestCase {
         XCTAssertEqual(m.firstDelta, 1)
         let times = try [m.firstDecision, m.firstVisit, m.firstReject, m.decided, m.finishing, m.closed, m.finished].map { try XCTUnwrap($0) }
         XCTAssertEqual(times, times.sorted())
-        XCTAssertTrue(trace.contentionFields().contains("callbackDelta=1 retries=1"))
+        XCTAssertEqual(trace.contentionFields().callbackDelta, 1)
+        XCTAssertEqual(trace.contentionFields().retries, 1)
         XCTAssertEqual(recorder.lastPostRollDiagnostics.exitReason, .fixedCap)
     }
 
@@ -196,12 +200,13 @@ final class CaptureDrainTests: XCTestCase {
             $0.finalizeStart = t + .milliseconds(30)
             $0.watchStart = t + .milliseconds(45)
         }
-        let fields = trace.contentionFields().split(separator: " ")
-        for field: Substring in ["firstWaitUs=30000", "duckOverlapUs=2000",
-                                 "overlayOverlapUs=8000", "prepareOverlapUs=10000",
-                                 "unattributedUs=10000", "retryToCloseUs=-1"] {
-            XCTAssertTrue(fields.contains(field))
-        }
+        let fields = trace.contentionFields()
+        XCTAssertEqual(fields.firstWaitUs, 30000)
+        XCTAssertEqual(fields.duckOverlapUs, 2000)
+        XCTAssertEqual(fields.overlayOverlapUs, 8000)
+        XCTAssertEqual(fields.prepareOverlapUs, 10000)
+        XCTAssertEqual(fields.unattributedUs, 10000)
+        XCTAssertEqual(fields.retryToCloseUs, -1)
     }
 
     func testOnlyStartPlaysCue() async throws {
@@ -232,9 +237,11 @@ final class CaptureDrainTests: XCTestCase {
         }
         trace.recordVisit(t + .milliseconds(32), cpu: 6_000_000, accepted: false)
         trace.recordVisit(t + .milliseconds(80), cpu: 10_000_000, accepted: true)
-        let fields = trace.gapFields().split(separator: " ")
-        for key: Substring in ["gapUs=32000", "mainCPUUs=5000", "offCPUUs=27000", "mainQueueUs=3000", "idleUs=-1"] {
-            XCTAssertTrue(fields.contains(key))
-        }
+        let fields = trace.gapFields()
+        XCTAssertEqual(fields.gapUs, 32000)
+        XCTAssertEqual(fields.mainCPUUs, 5000)
+        XCTAssertEqual(fields.offCPUUs, 27000)
+        XCTAssertEqual(fields.mainQueueUs, 3000)
+        XCTAssertEqual(fields.idleUs, -1)
     }
 }

@@ -674,7 +674,7 @@ final class DictationRuntime {
             streamIsLive: audio.captureEngineIsRunning && audioMonitor?.recordingDeviceIsAlive != false
         )
         switch action {
-        case .finishCapture where activeSession?.backup?.hasStarted == true:
+        case .finishCapture where activeSession.map({ canUseBackup($0) }) == true:
             // Keep capturing through release if the primary stopped mid-hold.
             break
         case .finishCapture where activeSession?.startedWhileLoading == true,
@@ -1288,7 +1288,7 @@ final class DictationRuntime {
                     self.abandonEarlyRecording(message: "Recording limit reached")
                     return
                 }
-                let secondaryCount = session.backup?.recorder.publishedCallbackCount() ?? 0
+                let secondaryCount = session.backup?.watchdogCallbacks(since: self.captureOnset(session)) ?? 0
                 switch monitor.observe(count: self.audio.publishedCallbackCount() + secondaryCount) {
                 case .ok:
                     break
@@ -1408,8 +1408,7 @@ final class DictationRuntime {
             }
             var pcm = primary
             var source = self.audio
-            let timing = self.audio.lastSessionTiming
-            let onset = timing.firstBufferAt ?? timing.engineStartAt ?? session.pressedAt
+            let onset = self.captureOnset(session)
             let expectedMs = session.backup == nil ? segmentEstimateMs :
                 max(0, Int(onset.duration(to: releasedAt).millisecondsDouble))
             self.audio.recordHybridCoverage(uid: session.backup == nil ? nil : session.primaryUID,
@@ -1614,12 +1613,7 @@ final class DictationRuntime {
         let afterStop = ContinuousClock.now
         captureDrainedMs = elapsedMs(from: pttUp, to: afterStop)
         if stageTimingEnabled, let trace = session.drainTrace {
-            let detail = trace.fields(received: afterStop)
-            let contention = trace.contentionFields()
-            let gap = trace.gapFields()
-            logger.notice("Stop gap \(gap, privacy: .public)")
-            logger.notice("Stop contention \(contention, privacy: .public)")
-            logger.notice("Capture drain \(detail, privacy: .public)")
+            trace.log(to: logger, received: afterStop)
         }
         let captureWasInterrupted = session.interrupted
         let cancelled = Task.isCancelled
@@ -2575,6 +2569,15 @@ final class DictationRuntime {
         }
     }
 
+    private func captureOnset(_ session: Session) -> ContinuousClock.Instant {
+        let timing = audio.lastSessionTiming
+        return timing.firstBufferAt ?? timing.engineStartAt ?? session.pressedAt
+    }
+
+    private func canUseBackup(_ session: Session) -> Bool {
+        session.backup?.canCoverMissingPrimary(since: captureOnset(session)) == true
+    }
+
     private func whenPrimaryReady(_ session: Session, ready: @escaping @MainActor () -> Void) {
         // Present immediately if the first audio buffer already arrived; otherwise
         // arm a user-initiated wakeup before CoreAudio listener/AX/speculative work.
@@ -2587,7 +2590,7 @@ final class DictationRuntime {
                 var lastCallbacks = self.audio.publishedCallbackCount()
                 let grace = ContinuousClock.now + .milliseconds(BackupMicrophone.stallMs)
                 while self.audio.lastSessionTiming.firstBufferAt == nil {
-                    if .now >= grace, session.backup?.hasStarted == true { break }
+                    if .now >= grace, self.canUseBackup(session) { break }
                     await self.audio.waitForNextBufferOrTimeout(
                         afterCallbackCount: lastCallbacks,
                         timeoutNanoseconds: session.backup == nil ? 500_000_000 : 50_000_000

@@ -49,19 +49,44 @@ final class CaptureDrainTrace: Sendable {
 
     var marks: Marks { state.withLock { $0 } }
 
-    func fields(received: Instant) -> String {
+    struct Drain: Equatable {
+        let entryUs: Int
+        let submitUs: Int
+        let queueUs: Int
+        let setupUs: Int
+        let freshUs: Int
+        let rollUs: Int
+        let finishQueueUs: Int
+        let finishUs: Int
+        let handoffUs: Int
+        let receiveUs: Int
+        let deferredFrames: Int
+        let converterFrames: Int
+        let quietRetries: Int
+    }
+
+    func fields(received: Instant) -> Drain {
         let m = marks
         func us(_ a: Instant?, _ b: Instant?) -> Int {
             guard let a, let b else { return -1 }
             let d = a.duration(to: b).components
             return Int(d.seconds * 1_000_000 + d.attoseconds / 1_000_000_000_000)
         }
-        return "entryUs=\(us(released, m.entered)) submitUs=\(us(released, m.submitted)) queueUs=\(us(m.submitted, m.entered))"
-            + " setupUs=\(us(m.entered, m.polling)) freshUs=\(us(m.polling, m.fresh))"
-            + " rollUs=\(us(m.polling, m.decided)) finishQueueUs=\(us(m.decided, m.finishing))"
-            + " finishUs=\(us(m.finishing, m.finished)) handoffUs=\(us(m.finished, m.delivered))"
-            + " receiveUs=\(us(m.delivered, received)) deferredFrames=\(m.deferredFrames)"
-            + " converterFrames=\(m.converterFrames) quietRetries=\(m.quietRetries)"
+        return Drain(
+            entryUs: us(released, m.entered),
+            submitUs: us(released, m.submitted),
+            queueUs: us(m.submitted, m.entered),
+            setupUs: us(m.entered, m.polling),
+            freshUs: us(m.polling, m.fresh),
+            rollUs: us(m.polling, m.decided),
+            finishQueueUs: us(m.decided, m.finishing),
+            finishUs: us(m.finishing, m.finished),
+            handoffUs: us(m.finished, m.delivered),
+            receiveUs: us(m.delivered, received),
+            deferredFrames: m.deferredFrames,
+            converterFrames: m.converterFrames,
+            quietRetries: m.quietRetries
+        )
     }
 
     // Format after capture. Stage durations can overlap the worker's queue wait.
@@ -80,7 +105,19 @@ final class CaptureDrainTrace: Sendable {
         }
     }
 
-    func gapFields() -> String {
+    struct Gap: Equatable {
+        let gapUs: Int
+        let mainCPUUs: Int
+        let offCPUUs: Int
+        let mainQueueUs: Int
+        let sourcesUs: Int
+        let idleUs: Int
+        let wakeUs: Int
+        let finalizeUs: Int
+        let awaitUs: Int
+    }
+
+    func gapFields() -> Gap {
         let m = marks
         func sinceReturn(_ t: Instant?) -> Int {
             guard let base = m.handlerEnd, let t, t >= base else { return -1 }
@@ -92,48 +129,132 @@ final class CaptureDrainTrace: Sendable {
             cpu = Int((end - start) / 1000)
         }
         let off = cpu >= 0 && wall >= 0 ? max(0, wall - cpu) : -1
-        return "gapUs=\(wall) mainCPUUs=\(cpu) offCPUUs=\(off) mainQueueUs=\(sinceReturn(m.queueTurn))"
-            + " sourcesUs=\(sinceReturn(m.sources)) idleUs=\(sinceReturn(m.idle)) wakeUs=\(sinceReturn(m.wake))"
-            + " finalizeUs=\(sinceReturn(m.finalizeStart)) awaitUs=\(sinceReturn(m.awaitStart))"
+        return Gap(
+            gapUs: wall,
+            mainCPUUs: cpu,
+            offCPUUs: off,
+            mainQueueUs: sinceReturn(m.queueTurn),
+            sourcesUs: sinceReturn(m.sources),
+            idleUs: sinceReturn(m.idle),
+            wakeUs: sinceReturn(m.wake),
+            finalizeUs: sinceReturn(m.finalizeStart),
+            awaitUs: sinceReturn(m.awaitStart)
+        )
     }
 
-    func contentionFields() -> String {
+    struct Contention: Equatable {
+        let callbackDelta: Int
+        let retries: Int
+        let firstDecisionUs: Int
+        let firstVisitUs: Int
+        let firstWaitUs: Int
+        let rejectUs: Int
+        let retryToCloseUs: Int
+        let closeUs: Int
+        let boundaryUs: Int
+        let teardownUs: Int
+        let handlerEndUs: Int
+        let finalizeStartUs: Int
+        let awaitStartUs: Int
+        let dispatchUs: Int
+        let dispatchOverlapUs: Int
+        let duckUs: Int
+        let duckOverlapUs: Int
+        let overlayUs: Int
+        let overlayOverlapUs: Int
+        let scheduleUs: Int
+        let scheduleOverlapUs: Int
+        let prepareUs: Int
+        let prepareOverlapUs: Int
+        let watchUs: Int
+        let watchOverlapUs: Int
+        let unattributedUs: Int
+    }
+
+    func contentionFields() -> Contention {
         let m = marks
         func us(_ a: Instant?, _ b: Instant?) -> Int {
             guard let a, let b else { return -1 }
             let d = a.duration(to: b).components
             return Int(d.seconds * 1_000_000 + d.attoseconds / 1_000_000_000_000)
         }
-        var fields = ["callbackDelta=\(m.firstDelta)", "retries=\(m.quietRetries)"]
-        func span(_ key: String, _ a: Instant?, _ b: Instant?) {
-            fields.append("\(key)Us=\(us(a,b))")
+        func overlap(_ a: Instant?, _ b: Instant?) -> Int {
+            guard let a, let b, let start = m.firstDecision, let end = m.firstVisit else { return -1 }
+            return max(0, us(max(a, start), min(b, end)))
         }
-        span("firstDecision", released, m.firstDecision)
-        span("firstVisit", released, m.firstVisit)
-        span("firstWait", m.firstDecision, m.firstVisit)
-        span("reject", released, m.firstReject)
-        span("retryToClose", m.firstReject, m.closed)
-        span("close", released, m.closed)
-        span("boundary", m.finishing, m.closed)
-        span("teardown", m.closed, m.finished)
-        span("handlerEnd", released, m.handlerEnd)
-        span("finalizeStart", released, m.finalizeStart)
-        span("awaitStart", released, m.awaitStart)
-        var covered = 0
-        func stage(_ key: String, _ a: Instant?, _ b: Instant?) {
-            span(key,a,b)
-            guard let a, let b, let start = m.firstDecision, let end = m.firstVisit else { return }
-            let overlap = max(0, us(max(a,start),min(b,end)))
-            covered += overlap
-            fields.append("\(key)OverlapUs=\(overlap)")
-        }
-        stage("dispatch",m.submitted,m.duckStart)
-        stage("duck",m.duckStart,m.duckEnd)
-        stage("overlay",m.duckEnd,m.overlayEnd)
-        stage("schedule",m.overlayEnd,m.handlerEnd)
-        stage("prepare",m.finalizeStart,m.watchStart)
-        stage("watch",m.watchStart,m.awaitStart)
-        fields.append("unattributedUs=\(us(m.firstDecision,m.firstVisit) - covered)")
-        return fields.joined(separator: " ")
+        let dispatchOverlapUs = overlap(m.submitted, m.duckStart)
+        let duckOverlapUs = overlap(m.duckStart, m.duckEnd)
+        let overlayOverlapUs = overlap(m.duckEnd, m.overlayEnd)
+        let scheduleOverlapUs = overlap(m.overlayEnd, m.handlerEnd)
+        let prepareOverlapUs = overlap(m.finalizeStart, m.watchStart)
+        let watchOverlapUs = overlap(m.watchStart, m.awaitStart)
+        let covered = [dispatchOverlapUs, duckOverlapUs, overlayOverlapUs, scheduleOverlapUs, prepareOverlapUs, watchOverlapUs]
+            .reduce(0) { $0 + max(0, $1) }
+        return Contention(
+            callbackDelta: m.firstDelta,
+            retries: m.quietRetries,
+            firstDecisionUs: us(released, m.firstDecision),
+            firstVisitUs: us(released, m.firstVisit),
+            firstWaitUs: us(m.firstDecision, m.firstVisit),
+            rejectUs: us(released, m.firstReject),
+            retryToCloseUs: us(m.firstReject, m.closed),
+            closeUs: us(released, m.closed),
+            boundaryUs: us(m.finishing, m.closed),
+            teardownUs: us(m.closed, m.finished),
+            handlerEndUs: us(released, m.handlerEnd),
+            finalizeStartUs: us(released, m.finalizeStart),
+            awaitStartUs: us(released, m.awaitStart),
+            dispatchUs: us(m.submitted, m.duckStart),
+            dispatchOverlapUs: dispatchOverlapUs,
+            duckUs: us(m.duckStart, m.duckEnd),
+            duckOverlapUs: duckOverlapUs,
+            overlayUs: us(m.duckEnd, m.overlayEnd),
+            overlayOverlapUs: overlayOverlapUs,
+            scheduleUs: us(m.overlayEnd, m.handlerEnd),
+            scheduleOverlapUs: scheduleOverlapUs,
+            prepareUs: us(m.finalizeStart, m.watchStart),
+            prepareOverlapUs: prepareOverlapUs,
+            watchUs: us(m.watchStart, m.awaitStart),
+            watchOverlapUs: watchOverlapUs,
+            unattributedUs: us(m.firstDecision, m.firstVisit) - covered
+        )
+    }
+
+    // Only integer measurements cross the public logging boundary.
+    func log(to logger: Logger, received: Instant) {
+        let gap = gapFields()
+        let contention = contentionFields()
+        let detail = fields(received: received)
+        logger.notice("""
+            Stop gap gapUs=\(Int(gap.gapUs), privacy: .public) mainCPUUs=\(Int(gap.mainCPUUs), privacy: .public) \
+            offCPUUs=\(Int(gap.offCPUUs), privacy: .public) mainQueueUs=\(Int(gap.mainQueueUs), privacy: .public) \
+            sourcesUs=\(Int(gap.sourcesUs), privacy: .public) idleUs=\(Int(gap.idleUs), privacy: .public) \
+            wakeUs=\(Int(gap.wakeUs), privacy: .public) finalizeUs=\(Int(gap.finalizeUs), privacy: .public) \
+            awaitUs=\(Int(gap.awaitUs), privacy: .public)
+            """)
+        logger.notice("""
+            Stop contention callbackDelta=\(Int(contention.callbackDelta), privacy: .public) retries=\(Int(contention.retries), privacy: .public) \
+            firstDecisionUs=\(Int(contention.firstDecisionUs), privacy: .public) firstVisitUs=\(Int(contention.firstVisitUs), privacy: .public) \
+            firstWaitUs=\(Int(contention.firstWaitUs), privacy: .public) rejectUs=\(Int(contention.rejectUs), privacy: .public) \
+            retryToCloseUs=\(Int(contention.retryToCloseUs), privacy: .public) closeUs=\(Int(contention.closeUs), privacy: .public) \
+            boundaryUs=\(Int(contention.boundaryUs), privacy: .public) teardownUs=\(Int(contention.teardownUs), privacy: .public) \
+            handlerEndUs=\(Int(contention.handlerEndUs), privacy: .public) finalizeStartUs=\(Int(contention.finalizeStartUs), privacy: .public) \
+            awaitStartUs=\(Int(contention.awaitStartUs), privacy: .public) dispatchUs=\(Int(contention.dispatchUs), privacy: .public) \
+            dispatchOverlapUs=\(Int(contention.dispatchOverlapUs), privacy: .public) duckUs=\(Int(contention.duckUs), privacy: .public) \
+            duckOverlapUs=\(Int(contention.duckOverlapUs), privacy: .public) overlayUs=\(Int(contention.overlayUs), privacy: .public) \
+            overlayOverlapUs=\(Int(contention.overlayOverlapUs), privacy: .public) scheduleUs=\(Int(contention.scheduleUs), privacy: .public) \
+            scheduleOverlapUs=\(Int(contention.scheduleOverlapUs), privacy: .public) prepareUs=\(Int(contention.prepareUs), privacy: .public) \
+            prepareOverlapUs=\(Int(contention.prepareOverlapUs), privacy: .public) watchUs=\(Int(contention.watchUs), privacy: .public) \
+            watchOverlapUs=\(Int(contention.watchOverlapUs), privacy: .public) unattributedUs=\(Int(contention.unattributedUs), privacy: .public)
+            """)
+        logger.notice("""
+            Capture drain entryUs=\(Int(detail.entryUs), privacy: .public) submitUs=\(Int(detail.submitUs), privacy: .public) \
+            queueUs=\(Int(detail.queueUs), privacy: .public) setupUs=\(Int(detail.setupUs), privacy: .public) \
+            freshUs=\(Int(detail.freshUs), privacy: .public) rollUs=\(Int(detail.rollUs), privacy: .public) \
+            finishQueueUs=\(Int(detail.finishQueueUs), privacy: .public) finishUs=\(Int(detail.finishUs), privacy: .public) \
+            handoffUs=\(Int(detail.handoffUs), privacy: .public) receiveUs=\(Int(detail.receiveUs), privacy: .public) \
+            deferredFrames=\(Int(detail.deferredFrames), privacy: .public) converterFrames=\(Int(detail.converterFrames), privacy: .public) \
+            quietRetries=\(Int(detail.quietRetries), privacy: .public)
+            """)
     }
 }

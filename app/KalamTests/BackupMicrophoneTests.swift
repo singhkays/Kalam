@@ -103,6 +103,8 @@ extension BackupMicrophoneTests {
         buffer.frameLength = 800
         buffer.floatChannelData![0].update(repeating: 0.25, count: 800)
         XCTAssertTrue(recorder.process(buffer: buffer))
+        XCTAssertFalse(old.canCoverMissingPrimary(since: .now))
+        XCTAssertEqual(old.watchdogCallbacks(since: .now), 0)
         old.terminate()
         XCTAssertTrue(recorder.hasBufferedAudioForTesting)
         old.finish()?.discard()
@@ -110,6 +112,54 @@ extension BackupMicrophoneTests {
         current.finish()?.discard()
         XCTAssertFalse(recorder.hasBufferedAudioForTesting)
         XCTAssertNil(current.finish())
+    }
+
+    @MainActor
+    func testLongNearSilentPrimaryRecoversOnlyBelowHealthThreshold() {
+        var stats = CaptureStats(sampleCount: 80000, durationMs: 5000, callbacks: 500,
+                                 dropped: 0, nonZeroCount: 40000)
+        let healthy = stats
+        for count in [0, 1, 1599, 1600] {
+            stats.nonZeroCount = count
+            let primary = CapturedPCM([0])
+            let other = CapturedPCM([0.25])
+            let selected = BackupMicrophone.select(primary: primary, stats: stats, backup: other,
+                                                   backupStats: healthy, holdMs: 5000)
+            XCTAssertEqual(selected === other, count < 1600, "count=\(count)")
+            selected.discard()
+        }
+        stats.nonZeroCount = 1
+        XCTAssertFalse(BackupMicrophone.needsRecovery(stats, expectedMs: 3999))
+    }
+
+    @MainActor
+    func testLateBackupCannotSignalReadyOrMaskStall() throws {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let backup = BackupMicrophone(synthetic: recorder)
+        defer { backup.discard() }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
+        buffer.frameLength = 800
+        buffer.floatChannelData![0].update(repeating: 0.25, count: 800)
+        defer { buffer.floatChannelData![0].update(repeating: 0, count: 800) }
+        XCTAssertTrue(recorder.process(buffer: buffer))
+        let first = try XCTUnwrap(recorder.lastSessionTiming.firstBufferAt)
+        XCTAssertTrue(backup.canCoverMissingPrimary(since: first - .milliseconds(220)))
+        XCTAssertGreaterThan(backup.watchdogCallbacks(since: first - .milliseconds(220)), 0)
+        let onset = first - .milliseconds(221)
+        XCTAssertFalse(backup.canCoverMissingPrimary(since: onset))
+        var monitor = MicStallMonitor()
+        for expected in [MicStallEvent.ok, .ok, .warn] {
+            XCTAssertTrue(recorder.process(buffer: buffer))
+            XCTAssertEqual(monitor.observe(count: backup.watchdogCallbacks(since: onset)), expected)
+        }
+
+        // A dropped buffer permanently disqualifies even a timely stream.
+        let stereo = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 2))
+        XCTAssertFalse(recorder.process(audioBufferList: buffer.audioBufferList, frameCount: 800, format: stereo))
+        XCTAssertFalse(backup.canCoverMissingPrimary(since: first))
+        XCTAssertEqual(backup.watchdogCallbacks(since: first), 0)
     }
 
     @MainActor
@@ -224,7 +274,7 @@ extension BackupMicrophoneTests {
     // selection at Release and checking the abstract verdict independently.
     @MainActor
     func testModel() {
-        enum Primary: CaseIterable { case empty, silent, live, noisy, stalled }
+        enum Primary: CaseIterable { case empty, silent, nearSilent, live, noisy, stalled }
         enum Backup: CaseIterable { case off, starting, silent, room, partial, dropped, late, complete }
         enum State: Hashable {
             case idle
@@ -255,8 +305,11 @@ extension BackupMicrophoneTests {
                         CaptureStats(sampleCount: duration * 16, durationMs: duration, callbacks: 50,
                                      dropped: drops, nonZeroCount: signal ? duration * 16 : 0)
                     }
+                    var primaryStats = stats(live == .empty ? 0 : live == .stalled ? 1200 : 4000,
+                                             live == .live || live == .noisy || live == .stalled)
+                    if live == .nearSilent { primaryStats.nonZeroCount = 1 }
                     let result = BackupMicrophone.selectForDelivery(
-                        primary: primary, stats: stats(live == .empty ? 0 : live == .stalled ? 1200 : 4000, live == .live || live == .noisy || live == .stalled), backup: other,
+                        primary: primary, stats: primaryStats, backup: other,
                         backupStats: stats(backup == .partial ? 3000 : 4000, backup != .silent, drops: backup == .dropped ? 1 : 0),
                         holdMs: 4000, openingLagMs: backup == .late ? 221 : 0
                     )
@@ -272,16 +325,16 @@ extension BackupMicrophoneTests {
                     queue.append(.draining(live, backup, selected, preview: true))
                 }
                 XCTAssertEqual(selected, live != .live && live != .noisy && backup == .complete)
-                if selected || (live != .empty && live != .silent) {
+                if selected || (live != .empty && live != .silent && live != .nearSilent) {
                     queue.append(.delivered(live, backup, selected, preview: preview))
                 }
                 queue.append(.idle)
             case let .delivered(live, backup, selected, preview):
-                XCTAssertTrue(selected || (live != .empty && live != .silent))
+                XCTAssertTrue(selected || (live != .empty && live != .silent && live != .nearSilent))
                 XCTAssertFalse(selected && (preview || backup != .complete))
                 queue.append(.idle)
             }
         }
-        XCTAssertEqual(visited.count, 207)
+        XCTAssertEqual(visited.count, 239)
     }
 }

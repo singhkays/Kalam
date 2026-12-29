@@ -295,6 +295,23 @@ final class ReleaseReplayRegressionTests: XCTestCase {
         XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .pasted))
         XCTAssertEqual(currentDocument, "backup delivered")
         XCTAssertFalse(backup.hasBufferedAudioForTesting)
+
+        // A single transient must not strand a usable alternate at the health gate.
+        currentDocument = ""
+        backup.beginCollectingForTesting()
+        XCTAssertTrue(backup.process(buffer: makeSpeechBuffer(seconds: 4.5)))
+        let next = runtime.beginSyntheticRecordingForTesting(
+            destination: destination, targetElement: element, transportTag: "usb", backup: backup
+        )
+        let transient = makeBuffer(from: silence[...])
+        transient.floatChannelData![0][100] = 0.25
+        defer { transient.floatChannelData![0].update(repeating: 0, count: Int(transient.frameLength)) }
+        runtime.feedSyntheticBufferForTesting(transient)
+        let recovery = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(elapsedMs: 4500))
+        await recovery.value
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: next, outcome: .pasted))
+        XCTAssertEqual(currentDocument, "backup delivered")
+        XCTAssertFalse(backup.hasBufferedAudioForTesting)
     }
 
     func testReplay_ImmediateReleaseActiveAndQuietTailBothDeliver() async throws {

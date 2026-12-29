@@ -24,9 +24,20 @@ final class BackupMicrophone {
 
     static func needsRecovery(_ stats: CaptureStats, expectedMs: Int) -> Bool {
         stats.nonZeroCount == 0 || stalled(stats, expectedMs: expectedMs)
+            || CaptureHealthGuard.assess(stats: stats, holdMs: expectedMs).reason == .silence
     }
 
-    var hasStarted: Bool { generation != nil && recorder.lastSessionTiming.firstBufferAt != nil }
+    // Check only what is knowable before release. Speech and tail coverage
+    // still require the complete recording.
+    func canCoverMissingPrimary(since onset: ContinuousClock.Instant) -> Bool {
+        watchdogCallbacks(since: onset) > 0
+    }
+
+    func watchdogCallbacks(since onset: ContinuousClock.Instant) -> Int {
+        guard let generation, recorder.lastSessionTiming.firstBufferAt != nil,
+              openingLagMs(after: onset) <= Self.openingBudgetMs else { return 0 }
+        return recorder.usableBackupCallbacks(expectedGeneration: generation)
+    }
 
     let recorder: AudioRecorder
     private var start: Task<Void, Never>?
@@ -45,7 +56,8 @@ final class BackupMicrophone {
               first < deadline else { return false }
         let frames = recorder.capturedSampleCount(expectedGeneration: generation)
         let elapsed = Int(first.duration(to: now).millisecondsDouble)
-        return frames > 0 && elapsed - frames / 16 < Self.stallMs
+        return recorder.usableBackupCallbacks(expectedGeneration: generation) > 0
+            && elapsed - frames / 16 < Self.stallMs
     }
 
     static func startCapture(

@@ -11,19 +11,22 @@ Press == /\ phase = "idle" /\ phase' = "starting"
          /\ UNCHANGED <<ready, stale>>
 First == /\ phase = "starting" /\ phase' = "recording"
          /\ ready' = TRUE /\ UNCHANGED <<backup, stale, requested, device, latched, path>>
-Resolve == /\ backup = "starting" /\ backup' \in {"running", "failed"}
+Resolve == /\ backup = "starting" /\ backup' \in {"running", "late", "dropped", "failed"}
            /\ UNCHANGED <<phase, ready, stale, requested, device, latched, path>>
 \* Stop abstracts drain with or without a capture shortfall.
 Stop == /\ phase # "idle" /\ phase' = "idle" /\ ready' = FALSE
         /\ device' = "none" /\ path' = "none"
         /\ latched' \in IF requested THEN {device, IF latched = device THEN device ELSE "none"} ELSE {"none"}
-        /\ requested' = FALSE /\ backup' = "off" /\ stale' = (stale \/ backup \in {"starting", "running", "stalled"})
+        /\ requested' = FALSE /\ backup' = "off" /\ stale' = (stale \/ backup \in {"starting", "running", "stalled", "late", "dropped"})
 Cleanup == /\ stale /\ stale' = FALSE /\ UNCHANGED <<phase, ready, backup, requested, device, latched, path>>
 \* After the grace interval, a backup callback can rescue a missing first buffer.
-Rescue == /\ phase = "starting" /\ backup = "running" /\ phase' = "rescued"
+CanCover == backup = "running"
+WatchdogCountsBackup == CanCover
+RejectIneligible == backup \in {"late", "dropped"} => ~WatchdogCountsBackup /\ phase # "rescued"
+Rescue == /\ phase = "starting" /\ CanCover /\ phase' = "rescued"
           /\ ready' = TRUE /\ UNCHANGED <<backup, stale, requested, device, latched, path>>
 \* A worker missing the start deadline still owns only its own graph.
-Deadline == /\ phase = "starting" /\ backup = "running"
+Deadline == /\ phase = "starting" /\ CanCover
             /\ phase' = "rescued" /\ ready' = TRUE /\ stale' = TRUE
             /\ UNCHANGED <<backup, requested, device, latched, path>>
 KeepLive == (phase = "starting" /\ backup = "running") =>

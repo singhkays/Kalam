@@ -12,7 +12,8 @@ work=$(mktemp -d /private/tmp/kalam-offline.XXXXXX)
 echo "Temporary test copy and metrics in $work"
 cd "$work"
 cp -R "$app/Kalam" "$app/KalamTests" "$app/Kalam.xcodeproj" "$app/Packages" .
-cp -R "$cache" packages
+# Keep dependency checkouts separate from Packages on case-insensitive volumes.
+cp -R "$cache" SourcePackages
 python3 - <<'PY'
 from pathlib import Path
 p = Path("Kalam/KalamApp.swift")
@@ -48,7 +49,7 @@ tests=(
     -only-testing:KalamTests/AudioPrepareDecisionTests/testReconfiguresWhenBoundDeviceOrFormatDriftsWithUnchangedPreferredID
 )
 xcodebuild test -project Kalam.xcodeproj -scheme Kalam -derivedDataPath "$work/dd" \
-    -clonedSourcePackagesDirPath "$work/packages" -destination 'platform=macOS,arch=arm64' \
+    -clonedSourcePackagesDirPath "$work/SourcePackages" -destination 'platform=macOS,arch=arm64' \
     -disableAutomaticPackageResolution -skipPackageUpdates -parallel-testing-enabled NO \
     CODE_SIGNING_ALLOWED=NO "${tests[@]}" >test.log 2>&1
 grep -E 'Executed .*tests|TEST SUCCEEDED' test.log | tail -3

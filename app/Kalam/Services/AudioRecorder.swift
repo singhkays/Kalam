@@ -2200,6 +2200,12 @@ final class AudioRecorder: @unchecked Sendable {
         exchange.stats().callbacks
     }
 
+    func usableBackupCallbacks(expectedGeneration: Int) -> Int {
+        guard capturedSampleCount(expectedGeneration: expectedGeneration) > 0 else { return 0 }
+        let stats = exchange.stats()
+        return stats.dropped == 0 ? stats.callbacks : 0
+    }
+
     /// Ring read-back helper: estimate room SNR from the recent waveform
     /// ring (256 ms capacity). Best-effort: empty ring → 0 dB. Pure via
     /// `PostRollDecision.estimatedSNR`. Never logs content.

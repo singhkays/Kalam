@@ -6,7 +6,7 @@ Init == /\ phase = "idle" /\ primary = "off"
 Press == /\ phase = "idle" /\ phase' = "recording"
          /\ primary' = "empty" /\ backup' \in {"starting", "off"}
          /\ output' = "none" /\ preview' = FALSE
-Signal == /\ phase = "recording" /\ primary' \in {"empty", "silent", "live", "noisy", "stalled"}
+Signal == /\ phase = "recording" /\ primary' \in {"empty", "silent", "nearSilent", "live", "noisy", "stalled"}
           /\ UNCHANGED <<phase, backup, output, preview>>
 Start == /\ phase = "recording" /\ backup = "starting"
          /\ backup' \in {"off", "silent", "room", "partial", "dropped", "late", "complete"}
@@ -15,7 +15,7 @@ Start == /\ phase = "recording" /\ backup = "starting"
 Complete == /\ phase \in {"recording", "draining"} /\ output # "backup"
             /\ preview' = TRUE
             /\ UNCHANGED <<phase, primary, backup, output>>
-Failover == primary \in {"empty", "silent", "stalled"} /\ backup = "complete"
+Failover == primary \in {"empty", "silent", "nearSilent", "stalled"} /\ backup = "complete"
 Release == /\ phase = "recording" /\ phase' = "draining"
            /\ output' = IF Failover THEN "backup" ELSE "primary"
            /\ preview' = (preview /\ ~Failover)
@@ -33,6 +33,6 @@ NoWait == phase = "recording" => ENABLED Release
 Recovery == phase = "draining" /\ primary \notin {"live", "noisy"} /\ backup = "complete" => output = "backup"
 Once == phase = "delivered" => ~ENABLED Deliver
 RejectRoom == backup = "room" => output # "backup"
-NoEmptyDelivery == phase = "delivered" /\ primary \in {"empty", "silent"} => output = "backup"
+NoEmptyDelivery == phase = "delivered" /\ primary \in {"empty", "silent", "nearSilent"} => output = "backup"
 SourceIsolation == output = "backup" => ~preview
 =========================================================

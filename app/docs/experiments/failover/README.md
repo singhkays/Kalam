@@ -9,6 +9,13 @@ The integration starts at upstream `4c88bd8` (#116). It ports the start-only cue
 - 115 selected XCTest cases passed. Coverage includes default changes during capture and before the next press, disconnect, selection order, device/format validation, startup timeout, blocked backup, interruption, cancellation, rapid re-press, speculative cancellation and one delivery through a fake destination. The synthetic test host returns after enabling offline ASR and before normal app startup. The suite used neither microphone input nor speaker playback.
 - Four TLC runs completed without errors. BackupMicrophone explored 207 states, Continuity 64, PrimaryReadiness 138 and VoiceIsolation 398. Mutations admitting room noise, permitting repeat delivery and retaining a stale preview produced counterexamples. Swift traversal reached the same 207 selection and delivery states. Model checking covers the abstract policies. It does not exercise physical driver behavior.
 
+## PR review follow-up · December 29
+
+- The original CI privacy check rejected three public strings. Drain logging now emits integer counts and timings with static field names. The unchanged invariant checker passes.
+- The old policy failed five targeted tests. Among 80,000 samples, either one or 1,599 above threshold stranded a usable backup. At 1,600 the primary remains eligible. A 4.5-second replay with one transient now delivers once to the fake editor. The 220 ms boundary counts for readiness and stall monitoring. A 221 ms callback, a dropped buffer or an obsolete generation cannot mask a missing primary.
+- The offline suite passed 118 tests. All 30 onset cases matched the previous non-timing columns. No device capture or playback was used.
+- TLC found recovery and readiness violations under the old rules. The updated models passed with 239 selection states, 186 readiness states, 64 continuity states and 398 Voice Isolation states. The Swift traversal also reached 239 selection states.
+
 ## Opening coverage
 
 Five LibriSpeech dev-clean files (59 words) were each truncated at the front by the specified amount. The primary had either all zeros or the first half of the file. The selector saw the actual duration of the shortened alternate. Both faults selected exactly the same samples at each accepted lag, so Parakeet Ultra decoded each accepted sample set once with a fresh decoder. The [counts](onset.csv) include one row for each distinct decision input to recognition. The healthy-primary and matched full-length controls are separate from this onset check.
