@@ -68,7 +68,9 @@ Core files:
 - `IndicatorPresentationState.swift`
   - The single state published once per transition; the indicator's only state source
 - `Services/AudioRecorder.swift`
-  - AVAudioEngine capture (Apple Voice Processing / `AUVoiceIO` ON by default for non-Bluetooth inputs, raw capture on Bluetooth or fallback), 16 kHz mono resample, secureZero'd audio buffers, `AudioRecorderError`
+  - Coordinates the recording engine and input-only capture, 16 kHz mono resampling, buffer wiping, and bounded start and stop.
+- `Services/MicrophoneRoute.swift` and `Services/DeviceInput.swift`
+  - Keep a selected raw USB or built-in microphone bound across output changes. Processed capture stays on Apple Voice Processing.
 - `Services/VoiceIsolationPolicy.swift`
   - Pure state machine + `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, default ON kill-switch) mirroring `app/docs/specs/VoiceIsolation.tla`; skips Bluetooth transport, latches per-device raw fallback on failure or `>3` config changes in `30 s`
 - `Services/ObjCExceptionBridge.swift` / `Services/ObjCExceptionCatcher.{h,m}`
@@ -252,7 +254,16 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    or ending dictation, Kalam restores its saved level only if the device UID
    and speaker source still match and the volume is still zero.
 
-While recording, Kalam watches the input device bound to the graph. A
+When recording starts with a selected USB or built-in microphone in raw mode,
+Kalam uses an input-only Core Audio unit. A change to the default output can
+also change the default input. The unit keeps recording from the selected mic.
+The engine queue prepares the unit stopped, checks its device and format before
+reuse, and verifies the binding again at startup. Stopping closes the capture
+generation before suspending the unit. A late stop cannot close a newer session.
+A cancelled or failed start disposes of its unit. Voice processing, Bluetooth,
+unspecified inputs and unknown transports keep the existing engine path.
+
+While recording, Kalam watches the input device bound to the capture session. A
 topology change leaves a live capture running. If the input stops, Kalam
 ends the capture, processes any usable audio, and refreshes the graph after
 the buffer has drained.
