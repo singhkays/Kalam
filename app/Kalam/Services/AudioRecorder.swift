@@ -475,9 +475,48 @@ final class AudioRecorder: @unchecked Sendable {
     private let configChangeObserverLock = NSLock()
     private var configChangeObserver: NSObjectProtocol?
     private var preparedVoiceProcessing = false
-    private var preparedDeviceKey: String?
+    private var pinned: (any LocalMicrophone)?
+    // Only the engine worker touches the stopped unit between prepare and start.
+    private var idleInput: (any LocalMicrophone)?
 
-    init() {
+    private func configureInput(_ device: AudioDeviceID) throws -> any LocalMicrophone {
+        let input = try makeInput(exchange, timingMarks)
+        do {
+            try input.prepare(device: device)
+            return input
+        } catch {
+            input.stop()
+            throw error
+        }
+    }
+
+    private func dropIdleInput() {
+        idleInput?.stop()
+        idleInput = nil
+    }
+
+    @MainActor private var closingInput = false
+
+    @MainActor private func closeInput() {
+        guard let input = pinned else { return }
+        pinned = nil
+        closingInput = true
+        engineOpQueue.async { [self] in
+            if input.suspend() {
+                self.idleInput = input
+            } else {
+                input.stop()
+            }
+            Task { @MainActor in self.closingInput = false }
+        }
+    }
+    private var preparedDeviceKey: String?
+    private let makeInput: @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone
+
+    init(makeInput: @escaping @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone = {
+        try DeviceInput(exchange: $0, timing: $1)
+    }) {
+        self.makeInput = makeInput
         installConfigurationChangeObserver(for: engine)
     }
 
@@ -556,7 +595,11 @@ final class AudioRecorder: @unchecked Sendable {
     var captureInputDeviceID: AudioDeviceID? { boundCaptureDeviceID }
 
     @MainActor
-    var captureEngineIsRunning: Bool { !engineIsBusy && engine.isRunning }
+    var captureEngineIsRunning: Bool {
+        guard !engineIsBusy else { return false }
+        if let pinned { return pinned.running && pinned.currentDevice == boundCaptureDeviceID }
+        return engine.isRunning
+    }
 
     private var preparedInputDeviceID: AudioDeviceID?
     private var preparedBoundDeviceID: AudioDeviceID?
@@ -708,6 +751,24 @@ final class AudioRecorder: @unchecked Sendable {
             $0.resolveDesiredPath(for: deviceKey, transportTag: targetTransportTag)
         }
         let wantedVP = (desiredPath == .voiceProcessing)
+        let route = MicrophoneRoute.select(device: preferredInputDeviceID, transport: targetTransportTag,
+                                           voiceProcessing: wantedVP)
+        if route == .engine || preparedStateInvalidated || preparedDeviceKey != deviceKey ||
+            preparedInputDeviceID != preferredInputDeviceID {
+            dropIdleInput()
+        }
+        // Prepare only an authorized, selected raw microphone. Never start I/O
+        // until the bounded start owns the session. Cold start remains available.
+        defer {
+            if case .inputOnly = route, !preparedVoiceProcessing, isPrepared, !preparedStateInvalidated,
+               let device = preferredInputDeviceID, preparedInputDeviceID == device,
+               preparedDeviceKey == deviceKey, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                if idleInput?.matches(device) != true {
+                    dropIdleInput()
+                    idleInput = try? configureInput(device)
+                }
+            }
+        }
         if vpSupportedForTransport {
             syncVoiceIsolationTimingMarks()
         } else {
@@ -1511,7 +1572,7 @@ final class AudioRecorder: @unchecked Sendable {
     @MainActor private var activePrepareToken: AnyObject?
     @MainActor private var preparationWaiters: [UUID: Task<Void, Never>] = [:]
 
-    @MainActor var engineIsBusy: Bool { preparingForReuse || isStartInFlight }
+    @MainActor var engineIsBusy: Bool { closingInput || preparingForReuse || isStartInFlight }
 
     enum PrepareOffMainResult<Value: Sendable>: Sendable {
         case completed(Value)
@@ -1746,6 +1807,13 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func discardUncommittedStart() {
+        if let input = pinned {
+            input.stop()
+            pinned = nil
+            boundCaptureDeviceID = nil
+            exchange.discardCapture(expectedGeneration: captureGeneration)
+            return
+        }
         exchange.discardCapture(expectedGeneration: captureGeneration)
         if engine.isRunning { engine.stop() }
         detachCaptureTapOrSink()
@@ -1769,11 +1837,34 @@ final class AudioRecorder: @unchecked Sendable {
         commit: () -> Bool
     ) async -> AudioStartPolicy.Outcome {
         guard !Task.isCancelled else { return .superseded }
-        guard !engineIsBusy, .now < deadline else { return .timedOut }
+        guard !engineIsBusy, pinned == nil, .now < deadline else { return .timedOut }
         let attempt = BoundedAudioStart()
         startFlightLock.withLock { activeStart = attempt }
         let operations = operations ?? StartOperations(
             start: { [self] in
+                let route = MicrophoneRoute.select(device: preparedInputDeviceID,
+                                                   transport: timingMarks.snapshot().transportTag,
+                                                   voiceProcessing: preparedVoiceProcessing)
+                if case .inputOnly(let device) = route {
+                    let input: any LocalMicrophone
+                    if let ready = idleInput, !preparedStateInvalidated, ready.matches(device) {
+                        idleInput = nil
+                        input = ready
+                    } else {
+                        dropIdleInput()
+                        input = try configureInput(device)
+                    }
+                    pinned = input
+                    stoppedGeneration = nil
+                    boundCaptureDeviceID = nil
+                    exchange.resetForNewSession(maxSamples: maxSamples)
+                    timingMarks.beginSession()
+                    try input.start(cancelled: { attempt.isResolved })
+                    guard input.currentDevice == device, input.running else { throw AudioRecorderError.invalidInputFormat }
+                    boundCaptureDeviceID = device
+                    timingMarks.markEngineStart()
+                    return
+                }
                 guard Self.defaultInputDeviceLooksAlive() else {
                     throw AudioRecorderError.invalidInputFormat
                 }
@@ -2006,7 +2097,9 @@ final class AudioRecorder: @unchecked Sendable {
         // Stop the engine on the main thread to turn off the microphone indicator.
         // When `deferEngineStop` is true (early-exit path), schedule teardown on
         // the next MainActor turn so AudioPreparation + ASR start immediately.
-        if deferEngineStop {
+        if pinned != nil {
+            closeInput()
+        } else if deferEngineStop {
             if engine.isRunning {
                 Task { @MainActor [weak self] in
                     self?.stopEngineIfStillIdle(expectedGeneration: expectedGeneration)
@@ -2307,6 +2400,8 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     deinit {
+        idleInput?.stop()
+        pinned?.stop()
         if let observer = configChangeObserverLock.withLock({ () -> NSObjectProtocol? in
             let old = configChangeObserver
             configChangeObserver = nil
@@ -2324,6 +2419,11 @@ final class AudioRecorder: @unchecked Sendable {
 
 #if DEBUG
 extension AudioRecorder {
+    func selectInputForTesting(_ device: AudioDeviceID, transport: String) {
+        preparedInputDeviceID = device
+        timingMarks.setTransportTag(transport)
+    }
+
     func setTransportTagForTesting(_ tag: String) {
         timingMarks.setTransportTag(tag)
     }

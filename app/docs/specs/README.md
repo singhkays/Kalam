@@ -218,3 +218,12 @@ write. Leaving it restores the saved level if the user has left it at zero.
 [SystemAudioDuckerTests](../../KalamTests/SystemAudioDuckerTests.swift) replay
 the model against the ducker and separately exercise jack changes, reused device
 IDs, failed writes, and notifications arriving after stop.
+
+## Microphone continuity ([Continuity.tla](Continuity.tla))
+
+Two recording sessions share a selected USB mic while the default can change to
+AirPods. The model tracks capture ownership, stale stops, disconnects, and
+callback progress. Progress assumes the driver eventually renders while live.
+Setting `Pinned` to `FALSE` reproduces a live capture following the default.
+[MicrophoneRouteTests](../../KalamTests/MicrophoneRouteTests.swift) explore the
+64 states and exercise the recorder with a controllable input unit.
