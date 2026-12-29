@@ -488,6 +488,18 @@ final class AudioCaptureExchange: @unchecked Sendable {
         return prebuildConverter(inputFormat: format, replaceIfIdle: replaceIfIdle)
     }
 
+    private func makeConverter(from inputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            return nil
+        }
+        // Discrete microphone arrays have no implicit speaker-to-mono mix.
+        // Without a channel map the converter can emit entirely silent PCM.
+        if inputFormat.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | inputFormat.channelCount) {
+            converter.channelMap = [0]
+        }
+        return converter
+    }
+
     /// Prebuilds a converter directly from a live `AVAudioFormat` (preserving
     /// channel layouts required when `channels > 2`, e.g. 4-channel `AUVoiceIO`).
     @discardableResult
@@ -499,8 +511,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         let inputChannelCount = inputFormat.channelCount
         return lock.withLock { state in
             if let converter = state.converter {
-                let matches = converter.inputFormat.sampleRate == inputSampleRate &&
-                    converter.inputFormat.channelCount == inputChannelCount
+                let matches = converter.inputFormat == inputFormat
                 if matches {
                     return true
                 }
@@ -509,7 +520,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     return false
                 }
             }
-            guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            guard let converter = makeConverter(from: inputFormat) else {
                 return false
             }
             state.converter = converter
@@ -920,12 +931,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
         if state.converter?.inputFormat != inputFormat {
             drain(state.converter, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
-            state.converter = AVAudioConverter(from: inputFormat, to: targetFormat)
-            // Discrete microphone arrays have no implicit speaker-to-mono mix.
-            // Without a channel map the converter can emit entirely silent PCM.
-            if inputFormat.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | inputFormat.channelCount) {
-                state.converter?.channelMap = [0]
-            }
+            state.converter = makeConverter(from: inputFormat)
             state.converterInputSampleRate = inputFormat.sampleRate
             state.converterInputChannelCount = inputFormat.channelCount
         }

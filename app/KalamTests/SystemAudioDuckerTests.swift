@@ -5,6 +5,22 @@ import XCTest
 
 @MainActor
 final class SystemAudioDuckerTests: XCTestCase {
+    func testListenerQueueIsNotMainQueue() {
+        XCTAssertTrue(SystemAudioDucker.listenerQueue !== DispatchQueue.main)
+        let key = DispatchSpecificKey<Bool>()
+        SystemAudioDucker.listenerQueue.setSpecific(key: key, value: true)
+        defer { SystemAudioDucker.listenerQueue.setSpecific(key: key, value: nil) }
+        XCTAssertNil(DispatchQueue.getSpecific(key: key))
+        let done = expectation(description: "listener queue ran asynchronously off main")
+        var ranOffMain = false
+        SystemAudioDucker.listenerQueue.async {
+            ranOffMain = !Thread.isMainThread
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertTrue(ranOffMain)
+    }
+
     func testOnlyPositiveSpeakerEvidenceQualifies() {
         let builtIn = kAudioDeviceTransportTypeBuiltIn
         let usb = kAudioDeviceTransportTypeUSB

@@ -180,6 +180,13 @@ final class SystemAudioDucker {
         return value
     }
 
+    // Register and remove CoreAudio property listeners off the main queue to
+    // avoid the AB-BA HAL disconnect deadlock (see AudioDeviceMonitor).
+    nonisolated static let listenerQueue = DispatchQueue(
+        label: "singhkays.Kalam.audio.ducker-monitor",
+        qos: .utility
+    )
+
     // nil observes the system default. A device observes its output jack.
     private static func observeRoute(_ device: AudioDeviceID?, changed: @escaping RouteChange) -> CancelObservation? {
         let object = device ?? AudioObjectID(kAudioObjectSystemObject)
@@ -192,8 +199,8 @@ final class SystemAudioDucker {
             Task { @MainActor in changed() }
         }
         guard AudioObjectHasProperty(object, &address),
-              AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr else { return nil }
-        return { AudioObjectRemovePropertyListenerBlock(object, &address, .main, block) }
+              AudioObjectAddPropertyListenerBlock(object, &address, listenerQueue, block) == noErr else { return nil }
+        return { AudioObjectRemovePropertyListenerBlock(object, &address, listenerQueue, block) }
     }
 
     // MARK: - CoreAudio Volume Helpers

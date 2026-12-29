@@ -687,13 +687,10 @@ enum AudioDeviceDebug {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var size: UInt32 = 0
-        var status = AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size)
-        guard status == noErr else { throw error(status) }
-        let value = UnsafeMutablePointer<CFString?>.allocate(capacity: 1)
-        defer { value.deallocate() }
-        status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, value)
-        guard status == noErr, let cf = value.pointee else { throw error(status) }
+        var raw: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &raw)
+        guard status == noErr, let cf = raw?.takeRetainedValue() else { throw error(status) }
         return cf as String
     }
     
@@ -718,6 +715,15 @@ enum AudioDeviceDebug {
         (try? getChannelCount(deviceID, scope: kAudioDevicePropertyScopeOutput)) ?? 0
     }
 
+    static func totalChannelCount(in bufferListPointer: UnsafeMutablePointer<AudioBufferList>) -> UInt32 {
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferListPointer)
+        var count: UInt32 = 0
+        for buffer in buffers {
+            count += buffer.mNumberChannels
+        }
+        return count
+    }
+
     private static func getChannelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) throws -> UInt32 {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
@@ -727,6 +733,7 @@ enum AudioDeviceDebug {
         var size: UInt32 = 0
         var status = AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size)
         guard status == noErr else { throw error(status) }
+        guard Int(size) >= MemoryLayout<AudioBufferList>.size else { return 0 }
 
         let ablPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { ablPtr.deallocate() }
@@ -742,17 +749,7 @@ enum AudioDeviceDebug {
             throw error(status)
         }
 
-        let abl = ablPtr.bindMemory(to: AudioBufferList.self, capacity: 1).pointee
-        var count: UInt32 = 0
-
-        withUnsafePointer(to: abl) { ptr in
-            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: ptr))
-            for i in 0 ..< buffers.count {
-                count += buffers[i].mNumberChannels
-            }
-        }
-
-        return count
+        return totalChannelCount(in: ablPtr.bindMemory(to: AudioBufferList.self, capacity: 1))
     }
 
     private static func getInputStreamTerminalTypes(_ deviceID: AudioDeviceID) -> [UInt32] {

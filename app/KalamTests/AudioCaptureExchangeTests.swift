@@ -5,6 +5,44 @@ import AVFoundation
 /// Capture integrity, render-thread contention, and stop-path timing evidence.
 final class AudioCaptureExchangeTests: XCTestCase {
 
+    func testTotalChannelCountSumsMultiBufferAudioBufferList() {
+        let list = AudioBufferList.allocate(maximumBuffers: 3)
+        defer { free(list.unsafeMutablePointer) }
+        list[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: 0, mData: nil)
+        list[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 0, mData: nil)
+        list[2] = AudioBuffer(mNumberChannels: 4, mDataByteSize: 0, mData: nil)
+        XCTAssertEqual(AudioDeviceDebug.totalChannelCount(in: list.unsafeMutablePointer), 7)
+    }
+
+    func testPrebuiltDiscreteArrayConverterPreservesChannelZero() throws {
+        for channels: UInt32 in [3, 4] {
+            let format = try XCTUnwrap(DeviceInput.clientFormat(rate: 48_000, channels: channels))
+            let exchange = AudioCaptureExchange()
+            XCTAssertTrue(exchange.prebuildConverter(inputFormat: format, replaceIfIdle: true))
+            exchange.resetForNewSession()
+
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+            buffer.frameLength = 4_800
+            for channel in 0..<Int(channels) {
+                let value: Float = channel == 0 ? 0.25 : 0
+                buffer.floatChannelData![channel].update(repeating: value, count: 4_800)
+            }
+            defer {
+                for channel in 0..<Int(channels) {
+                    buffer.floatChannelData![channel].update(repeating: 0, count: 4_800)
+                }
+            }
+
+            XCTAssertTrue(exchange.publish(buffer))
+            var output = exchange.stopCapture() + exchange.drainConverterRemainder()
+            defer { output.secureZero() }
+            let nonZeroCount = output.reduce(0) { $0 + (abs($1) > 0.0001 ? 1 : 0) }
+            let peak = output.reduce(Float(0)) { max($0, abs($1)) }
+            XCTAssertGreaterThan(nonZeroCount, 1_500, "channels=\(channels) prebuilt converter emitted silence")
+            XCTAssertGreaterThan(peak, 0.1, "channels=\(channels) prebuilt converter peak too low")
+        }
+    }
+
     func testUnobservedArrivalDoesNotAcquireTheCaptureLock() {
         let exchange = AudioCaptureExchange()
         func readCount() -> Int {
