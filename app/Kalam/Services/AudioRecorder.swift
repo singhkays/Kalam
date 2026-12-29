@@ -35,6 +35,10 @@ final class CapturedPCM {
 
     var count: Int { samples.count }
 
+    var hasSpeechEvidence: Bool {
+        SpeechQualityGuard.isSpeechLike(samples: samples, sampleRate: 16_000)
+    }
+
     func discard() {
         samples.secureZero()
         samples.removeAll()
@@ -210,6 +214,10 @@ enum AudioCaptureFormatValidation {
 /// `AudioRecorder.prepare` so the early-return logic is headless-testable
 /// (microphone recovery after sleep or device change; the test host cannot touch `engine.inputNode`).
 enum AudioPrepareDecision {
+    static func matchesBinding(prepared: AudioDeviceID?, actual: AudioDeviceID?) -> Bool {
+        prepared == nil || prepared == actual
+    }
+
     static func shouldReconfigure(
         isPrepared: Bool,
         lastDeviceID: AudioDeviceID?,
@@ -462,7 +470,27 @@ enum AudioVoiceProcessingStartRunner {
 
 final class AudioRecorder: @unchecked Sendable {
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "AudioRecorder")
-    private var engine = AVAudioEngine()
+    private var legacyEngine: AVAudioEngine?
+    private var engine: AVAudioEngine {
+        get {
+            if let legacyEngine { return legacyEngine }
+            let graph = AVAudioEngine()
+            legacyEngine = graph
+            installConfigurationChangeObserver(for: graph)
+            return graph
+        }
+        set { legacyEngine = newValue }
+    }
+    // Hybrid only. A stopped stream can have passed every VoiceIO startup check.
+    @MainActor private(set) var stalledPrimaryUID: String?
+
+    @MainActor
+    func recordHybridCoverage(uid: String?, expectedMs: Int) {
+        if uid != stalledPrimaryUID { stalledPrimaryUID = nil }
+        if let uid, BackupMicrophone.stalled(lastCaptureStats, expectedMs: expectedMs) {
+            stalledPrimaryUID = uid
+        }
+    }
     private var isPrepared = false
     private var tapInstalled = false
     private var sinkNode: AVAudioSinkNode?
@@ -497,7 +525,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     @MainActor private var closingInput = false
 
-    @MainActor private func closeInput() {
+    @MainActor private func closeInput(discard generation: Int? = nil) {
         guard let input = pinned else { return }
         pinned = nil
         closingInput = true
@@ -507,6 +535,7 @@ final class AudioRecorder: @unchecked Sendable {
             } else {
                 input.stop()
             }
+            if let generation { exchange.discardCapture(expectedGeneration: generation) }
             Task { @MainActor in self.closingInput = false }
         }
     }
@@ -517,7 +546,6 @@ final class AudioRecorder: @unchecked Sendable {
         try DeviceInput(exchange: $0, timing: $1)
     }) {
         self.makeInput = makeInput
-        installConfigurationChangeObserver(for: engine)
     }
 
     static func shouldConsultWarmPool(wantedVoiceProcessing: Bool) -> Bool {
@@ -598,7 +626,7 @@ final class AudioRecorder: @unchecked Sendable {
     var captureEngineIsRunning: Bool {
         guard !engineIsBusy else { return false }
         if let pinned { return pinned.running && pinned.currentDevice == boundCaptureDeviceID }
-        return engine.isRunning
+        return legacyEngine?.isRunning == true
     }
 
     private var preparedInputDeviceID: AudioDeviceID?
@@ -1815,7 +1843,7 @@ final class AudioRecorder: @unchecked Sendable {
             return
         }
         exchange.discardCapture(expectedGeneration: captureGeneration)
-        if engine.isRunning { engine.stop() }
+        if legacyEngine?.isRunning == true { legacyEngine?.stop() }
         detachCaptureTapOrSink()
         invalidatePreparedState()
     }
@@ -1833,7 +1861,9 @@ final class AudioRecorder: @unchecked Sendable {
     func startCollectingBounded(
         deadline: ContinuousClock.Instant,
         maxSamples: Int? = nil,
+        isolatedDevice: AudioDeviceID? = nil,
         operations: StartOperations? = nil,
+        onSubmitted: () -> Void = {},
         commit: () -> Bool
     ) async -> AudioStartPolicy.Outcome {
         guard !Task.isCancelled else { return .superseded }
@@ -1842,9 +1872,19 @@ final class AudioRecorder: @unchecked Sendable {
         startFlightLock.withLock { activeStart = attempt }
         let operations = operations ?? StartOperations(
             start: { [self] in
-                let route = MicrophoneRoute.select(device: preparedInputDeviceID,
-                                                   transport: timingMarks.snapshot().transportTag,
-                                                   voiceProcessing: preparedVoiceProcessing)
+                if let isolatedDevice {
+                    if isPrepared {
+                        tearDownCurrentEngineAndConverter(replaceEngine: true)
+                        isPrepared = false
+                        preparedVoiceProcessing = false
+                    }
+                    timingMarks.setVoiceProcessingTelemetry(mode: .off, fallbackReason: nil)
+                    timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: isolatedDevice))
+                }
+                let route = isolatedDevice.map(MicrophoneRoute.inputOnly) ??
+                    MicrophoneRoute.select(device: preparedInputDeviceID,
+                                           transport: timingMarks.snapshot().transportTag,
+                                           voiceProcessing: preparedVoiceProcessing)
                 if case .inputOnly(let device) = route {
                     let input: any LocalMicrophone
                     if let ready = idleInput, !preparedStateInvalidated, ready.matches(device) {
@@ -1900,6 +1940,8 @@ final class AudioRecorder: @unchecked Sendable {
                         releaseStart(attempt)
                     }
                 }
+                // Primary work is already queued. Only schedule independent work here.
+                if !Task.isCancelled { onSubmitted() }
             }
         } onCancel: {
             attempt.resolve(.superseded)
@@ -1915,6 +1957,29 @@ final class AudioRecorder: @unchecked Sendable {
         }
         releaseStart(attempt)
         return .started
+    }
+
+    /// A single cancellation handle owns the wait, pinned teardown and handoff.
+    /// Create it outside MainActor so UI work cannot delay the first ring read.
+    nonisolated func startDrain(
+        generation: Int, config: PostRollDecision.Config?, segmentEstimateMs: Int,
+        trace: CaptureDrainTrace?,
+        complete: @escaping @MainActor @Sendable (CapturedPCM) -> CapturedPCM
+    ) -> Task<CapturedPCM, Never> {
+        trace?.mark { $0.submitted = .now }
+        return Task(priority: .userInitiated) { [self] in
+            let samples: [Float]
+            if let config {
+                samples = await stopWithEarlyExit(
+                    pinnedGeneration: generation, config: config,
+                    segmentEstimateMs: segmentEstimateMs, trace: trace
+                )
+            } else {
+                trace?.mark { $0.entered = .now }
+                samples = await finishStop(expectedGeneration: generation, trace: trace)
+            }
+            return await complete(CapturedPCM(samples))
+        }
     }
 
     // Post-roll capture is applied before stopping and fetching samples.
@@ -1959,6 +2024,7 @@ final class AudioRecorder: @unchecked Sendable {
                                    element, &device, &size) == noErr, device != kAudioObjectUnknown else { return nil }
         return device
     }
+
 
     private func currentInputDeviceID() -> AudioDeviceID? {
         Self.currentInputDeviceID(of: engine, voiceProcessingEnabled: preparedVoiceProcessing)
@@ -2053,19 +2119,35 @@ final class AudioRecorder: @unchecked Sendable {
     /// capture drain — a stop that was superseded by a rapid re-record returns
     /// empty WITHOUT touching the newer session's buffers or engine.
     @MainActor
-    func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false) -> [Float] {
+    func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false, trace: CaptureDrainTrace? = nil) -> [Float] {
+        finishStop(expectedGeneration: expectedGeneration, deferEngineStop: deferEngineStop,
+                   trace: trace, ifCallbacksEqual: nil) ?? []
+    }
+
+    @MainActor
+    private func finishStop(expectedGeneration: Int, deferEngineStop: Bool,
+                            trace: CaptureDrainTrace?, ifCallbacksEqual count: Int?) -> [Float]? {
         guard !engineIsBusy, captureGeneration == expectedGeneration else {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Stop superseded by a newer capture session; skipping teardown") }
             return []
         }
 
-        var out = exchange.stopCapture(expectedGeneration: expectedGeneration)
+        let finishing = trace == nil ? nil : ContinuousClock.now
+        let visitCPU = trace == nil ? 0 : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        guard var out = exchange.stopCapture(expectedGeneration: expectedGeneration,
+                                             ifCallbacksEqual: count, trace: trace) else {
+            trace?.recordVisit(finishing, cpu: visitCPU, accepted: false)
+            return nil
+        }
+        trace?.recordVisit(finishing, cpu: visitCPU, accepted: true)
+        defer { trace?.mark { $0.finished = .now } }
 
         // Fold in buffers the render thread deferred while a consumer held the
         // capture lock (lossless capture, 2026-10-02). Without this they would
         // be dropped at session end — the tail of a fast dictation is exactly
         // when the waveform poll is most likely to collide.
         var deferred = exchange.drainDeferredChunks(expectedGeneration: expectedGeneration)
+        trace?.mark { [count = deferred.count] in $0.deferredFrames = count }
         if !deferred.isEmpty {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Recovered deferred buffers samples=\(deferred.count, privacy: .public) durationMs=\(Int(Double(deferred.count) / 16_000.0 * 1000), privacy: .public)") }
             out.append(contentsOf: deferred)
@@ -2075,6 +2157,7 @@ final class AudioRecorder: @unchecked Sendable {
         // Drain any residual frames from the converter (resampler tail) and reset it
         // now that `stopCapture` has set `collecting = false`.
         var drainedTail = exchange.drainConverterRemainder(expectedGeneration: expectedGeneration)
+        trace?.mark { [count = drainedTail.count] in $0.converterFrames = count }
         if !drainedTail.isEmpty {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Drained converter tail samples=\(drainedTail.count, privacy: .public) durationMs=\(Int(Double(drainedTail.count) / 16_000.0 * 1000), privacy: .public)") }
         }
@@ -2117,6 +2200,12 @@ final class AudioRecorder: @unchecked Sendable {
         exchange.stats().callbacks
     }
 
+    func usableBackupCallbacks(expectedGeneration: Int) -> Int {
+        guard capturedSampleCount(expectedGeneration: expectedGeneration) > 0 else { return 0 }
+        let stats = exchange.stats()
+        return stats.dropped == 0 ? stats.callbacks : 0
+    }
+
     /// Ring read-back helper: estimate room SNR from the recent waveform
     /// ring (256 ms capacity). Best-effort: empty ring → 0 dB. Pure via
     /// `PostRollDecision.estimatedSNR`. Never logs content.
@@ -2138,7 +2227,9 @@ final class AudioRecorder: @unchecked Sendable {
     /// and quiet gate extend per estimated room SNR and segment duration.
     /// `segmentEstimateMs` is required for the relative cap; when nil the
     /// policy falls back to the fixed path (backward compat for tests).
-    func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil) async -> [Float] {
+    func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil,
+                           trace: CaptureDrainTrace? = nil) async -> [Float] {
+        trace?.mark { $0.entered = .now }
         setLastPostRollDiagnostics(.empty)
         struct SNRPollingContext {
             let constants: PostRollDecision.ExtensionConstants
@@ -2204,6 +2295,8 @@ final class AudioRecorder: @unchecked Sendable {
             PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
         } ?? config.maxMs
         let start = ContinuousClock.now
+        trace?.mark { $0.polling = start }
+        var awaitingFresh = trace != nil
         var quietSince: ContinuousClock.Instant? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
         var postKeyUpQuietChecks = 0
         var consecutiveSilent = 0
@@ -2213,6 +2306,7 @@ final class AudioRecorder: @unchecked Sendable {
         var lastTailMaxDb = -120
         var exitedByMax = false
         var lastElapsedMs = 0
+        var quietCapture: [Float]?
         while true {
             await exchange.waitForNextBufferOrTimeout(
                 afterCallbackCount: lastObservedCallbacks,
@@ -2223,7 +2317,12 @@ final class AudioRecorder: @unchecked Sendable {
             let now = ContinuousClock.now
             let elapsedMs = Int(start.duration(to: now).millisecondsDouble)
             lastElapsedMs = elapsedMs
-            lastObservedCallbacks = exchange.stats().callbacks
+            let observed = exchange.stats().callbacks
+            if awaitingFresh && observed > lastObservedCallbacks {
+                trace?.mark { $0.fresh = now }
+                awaitingFresh = false
+            }
+            lastObservedCallbacks = observed
             let done: Bool
             if elapsedMs >= maxMs {
                 exitedByMax = true
@@ -2242,6 +2341,20 @@ final class AudioRecorder: @unchecked Sendable {
                 done = snrContext == nil && config.requiredSilentPolls == 0 && elapsedMs >= config.minMs
             }
             if done {
+                trace?.mark { $0.decided = .now; if $0.firstDecision == nil { $0.firstDecision = $0.decided } }
+                // MainActor may have been busy for several callbacks. Only commit
+                // silence if the analyzed tail still belongs to the latest buffer.
+                // A retry keeps the original start and ceiling. Never defer a cap.
+                if !exitedByMax && (snrContext != nil || config.requiredSilentPolls > 0) {
+                    quietCapture = await finishStop(
+                        expectedGeneration: pinnedGeneration, deferEngineStop: true,
+                        trace: trace, ifCallbacksEqual: lastAnalyzedCallbacks
+                    )
+                    if quietCapture == nil {
+                        trace?.mark { $0.quietRetries += 1 }
+                        continue
+                    }
+                }
                 let totalMs = Int(start.duration(to: .now).millisecondsDouble)
                 if KalamDiagnosticFlags.verboseAudio {
                     if let snr = snrContext {
@@ -2254,6 +2367,7 @@ final class AudioRecorder: @unchecked Sendable {
                 break
             }
         }
+        if Task.isCancelled && quietCapture == nil { trace?.mark { $0.decided = .now; if $0.firstDecision == nil { $0.firstDecision = $0.decided } } }
         let exitReason: PostRollDecision.ExitReason
         if Task.isCancelled {
             exitReason = .cancelled
@@ -2274,7 +2388,8 @@ final class AudioRecorder: @unchecked Sendable {
             tailMaxDb: lastTailMaxDb,
             quietResetCount: quietResetCount
         ))
-        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true)
+        if let quietCapture { return quietCapture }
+        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true, trace: trace)
 
         func evaluateTail(_ tail: [Float], now: ContinuousClock.Instant, elapsedMs: Int) -> Bool {
             if var snr = snrContext {
@@ -2333,6 +2448,17 @@ final class AudioRecorder: @unchecked Sendable {
     /// production). Mirrors the state portion of `startCollecting()`.
     func beginCollectingForTesting(maxSamples: Int? = nil) {
         exchange.resetForNewSession(maxSamples: maxSamples)
+        timingMarks.beginSession()
+    }
+
+    @MainActor
+    func discardInput(expectedGeneration: Int) {
+        guard !engineIsBusy, captureGeneration == expectedGeneration else { return }
+        if pinned != nil {
+            closeInput(discard: expectedGeneration)
+        } else {
+            exchange.discardCapture(expectedGeneration: expectedGeneration)
+        }
     }
 
     func discardBufferedCapture() {
@@ -2409,9 +2535,7 @@ final class AudioRecorder: @unchecked Sendable {
         }) {
             NotificationCenter.default.removeObserver(observer)
         }
-        if engine.isRunning {
-            engine.stop()
-        }
+        legacyEngine?.stop()
         detachCaptureTapOrSink()
         if KalamDiagnosticFlags.verboseAudio { logger.debug("AudioRecorder deinitialized; engine stopped and sink/tap removed") }
     }

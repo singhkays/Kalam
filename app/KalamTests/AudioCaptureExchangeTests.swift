@@ -5,6 +5,15 @@ import AVFoundation
 /// Capture integrity, render-thread contention, and stop-path timing evidence.
 final class AudioCaptureExchangeTests: XCTestCase {
 
+    func testUnobservedArrivalDoesNotAcquireTheCaptureLock() {
+        let exchange = AudioCaptureExchange()
+        func readCount() -> Int {
+            XCTFail("A recorder without waiters must leave the producer lock alone")
+            return 0
+        }
+        exchange.notifyArrivals(callbackCount: readCount())
+    }
+
     func testStreamingDurationAndContinuity() {
         for rate in [16_000.0, 44_100.0, 48_000.0] {
             let exchange = AudioCaptureExchange()

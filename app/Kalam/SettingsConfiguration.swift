@@ -12,6 +12,7 @@ enum GeneralSettingsKeys {
     static let indicatorStylePreset = "general.indicatorStylePreset"
     static let appearanceMode = "general.appearanceMode"
     static let selectedInputUID = "audio.selectedInputDeviceUID"
+    static let backupMicrophone = "general.backupMicrophone"
     static let muteWhileRecording = "general.muteWhileRecording"
 }
 
@@ -128,6 +129,24 @@ enum MicrophoneDeviceService {
     private static nonisolated(unsafe) var loggedOfflineFallbackUIDs = Set<String>()
     private static let offlineFallbackLogLock = NSLock()
 
+    #if DEBUG || FAILOVER_BENCH
+    static func benchmarkIndex(_ token: String, in devices: [MicrophoneDeviceDescriptor]) -> Int? {
+        if let index = Int(token) { return devices.indices.contains(index) ? index : nil }
+        let matches = devices.indices.filter { index in
+            let device = devices[index]
+            guard device.isAvailable else { return false }
+            switch token {
+            case "c920":
+                return device.transportTag == "usb" &&
+                    device.name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("c920")
+            case "builtin": return device.transportTag == "builtin"
+            default: return false
+            }
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+    #endif
+
     static func availableInputDevices() -> [MicrophoneDeviceDescriptor] {
         let infos = (try? AudioDeviceDebug.allInputDeviceInfos()) ?? []
         return infos
@@ -151,9 +170,9 @@ enum MicrophoneDeviceService {
     ///   Nil = query CoreAudio (only done when a fallback actually needs classifying).
     static func mergedPriorityList(
         config: MicrophonePriorityConfiguration,
-        liveTransportTagsByUID: [String: String]? = nil
+        liveTransportTagsByUID: [String: String]? = nil,
+        available: [MicrophoneDeviceDescriptor] = availableInputDevices()
     ) -> [MicrophoneDeviceDescriptor] {
-        let available = availableInputDevices()
         let availableByUID = Dictionary(uniqueKeysWithValues: available.map { ($0.uid, $0) })
 
         // Presence sweep runs ONLY when some priority UID fell out of the live

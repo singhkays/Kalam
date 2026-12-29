@@ -98,6 +98,11 @@ final class SettingsModel {
         set { store.escapeCancels = newValue }
     }
 
+    var backupMicrophone: Bool {
+        get { _ = revision; return store.backupMicrophone }
+        set { store.backupMicrophone = newValue }
+    }
+
     var muteOtherAudio: Bool {
         get { _ = revision; return store.muteOtherAudio }
         set { store.muteOtherAudio = newValue }

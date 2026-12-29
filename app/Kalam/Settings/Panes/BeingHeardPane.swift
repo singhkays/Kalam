@@ -5,7 +5,7 @@ struct BeingHeardPane: View {
     @Bindable var model: SettingsModel
 
     private var behaviorOnCount: Int {
-        [model.launchAtLogin, model.showInDock, model.escapeCancels, model.muteOtherAudio]
+        [model.launchAtLogin, model.showInDock, model.escapeCancels, model.muteOtherAudio, model.backupMicrophone]
             .filter(\.self).count
     }
 
@@ -49,6 +49,7 @@ struct BeingHeardPane: View {
             toggleRow("Show in Dock", "Off keeps Kalam out of the app switcher.", $model.showInDock)
             toggleRow("Escape cancels recording", "Discards the take.", $model.escapeCancels)
             toggleRow("Mute other audio while recording", "Pauses playback.", $model.muteOtherAudio)
+            toggleRow("Backup microphone", "Record a second mic without Voice Isolation in case the first goes silent or stops.", $model.backupMicrophone)
             indicatorRow
             styleRow
             appearanceRow

@@ -185,6 +185,7 @@ struct InteractionStageMetrics: Sendable, Equatable {
 final class MainThreadStallTracker {
     private let now: () -> ContinuousClock.Instant
     private nonisolated(unsafe) var observer: CFRunLoopObserver?
+    weak var drainTrace: CaptureDrainTrace?
     private var activeTurnStart: ContinuousClock.Instant?
     private var longestStall: Duration = .zero
     private var finished = false
@@ -244,6 +245,19 @@ final class MainThreadStallTracker {
 
     private func handleRunLoopActivity(_ activity: CFRunLoopActivity) {
         guard !finished else { return }
+        if let trace = drainTrace {
+            let tick = ContinuousClock.now
+            let wake = activity.contains(.afterWaiting)
+            let sources = activity.contains(.beforeSources)
+            let idle = activity.contains(.beforeWaiting)
+            trace.mark {
+                guard $0.handlerEnd != nil else { return }
+                if wake && $0.wake == nil { $0.wake = tick }
+                if sources && $0.sources == nil { $0.sources = tick }
+                if idle && $0.idle == nil { $0.idle = tick }
+            }
+            if trace.marks.firstVisit != nil { drainTrace = nil }
+        }
         if activity.contains(.afterWaiting) || activity.contains(.beforeSources) {
             if activeTurnStart == nil {
                 activeTurnStart = now()

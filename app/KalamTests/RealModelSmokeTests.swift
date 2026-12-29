@@ -50,6 +50,81 @@ final class RealModelSmokeTests: XCTestCase {
     }
 
     @MainActor
+    func testV2BackupMatchesPrimaryTranscript() async throws {
+        try await checkBackupTranscript(for: .v2)
+    }
+
+    @MainActor
+    func testUltraBackupMatchesPrimaryTranscript() async throws {
+        try await checkBackupTranscript(for: .ultra)
+    }
+
+    @MainActor
+    private func checkBackupTranscript(for version: ASRModelVersion) async throws {
+        var samples = try Self.fixtureSamples(for: version)
+        defer { samples.secureZero() }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let frames = AVAudioFrameCount(samples.count)
+        let speech = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        speech.frameLength = frames
+        silence.frameLength = frames
+        speech.floatChannelData![0].update(from: samples, count: samples.count)
+        defer { speech.floatChannelData![0].update(repeating: 0, count: samples.count) }
+        silence.floatChannelData![0].update(repeating: 0, count: samples.count)
+
+        var config = ModelsConfiguration.defaults
+        config.asrVersion = version
+        try config.setModelLibraryURL(Self.modelLibrary)
+        let service = ASRService()
+        try await service.initialize(using: config)
+        let selection = config.asrSelection
+        guard case .ready(let model) = await service.recordingAvailability(for: selection) else {
+            return XCTFail("Expected initialized recording model")
+        }
+        let suite = "BackupReplay.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "internal.latency.speculativeAsrEnabled")
+        let runtime = DictationRuntime(asr: service, selectedASRModel: { selection }, defaults: defaults)
+        let destination = PasteService.Destination(pid: -1, name: "Replay", isAlive: { false })
+        let quiet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
+        quiet.frameLength = 160
+        quiet.floatChannelData![0].update(repeating: 0, count: 160)
+        var baseline: String?
+        for failover in [false, true] {
+            let backup = AudioRecorder()
+            backup.beginCollectingForTesting()
+            XCTAssertTrue(backup.process(buffer: failover ? speech : silence))
+            let session = runtime.beginSyntheticRecordingForTesting(
+                recordingModel: model, destination: destination, transportTag: "usb",
+                watchSpeculative: true, backup: backup
+            )
+            runtime.feedSyntheticBufferForTesting(failover ? silence : speech)
+            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+            // A silent receiver keeps sending buffers after release. Without
+            // callbacks this would instead exercise the stalled-device timeout.
+            for _ in 0..<50 {
+                try await Task.sleep(for: .milliseconds(10))
+                guard backup.capturedSampleCount(expectedGeneration: backup.captureGeneration) > 0 else { break }
+                runtime.feedSyntheticBufferForTesting(quiet)
+                backup.process(buffer: quiet)
+            }
+            await work.value
+            if failover { XCTAssertEqual(runtime.lastInteractionStageMetrics?.postRollExit, .quietSettled) }
+            let held = try XCTUnwrap(runtime.heldTranscriptForTesting)
+            XCTAssertEqual(held.session, session)
+            XCTAssertTrue(held.text.localizedCaseInsensitiveContains("quick"))
+            XCTAssertTrue(held.text.localizedCaseInsensitiveContains("meeting"))
+            if let baseline {
+                XCTAssertTrue(held.text == baseline, "Backup must reproduce the complete primary transcript")
+            } else {
+                baseline = held.text
+            }
+        }
+    }
+
+    @MainActor
     func testReleasedEarlyDictationKeepsItsModelAfterSelectionChanges() async throws {
         _ = try Self.fixtureSamples(for: .v2)
         let fixture = try XCTUnwrap(Self.fixtureURL())

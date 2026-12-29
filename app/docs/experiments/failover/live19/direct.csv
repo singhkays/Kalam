@@ -1,0 +1,6 @@
+clip,source,words,edits,first,last,readyMs,lagMs,frames,drops,path,rescues
+1,direct,12,1,1,1,0,0,82080,0,file,0
+2,direct,13,0,1,1,0,0,71520,0,file,0
+3,direct,13,0,1,1,0,0,77440,0,file,0
+4,direct,10,0,1,1,0,0,65760,0,file,0
+5,direct,11,0,1,1,0,0,93440,0,file,0

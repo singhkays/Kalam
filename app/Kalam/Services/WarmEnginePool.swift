@@ -107,11 +107,12 @@ final class WarmEnginePool: @unchecked Sendable {
 
     // MARK: - Init
 
-    convenience init() {
+    convenience init(defaults: UserDefaults = .standard) {
         self.init(
             debounceInterval: 0.25,
             permissionCheck: {
-                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                !defaults.bool(forKey: GeneralSettingsKeys.backupMicrophone) &&
+                    AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             },
             currentDeviceProvider: {
                 // Hot path (prewarm/refill/take): single enumeration, no

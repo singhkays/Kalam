@@ -210,6 +210,7 @@ search formatting and the requirement for a full baseline before verification.
 against the worker and definitive refusal path. The unreadable-value success
 test checks that a usable slice still leaves delivery unconfirmed.
 
+
 ## Speaker-only muting ([SpeakerDucking.tla](SpeakerDucking.tla))
 
 The model covers starting and stopping dictation, changing the output, and
@@ -227,3 +228,14 @@ callback progress. Progress assumes the driver eventually renders while live.
 Setting `Pinned` to `FALSE` reproduces a live capture following the default.
 [MicrophoneRouteTests](../../KalamTests/MicrophoneRouteTests.swift) explore the
 64 states and exercise the recorder with a controllable input unit.
+
+## Silent or stalled microphone failover (`BackupMicrophone.tla`)
+
+`Press` starts a fresh primary and an optional backup. `Start` abstracts backup readiness and coverage. `Signal` models empty, silent, near-silent, live, noisy and stalled primary streams, including a stall after a primary preview. A live or noisy primary wins even if the backup is complete. Dropped, late, partial and steady-noise backups cannot take over. The optional delivery step checks single delivery and excludes empty, silent or health-rejected near-silent primary output. It abstracts the downstream speech guard and target insertion. `NoWait` checks that release is enabled in every recording state. `Release` selects once and `Clear` models cancellation or completed teardown. `Complete` models primary preview availability before or after selection. `SourceIsolation` requires that selecting the backup clears any preview and prevents late completion from restoring it. The other invariants check primary retry, idle state, priority and recovery. TLC and `BackupMicrophoneTests.testModel` traverse 239 states. `ReleaseReplayRegressionTests.testBackupKeepsPrimarySpeculationAndRejectsEqualLengthStaleDecode` exercises healthy reuse, stale results and in-flight cancellation through delivery. The Swift traversal calls the production selector. The model abstracts HAL timing and physical teardown.
+
+`PrimaryReadiness.tla` refines startup. `Press` submits the primary with an optional concurrent backup. `CanOverlap` checks that parallel startup is reachable on every press and that the backup can resolve before `First`. `First` presents the cue immediately. `Rescue` abstracts grace expiry with a timely running backup and no primary callback. `RejectIneligible` prevents a late or dropped stream from rescuing readiness or masking the stall watchdog. `Resolve` has no fairness assumption, so a backup can remain stuck. `Independent` checks that the first buffer, release and next press stay enabled in their respective phases even with outstanding cleanup. The old sequential startup failed the overlap check. `DeviceScoped` checks that a stall on one device cannot force another device to use HAL. `Deadline` promotes a running backup while the late primary still owns its cleanup. `KeepLive` checks that the deadline transition remains available with this ownership transfer. `RejectStall` bars a stalled alternate from taking over. TLC exhausts 186 states. The gated Swift tests in `AudioStartPolicyTests` hold each worker independently and check both commit and failed-start cleanup. Swift regressions cover immediate presentation, topology changes during a pinned start, and a blocked secondary worker spanning release and the next press.
+
+```bash
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -config BackupMicrophone.cfg BackupMicrophone.tla
+java -cp /path/to/tla2tools.jar tlc2.TLC PrimaryReadiness.tla
+```

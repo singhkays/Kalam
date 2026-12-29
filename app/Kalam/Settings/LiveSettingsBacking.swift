@@ -115,6 +115,14 @@ final class LiveSettingsBacking: SettingsBacking {
         set { saveGeneral { $0.escapeCancelsRecording = newValue } }
     }
 
+    var backupMicrophone: Bool {
+        get { defaults.bool(forKey: GeneralSettingsKeys.backupMicrophone) }
+        set {
+            defaults.set(newValue, forKey: GeneralSettingsKeys.backupMicrophone)
+            ping()
+        }
+    }
+
     var muteOtherAudio: Bool {
         get { GeneralSettingsConfiguration.load(from: defaults).muteWhileRecording }
         set { saveGeneral { $0.muteWhileRecording = newValue } }

@@ -153,21 +153,28 @@ final class AudioCaptureExchange: @unchecked Sendable {
         self.arrivalSignal = signal
         signal.setEventHandler { [weak self] in
             guard let self else { return }
-            let callbackCount = self.lock.withLock { $0.callbackCount }
-            // Dispatch sources may coalesce notifications or deliver an older
-            // notification after a waiter has observed the latest callback.
-            let ready = self.arrivalWaiters.withLock { waiters in
-                let ready = waiters.values.filter { $0.afterCallbackCount < callbackCount }
-                for waiter in ready {
-                    waiters.removeValue(forKey: ObjectIdentifier(waiter))
-                }
-                return ready
-            }
-            for waiter in ready {
-                waiter.resolve()
-            }
+            self.notifyArrivals(callbackCount: self.lock.withLock { $0.callbackCount })
         }
         signal.resume()
+    }
+
+    func notifyArrivals(callbackCount readCount: @autoclosure () -> Int) {
+        // Most callbacks have no listeners. Registration rechecks stats after
+        // insertion, so a concurrent waiter cannot miss this notification.
+        guard !arrivalWaiters.withLock({ $0.isEmpty }) else { return }
+        let callbackCount = readCount()
+        // Dispatch sources may coalesce notifications or deliver an older
+        // notification after a waiter has observed the latest callback.
+        let ready = self.arrivalWaiters.withLock { waiters in
+            let ready = waiters.values.filter { $0.afterCallbackCount < callbackCount }
+            for waiter in ready {
+                waiters.removeValue(forKey: ObjectIdentifier(waiter))
+            }
+            return ready
+        }
+        for waiter in ready {
+            waiter.resolve()
+        }
     }
 
     // MARK: - Render thread (never blocks)
@@ -549,14 +556,20 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// still matches. A stale stop (belonging to an older session) no-ops and
     /// returns empty — it must never drain a newer session's audio.
     func stopCapture(expectedGeneration: Int?) -> [Float] {
-        withCaptureBoundary(expectedGeneration: expectedGeneration) { state in
+        stopCapture(expectedGeneration: expectedGeneration, ifCallbacksEqual: nil) ?? []
+    }
+
+    /// Check the quiet decision under the same lock that closes collection.
+    /// A mismatch leaves the waveform, cache and samples intact for another poll.
+    func stopCapture(expectedGeneration: Int?, ifCallbacksEqual count: Int?, trace: CaptureDrainTrace? = nil) -> [Float]? {
+        withCaptureBoundary(expectedGeneration: expectedGeneration, expectedCallbacks: count, trace: trace) { state in
             state.collecting = false
             var out: [Float] = []
             swap(&out, &state.sampleBuffer)
             Self.zeroPCMBuffer(state.scratchInputBuffer)
             Self.zeroPCMBuffer(state.scratchOutputBuffer)
             return out
-        } ?? []
+        }
     }
 
     /// Unconditional stop (test seam / legacy): ignores generations.
@@ -636,21 +649,35 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     @discardableResult
     private func withCaptureBoundary<Result: Sendable>(
-        expectedGeneration: Int? = nil,
+        expectedGeneration: Int? = nil, expectedCallbacks: Int? = nil, trace: CaptureDrainTrace? = nil,
         _ update: @Sendable (inout State) -> Result
     ) -> Result? {
-        waveformCacheLock.withLock { cache in
-            let result = lock.withLock { state -> Result? in
-                guard expectedGeneration == nil || state.sessionGeneration == expectedGeneration else { return nil }
+        let (result, delta) = waveformCacheLock.withLock { cache in
+            let pair = lock.withLock { state -> (Result?, Int) in
+                guard expectedGeneration == nil || state.sessionGeneration == expectedGeneration else { return (nil, -1) }
+                guard expectedCallbacks == nil || state.callbackCount == expectedCallbacks else {
+                    return (nil, state.callbackCount - (expectedCallbacks ?? state.callbackCount))
+                }
                 self.clearWaveform(&state)
-                return update(&state)
+                return (update(&state), expectedCallbacks == nil ? -1 : 0)
             }
-            if result != nil {
+            if pair.0 != nil {
                 cache.secureZero()
                 cache.removeAll()
             }
-            return result
+            return pair
         }
+        // Record only after releasing both capture locks.
+        if let trace {
+            let end = ContinuousClock.now
+            let accepted = result != nil
+            trace.mark {
+                if $0.firstVisit == nil { $0.firstDelta = delta }
+                if accepted { $0.closed = end }
+                else if delta > 0 && $0.firstReject == nil { $0.firstReject = end }
+            }
+        }
+        return result
     }
 
     /// Deferred buffers are session-scoped: a new session must not inherit the
@@ -894,6 +921,11 @@ final class AudioCaptureExchange: @unchecked Sendable {
         if state.converter?.inputFormat != inputFormat {
             drain(state.converter, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
             state.converter = AVAudioConverter(from: inputFormat, to: targetFormat)
+            // Discrete microphone arrays have no implicit speaker-to-mono mix.
+            // Without a channel map the converter can emit entirely silent PCM.
+            if inputFormat.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | inputFormat.channelCount) {
+                state.converter?.channelMap = [0]
+            }
             state.converterInputSampleRate = inputFormat.sampleRate
             state.converterInputChannelCount = inputFormat.channelCount
         }

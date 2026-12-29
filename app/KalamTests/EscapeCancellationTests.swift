@@ -4,6 +4,14 @@ import XCTest
 
 @MainActor
 final class EscapeCancellationTests: XCTestCase {
+    func testEscapeIsSilent() throws {
+        let runtime = DictationRuntime()
+        runtime.chimeProbe = { XCTFail("Unexpected sound on Escape") }
+        let session = runtime.beginSyntheticRecordingForTesting()
+        runtime.handleEscapeEvent(try keyDown(), defaults: makeDefaults(escapeCancels: true))
+        XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
+    }
+
     func testEscapeDuringFinalizationCancelsWorkAndLeavesTeardownWithTheStopTask() async throws {
         let runtime = DictationRuntime()
         let defaults = makeDefaults(escapeCancels: true)
