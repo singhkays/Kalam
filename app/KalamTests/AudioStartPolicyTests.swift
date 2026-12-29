@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Kalam_test
 
@@ -220,6 +221,120 @@ final class AudioStartPolicyTests: XCTestCase {
         XCTAssertFalse(AudioRecorder.shouldPrepareAfterDelivery(transportTag: "bluetooth"))
     }
 
+    @MainActor
+    func testBackupBlockedThroughReleaseCannotOwnNextPrimaryPress() async {
+        for fails in [true, false] {
+            let gate = ControlledAudioStart(fails: fails)
+            let backup = BackupMicrophone(device: 42, deadline: .now + .seconds(5),
+                                          maxSamples: nil, operations: gate.operations)
+            await fulfillment(of: [gate.entered], timeout: 2)
+            XCTAssertNil(backup.finish())
+            XCTAssertTrue(backup.recorder.engineIsBusy)
+            let primary = AudioRecorder()
+            let outcome = await primary.startCollectingBounded(
+                deadline: .now + .seconds(2), operations: ControlledAudioStart(released: true).operations
+            ) { true }
+            XCTAssertEqual(outcome, .started)
+            XCTAssertTrue(backup.recorder.engineIsBusy)
+            gate.release.signal()
+            let cleaned = await backup.recorder.waitForStartSlot(until: .now + .seconds(2))
+            XCTAssertTrue(cleaned)
+            XCTAssertEqual(gate.discards, 1)
+            XCTAssertNil(backup.finish())
+        }
+    }
+
+    @MainActor
+    func testBackupStartsWhilePrimaryIsOpeningAndCannotDelayCommit() async {
+        let primary = ControlledAudioStart()
+        let secondary = ControlledAudioStart()
+        let recorder = AudioRecorder()
+        let capture = Task { @MainActor in
+            await BackupMicrophone.startCapture(
+                primary: recorder, device: 1, alternate: 2, deadline: .now + .seconds(10),
+                primaryOperations: primary.operations, backupOperations: secondary.operations
+            ) { _ in true }
+        }
+        await fulfillment(of: [primary.entered, secondary.entered], timeout: 1)
+        primary.release.signal()
+        let (outcome, backup) = await capture.value
+        XCTAssertEqual(outcome, .started)
+        XCTAssertFalse(recorder.engineIsBusy)
+        XCTAssertEqual(backup?.recorder.engineIsBusy, true)
+        backup?.discard()
+        secondary.release.signal()
+        let idle = await backup?.recorder.waitForStartSlot(until: .now + .seconds(2))
+        XCTAssertEqual(idle, true)
+    }
+
+    @MainActor
+    func testFailedPrimaryAbandonsParallelBackupBeforeItUnblocks() async {
+        let primary = ControlledAudioStart(fails: true)
+        let secondary = ControlledAudioStart()
+        let capture = Task { @MainActor in
+            await BackupMicrophone.startCapture(
+                primary: AudioRecorder(), device: 1, alternate: 2, deadline: .now + .seconds(10),
+                primaryOperations: primary.operations, backupOperations: secondary.operations
+            ) { _ in XCTFail("Failed primary committed"); return true }
+        }
+        await fulfillment(of: [primary.entered, secondary.entered], timeout: 2)
+        primary.release.signal()
+        let (outcome, backup) = await capture.value
+        XCTAssertEqual(outcome, .failed)
+        XCTAssertNil(backup)
+        XCTAssertEqual(secondary.discards, 0)
+        secondary.release.signal()
+        await fulfillment(of: [secondary.cleaned], timeout: 2)
+        XCTAssertEqual(secondary.discards, 1)
+    }
+
+    @MainActor
+    func testColdDeadlineCanCommitOnlyAnAlreadyStreamingBackup() async throws {
+        for (elapsed, accepted) in [(50, true), (50, false), (0, false), (500, false)] {
+            let streaming = elapsed == 50
+            let blocked = ControlledAudioStart()
+            let primary = AudioRecorder()
+            let alternate = AudioRecorder()
+            alternate.beginCollectingForTesting()
+            if elapsed > 0 {
+                let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
+                buffer.frameLength = 800
+                buffer.floatChannelData![0].update(repeating: 0.25, count: 800)
+                defer { buffer.floatChannelData![0].update(repeating: 0, count: 800) }
+                XCTAssertTrue(alternate.process(buffer: buffer))
+            }
+            let candidate = BackupMicrophone(synthetic: alternate)
+            let first = alternate.lastSessionTiming.firstBufferAt ?? .now
+            let deadline = first + .seconds(10)
+            var operations = blocked.operations
+            operations.now = { first + .milliseconds(elapsed) }
+            var commits = 0
+            let capture = Task { @MainActor in
+                await BackupMicrophone.startCapture(
+                    primary: primary, device: nil, alternate: 2, deadline: deadline,
+                    primaryOperations: operations, makeBackup: { candidate }
+                ) { recorder in
+                    commits += 1
+                    XCTAssertTrue(recorder === alternate)
+                    return accepted
+                }
+            }
+            await fulfillment(of: [blocked.entered], timeout: 2)
+            blocked.fireDeadline()
+            let (outcome, spare) = await capture.value
+            XCTAssertEqual(outcome, accepted ? .started : streaming ? .superseded : .timedOut)
+            XCTAssertEqual(commits, streaming ? 1 : 0)
+            XCTAssertNil(spare)
+            candidate.discard()
+            blocked.release.signal()
+            await fulfillment(of: [blocked.cleaned], timeout: 2)
+            XCTAssertEqual(blocked.discards, 1)
+            XCTAssertEqual(alternate.hasBufferedAudioForTesting, accepted)
+            alternate.discardBufferedCapture()
+        }
+    }
+
     // MARK: - Deadline sanity
 
     func testTimeoutCoversWorstObservedStartsWithMargin() {
@@ -242,6 +357,7 @@ final class AudioStartPolicyTests: XCTestCase {
 
 private final class ControlledAudioStart: @unchecked Sendable {
     let entered = XCTestExpectation(description: "engine start entered")
+    let cleaned = XCTestExpectation(description: "worker discarded")
     let release = DispatchSemaphore(value: 0)
     private let fails: Bool
     private let lock = NSLock()
@@ -263,7 +379,7 @@ private final class ControlledAudioStart: @unchecked Sendable {
                     throw AudioRecorderError.invalidInputFormat
                 }
             },
-            discard: { [self] in lock.withLock { discardCount += 1 } },
+            discard: { [self] in lock.withLock { discardCount += 1 }; cleaned.fulfill() },
             scheduleDeadline: { [self] fire in lock.withLock { deadline = fire } }
         )
     }

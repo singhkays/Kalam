@@ -7,6 +7,24 @@ import XCTest
 // sleep/wake the engine stayed bound to a dead CoreAudio device until the
 // user manually reordered microphones.
 final class AudioPrepareDecisionTests: XCTestCase {
+    func testRebindingFromBluetoothToStereoUSBUsesHardwareRateAndChannels() throws {
+        let stale = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let hardware = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                                   channels: 2, interleaved: true))
+        let sink = try XCTUnwrap(DeviceInput.clientFormat(rate: hardware.sampleRate, channels: hardware.channelCount))
+        XCTAssertEqual(sink.sampleRate, 16_000)
+        XCTAssertEqual(sink.channelCount, 2)
+        XCTAssertFalse(sink.isInterleaved)
+        XCTAssertNotEqual(sink.sampleRate, stale.sampleRate)
+    }
+
+    func testReusedGraphMustStillBeBoundToTheChosenInput() {
+        XCTAssertFalse(AudioPrepareDecision.matchesBinding(prepared: 1, actual: 2))
+        XCTAssertFalse(AudioPrepareDecision.matchesBinding(prepared: 1, actual: nil))
+        XCTAssertTrue(AudioPrepareDecision.matchesBinding(prepared: 1, actual: 1))
+        XCTAssertTrue(AudioPrepareDecision.matchesBinding(prepared: nil, actual: 2))
+    }
+
     func testSkipsWhenFullyPreparedAndNotInvalidated() {
         XCTAssertFalse(AudioPrepareDecision.shouldReconfigure(isPrepared: true, lastDeviceID: 5, preferredDeviceID: 5, invalidated: false))
     }

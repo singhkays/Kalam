@@ -1,0 +1,11 @@
+clip,source,words,edits,first,last,readyMs,lagMs,frames,drops,path,rescues
+1,primary,12,12,0,0,1204,-204,89088,0,vp,2
+1,backup,12,1,1,1,1204,-204,92501,0,hal,2
+2,primary,13,13,0,0,228,-132,77824,0,vp,2
+2,backup,13,0,1,1,228,-132,80213,0,hal,2
+3,primary,13,13,0,0,237,-98,83456,0,vp,2
+3,backup,13,0,1,1,237,-98,85163,0,hal,2
+4,primary,10,10,0,0,225,-140,72192,0,vp,2
+4,backup,10,0,1,1,225,-140,74581,0,hal,2
+5,primary,11,11,0,0,259,-140,99840,0,vp,2
+5,backup,11,0,1,1,259,-140,102571,0,hal,2

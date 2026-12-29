@@ -1026,7 +1026,7 @@ final class SpeculativeASRSession {
 
     convenience init(
         generation: Int,
-        capture: AudioRecorder,
+        capture: any SpeculativeASRCapture,
         preparation: AudioPreparation,
         asr: ASRService,
         recordingModel: ASRService.RecordingModel? = nil,

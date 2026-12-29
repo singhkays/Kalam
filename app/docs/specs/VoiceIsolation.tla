@@ -63,7 +63,7 @@ ToggleFlag ==
     /\ UNCHANGED <<
         targetDevice, preparedGraph, preparedDevice, engineState,
         boundDevice, attemptOutcome, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 2. Target input microphone switches while idle; clears prior device latch *)
 SwitchDevice(d) ==
@@ -80,7 +80,7 @@ SwitchDevice(d) ==
     /\ UNCHANGED <<
         flag, preparedGraph, preparedDevice, engineState,
         boundDevice, attemptOutcome, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 3. WarmEnginePool stays strictly raw-only *)
 WarmPoolRefill ==
@@ -90,7 +90,7 @@ WarmPoolRefill ==
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, engineState, boundDevice,
         attemptOutcome, fallbackUsedInAttempt
-    >>
+        >>
 
 WarmPoolInvalidate ==
     /\ warmPoolSpare = "raw"
@@ -99,7 +99,7 @@ WarmPoolInvalidate ==
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, engineState, boundDevice,
         attemptOutcome, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 4. Begin a bounded start attempt using VoiceIsolationPolicy resolution.
    Bluetooth ("bt") is excluded so AUVoiceIO never hijacks idle A2DP playback
@@ -131,7 +131,7 @@ VPStartSucceedsExpectedDevice ==
     /\ UNCHANGED <<
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 6. VP enable/start throws or raises NSException -> latch fallback, single inline raw retry *)
 VPStartFailsOrException ==
@@ -172,7 +172,7 @@ RawStartSucceeds ==
     /\ UNCHANGED <<
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 9. Raw start fails -> self-clean without leaving running engine *)
 RawStartFails ==
@@ -183,7 +183,7 @@ RawStartFails ==
     /\ UNCHANGED <<
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 10. Bounded start deadline elapsed or abandoned while starting *)
 AttemptTimedOutOrSuperseded ==
@@ -194,7 +194,7 @@ AttemptTimedOutOrSuperseded ==
     /\ UNCHANGED <<
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 (* 11. Self-clean completes -> returns to idle with graph invalidated *)
 FinishSelfClean ==
@@ -217,7 +217,7 @@ StopRecording ==
     /\ UNCHANGED <<
         flag, targetDevice, vpPolicy, policyDevice, reconfigCount,
         preparedGraph, preparedDevice, warmPoolSpare
-    >>
+        >>
 
 (* 13. External AVAudioEngineConfigurationChange while VP is active on targetDevice *)
 ExternalConfigChangeVP ==
@@ -247,7 +247,7 @@ WindowExpire ==
         flag, targetDevice, vpPolicy, policyDevice, preparedGraph,
         preparedDevice, engineState, boundDevice, attemptOutcome,
         warmPoolSpare, fallbackUsedInAttempt
-    >>
+        >>
 
 Next ==
     \/ ToggleFlag

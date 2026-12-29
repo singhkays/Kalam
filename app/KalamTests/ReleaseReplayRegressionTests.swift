@@ -135,6 +135,168 @@ final class ReleaseReplayRegressionTests: XCTestCase {
 
     // MARK: 1. Immediate release (active end + trailing quiet speculative hit)
 
+    func testBackupKeepsPrimarySpeculationAndRejectsEqualLengthStaleDecode() async throws {
+        enum Scenario: CaseIterable { case healthy, completedPrimary, inFlightPrimary, stalled, empty }
+        for scenario in Scenario.allCases {
+            let failover = scenario != .healthy
+            let started = expectation(description: "primary decode started")
+            let cancelled = OSAllocatedUnfairLock(initialState: false)
+            let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            let asr = ASRService(testingSelection: selection) { _, _ in
+                let index = calls.withLock { $0 += 1; return $0 }
+                if index == 1 {
+                    started.fulfill()
+                    if scenario == .inFlightPrimary {
+                        do {
+                            try await Task.sleep(for: .seconds(5))
+                            XCTFail("Primary decode was never cancelled")
+                        } catch is CancellationError {
+                            cancelled.withLock { $0 = true }
+                        }
+                    }
+                    return ASRTranscript(text: "primary result")
+                }
+                return ASRTranscript(text: "backup result")
+            }
+            let element = AXUIElementCreateSystemWide()
+            let pid: pid_t = 5001
+            var pasted = [String]()
+            var strategies = makeAXStrategies(element: element, pid: pid, frontmostPID: { pid })
+            strategies.getElementValue = { _ in pasted.joined() }
+            strategies.getSelection = { _ in NSRange(location: pasted.joined().utf16.count, length: 0) }
+            strategies.axSetSelectedText = { _, text in pasted.append(text); return .success }
+            let runtime = DictationRuntime(
+                asr: asr, selectedASRModel: { selection },
+                paster: PasteService(strategies: strategies), defaults: makeDefaults()
+            )
+            runtime.frontmostPIDOverrideForTesting = { pid }
+            let backup = AudioRecorder()
+            backup.beginCollectingForTesting()
+            backup.setTransportTagForTesting("builtin")
+            XCTAssertTrue(backup.process(buffer: makeSpeechBuffer(seconds: 1)))
+            // Force a stale primary preview even for a silent final capture.
+            // Equal sample counts would pass the normal suffix reuse check.
+            let preview = makeSamples(seconds: 0.15, amplitude: 0.001)
+                + makeSamples(seconds: 0.70, amplitude: 0.35) + makeSamples(seconds: 0.15, amplitude: 0)
+            _ = runtime.beginSyntheticRecordingForTesting(
+                destination: .init(pid: pid, name: "Editor", isAlive: { true }), targetElement: element,
+                transportTag: "usb", watchSpeculative: true, backup: backup,
+                speculativeCapture: { generation in
+                    ScriptedChunkCapture(generation: generation, pcm: preview, callbacks: [(preview.count, 150)])
+                }
+            )
+            let primary = failover ? makeSamples(seconds: 1, amplitude: 0) : preview
+            if scenario == .stalled {
+                runtime.feedSyntheticBufferForTesting(makeBuffer(from: preview.prefix(6400)))
+            } else if scenario != .empty {
+                runtime.feedSyntheticBufferForTesting(makeBuffer(from: primary[...]))
+            }
+            await fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(calls.withLock { $0 }, 1)
+            let task = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(elapsedMs: 1000))
+            await task.value
+            XCTAssertEqual(cancelled.withLock { $0 }, scenario == .inFlightPrimary)
+            XCTAssertEqual(pasted, [failover ? "backup result" : "primary result"])
+            XCTAssertEqual(calls.withLock { $0 }, failover ? 2 : 1)
+            XCTAssertEqual(runtime.lastInteractionStageMetrics?.speculative, failover ? .off : .hit)
+            XCTAssertEqual(runtime.lastInteractionStageMetrics?.transport, failover ? "builtin" : "usb")
+        }
+    }
+
+    func testOfflineFailoverEdges() async throws {
+        for role in ["silent", "room", "broadband", "stall", "healthy"] {
+            let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            let asr = ASRService(testingSelection: selection) { _, _ in
+                calls.withLock { $0 += 1 }
+                return ASRTranscript(text: "test result")
+            }
+            let element = AXUIElementCreateSystemWide()
+            let pid: pid_t = 5001
+            var deliveries = 0
+            var strategies = makeAXStrategies(element: element, pid: pid, frontmostPID: { pid })
+            strategies.getElementValue = { _ in deliveries == 0 ? "" : "test result" }
+            strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
+            strategies.axSetSelectedText = { _, _ in deliveries += 1; return .success }
+            let runtime = DictationRuntime(asr: asr, selectedASRModel: { selection },
+                paster: PasteService(strategies: strategies), defaults: makeDefaults(speculative: false))
+            runtime.frontmostPIDOverrideForTesting = { pid }
+            var cues = 0
+            runtime.chimeProbe = { cues += 1 }
+            let other = AudioRecorder()
+            other.beginCollectingForTesting()
+            other.setTransportTagForTesting("builtin")
+            let noise = makeBuffer(seconds: 1, amplitude: role == "silent" ? 0 : 0.015)
+            defer { noise.floatChannelData![0].update(repeating: 0, count: Int(noise.frameLength)) }
+            if role == "broadband" {
+                var seed: UInt32 = 17
+                for i in 0..<Int(noise.frameLength) {
+                    seed = seed &* 1664525 &+ 1013904223
+                    noise.floatChannelData![0][i] = Float(Int32(bitPattern: seed)) * (0.01 / Float(Int32.max))
+                }
+            }
+            XCTAssertTrue(other.process(buffer: noise))
+            _ = runtime.beginSyntheticRecordingForTesting(
+                destination: .init(pid: pid, name: "Editor", isAlive: { true }), targetElement: element,
+                transportTag: "usb", backup: other)
+            runtime.presentReadyForTesting(bluetooth: false)
+            XCTAssertEqual(cues, 1)
+            let hasSpeech = role == "stall" || role == "healthy"
+            let signal = hasSpeech ? makeSpeechBuffer(seconds: role == "stall" ? 0.65 : 1) :
+                makeBuffer(seconds: 1, amplitude: 0)
+            defer { signal.floatChannelData![0].update(repeating: 0, count: Int(signal.frameLength)) }
+            runtime.feedSyntheticBufferForTesting(signal)
+            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(elapsedMs: 1000))
+            await work.value
+            XCTAssertEqual(cues, 1, role)
+            XCTAssertEqual(calls.withLock { $0 }, hasSpeech ? 1 : 0, role)
+            XCTAssertEqual(deliveries, hasSpeech ? 1 : 0, role)
+            XCTAssertFalse(other.hasBufferedAudioForTesting)
+        }
+    }
+
+    func testReplay_SilentPrimaryDeliversBackupThroughHealthGate() async throws {
+        let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let element = AXUIElementCreateSystemWide()
+        let pid: pid_t = 5001
+        var currentDocument = ""
+        var strategies = makeAXStrategies(element: element, pid: pid, frontmostPID: { pid })
+        strategies.getElementValue = { _ in currentDocument }
+        strategies.getSelection = { _ in NSRange(location: currentDocument.utf16.count, length: 0) }
+        strategies.axSetSelectedText = { _, inserted in
+            currentDocument += inserted
+            return .success
+        }
+
+        let asr = ASRService(testingSelection: selection) { samples, _ in
+            XCTAssertGreaterThanOrEqual(samples.count, 48_000)
+            return ASRTranscript(text: "backup delivered")
+        }
+        let runtime = DictationRuntime(
+            asr: asr,
+            selectedASRModel: { selection },
+            paster: PasteService(strategies: strategies),
+            defaults: makeDefaults(speculative: true)
+        )
+        runtime.frontmostPIDOverrideForTesting = { pid }
+        let destination = PasteService.Destination(pid: pid, name: "ReplayEditor", isAlive: { true })
+
+        let backup = AudioRecorder()
+        backup.beginCollectingForTesting()
+        XCTAssertTrue(backup.process(buffer: makeSpeechBuffer(seconds: 4.5)))
+        let silence = makeSamples(seconds: 4.5, amplitude: 0)
+        let (session, work) = runtime.releaseRecordingForTesting(
+            buffer: makeBuffer(from: silence[...]), destination: destination,
+            targetElement: element, transportTag: "usb", backup: backup
+        )
+        let task = try XCTUnwrap(work)
+        await task.value
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: session, outcome: .pasted))
+        XCTAssertEqual(currentDocument, "backup delivered")
+        XCTAssertFalse(backup.hasBufferedAudioForTesting)
+    }
+
     func testReplay_ImmediateReleaseActiveAndQuietTailBothDeliver() async throws {
         let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
         let element = AXUIElementCreateSystemWide()

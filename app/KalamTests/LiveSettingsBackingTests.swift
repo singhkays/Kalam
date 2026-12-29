@@ -100,6 +100,8 @@ final class LiveSettingsBackingTests: XCTestCase {
         let backing = makeBacking()
         backing.launchAtLogin = true
         backing.escapeCancels = true
+        XCTAssertFalse(backing.backupMicrophone)
+        backing.backupMicrophone = true
         backing.muteOtherAudio = false
         XCTAssertTrue(GeneralSettingsConfiguration.load(from: suite).launchAtLogin)
         XCTAssertTrue(GeneralSettingsConfiguration.load(from: suite).escapeCancelsRecording)
@@ -108,6 +110,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertTrue(fresh.launchAtLogin)
         XCTAssertTrue(fresh.escapeCancels)
         XCTAssertFalse(fresh.muteOtherAudio)
+        XCTAssertTrue(fresh.backupMicrophone)
     }
 
     // MARK: - Hotkey

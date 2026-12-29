@@ -196,3 +196,76 @@ extension MicrophoneRouteTests {
         XCTAssertTrue(idle)
     }
 }
+
+extension MicrophoneRouteTests {
+    @MainActor
+    func testTerminatingAlternateClosesOnlyItsGeneration() async throws {
+        let input = TestMicrophone()
+        let recorder = AudioRecorder { _, _ in input }
+        let start = await recorder.startCollectingBounded(
+            deadline: .now + .seconds(2), isolatedDevice: 97
+        ) { true }
+        XCTAssertEqual(start, .started)
+        let owner = BackupMicrophone(synthetic: recorder)
+        owner.terminate()
+        let idle = await recorder.waitForStartSlot(until: .now + .seconds(2))
+        XCTAssertTrue(idle)
+        XCTAssertFalse(input.running)
+        XCTAssertNil(owner.finish())
+    }
+
+    @MainActor
+    func testDefaultDriftDoesNotStealSelectedInputAcrossPresses() async throws {
+        let preferred = MicrophoneDeviceDescriptor(uid: "camera", name: "USB", deviceID: 97,
+            isAvailable: true, channelCount: 2, transportTag: "usb")
+        let builtIn = MicrophoneDeviceDescriptor(uid: "mac", name: "Internal", deviceID: 102,
+            isAvailable: true, channelCount: 3, transportTag: "builtin")
+        let config = MicrophonePriorityConfiguration(priorityUIDs: ["camera", "mac"], knownDeviceNames: [:])
+        var system: AudioDeviceID = 97
+        var connected = true
+        let properties = AudioDeviceMonitor.PropertyIO(add: { _, _, _ in noErr }, remove: { _, _, _ in },
+            defaultInput: { system }, isAlive: { $0 != 97 || connected }, deviceTopology: { [] })
+        let monitor = AudioDeviceMonitor(debounceInterval: 0, properties: properties)
+        let changed = expectation(description: "default changed during hold")
+        monitor.start(onDeviceChange: { changed.fulfill() }, onWake: {})
+        defer { monitor.stop() }
+        let input = TestMicrophone()
+        let recorder = AudioRecorder { _, _ in input }
+        var cache = MicrophoneCandidatesCache()
+        for press in 0..<2 {
+            let devices = cache.resolve {
+                MicrophoneDeviceService.mergedPriorityList(config: config, liveTransportTagsByUID: [:],
+                    available: system == 97 ? [preferred, builtIn] : [builtIn, preferred])
+            }.candidates
+            XCTAssertEqual(devices.first?.deviceID, 97)
+            XCTAssertEqual(BackupMicrophone.candidate(after: devices.first?.uid, in: devices), 102)
+            let id = try XCTUnwrap(devices.first?.deviceID)
+            recorder.selectInputForTesting(id, transport: "usb")
+            let outcome = await recorder.startCollectingBounded(deadline: .now + .seconds(2)) { true }
+            XCTAssertEqual(outcome, .started)
+            monitor.trackRecordingDevice(recorder.captureInputDeviceID)
+            if press == 0 {
+                system = 102
+                monitor.fireDevicesChangedForTesting()
+                await fulfillment(of: [changed], timeout: 1)
+                cache.invalidate()
+            }
+            func action() -> AudioInputTopologyAction {
+                .afterChange(starting: false, recording: true, draining: false,
+                    streamIsLive: recorder.captureEngineIsRunning && monitor.recordingDeviceIsAlive == true)
+            }
+            XCTAssertEqual(action(), .deferRebuild)
+            XCTAssertEqual(input.currentDevice, 97)
+            if press == 1 {
+                connected = false
+                XCTAssertEqual(action(), .finishCapture)
+            }
+            recorder.discardInput(expectedGeneration: recorder.captureGeneration)
+            let idle = await recorder.waitForStartSlot(until: .now + .seconds(2))
+            XCTAssertTrue(idle)
+            monitor.trackRecordingDevice(nil)
+        }
+        XCTAssertEqual(input.preparations, 1)
+    }
+
+}

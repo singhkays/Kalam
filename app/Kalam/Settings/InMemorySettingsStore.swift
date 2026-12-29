@@ -9,6 +9,7 @@ final class InMemorySettingsStore: SettingsBacking {
     var launchAtLogin: Bool = true { didSet { ping() } }
     var showInDock: Bool = false { didSet { ping() } }
     var escapeCancels: Bool = true { didSet { ping() } }
+    var backupMicrophone: Bool = false { didSet { ping() } }
     var muteOtherAudio: Bool = true { didSet { ping() } }
     var indicator: IndicatorPlacement = .topCenter { didSet { ping() } }
     var indicatorStyle: IndicatorStyle = .machined { didSet { ping() } }

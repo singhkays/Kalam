@@ -12,6 +12,7 @@ protocol SettingsBacking: AnyObject {
     var launchAtLogin: Bool { get set }
     var showInDock: Bool { get set }
     var escapeCancels: Bool { get set }
+    var backupMicrophone: Bool { get set }
     var muteOtherAudio: Bool { get set }
     var indicator: IndicatorPlacement { get set }
     var indicatorStyle: IndicatorStyle { get set }
