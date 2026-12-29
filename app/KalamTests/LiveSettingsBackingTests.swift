@@ -196,6 +196,32 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertNil(makeBacking().hotkey)
     }
 
+    func testSelectingNotSpecifiedClearsRegistrationWithoutGhostCarbonChord() {
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        let backing = LiveSettingsBacking(
+            manager: manager, defaults: suite, hotkeyRegistration: registration
+        )
+
+        var preset = PTTHotkeyConfiguration.defaults
+        preset.apply(keyCombination: .rightOption)
+        preset.save(to: suite)
+        registration.start()
+        XCTAssertTrue(registrar.attempts.isEmpty)
+        XCTAssertTrue(registrar.active.isEmpty)
+
+        // Switching to "Not specified" must NOT register legacy Option+Space.
+        backing.hotkey = nil
+        XCTAssertTrue(registrar.attempts.isEmpty, "Unset hotkey must not register a Carbon shortcut: \(registrar.attempts)")
+        XCTAssertTrue(registrar.active.isEmpty)
+        XCTAssertNil(registration.activeConfiguration)
+        XCTAssertNil(registration.registrationError)
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).displayString, "Not specified")
+    }
+
     func testCustomChordPersistsAndWins() {
         let chord = KeyChord(
             keyCode: 1,

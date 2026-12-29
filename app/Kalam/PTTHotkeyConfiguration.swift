@@ -363,6 +363,10 @@ struct PTTHotkeyConfiguration: Equatable {
         }
     }
 
+    var isUnset: Bool {
+        customChord == nil && keyCombination == .notSpecified
+    }
+
     var resolvedChord: KeyChord? {
         if let custom = customChord { return custom }
         guard keyCombination != .notSpecified,
@@ -385,6 +389,9 @@ struct PTTHotkeyConfiguration: Equatable {
         let c = normalized()
         if let custom = c.customChord {
             return custom.displayVerbose
+        }
+        if c.isUnset {
+            return KeyCombination.notSpecified.displayName
         }
         if c.keyCombination != .notSpecified {
             return c.keyCombination.displayName

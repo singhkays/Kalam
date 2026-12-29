@@ -30,6 +30,10 @@ final class HotkeyListener {
 
     func update(configuration: PTTHotkeyConfiguration) throws {
         let safe = configuration.normalized()
+        if safe.isUnset {
+            clearRegistration()
+            return
+        }
         if let custom = safe.customChord,
            let flag = KeyChordFormatter.bareModifierFlag(for: custom.keyCode) {
             guard activeCustomModifierKeyCode != custom.keyCode else { return }
