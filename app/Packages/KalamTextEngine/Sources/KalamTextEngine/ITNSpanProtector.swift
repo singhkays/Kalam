@@ -54,6 +54,9 @@ public struct ITNSpanProtector: Sendable {
                 tagged.append((m.range, isTemporal))
             }
         }
+        for match in Self.literalPeriod.matches(in: text, range: nsRange) {
+            tagged.append((match.range(at: 1), false))
+        }
         guard !tagged.isEmpty else { return (text, []) }
 
         tagged.sort { $0.range.location < $1.range.location }
@@ -214,6 +217,15 @@ public struct ITNSpanProtector: Sendable {
     private static let runPattern = try! NSRegularExpression(
         pattern: "(?i)\\b" + runToken + "(?:" + sep + runToken + "){2,}\\b",
         options: []
+    )
+
+    // Mask only the noun so NeMo can still normalize a preceding quantity
+    // or convert a second "period" used as a punctuation command.
+    private static let literalPeriod = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:a|the|this|that|each|every|another|my|your|his|her|our|their|its|"#
+            + #"trial|grace|pay|waiting|notice|probationary|billing|reporting|cooling-off|menstrual|"#
+            + #"fixed|quiet|short|long|brief|extended|initial|current|previous|same|first|second|third|final|"#
+            + #"time|minute|hour|day|week|month|year)\h+(period)\b"#
     )
 
     private static let protectionPatterns: [NSRegularExpression] = [

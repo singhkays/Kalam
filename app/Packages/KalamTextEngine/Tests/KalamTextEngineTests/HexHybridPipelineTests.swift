@@ -311,3 +311,78 @@ import Testing
     #expect(offSeen == "Can we ship this today. With the new screens.")
     #expect(offResult.text == "Can we ship this today. With the new screens.")
 }
+
+@Test func hybridFallsBackWhenTaggerDeletesLiteralVerb() async {
+    var config = TextCleanupConfiguration.defaults
+    config.hexCleanupEnabled = true
+    let input = TranscriptInput(text: "I mean every word of it.")
+    let result = await HexHybridCleanupPipeline.clean(
+        input, configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+    ) { _, _ in "Every word of it." }
+    #expect(result.text == input.text)
+    #expect(!result.stats.hexCleanupApplied)
+}
+
+@Test func hybridRepairsRepeatedNounBeforeTaggingWithoutGateExemption() async {
+    var config = TextCleanupConfiguration.defaults
+    config.hexCleanupEnabled = true
+    let result = await HexHybridCleanupPipeline.clean(
+        TranscriptInput(text: "Choose the blue folder, I mean the green folder."),
+        configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+    ) { text, _ in
+        #expect(!text.lowercased().contains("blue"))
+        return text
+    }
+    #expect(result.text == "Choose the green folder.")
+    #expect(result.stats.backtrackEdits == 0)
+    #expect(result.stats.hexCleanupApplied)
+}
+
+@Test func deterministicCorrectionsSurviveUnavailableHex() async {
+    let cases = [
+        ("You know the password already.", "You know the password already."),
+        ("Do you know my address?", "Do you know my address?"),
+        ("Bring the black bag, sorry, the brown bag.", "Bring the brown bag."),
+        ("Take the blue coat, sorry, the red coat.", "Take the red coat."),
+        ("Send it to Carlos, sorry, to Nina.", "Send it to Nina."),
+        ("Forward this to Rina, sorry, to Mei.", "Forward this to Mei."),
+        ("Book a table for four, no, for six.", "Book a table for six."),
+        ("Reserve a table for 3, no, for 5.", "Reserve a table for 5."),
+        ("Meet me on Sunday, I mean Saturday.", "Meet me on Saturday."),
+        ("Meet us on Tuesday, I mean Friday.", "Meet us on Friday.")
+    ]
+    for (raw, expected) in cases {
+        var config = TextCleanupConfiguration.defaults
+        let plain = TextCleanupEngine.production().clean(raw, configuration: config)
+        #expect(plain.text == expected)
+        #expect(plain.stats.backtrackEdits == 0)
+        #expect(ValidationGate.verdict(raw: raw, cleaned: plain.text) == .accept)
+        config.hexCleanupEnabled = true
+        let fallback = await HexHybridCleanupPipeline.clean(
+            TranscriptInput(text: raw), configuration: config,
+            isEnglishOnlyModel: true, protectedTerms: []
+        ) { _, _ in nil }
+        #expect(fallback.text == expected)
+        #expect(!fallback.stats.hexCleanupApplied)
+    }
+}
+
+@Test func deterministicCorrectionsLeaveAmbiguousCommandsAlone() {
+    let engine = TextCleanupEngine()
+    var config = TextCleanupConfiguration.defaults
+    for input in [
+        "Do not send it to Carlos, sorry, to Nina.", "Send it to Carlos, sorry, to nobody.",
+        "Send it to Carlos, sorry, to Nina and Jo.", "I am sorry for the delay.",
+        "Bring the black bag, sorry, the brown coat.", "Book a table for four, no, for six days.",
+        "No, I cannot book that.", "We should, you know, ship it."
+    ] {
+        let expected = input.contains("you know") ? "We should ship it." : input
+        #expect(engine.clean(input, configuration: config).text == expected)
+    }
+    config.backtrack = false
+    config.removeFillers = false
+    for input in ["Meet me on Sunday, I mean Saturday.", "Send it to Carlos, sorry, to Nina.",
+                  "Book a table for four, no, for six.", "Bring the black bag, sorry, the brown bag."] {
+        #expect(engine.clean(input, configuration: config).text == input)
+    }
+}

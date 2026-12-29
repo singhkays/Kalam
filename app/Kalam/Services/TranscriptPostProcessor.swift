@@ -117,7 +117,15 @@ struct TranscriptPostProcessor: Sendable {
             engine: cleanupEngine(screenVocabulary: screenVocabulary),
             runHex: hexCleaner
         )
-        return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
+        let output = finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
+        // Joining a dictionary name can remove every shared trigram in a short
+        // command. Retry from the original transcript through the ordinary
+        // gated path, so ITN and dictionary rules still run in their usual order.
+        if output.gateRawFallback, cleanupResult.stats.hexCleanupApplied,
+           dictionaryEngine.matchesCompoundJoin(raw: rawInput, cleaned: cleanupResult.text) {
+            return process(transcript, rawInput: rawInput, screenVocabulary: screenVocabulary)
+        }
+        return output
     }
 
     func process(
@@ -301,6 +309,14 @@ struct TranscriptPostProcessor: Sendable {
             spansMasked += masked.spans.count
             let normalized = NemoTextProcessing.normalizeSentence(masked.text, maxSpanTokens: itnSpanLimit)
             var restored = protector.restore(normalized, spans: masked.spans)
+            // NeMo can turn a spoken "period" into a space followed by a dot.
+            // Attach it once, even if cleanup already supplied a full stop.
+            if restored.hasSuffix("."), masked.text.suffix(6).lowercased() == "period" {
+                restored.removeLast()
+                while restored.last?.isWhitespace == true { restored.removeLast() }
+                restored.append(".")
+                if terminator == "." { return restored }
+            }
             if let terminator {
                 restored += terminator
             }

@@ -94,6 +94,10 @@ public struct TextCleanupEngine: Sendable {
             tagger: &sharedTagger
         )
 
+        if configuration.backtrack {
+            Self.repairChoice(in: &out, pauses: &pauses)
+        }
+
         if configuration.removeFillers {
             let (updated, count) = removeFillers(in: out, pauses: &pauses)
             out = updated
@@ -165,7 +169,9 @@ public struct TextCleanupEngine: Sendable {
             return (input, 0)
         }
         var pauses = TranscriptPauses(alignedTo: transcript, enabled: true)
-        return applyBacktrack(in: input, pauses: &pauses)
+        var choice = input
+        Self.repairChoice(in: &choice, pauses: &pauses)
+        return applyBacktrack(in: choice, pauses: &pauses)
     }
 
     /// Stage 3 of the hybrid Hex pipeline: deterministic list formatting, punctuation/spacing,
@@ -288,6 +294,57 @@ public struct TextCleanupEngine: Sendable {
         }
 
         return (edits == 0 ? text : String(chars), edits)
+    }
+
+    // Require a complete command and matching choices. A bare "no",
+    // "sorry" or "actually" is never sufficient to remove earlier text.
+    // Keep the usual validation gate active, unlike explicit "scratch that".
+    private static let choiceRepair = try! NSRegularExpression(
+        pattern: #"(?i)^(?:use|choose|select|take|bring)\h+the\h+((\p{L}+)\h+(\p{L}+),\h+(?:actually|I\h+mean|sorry),?\h+the\h+)(\p{L}+)\h+\3[.!]?$"#
+    )
+    private static let directions: Set<String> = ["north", "south", "east", "west", "left", "right"]
+    private static let colors: Set<String> = [
+        "black", "white", "gray", "grey", "red", "orange", "yellow", "green", "blue", "purple", "pink", "brown"
+    ]
+
+    // Group 1 covers only the superseded value and cue. Keep the original
+    // preposition, replacement spelling and sentence punctuation.
+    private static let partySize = #"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[1-9]|1[0-2])"#
+    private static let weekday = #"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"#
+    private static let commandCorrections = [
+        try! NSRegularExpression(
+            pattern: #"^(?i:send|forward)\h+(?i:it|this|that)\h+to\h+(\p{Lu}\p{Ll}+,\h+sorry,\h+to\h+)\p{Lu}\p{Ll}+[.!]?$"#
+        ),
+        try! NSRegularExpression(
+            pattern: #"(?i)^(?:book|reserve)\h+a\h+table\h+for\h+("# + partySize + #",\h+no,\h+for\h+)"# + partySize + #"[.!]?$"#
+        ),
+        try! NSRegularExpression(
+            pattern: #"(?i)^meet\h+(?:me|us)\h+on\h+("# + weekday + #",\h+I\h+mean\h+)"# + weekday + #"[.!]?$"#
+        )
+    ]
+
+    private static func repairChoice(in text: inout String, pauses: inout TranscriptPauses) {
+        guard text.contains(",") else { return }
+        let range = NSRange(text.startIndex..., in: text)
+        for pattern in commandCorrections {
+            if let match = pattern.firstMatch(in: text, range: range),
+               let deletion = Range(match.range(at: 1), in: text) {
+                pauses.removeCorrection(match.range(at: 1))
+                text.removeSubrange(deletion)
+                return
+            }
+        }
+        guard let match = choiceRepair.firstMatch(in: text, range: range),
+              let old = Range(match.range(at: 2), in: text),
+              let new = Range(match.range(at: 4), in: text),
+              let deletion = Range(match.range(at: 1), in: text) else { return }
+        let before = text[old].lowercased()
+        let after = text[new].lowercased()
+        guard before != after,
+              (colors.contains(before) && colors.contains(after)) ||
+              (directions.contains(before) && directions.contains(after)) else { return }
+        pauses.removeCorrection(match.range(at: 1))
+        text.removeSubrange(deletion)
     }
 
     private func removeFillers(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
@@ -616,8 +673,8 @@ public struct TextCleanupEngine: Sendable {
     ]
 
     private static let multiWordFillerPatterns: [NSRegularExpression] = [
-        try! NSRegularExpression(pattern: "(?i)\\byou\\s+know\\b", options: []),
-        try! NSRegularExpression(pattern: "(?i)\\bi\\s+mean\\b", options: []),
+        try! NSRegularExpression(pattern: "(?i)\\byou\\s+know\\b(?!\\h+(?:the|a|an|my|your|our|his|her|their|this|that|these|those|what|where|when|why|how|who|it)\\b)", options: []),
+        try! NSRegularExpression(pattern: "(?i)\\bi\\s+mean\\b(?!\\h+(?:every|it|what|to|no)\\b)", options: []),
         try! NSRegularExpression(pattern: "(?i)\\bkind\\s+of\\b", options: []),
         try! NSRegularExpression(pattern: "(?i)\\bsort\\s+of\\b", options: [])
     ]
@@ -657,7 +714,7 @@ public struct TextCleanupEngine: Sendable {
     ]
 
     private static let spaceBeforePunctuationPattern = try! NSRegularExpression(pattern: "\\s+([,.;:!?])", options: [])
-    private static let missingSpaceAfterPunctuationPattern = try! NSRegularExpression(pattern: "(?<![\\p{N}])([,.;:!?])(?=[\\p{L}\\p{N}])", options: [])
+    private static let missingSpaceAfterPunctuationPattern = try! NSRegularExpression(pattern: "(?<![\\p{N}])(?!\\.(?:swift|md|json|csv|txt|pdf|py|js|ts|html|css|xml|yaml|yml|png|jpg|zip)\\b)([,.;:!?])(?=[\\p{L}\\p{N}])", options: [])
     private static let repeatedPunctuationPattern = try! NSRegularExpression(pattern: "([,.;:!?]){2,}", options: [])
     private static let multiSpacePattern = try! NSRegularExpression(pattern: "[\\t ]{2,}", options: [])
     private static let spaceAroundNewlinePattern = try! NSRegularExpression(pattern: "[\\t ]*\\n[\\t ]*", options: [])
