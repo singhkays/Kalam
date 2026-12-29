@@ -27,10 +27,6 @@ Tokenize all strings consistently. Divide total edits by total corresponding ref
 
 For conversational cleanup, choose a reference that represents the intended written message. A verbatim reference may reward retaining a correction the speaker asked to remove. Applying the same ITN to references and predictions can also hide a shared mistake. Inspect final-word retention and individual regressions separately. WER alone cannot show that a negation survived or that punctuation improved.
 
-## Offline decision record
+## Scope and findings
 
-Experiments used the 4c88bd8 snapshot with Parakeet Ultra and Hex. These are aggregate observations from local replays. The example demonstrates the arithmetic only.
-
-* On 200 LibriSpeech-PC clips, raw recognition had 108 literal errors. The Hex response had 114, formatting stayed at 114, and ITN brought the final count to 152. With the reference normalized, the final count was 114. The two final rates were 152/4003 (3.80%) and 114/4001 (2.85%). All 38 extra ITN edits disappeared under matched scoring.
-* A deletion guard recovered six reference words on that set. On another 200 audiobook clips the final normalized count stayed at 87. On 151 Voice Arena intended-text references it rose from 411 to 516 out of 6453 words. Keep the existing cleanup behavior.
-* A shorter post-release wait with onset, level and trimming checks reduced median simulated capture time from 955.5 to 946.6 ms on 80 synthetic stronger restarts at 32 schedules each. The 675 shortened pairs retained the same normalized words, but neither arm correctly recognized the target ending on any of those pairs. These repeated schedules share two prefixes. This is insufficient evidence to change capture defaults. A useful follow-up needs independent restarts with correctly recognized endings and actual insertion timing.
+This is a manually invoked test tool. The app does not include or call it. See the [dictation experiment decisions](../dictation-decisions.md) for the original scoring audit, rejected changes and criteria for follow-up.
