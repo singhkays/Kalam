@@ -33,6 +33,22 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
         self.alwaysCheckRuleIndices = alwaysCheck
     }
 
+    /// Only a literal dictionary join may explain the entire rejected edit.
+    /// Never use phonetic matches or unrelated substitutions as evidence.
+    public func matchesCompoundJoin(raw: String, cleaned: String) -> Bool {
+        guard !rules.isEmpty, raw != cleaned else { return false }
+        let input = MatchInput(raw)
+        for index in candidateRuleIndices(for: input.normalized, minIndex: 0) {
+            let rule = rules[index]
+            guard !rule.isWordRule, rule.entry.isEnabled else { continue }
+            let joined = rule.entry.trigger.filter { !$0.isWhitespace }
+            guard joined.caseInsensitiveCompare(rule.entry.replacement) == .orderedSame,
+                  let (result, _, _) = Self.apply(rule: rule, to: input) else { continue }
+            if result == cleaned { return true }
+        }
+        return false
+    }
+
     public func apply(to text: String) -> (String, Int) {
         guard !text.isEmpty, (!rules.isEmpty || !soundAlikeIndex.isEmpty) else { return (text, 0) }
         var total = 0

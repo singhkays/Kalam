@@ -97,6 +97,27 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(out.replacements, 1)
     }
 
+    func testLiteralPeriodAndSpokenTerminator() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        let processor = makeProcessor()
+        for input in ["We extended the trial period.", "The court approved a grace period.",
+                      "The warranty lasts for a fixed period.", "It was an unusually quiet period.",
+                      "The trial period has ended."] {
+            XCTAssertEqual(processor.process(input).text, input)
+        }
+        XCTAssertEqual(processor.process("Please send the report period.").text, "Please send the report.")
+        XCTAssertEqual(processor.process("Please close the door period").text, "Please close the door.")
+        XCTAssertEqual(processor.process("We extended the trial period period.").text, "We extended the trial period.")
+    }
+
+    func testDecimalPercentageSpacing() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        let processor = makeProcessor()
+        XCTAssertEqual(processor.process("The target is 12.75 percent.").text, "The target is 12.75%.")
+        XCTAssertEqual(processor.process("The target is 0.05%.").text, "The target is 0.05%.")
+        XCTAssertEqual(processor.process("Use 10 % 3.").text, "Use 10 % 3.")
+    }
+
     // currency cents stranding fix: Nemo strands "cents" when the utterance carries sentence-final
     // punctuation ("Five dollars and fifty cents." -> "$5.50 cents.");
     // the pipeline must render the conversion plus the terminator.
@@ -402,6 +423,71 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertTrue(merged.contains("acmecorp"))
         XCTAssertTrue(merged.contains("supabase"))
         XCTAssertTrue(merged.contains("dictation"))
+    }
+
+    func testHexCompoundRetryPreservesLiteralAndSpokenPeriod() async throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = true
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: config,
+            dictionaryEngine: ReplacementCompiler.compile(entries: [
+                DictionaryEntry(trigger: "amber gate", replacement: "AmberGate", preserveCase: false)
+            ]),
+            hexCleaner: { text, _ in
+                text.lowercased().contains("trial")
+                    ? "Extend AmberGate trial period."
+                    : "Launch AmberGate period."
+            }
+        )
+        for (raw, expected) in [
+            ("Extend amber gate trial period.", "Extend AmberGate trial period."),
+            ("Launch amber gate period.", "Launch AmberGate.")
+        ] {
+            let result = await processor.processOffMain(raw)
+            XCTAssertEqual(result.text, expected)
+            XCTAssertFalse(result.gateRawFallback)
+            XCTAssertTrue(result.itnEnabled)
+            XCTAssertEqual(result.replacements, 1)
+        }
+    }
+
+    func testRejectedHexCompoundUsesValidatedDictionaryPath() async {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = true
+        let dictionary = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: "amber gate", replacement: "AmberGate", preserveCase: false)
+        ])
+        let raw = "Please launch amber gate now."
+        let expected = "Please launch AmberGate now."
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: config, dictionaryEngine: dictionary,
+            hexCleaner: { _, _ in expected }
+        )
+        let split = TranscriptInput(chunks: [("Please launch amber", []), ("gate now.", [])])
+        for input in [TranscriptInput(text: raw), split] {
+            let result = await processor.processOffMain(input)
+            XCTAssertEqual(result.text, expected)
+            XCTAssertFalse(result.gateRawFallback)
+            XCTAssertEqual(result.replacements, 1)
+        }
+    }
+
+    func testRejectedHexRewriteStillFallsBackToRaw() async {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = true
+        let processor = TranscriptPostProcessor(
+            cleanupConfig: config,
+            dictionaryEngine: ReplacementCompiler.compile(entries: [
+                DictionaryEntry(trigger: "amber gate", replacement: "AmberGate", preserveCase: false)
+            ]),
+            hexCleaner: { _, _ in "Launch AmberGate now." }
+        )
+        let raw = "Do not launch amber gate."
+        let result = await processor.processOffMain(raw)
+        XCTAssertEqual(result.text, raw)
+        XCTAssertTrue(result.gateRawFallback)
+        XCTAssertEqual(result.replacements, 0)
     }
 
     func testHexCleanerReceivesScreenVocabularyAfterDictionaryProtectedTerms() async {

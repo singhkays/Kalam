@@ -257,3 +257,22 @@ private func restored(_ text: String) -> String {
     #expect(protector.restore(result.text, spans: result.spans) ==
             "XXKALAMSPAN0XX, XXKALAMSPAN2XX. At 10:30, one of us saw two to three people.")
 }
+
+@Test func literalPeriodKeepsItsSpellingAndLeavesNumbersExposed() {
+    for text in ["a fixed period", "the trial period", "a three-year period",
+                 "a quiet PERIOD", "the grace period ended", "during this period",
+                 "my period", "a period of five days", "a pay period"] {
+        let result = ITNSpanProtector().protect(text)
+        #expect(result.spans.map { $0.original.lowercased() } == ["period"])
+        #expect(restored(text) == text)
+    }
+    #expect(masked("a three year period").hasPrefix("a three year "))
+}
+
+@Test func spokenPeriodCommandsRemainAvailableToNemo() {
+    for text in ["period", "send the report period", "close the door period",
+                 "the meeting has ended period", "pay the bill period",
+                 "a periodic test", "two periods", "trial, period"] {
+        #expect(masked(text) == text)
+    }
+}

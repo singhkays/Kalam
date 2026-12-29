@@ -190,8 +190,8 @@ Current ordering in code:
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` mode for re-punctuation or unpunctuated ASR and `.qwen3` to preserve existing ASR punctuation, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
    - Deterministic numbered-list formatting, punctuation/spacing normalization, `EnglishSentencePolish.afterHex` question/fragment repair (run **before** capitalization so Hex's lowercase continuation cues are preserved), and leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands) run on the tagger output.
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
-3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). Rejection returns the filtered input and skips ITN and dictionary processing.
-4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), and digit-by-digit sequences survive normalization (ITN span protection).
+3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). If Hex output fails validation and a single enabled dictionary phrase rule exactly explains the compound join, Kalam retries deterministic cleanup once on the original filtered input. The retry uses the same validation rules. A final rejection returns the filtered input and skips ITN and dictionary processing.
+4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), digit-by-digit sequences, and literal uses of “period” survive normalization (ITN span protection).
 5. `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
 6. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`, including §2.2 sound-alike/split-compound matching) apply last.
 7. Paste into the frontmost app (`PasteService` skips Tier-1 AX writes on web/Chromium/Electron elements detected by `AccessibilityWorker.isWebContentElement` while preserving read-only `SmartSpacing`, and bypasses Tier-1 AX on explicit `deliveryUnconfirmed` retries; `HeldTranscript` excludes screen vocabulary).
@@ -586,9 +586,8 @@ offset-invariant, so normalization cannot change its verdict.
 
 `TextCleanupEngine` runs deterministic, local-only text transforms with feature flags;
 `ValidationGate` validates raw-vs-cleaned divergence inside `KalamTextEngine` (length
-0.18…1.65, containment ≥0.30, trigram ≥0.05; all 13 goldens accept). On `.reject` the
-pipeline falls back to raw ASR text (skips ITN/dictionary) — silently, every time
-(the K-55 auto-degrade trip store + banner were removed 2026-10-02). Rewrites driven
+0.18…1.65, containment ≥0.30, trigram ≥0.05; all 13 goldens accept). A rejected Hex compound join can trigger the single deterministic retry described above.
+A final rejection silently returns the filtered ASR text and skips ITN and dictionary processing. Rewrites driven
 by a fired backtrack cue bypass the gate: a self-correction cue is explicit user
 intent to discard, so heavy deletion there is the requested outcome, not divergence.
 `TranscriptPostProcessor` exposes `gateVerdict`/`gateMetrics`/`gateRawFallback`

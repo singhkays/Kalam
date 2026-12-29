@@ -57,6 +57,13 @@ public enum HexHybridCleanupPipeline {
             return engine.clean(transcript, configuration: configuration)
         }
 
+        // Keep a literal assertion if the tagger mistook its verb for a filler.
+        if candidateInput.range(of: #"(?i)^I\h+mean\h+(?:every|it|what|to|no)\b"#,
+                                options: .regularExpression) != nil,
+           !hexText.lowercased().hasPrefix("i mean ") {
+            return engine.clean(transcript, configuration: configuration)
+        }
+
         let result = engine.applyPostHexFormatting(
             hexText,
             originalInput: transcript,

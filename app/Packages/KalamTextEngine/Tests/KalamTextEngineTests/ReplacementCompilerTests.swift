@@ -254,3 +254,24 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
     #expect(missOut == missInput)
     #expect(missCount == 0)
 }
+
+@Test func rejectedCompoundMustBeExplainedByOneExactPhraseRule() {
+    let engine = ReplacementCompiler.compile(entries: [
+        DictionaryEntry(trigger: "amber gate", replacement: "AmberGate", preserveCase: false),
+        DictionaryEntry(trigger: "silver pine", replacement: "SilverPine", isEnabled: false),
+        DictionaryEntry(trigger: "other name", replacement: "Alias"),
+        DictionaryEntry(trigger: "Blue Jay", replacement: "BlueJay", caseInsensitive: false, preserveCase: false)
+    ])
+    let raw = "Do not send Amber Gate 42 to Mia."
+    #expect(engine.matchesCompoundJoin(raw: raw, cleaned: "Do not send AmberGate 42 to Mia."))
+    for change in ["Do send AmberGate 42 to Mia.", "Do not send AmberGate 43 to Mia.",
+                   "Do not send AmberGate 42 to Maya.", "Do not send AmberGate 42 to Mia?",
+                   "Do not send Ambergate 42 to Mia."] {
+        #expect(!engine.matchesCompoundJoin(raw: raw, cleaned: change))
+    }
+    #expect(!engine.matchesCompoundJoin(raw: "silver pine", cleaned: "SilverPine"))
+    #expect(!engine.matchesCompoundJoin(raw: "other name", cleaned: "Alias"))
+    #expect(!engine.matchesCompoundJoin(raw: "blue jay", cleaned: "BlueJay"))
+    #expect(!engine.matchesCompoundJoin(raw: "amber gait", cleaned: "AmberGate"))
+    #expect(!engine.matchesCompoundJoin(raw: "amber gateway", cleaned: "AmberGateway"))
+}

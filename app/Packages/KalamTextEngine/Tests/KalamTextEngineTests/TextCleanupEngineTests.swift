@@ -552,3 +552,37 @@ private func timedPieces(_ pieces: [String], pauseBefore: Set<Int>) -> [Transcri
         return TranscriptTiming(piece: piece, start: start, end: end)
     }
 }
+
+@Test func narrowSpokenChoiceCorrections() {
+    let engine = TextCleanupEngine()
+    for (spoken, intended) in [
+        ("Use the north entrance, actually the south entrance.", "Use the south entrance."),
+        ("Choose the white box, I mean the yellow box.", "Choose the yellow box."),
+        ("Take the east route, actually, the west route!", "Take the west route!"),
+        ("Select the blue folder, I mean the green folder.", "Select the green folder.")
+    ] {
+        let result = engine.clean(spoken, configuration: .defaults)
+        #expect(result.text == intended)
+        #expect(result.stats.backtrackEdits == 0)
+        #expect(ValidationGate.verdict(raw: spoken, cleaned: result.text) == .accept)
+    }
+    for literal in ["I mean every word of it.", "I mean it.", "I mean what I said.",
+                    "We actually need both files.", "The north gate, actually the south gate, was closed.",
+                    "Use the red box, actually the blue folder.", "Do not use the east door, actually the west door.",
+                    "Choose the first box, actually the second box.", "Use the north entrance, actually the south entrance is shut."] {
+        #expect(engine.clean(literal, configuration: .defaults).text == literal)
+    }
+    var disabled = TextCleanupConfiguration.defaults
+    disabled.backtrack = false
+    let input = "Use the north entrance, actually the south entrance."
+    #expect(engine.clean(input, configuration: disabled).text == input)
+}
+
+@Test func filenameExtensionsAreNotSentenceBreaks() {
+    let engine = TextCleanupEngine.production()
+    for name in ["buildIndex.swift", "README.md", "data.json", "sheet.csv"] {
+        let raw = "Please rename the file to " + name + "."
+        #expect(engine.clean(raw, configuration: .defaults).text == raw)
+    }
+    #expect(TextCleanupEngine().clean("First.Second", configuration: .defaults).text == "First. Second")
+}
