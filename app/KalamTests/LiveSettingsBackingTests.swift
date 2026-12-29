@@ -444,7 +444,7 @@ final class LiveSettingsBackingTests: XCTestCase {
     /// them wakeable rather than indistinguishable from unplugged devices.
     func testMergedPriorityListMarksPresentIdleBluetoothAsWakeable() throws {
         let merged = MicrophoneDeviceService.mergedPriorityList(
-            config: fallbackConfig(priorities: [("airpods", "k’s AirPods Pro")]),
+            config: fallbackConfig(priorities: [("airpods", "Test headset")]),
             liveTransportTagsByUID: ["airpods": "bluetooth"]
         )
         let row = try XCTUnwrap(merged.first)
@@ -479,10 +479,11 @@ final class LiveSettingsBackingTests: XCTestCase {
     /// form "<base>:input", but the parked A2DP object enumerates under the
     /// bare base UID — the exact-key presence lookup missed it, so the row
     /// stayed dead OFFLINE and TAP TO WAKE never appeared.
+    /// Use a synthetic UID because the available inputs also include real hardware.
     func testMergedPriorityListMarksIdleBluetoothUnderSiblingUIDWakeable() throws {
         let merged = MicrophoneDeviceService.mergedPriorityList(
-            config: fallbackConfig(priorities: [("3C-4D-BE-8E-5D-7A:input", "k’s AirPods Pro")]),
-            liveTransportTagsByUID: ["3C-4D-BE-8E-5D-7A": "bluetooth"]
+            config: fallbackConfig(priorities: [("fixture-headset:input", "Test headset")]),
+            liveTransportTagsByUID: ["fixture-headset": "bluetooth"]
         )
         let row = try XCTUnwrap(merged.first)
         XCTAssertFalse(row.isAvailable)
@@ -494,8 +495,8 @@ final class LiveSettingsBackingTests: XCTestCase {
     /// a parked mic — never offer wake for it.
     func testSiblingUIDPresenceOnlyWakesBluetoothTransport() throws {
         let merged = MicrophoneDeviceService.mergedPriorityList(
-            config: fallbackConfig(priorities: [("3C-4D-BE-8E-5D-7A:input", "k’s AirPods Pro")]),
-            liveTransportTagsByUID: ["3C-4D-BE-8E-5D-7A": "usb"]
+            config: fallbackConfig(priorities: [("fixture-headset:input", "Test headset")]),
+            liveTransportTagsByUID: ["fixture-headset": "usb"]
         )
         let row = try XCTUnwrap(merged.first)
         XCTAssertFalse(row.isWakeable)
@@ -504,8 +505,8 @@ final class LiveSettingsBackingTests: XCTestCase {
     /// Drift detector for the sibling-UID heuristic itself.
     func testCandidateUIDsCoverBaseAndOutputSiblingsExactFirst() {
         XCTAssertEqual(
-            AudioDeviceDebug.candidateUIDs(forStoredUID: "3C-4D-BE-8E-5D-7A:input"),
-            ["3C-4D-BE-8E-5D-7A:input", "3C-4D-BE-8E-5D-7A", "3C-4D-BE-8E-5D-7A:output"]
+            AudioDeviceDebug.candidateUIDs(forStoredUID: "fixture-headset:input"),
+            ["fixture-headset:input", "fixture-headset", "fixture-headset:output"]
         )
         // USB-style UIDs (final segment not an input/output side) stay single-candidate.
         XCTAssertEqual(
