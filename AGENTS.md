@@ -4,6 +4,10 @@
 
 Kalam is a privacy-first macOS menu bar dictation app (Swift 6, deployment target macOS 14.6, AppKit + SwiftUI). Flow: global hotkey (push-to-talk) → record audio → on-device ASR (FluidAudio / Parakeet TDT CoreML models, user-provisioned from local disk) → deterministic text cleanup → optional ITN normalization → custom dictionary replacements → paste into the frontmost app (CGEvent unicode → Cmd+V via clipboard → Accessibility fallback). **All processing is on-device; the app has NO network entitlement by design.** The repo also contains a Vite/React landing page (`landing-page/`, deployed to singhkays.github.io/kalam) and project docs in `app/docs/`.
 
+## Before repeating a recognition, latency or cleanup experiment
+
+Read the [dictation experiment decisions](app/docs/experiments/dictation-decisions.md). For a rejected or parked approach, identify new evidence, a different mechanism or a missed assumption and explain which result could change the decision before rerunning it. If nothing material has changed, cite the existing result. Challenge conclusions when warranted and append the outcome, including negative results.
+
 ## Hard invariants — do not regress
 
 - **No network code.** The sandbox deliberately omits `com.apple.security.network.client`. Any `URLSession`, socket, or network call in the app is a regression — flag it in review.
