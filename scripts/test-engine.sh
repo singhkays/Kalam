@@ -7,7 +7,8 @@
 # .xcodeproj, no AppKit, no NSSpellChecker, no XCTest dependency on Xcode.
 #
 # Usage:
-#   ./scripts/test-engine.sh
+#   ./scripts/test-engine.sh [swift test args...]
+#   ./scripts/test-engine.sh -c release --filter NaturalLanguagePolishBenchmarkTests
 #   SWIFT_TOOLCHAIN=/path/to/swift ./scripts/test-engine.sh
 
 set -euo pipefail
@@ -44,4 +45,7 @@ echo "Package: $PKG_DIR"
 echo "---"
 
 cd "$PKG_DIR"
-exec "$SWIFT_BIN" test
+# Run Swift Testing suites serially to match pr-checks.yml / release.yml
+# (-parallel-testing-enabled NO) and avoid NLTagger / NSDataDetector
+# cross-suite lock contention inflating timing benchmarks on CI runners.
+exec "$SWIFT_BIN" test --no-parallel "$@"
