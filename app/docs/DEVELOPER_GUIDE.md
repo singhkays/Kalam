@@ -327,6 +327,13 @@ early-load flag when needed, and its work handles. Cleanup, ITN span limit, and
 dictionary snapshots are frozen when the recording commits, and edits take effect
 on the next recording.
 
+The capture coordinator tracks a pending start separately from an earlier
+drain. Only the owner of a slot can release it. The recorder's serial engine
+queue owns transitions between idle, prepared, active and stopping states.
+It can hold either a raw input or an audio engine. The graph owns its sink,
+tap and format bindings. While the worker stops a device, a new press waits
+for the start slot without blocking the main thread.
+
 The state machine is the authority for automatic delivery. Its effects can
 cancel old work, discard audio, or let an older recognizer finish for explicit
 held delivery. The older work retains its own destination. A stopped session
