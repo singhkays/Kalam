@@ -2026,6 +2026,10 @@ final class AudioRecorder: @unchecked Sendable {
             return slot
         }
         await feed?()
+        let replay = replayPostRollFrame.withLock { slot in
+            defer { slot = nil }
+            return slot
+        }
         #endif
         let maxMs = snrContext.map {
             PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
@@ -2044,13 +2048,22 @@ final class AudioRecorder: @unchecked Sendable {
         var lastElapsedMs = 0
         var quietCapture: [Float]?
         while true {
+            #if DEBUG
+            // Publish at most one simulated callback per poll. The real wait
+            // still observes the exchange, including timeouts without new audio.
+            let replayTime = await replay?(pollCount)
+            #endif
             await exchange.waitForNextBufferOrTimeout(
                 afterCallbackCount: lastObservedCallbacks,
                 timeoutNanoseconds: config.minIntervalNanos
             )
             if Task.isCancelled { break }
             pollCount += 1
+            #if DEBUG
+            let now = replayTime.map { start + $0 } ?? ContinuousClock.now
+            #else
             let now = ContinuousClock.now
+            #endif
             let elapsedMs = Int(start.duration(to: now).millisecondsDouble)
             lastElapsedMs = elapsedMs
             let observed = exchange.stats().callbacks
@@ -2202,6 +2215,7 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     #if DEBUG
+    let replayPostRollFrame = OSAllocatedUnfairLock<(@MainActor @Sendable (Int) -> Duration)?>(initialState: nil)
     let syntheticPostRoll = OSAllocatedUnfairLock<(@MainActor @Sendable () async -> Void)?>(initialState: nil)
 
     var hasBufferedAudioForTesting: Bool {
