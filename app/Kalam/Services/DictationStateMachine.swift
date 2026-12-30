@@ -46,6 +46,13 @@ public enum DictationStateMachine {
         // the generalized generation-pin for ALL async callbacks (K-52).
         if let named = event.session, named != state.session { return nil }
 
+        // A privacy boundary revokes delivery even after commit. Escape retains
+        // its normal recovery semantics for committed text.
+        if event == .securityBoundary, let id = state.session {
+            return DictationTransition(next: .cancelled(session: id, reason: .securityBoundary),
+                                       effects: [.cancelWork(sessions: [id]), .discardAudio(session: id)])
+        }
+
         switch (state, event) {
         case (.recording(let s, _), .inputInvalidated),
              (.finalizing(let s), .inputInvalidated),
@@ -195,6 +202,7 @@ public enum PasteOutcome: String, Equatable, CustomStringConvertible {
 /// Why a session produced no transcript.
 public enum DiscardReason: String, Equatable, CustomStringConvertible {
     case userEsc
+    case securityBoundary
     /// Key-up before capture was credited.
     case abandoned
 
@@ -295,6 +303,7 @@ public enum DictationEvent: Equatable {
     /// Environment observation with no session of its own: applies to
     /// whatever is live, dropped at rest.
     case escPressed
+    case securityBoundary
     case inputInvalidated(session: SessionID)
     /// Alias of `keyDown` for system-initiated restarts (same interrupt
     /// semantics); kept as distinct vocabulary per the K-52 interface.
@@ -307,8 +316,7 @@ public enum DictationEvent: Equatable {
     /// `done(outcome:)` from `inserting`.
     case insertSucceeded(session: SessionID, outcome: PasteOutcome)
 
-    /// The session this callback belongs to, or `nil` for the two
-    /// environment observations (`escPressed`, `targetChanged`).
+    /// Environmental events apply to the current session.
     public var session: SessionID? {
         switch self {
         case .keyDown(let s),
@@ -322,7 +330,7 @@ public enum DictationEvent: Equatable {
              .insertFailed(let s),
              .insertSucceeded(let s, _):
             return s
-        case .escPressed, .targetChanged:
+        case .escPressed, .targetChanged, .securityBoundary:
             return nil
         }
     }
@@ -399,6 +407,7 @@ extension DictationEvent: CustomStringConvertible {
             }
             return "asrFinished(\(s.logTag), \(shape))"
         case .escPressed: return "escPressed"
+        case .securityBoundary: return "securityBoundary"
         case .inputInvalidated(let s): return "inputInvalidated(\(s.logTag))"
         case .newSessionRequested(let s): return "newSessionRequested(\(s.logTag))"
         case .targetChanged: return "targetChanged"

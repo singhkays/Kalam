@@ -8,6 +8,41 @@ private let testActivationPIDKey = "AppActivationWaiterTests.pid"
 
 @MainActor
 final class AppActivationWaiterTests: XCTestCase {
+    func testSuspendedActivationReleasesPasteQueueOnTimeoutOrCancellation() async throws {
+        for cancel in [false, true] {
+            let harness = Harness(frontmostPID: 100)
+            harness.useControlledSleep = true
+            var activation: CheckedContinuation<Bool, Never>?
+            harness.activateResult = { _ in await withCheckedContinuation { activation = $0 } }
+            let waiter = harness.makeWaiter()
+            var s = PasteService.PasteStrategies()
+            s.frontmostPID = { 100 }
+            s.isProcessTrusted = { false }
+            let service = PasteService(strategies: s)
+            let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+            let first = Task {
+                try await service.pasteAfterActivation("first", destination: destination, bringToFront: waiter.bringToFront)
+            }
+            for _ in 0..<1000 where activation == nil || harness.sleepDurations.isEmpty { await Task.yield() }
+            let gate = try XCTUnwrap(activation)
+            var acquired = false
+            let next = Task {
+                do { try await service.paste("second") }
+                catch PasteServiceError.accessibilityNotTrusted { acquired = true }
+            }
+            if cancel { first.cancel() } else { harness.triggerTimeout() }
+            for _ in 0..<1000 where !acquired { await Task.yield() }
+            XCTAssertTrue(acquired, "Queued paste must run before activation returns")
+            XCTAssertEqual(harness.stats.activeCount, 0)
+            gate.resume(returning: false)
+            do { try await first.value; XCTFail("Unexpected delivery") }
+            catch is CancellationError { XCTAssertTrue(cancel) }
+            catch PasteServiceError.destinationUnavailable { XCTAssertFalse(cancel) }
+            try await next.value
+            XCTAssertEqual(harness.stats.removedCount, 1)
+        }
+    }
+
 
     private final class ObserverStats: @unchecked Sendable {
         private struct Counts {

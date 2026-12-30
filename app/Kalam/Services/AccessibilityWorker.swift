@@ -222,6 +222,22 @@ actor AccessibilityWorker {
         return after == text
     }
 
+    /// Absence of an optional AX attribute is distinct from failed IPC.
+    nonisolated static func optionalAttribute(_ attribute: String, of element: AXUIElement) throws -> CFTypeRef? {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, attribute as CFString, &value) {
+        case .success: return value
+        case .attributeUnsupported, .noValue: return nil
+        default: throw CocoaError(.fileReadUnknown)
+        }
+    }
+
+    nonisolated static func optionalSubrole(of element: AXUIElement) throws -> String? {
+        guard let value = try optionalAttribute(kAXSubroleAttribute, of: element) else { return nil }
+        guard let role = value as? String else { throw CocoaError(.coderInvalidValue) }
+        return role
+    }
+
     nonisolated static func stringAttribute(_ attribute: String, of element: AXUIElement) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {

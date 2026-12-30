@@ -54,6 +54,7 @@ enum SessionRecoveryPolicy {
             case manualDiscard
             case inactivityTimeout
             case screenLocked
+            case systemWillSleep
             case screensDidSleep
             case sessionResigned
             case replaced

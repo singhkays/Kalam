@@ -4,6 +4,44 @@ import XCTest
 import KalamTextEngine
 
 final class ScreenVocabularyWorkerTests: XCTestCase {
+    func testSecurityPreflightPrecedesAllContentReads() async {
+        let field = AXElementToken(AXUIElementCreateApplication(7101))
+        let parent = AXElementToken(AXUIElementCreateApplication(7102))
+        let window = AXElementToken(AXUIElementCreateApplication(7103))
+        let child = AXElementToken(AXUIElementCreateApplication(7104))
+        for mode in ["unknown", "secureParent", "unknownParent", "unknownChild", "subroleFailure", "safe"] {
+            let reads = LockedState<[AXElementToken]>([])
+            var b = ScreenVocabularyWorker.Backend.testingStub()
+            b.focusedElement = { _ in field }
+            b.focusedWindow = { _ in window }
+            b.elementParent = { $0 == field ? parent : nil }
+            b.elementRole = { token in
+                if (mode == "unknown" && token == field) || (mode == "unknownParent" && token == parent)
+                    || (mode == "unknownChild" && token == child) { return nil }
+                return "AXTextField"
+            }
+            b.elementSubrole = { token in
+                if mode == "subroleFailure" { throw CocoaError(.fileReadUnknown) }
+                return mode == "secureParent" && token == parent ? kAXSecureTextFieldSubrole : nil
+            }
+            b.elementStringAttribute = { token, _ in reads.withLock { $0.append(token) }; return "ExampleIdentifier" }
+            b.elementChildren = { token in
+                reads.withLock { $0.append(token) }
+                return token == window ? [child] : []
+            }
+            let snapshot = await ScreenVocabularyWorker(backend: b).capture(
+                appSnapshot: .init(pid: 7101, localizedName: "Editor"), generation: 1)
+            let requests = reads.withLock { $0 }
+            if mode == "safe" || mode == "unknownChild" {
+                XCTAssertTrue(requests.contains(field))
+                XCTAssertEqual(requests.contains(child), mode == "safe")
+            } else {
+                XCTAssertTrue(requests.isEmpty, mode)
+                XCTAssertNil(snapshot)
+            }
+        }
+    }
+
 
     private final class LockedState<Value>: @unchecked Sendable {
         private let lock = NSLock()
