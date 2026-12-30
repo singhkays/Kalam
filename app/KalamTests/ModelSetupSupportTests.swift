@@ -4,6 +4,26 @@ import FluidAudio
 
 @MainActor
 final class ModelSetupSupportTests: XCTestCase {
+    func testRenewalPreservesResolvedBookmarkAndConcurrentSelection() {
+        let key = "models.modelLibraryBookmark"
+        let folder = FileManager.default.temporaryDirectory
+        let original = Data([1]), refreshed = Data([2]), newer = Data([3])
+        for replace in [false, true] {
+            for fail in [false, true] {
+                defaults.set(original, forKey: key)
+                let selection = ModelsConfiguration.loadASRSelection(from: defaults, resolveBookmark: { _ in
+                    (folder, true)
+                }, makeBookmark: { _ in
+                    if replace { self.defaults.set(newer, forKey: key) }
+                    if fail { throw CocoaError(.fileWriteUnknown) }
+                    return refreshed
+                })
+                XCTAssertEqual(selection.library, folder)
+                XCTAssertEqual(defaults.data(forKey: key), replace ? newer : (fail ? original : refreshed))
+            }
+        }
+    }
+
     private var defaults: UserDefaults!
     private var suiteName: String!
 

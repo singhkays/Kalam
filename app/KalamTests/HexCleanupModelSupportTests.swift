@@ -3,6 +3,58 @@ import XCTest
 @testable import Kalam_test
 
 final class HexCleanupModelSupportTests: XCTestCase {
+    func testCompiledCacheChecksEveryFileAndJSONMustMatchPin() throws {
+        let (verifier, suite) = try makeVerifier()
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("weights.bin")
+        try Data([1]).write(to: file)
+        try verifier.recordCompiledBundle(root, sourceDigest: "fixture")
+        XCTAssertTrue(verifier.matchesCompiledBundle(root, sourceDigest: "fixture"))
+        XCTAssertFalse(verifier.matchesCompiledBundle(root, sourceDigest: "other"))
+        try Data([2]).write(to: file)
+        XCTAssertFalse(verifier.matchesCompiledBundle(root, sourceDigest: "fixture"))
+        for name in ["runtime.json", "tokenizer.json"] {
+            try Data("{}".utf8).write(to: root.appendingPathComponent(name))
+            XCTAssertThrowsError(try HexCleanupService.verifiedJSON(name, in: root))
+        }
+    }
+
+    func testOrphanCompiledBundleRequiresVerifiedSourceBeforeReuseOrRebuild() async throws {
+        let (verifier, suite) = try makeVerifier()
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let digest = HexCleanupModelSupport.pinnedManifest.manifestDigest
+        let compiled = cache.appendingPathComponent(digest).appendingPathComponent("CleanupTaggerV3.mlmodelc")
+        try FileManager.default.createDirectory(at: compiled, withIntermediateDirectories: true)
+        let service = HexCleanupService(cacheRoot: cache, verifier: verifier)
+        let package = try writeFakeHexFolder(in: root).appendingPathComponent("CleanupTaggerV3.mlpackage")
+        do {
+            _ = try await service.cachedOrCompiledModelURL(mlpackageURL: package, manifestDigest: digest)
+            XCTFail("The cache path alone does not establish provenance")
+        } catch {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: compiled.path))
+        }
+    }
+
+    func testBrokenHexSymlinkIsTamperedBeforeCompletenessCheck() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = HexCleanupModelSupport.directory(in: root)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: root.appendingPathComponent("missing"))
+        guard case .tampered = HexCleanupModelSupport.fastStatus(libraryURL: root) else {
+            return XCTFail("A broken link is not a missing model")
+        }
+        guard case .tampered = HexCleanupModelSupport.verify(libraryURL: root, forceFullHash: false) else {
+            return XCTFail("The loader must reject a linked model")
+        }
+    }
+
     private func makeVerifier() throws -> (ModelIntegrityVerifier, String) {
         let suite = "HexCleanupModelSupportTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

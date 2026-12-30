@@ -60,6 +60,9 @@ struct ModelIntegrityManifest: Codable, Equatable, Sendable {
         let sha256: String
         let byteCount: UInt64
         var modificationTimeIntervalSince1970: TimeInterval?
+        var fileID: UInt64?
+        var changeSeconds: Int64?
+        var changeNanoseconds: Int?
     }
 
     var schemaVersion: Int = 1
@@ -88,7 +91,16 @@ struct ModelIntegrityManifest: Codable, Equatable, Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    func matchesPin(_ pin: Self) -> Bool {
+        modelVersion == pin.modelVersion && manifestDigest == pin.manifestDigest &&
+            mismatchedPaths(against: pin).isEmpty
+    }
+
     func mismatchedPaths(against actual: ModelIntegrityManifest) -> [String] {
+        guard Set(entries.map(\.relativePath)).count == entries.count,
+              Set(actual.entries.map(\.relativePath)).count == actual.entries.count else {
+            return ["duplicate path"]
+        }
         let expectedByPath = Dictionary(uniqueKeysWithValues: entries.map { ($0.relativePath, $0) })
         let actualByPath = Dictionary(uniqueKeysWithValues: actual.entries.map { ($0.relativePath, $0) })
         let allPaths = Set(expectedByPath.keys).union(actualByPath.keys).sorted()
@@ -205,6 +217,9 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let relativePath: String
         let byteCount: UInt64
         let modificationTimeIntervalSince1970: TimeInterval?
+        let fileID: UInt64
+        let changeSeconds: Int64
+        let changeNanoseconds: Int
     }
 
     private enum EnumerationError: Error {
@@ -233,6 +248,22 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         nil
     }
 
+    /// Inspect lexical components before resolving any aliases. A missing
+    /// component is handled by the caller's existence checks.
+    static func hasUnsafePath(_ url: URL, under root: URL?) -> Bool {
+        var path = url.standardizedFileURL
+        let base = (root ?? url).standardizedFileURL
+        guard path.pathComponents.starts(with: base.pathComponents) else { return true }
+        while true {
+            var info = stat()
+            if lstat(path.path, &info) == 0 {
+                if (info.st_mode & S_IFMT) == S_IFLNK { return true }
+            } else if errno != ENOENT { return true }
+            if path.pathComponents == base.pathComponents { return false }
+            path.deleteLastPathComponent()
+        }
+    }
+
     /// Fast metadata-only status for UI rendering (never hashes model weights).
     func fastStatus(
         modelDirectory: URL,
@@ -241,7 +272,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
-            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            if Self.hasUnsafePath(standardizedDir, under: libraryURL) {
                 logger.warning("Auxiliary model verification blocked root symlink count=1")
                 return .tampered(
                     reason: "Unexpected symbolic link at model directory root.",
@@ -276,7 +307,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
 
             if let pinned = pinnedManifestProvider(version),
                record.provenance == .upstreamPinned,
-               record.manifest.manifestDigest != pinned.manifestDigest {
+               !record.manifest.matchesPin(pinned) {
                 let expectedPaths = Set(pinned.entries.map(\.relativePath))
                 let actualPaths = Set(metadata.map(\.relativePath))
                 let diff = Array(expectedPaths.symmetricDifference(actualPaths)).sorted()
@@ -331,6 +362,9 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            guard !Self.hasUnsafePath(standardizedDir, under: libraryURL) else {
+                return .tampered(reason: "Unexpected symbolic link.", mismatchedPaths: [])
+            }
             guard let computed = try? computeManifest(in: standardizedDir, version: version),
                   !computed.entries.isEmpty else {
                 return .unavailable
@@ -381,6 +415,9 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) throws -> ModelIntegrityManifest {
         try withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
+            guard !Self.hasUnsafePath(standardizedDir, under: libraryURL) else {
+                throw EnumerationError.symlinkDetected(relativePath: standardizedDir.lastPathComponent)
+            }
             let manifest = try computeManifest(in: standardizedDir, version: version)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -399,7 +436,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let started = ContinuousClock.now
         return withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
-            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            if Self.hasUnsafePath(standardizedDir, under: libraryURL) {
                 logger.warning("Auxiliary model verification blocked root symlink count=1")
                 return .tampered(
                     reason: "Unexpected symbolic link at model directory root.",
@@ -431,7 +468,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
             if !forceFullHash, let record = existingRecord {
                 let pinStillValid: Bool
                 if let pinnedManifest, record.provenance == .upstreamPinned {
-                    pinStillValid = record.manifest.manifestDigest == pinnedManifest.manifestDigest
+                    pinStillValid = record.manifest.matchesPin(pinnedManifest)
                 } else {
                     pinStillValid = true
                 }
@@ -607,7 +644,8 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 relativePath: item.relativePath,
                 sha256: digest,
                 byteCount: item.byteCount,
-                modificationTimeIntervalSince1970: item.modificationTimeIntervalSince1970
+                modificationTimeIntervalSince1970: item.modificationTimeIntervalSince1970,
+                fileID: item.fileID, changeSeconds: item.changeSeconds, changeNanoseconds: item.changeNanoseconds
             )
         }
         return ModelIntegrityManifest.make(modelVersion: modelKey, entries: entries)
@@ -622,7 +660,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     ) -> ModelIntegrityStatus {
         withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
-            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            if Self.hasUnsafePath(standardizedDir, under: libraryURL) {
                 logger.warning("Auxiliary model verification blocked root symlink count=1")
                 return .tampered(
                     reason: "Unexpected symbolic link at model directory root.",
@@ -648,7 +686,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
 
             guard let record = store.record(forDirectory: standardizedDir, modelKey: modelKey),
                   record.provenance == .upstreamPinned,
-                  record.manifest.manifestDigest == pinnedManifest.manifestDigest else {
+                  record.manifest.matchesPin(pinnedManifest) else {
                 return .unverifiedCustom(fileCount: metadata.count, hasSidecarManifest: false)
             }
 
@@ -680,7 +718,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         let started = ContinuousClock.now
         return withOptionalSecurityScopedAccess(libraryURL) {
             let standardizedDir = modelDirectory.standardizedFileURL
-            if (try? standardizedDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            if Self.hasUnsafePath(standardizedDir, under: libraryURL) {
                 logger.warning("Auxiliary model verification blocked root symlink count=1")
                 return .tampered(
                     reason: "Unexpected symbolic link at model directory root.",
@@ -709,7 +747,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
             if !forceFullHash,
                let record = existingRecord,
                record.provenance == .upstreamPinned,
-               record.manifest.manifestDigest == pinnedManifest.manifestDigest,
+               record.manifest.matchesPin(pinnedManifest),
                metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata).isEmpty {
                 return .verified(
                     provenance: .upstreamPinned,
@@ -757,7 +795,30 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         }
     }
 
-    private func collectFileMetadata(in directory: URL) throws -> [FileMetadata] {
+    // The locally compiled output is device-specific. Only record a baseline
+    // immediately after compiling a verified source. Never adopt an orphan.
+    func recordCompiledBundle(_ url: URL, sourceDigest: String) throws {
+        let key = "compiled-" + sourceDigest
+        let manifest = try compiledManifest(url, key: key)
+        store.save(.init(directoryPath: url.path, modelVersion: key, provenance: .customLocalVariant,
+                         manifest: manifest, trustedAt: Date()), forDirectory: url, modelKey: key)
+    }
+
+    func matchesCompiledBundle(_ url: URL, sourceDigest: String) -> Bool {
+        let key = "compiled-" + sourceDigest
+        guard let record = store.record(forDirectory: url, modelKey: key),
+              let current = try? compiledManifest(url, key: key) else { return false }
+        return current.matchesPin(record.manifest)
+    }
+
+    private func compiledManifest(_ url: URL, key: String) throws -> ModelIntegrityManifest {
+        guard !Self.hasUnsafePath(url, under: nil) else { throw CocoaError(.fileReadCorruptFile) }
+        let metadata = try collectFileMetadata(in: url, ignoreDownloadFiles: false)
+        guard !metadata.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return try computeManifest(from: metadata, in: url, modelKey: key)
+    }
+
+    private func collectFileMetadata(in directory: URL, ignoreDownloadFiles: Bool = true) throws -> [FileMetadata] {
         let fm = FileManager.default
         let standardizedRoot = directory.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = standardizedRoot.path.hasSuffix("/") ? standardizedRoot.path : standardizedRoot.path + "/"
@@ -768,11 +829,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
             .fileSizeKey,
             .contentModificationDateKey,
         ]
+        var enumerationFailed = false
         guard let enumerator = fm.enumerator(
             at: standardizedRoot,
             includingPropertiesForKeys: keys,
             options: [],
-            errorHandler: { _, _ in false }
+            errorHandler: { _, _ in enumerationFailed = true; return false }
         ) else {
             throw EnumerationError.unreadableDirectory
         }
@@ -788,25 +850,32 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
             if values.isSymbolicLink == true {
                 throw EnumerationError.symlinkDetected(relativePath: relPath.isEmpty ? filename : relPath)
             }
-            if Self.ignoredFilenames.contains(filename) {
+            if ignoreDownloadFiles, Self.ignoredFilenames.contains(filename) {
                 if values.isDirectory == true {
                     enumerator.skipDescendants()
                 }
                 continue
             }
-            if values.isDirectory == true, Self.ignoredDirectoryNames.contains(filename) {
+            if ignoreDownloadFiles, values.isDirectory == true, Self.ignoredDirectoryNames.contains(filename) {
                 enumerator.skipDescendants()
                 continue
             }
             guard values.isRegularFile == true else { continue }
-            let byteCount = UInt64(max(0, values.fileSize ?? 0))
+            var info = stat()
+            guard lstat(fileURL.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw EnumerationError.unreadableDirectory
+            }
+            let byteCount = UInt64(info.st_size)
             let mtime = values.contentModificationDate?.timeIntervalSince1970
             items.append(FileMetadata(
                 relativePath: relPath,
                 byteCount: byteCount,
-                modificationTimeIntervalSince1970: mtime
+                modificationTimeIntervalSince1970: mtime,
+                fileID: info.st_ino, changeSeconds: Int64(info.st_ctimespec.tv_sec),
+                changeNanoseconds: info.st_ctimespec.tv_nsec
             ))
         }
+        guard !enumerationFailed else { throw EnumerationError.unreadableDirectory }
         return items.sorted { $0.relativePath < $1.relativePath }
     }
 
@@ -814,6 +883,10 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         expected: [ModelIntegrityManifest.Entry],
         actual: [FileMetadata]
     ) -> [String] {
+        guard Set(expected.map(\.relativePath)).count == expected.count,
+              Set(actual.map(\.relativePath)).count == actual.count else {
+            return ["duplicate path"]
+        }
         let expectedByPath = Dictionary(uniqueKeysWithValues: expected.map { ($0.relativePath, $0) })
         let actualByPath = Dictionary(uniqueKeysWithValues: actual.map { ($0.relativePath, $0) })
         let allPaths = Set(expectedByPath.keys).union(actualByPath.keys).sorted()
@@ -823,7 +896,8 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 mismatches.append(path)
                 continue
             }
-            if e.byteCount != a.byteCount {
+            if e.byteCount != a.byteCount || e.fileID != a.fileID ||
+                e.changeSeconds != a.changeSeconds || e.changeNanoseconds != a.changeNanoseconds {
                 mismatches.append(path)
                 continue
             }

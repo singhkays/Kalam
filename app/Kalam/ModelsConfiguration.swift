@@ -239,6 +239,9 @@ struct ModelsConfiguration: Equatable, Sendable {
     
     private static let userDefaultsASRVersionKey = "models.asrVersion"
     private static let userDefaultsUltraAlternateChunkingKey = "models.ultraAlternateChunking"
+    // Serialize the compare-and-write with folder selection and clearing.
+    // Never hold this lock during bookmark resolution or creation.
+    private static let bookmarkLock = NSRecursiveLock()
     private static let userDefaultsModelLibraryBookmarkKey = "models.modelLibraryBookmark"
     
     static func load(
@@ -283,7 +286,11 @@ struct ModelsConfiguration: Equatable, Sendable {
         )
         let bookmarkData = resolvedBookmark?.bookmarkData
         if bookmarkData != storedBookmarkData {
-            defaults.set(bookmarkData, forKey: userDefaultsModelLibraryBookmarkKey)
+            bookmarkLock.withLock {
+                if defaults.data(forKey: userDefaultsModelLibraryBookmarkKey) == storedBookmarkData {
+                    defaults.set(bookmarkData, forKey: userDefaultsModelLibraryBookmarkKey)
+                }
+            }
         }
 
         let configuration = ModelsConfiguration(
@@ -297,7 +304,9 @@ struct ModelsConfiguration: Equatable, Sendable {
 
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
-        defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
+        Self.bookmarkLock.withLock {
+            defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
+        }
         defaults.set(ultraAlternateChunking, forKey: Self.userDefaultsUltraAlternateChunkingKey)
         textCleanup.save(to: defaults)
     }
@@ -324,7 +333,7 @@ struct ModelsConfiguration: Equatable, Sendable {
     /// re-picking the folder restores everything. Not part of any production
     /// reset path.
     static func clearStoredModelLibraryBookmark(_ defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: userDefaultsModelLibraryBookmarkKey)
+        bookmarkLock.withLock { defaults.removeObject(forKey: userDefaultsModelLibraryBookmarkKey) }
     }
 
     mutating func setModelLibraryURL(_ url: URL?) throws {
@@ -417,9 +426,9 @@ struct ModelsConfiguration: Equatable, Sendable {
             let url = resolved.url
             let updatedBookmarkData: Data
             if resolved.isStale {
-                updatedBookmarkData = try Self.withSecurityScopedAccess(to: url) {
+                updatedBookmarkData = (try? Self.withSecurityScopedAccess(to: url) {
                     try makeBookmark(url)
-                }
+                }) ?? bookmarkData
             } else {
                 updatedBookmarkData = bookmarkData
             }

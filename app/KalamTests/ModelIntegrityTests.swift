@@ -6,6 +6,59 @@ import XCTest
 
 @MainActor
 final class ModelIntegrityTests: XCTestCase {
+    func testDuplicatePathsInSidecarAndStoredRecordFailClosed() throws {
+        let root = try makeTempLibrary()
+        try Data([1]).write(to: root.appendingPathComponent("weights"))
+        let store = ModelIntegrityStore(defaults: defaults)
+        let verifier = ModelIntegrityVerifier(store: store)
+        let manifest = try verifier.computeAndWriteSidecarManifest(modelDirectory: root, libraryURL: root, version: .v2)
+        let duplicate = ModelIntegrityManifest.make(modelVersion: "v2", entries: manifest.entries + manifest.entries)
+        try JSONEncoder().encode(duplicate).write(to: root.appendingPathComponent(ModelIntegrityVerifier.sidecarManifestFilename))
+        XCTAssertFalse(verifier.verifyForLaunch(modelDirectory: root, libraryURL: root, version: .v2).isVerified)
+        store.save(.init(directoryPath: root.path, modelVersion: "v2", provenance: .customLocalVariant,
+                         manifest: duplicate, trustedAt: Date()), forDirectory: root, version: .v2)
+        XCTAssertFalse(verifier.fastStatus(modelDirectory: root, libraryURL: root, version: .v2).isVerified)
+        XCTAssertFalse(verifier.verifyForLaunch(modelDirectory: root, libraryURL: root, version: .v2).isVerified)
+    }
+
+    func testNestedSymlinkCannotBecomeTrusted() throws {
+        let library = try makeTempLibrary()
+        let actual = try makeTempLibrary()
+        let model = ASRModelVersion.cohere2Nano.directory(in: library)
+        try FileManager.default.createSymbolicLink(at: model.deletingLastPathComponent(), withDestinationURL: actual)
+        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        try Data([1]).write(to: model.appendingPathComponent("model.bin"))
+        let verifier = ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults))
+        XCTAssertFalse(verifier.verifyForLaunch(modelDirectory: model, libraryURL: library, version: .cohere2Nano).isVerified)
+        XCTAssertFalse(verifier.trustCustomModel(modelDirectory: model, libraryURL: library, version: .cohere2Nano).isVerified)
+        XCTAssertThrowsError(try verifier.computeAndWriteSidecarManifest(modelDirectory: model, libraryURL: library, version: .cohere2Nano))
+    }
+
+    func testAuxiliaryPinCoversStoredEntriesIndependentlyOfFreshness() throws {
+        let root = try makeTempLibrary()
+        let file = root.appendingPathComponent("model.bin")
+        try Data([1]).write(to: file)
+        let store = ModelIntegrityStore(defaults: defaults)
+        let verifier = ModelIntegrityVerifier(store: store)
+        let pin = ModelIntegrityManifest.make(modelVersion: "test", entries: [
+            .init(relativePath: "model.bin", sha256: try ModelIntegrityVerifier.streamingSHA256Hex(for: file),
+                  byteCount: 1, modificationTimeIntervalSince1970: nil)
+        ])
+        func verify() -> ModelIntegrityStatus {
+            verifier.verifyPinnedAuxiliary(modelDirectory: root, libraryURL: nil, modelKey: "test",
+                                           pinnedManifest: pin, forceFullHash: false)
+        }
+        XCTAssertTrue(verify().isVerified)
+        guard case .verified(_, _, _, true) = verify() else { return XCTFail("Unchanged files should reuse verified metadata") }
+        try Data([2, 3]).write(to: file)
+        let changed = try verifier.computeAndWriteSidecarManifest(modelDirectory: root, libraryURL: nil, version: .v2)
+        var record = try XCTUnwrap(store.record(forDirectory: root, modelKey: "test"))
+        record.manifest = .init(modelVersion: "test", entries: changed.entries, manifestDigest: pin.manifestDigest)
+        store.save(record, forDirectory: root, modelKey: "test")
+        XCTAssertFalse(verifier.fastPinnedStatus(modelDirectory: root, libraryURL: nil, modelKey: "test", pinnedManifest: pin).isVerified)
+        XCTAssertFalse(verify().isVerified)
+    }
+
     private var defaults: UserDefaults!
     private var suiteName: String!
     private var tempDirs: [URL] = []
@@ -129,6 +182,8 @@ final class ModelIntegrityTests: XCTestCase {
         try Data("[\"x\",\"y\"]".utf8).write(to: vocabURL)
         try FileManager.default.setAttributes([.modificationDate: originalMtime], ofItemAtPath: vocabURL.path)
 
+        let launch = verifier.verifyForLaunch(modelDirectory: modelDir, libraryURL: library, version: version)
+        XCTAssertFalse(launch.isVerified)
         let onDemand = verifier.verifyOnDemand(modelDirectory: modelDir, libraryURL: library, version: version)
         guard case .tampered(_, let mismatched) = onDemand else {
             return XCTFail("On-demand SHA-256 verify must detect same-size/same-mtime tampering, got \(onDemand)")

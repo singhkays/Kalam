@@ -111,6 +111,11 @@ enum HexCleanupModelSupport {
         guard let libraryURL else { return .modelLibraryNotConfigured }
         return ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
             let modelDir = directory(in: libraryURL)
+            if requiredRelativePaths.contains(where: {
+                ModelIntegrityVerifier.hasUnsafePath(modelDir.appendingPathComponent($0), under: libraryURL)
+            }) {
+                return .tampered(reason: "Unsafe model path.")
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: modelDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .missing
@@ -137,6 +142,11 @@ enum HexCleanupModelSupport {
         guard let libraryURL else { return .modelLibraryNotConfigured }
         return ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
             let modelDir = directory(in: libraryURL)
+            if requiredRelativePaths.contains(where: {
+                ModelIntegrityVerifier.hasUnsafePath(modelDir.appendingPathComponent($0), under: libraryURL)
+            }) {
+                return .tampered(reason: "Unsafe model path.")
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: modelDir.path, isDirectory: &isDir), isDir.boolValue else {
                 return .missing
