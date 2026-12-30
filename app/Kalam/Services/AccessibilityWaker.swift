@@ -27,7 +27,7 @@ enum AccessibilityWaker {
     /// no log of content. Called off the critical paste path.
     nonisolated static func prefetch(pid: pid_t) {
         let appElement = AXUIElementCreateApplication(pid)
-        _ = AXUIElementSetMessagingTimeout(appElement, wakeTimeoutSeconds)
+        _ = AXBoundary.applyTimeout(to: appElement, seconds: wakeTimeoutSeconds)
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &value)
         if KalamDiagnosticFlags.verboseAudio {

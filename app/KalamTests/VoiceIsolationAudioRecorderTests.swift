@@ -8,7 +8,7 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
     func testIdleBluetoothPrepareLeavesEngineUninitialized() throws {
         let recorder = AudioRecorder(microphoneAuthorization: { .denied }, transportTag: { _ in "bluetooth" })
         recorder.syncVoiceIsolationEnabled(true)
-        try recorder.prepare(preferredInputDeviceID: 89, idle: true)
+        try recorder.prepareForTesting(preferredInputDeviceID: 89, idle: true)
         XCTAssertFalse(recorder.hasLegacyEngineForTesting)
         XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .off)
     }
@@ -240,7 +240,7 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertEqual(recorder.voiceIsolationPolicySnapshotForTesting.mode, .fallback)
 
         // When latched in fallback, raw input-only prepare runs without constructing AVAudioEngine.
-        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A")
+        try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "A")
         XCTAssertFalse(recorder.hasLegacyEngineForTesting)
         XCTAssertEqual(preparedDevices.withLock { $0 }, [42])
         XCTAssertEqual(startCount.withLock { $0 }, 0)
@@ -408,16 +408,16 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
             transportTag: { _ in "usb" }
         )
 
-        XCTAssertThrowsError(try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "broken"))
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "broken"))
         XCTAssertFalse(recorder.hasLegacyEngineForTesting)
         XCTAssertNil(recorder.preparedBoundDeviceIDForTesting)
 
         // Calling prepare again for the same failing device must still throw (isPrepared remained false).
-        XCTAssertThrowsError(try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "broken"))
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "broken"))
         XCTAssertNil(recorder.preparedBoundDeviceIDForTesting)
 
         // Next healthy candidate must prepare cleanly.
-        XCTAssertNoThrow(try recorder.prepare(preferredInputDeviceID: 99, preferredUID: "healthy"))
+        XCTAssertNoThrow(try recorder.prepareForTesting(preferredInputDeviceID: 99, preferredUID: "healthy"))
         XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, 99)
         XCTAssertFalse(recorder.hasLegacyEngineForTesting)
         XCTAssertEqual(prepared.withLock { $0 }, [42, 42, 99])
