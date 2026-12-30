@@ -1,9 +1,115 @@
 import XCTest
+import AVFoundation
 import KalamTextEngine
 @testable import Kalam_test
 
 @MainActor
 final class SpeculativeASRSessionTests: XCTestCase {
+    func testDelayedPollSealsSoftVoicedGapUsingActualRingAndCapturePCM() async throws {
+        // 12 seconds permits sealing at 160 ms. A stale poll can straddle
+        // a quiet vowel and the 100 ms of trailing audio reserved for the tail.
+        let initial = 192_000
+        var cases: [(Int, Int, Float, Float)] = [
+            (240, 240, 0, 0), (240, 160, 0.012, 0), (300, 160, 0.012, 0),
+            (240, 100, 0.012, 0), (240, 160, 0.009, 0.006)
+        ]
+        var speech: [Float] = []
+        defer { speech.secureZero() }
+        if let path = ProcessInfo.processInfo.environment["KALAM_SOFT_SUFFIX_WAV"] {
+            let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+            let count = 140 * 16
+            XCTAssertEqual(file.processingFormat.sampleRate, 16_000)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(count)))
+            try file.read(into: buffer)
+            guard buffer.frameLength == count, let data = buffer.floatChannelData?[0] else { return XCTFail() }
+            defer { data.update(repeating: 0, count: count) }
+            speech = Array(UnsafeBufferPointer(start: data, count: count))
+            cases.append((240, 100, 0.025, 0.006))
+        }
+        for (delay, quiet, level, floor) in cases {
+            let spoken = quiet == 100 && floor > 0
+            let end = initial + delay * 16
+            let split = end - ChunkedASRPolicy.splitLeadBackSamples
+            let capture = Capture(generation: 1, callbacks: [(initial, 100)])
+            capture.makeSnapshot = { range in
+                range.map { i -> Float in
+                    if i < initial - 1_600 { return 0.25 }
+                    // The last delayed poll also covers a rise in background
+                    // level. All complete ring windows then see the new floor.
+                    let background: Float = i >= initial ? (i.isMultiple(of: 2) ? floor : -floor) : 0
+                    if (initial..<(end - quiet * 16)).contains(i) {
+                        if spoken { return background + level * speech[i - initial] }
+                        return background + level * sin(Float(i - initial) * 2 * .pi * 200 / 16_000)
+                    }
+                    return background
+                }
+            }
+            capture.ringFromSnapshot = true
+            // A decoder marker lets the real finalizer expose an omission
+            // without depending on a speech model's word choice.
+            let session = SpeculativeASRSession(generation: 1, capture: capture, isReady: { true }) { samples, total, pad, _ in
+                var pcm = consume samples
+                defer { pcm.secureZero() }
+                guard pcm.count >= initial else {
+                    return .noSpeech(originalSampleCount: pcm.count, trimmedSampleCount: 0, quality: nil)
+                }
+                let heard = pcm.dropFirst(initial).contains { abs($0) > floor + 0.001 }
+                return .transcribed(SpeculativeASROutcome(
+                    snapshotSampleCount: total, padMs: pad, originalSampleCount: pcm.count,
+                    trimmedSampleCount: pcm.count, trimCompletedAt: .now,
+                    quality: .init(verdict: true, noiseFloorDb: -60, speechThresholdDb: -50,
+                                   peakDb: -12, requiredWindows: 3, maxRunWindows: 20, totalWindows: 40),
+                    asrInputMs: pcm.count / 16, text: heard ? "Keep ending." : "Keep.", asrDurationMs: 0
+                ))
+            }
+            defer { session.cancel() }
+            let first = expectation(description: "first speculative snapshot")
+            capture.onIdle = { first.fulfill() }
+            watchRecording(session)
+            await fulfillment(of: [first], timeout: 2)
+            XCTAssertTrue(session.hasPendingTailForTesting)
+            let sealed = expectation(description: "processed delayed callback")
+            capture.onIdle = { sealed.fulfill() }
+            capture.push(end, quietMs: quiet)
+            await fulfillment(of: [sealed], timeout: 2)
+            session.handoff(expectedGeneration: 1)
+            let stopped = try XCTUnwrap(capture.makeSnapshot?(0..<end))
+            let audio = await session.finishCapture(after: Task { CapturedPCM(stopped) })
+            var final = audio.take()
+            defer { final.secureZero() }
+            if level > 0, case .reusable = SpeculativeASRPolicy.evaluateReuse(
+                snapshotSampleCount: initial, finalSamples: final
+            ) { XCTFail("Final validation must hear the added suffix") }
+            let chunks = await session.sealedChunkResults()
+            if quiet < ChunkedASRPolicy.longSealPauseMs && !spoken {
+                XCTAssertTrue(chunks?.isEmpty ?? true)
+                let tail = await session.tailResult(finalSamples: final, padMs: 300, floorMarginDb: 5)
+                if case .transcribed(let outcome) = tail { XCTAssertEqual(outcome.text, "Keep ending.") }
+                continue
+            }
+            let firstChunk = try XCTUnwrap(chunks?.first, "delay=\(delay) quiet=\(quiet)")
+            XCTAssertEqual(firstChunk.sampleRange, 0..<split)
+            guard case .transcribed(let decoded) = firstChunk.result else { return XCTFail("Missing decode") }
+            XCTAssertEqual(decoded.originalSampleCount, level == 0 ? initial : split)
+            let preparation = AudioPreparation()
+            let result = await ChunkedSeamReDecoder.finalize(
+                samples: final, padMs: 300, committedSampleOffset: session.committedSampleOffset,
+                sealedChunks: chunks ?? [], pendingTailResult: nil, windowReuseContext: nil,
+                protectedLeadingWords: [], discardPendingTail: { session.discardPendingTail() },
+                isCurrent: { true }, enterTranscribing: { true },
+                prepare: { samples, pad in await preparation.prepare(samples: consume samples, padMs: pad) },
+                transcribe: { samples, _ in
+                    var pcm = consume samples
+                    defer { pcm.secureZero() }
+                    XCTFail("Only quiet remains after the split")
+                    return ASRTranscript(text: "")
+                }, onAudioPrepMs: { _ in }, onAsrStageMs: { _ in }
+            )
+            guard case .assembled(let input, _, _, _, _, _) = result else { return XCTFail("Missing assembly") }
+            XCTAssertEqual(input.text, level == 0 ? "Keep." : "Keep ending.")
+        }
+    }
+
     func testChunkSealRejectsOverlapMissedRingAndSpeechInGap() async throws {
         for end in [193_280, 202_000, 194_560] {
             let done = expectation(description: "seal")
@@ -542,6 +648,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         private let idle = AsyncStream<Void>.makeStream()
         private(set) var requestedRanges: [Range<Int>] = []
         var onIdle: (() -> Void)?
+        var ringFromSnapshot = false
         var makeSnapshot: ((Range<Int>) -> [Float])?
 
         init(generation: Int, initial: (Int, Int)? = nil, callbacks: [(Int, Int)] = []) {
@@ -578,6 +685,10 @@ final class SpeculativeASRSessionTests: XCTestCase {
         ) -> AudioCaptureExchange.WaveformSnapshot? {
             guard expectedGeneration == generation, let frame,
                   afterCallbackCount.map({ callbackCount > $0 }) ?? true else { return nil }
+            if ringFromSnapshot, let makeSnapshot {
+                let samples = makeSnapshot(max(0, frame.count - 4_096)..<frame.count)
+                return .init(samples: samples, callbackCount: callbackCount, capturedSampleCount: frame.count, sessionPeakDb: -12)
+            }
             let quietSamples = frame.quietMs * 16
             let ring = Array(repeating: Float(0.25), count: 4_000 - quietSamples)
                 + Array(repeating: Float(0), count: quietSamples)

@@ -58,6 +58,10 @@ struct InteractionStageMetrics: Sendable, Equatable {
     var modelWaitMs: Int
     var audioPrepMs: Int
     var asrMs: Int
+    // Session totals include overlapping speculative calls. They are not
+    // additive with asrMs, the user-visible release-path stage.
+    var asrQueueMs: Int
+    var asrInferenceMs: Int
     var postProcessMs: Int
     /// Includes focus revalidation before Unicode bursts.
     var axResolveMs: Int
@@ -95,6 +99,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
         modelWaitMs: Int = 0,
         audioPrepMs: Int = 0,
         asrMs: Int = 0,
+        asrQueueMs: Int = 0,
+        asrInferenceMs: Int = 0,
         postProcessMs: Int = 0,
         axResolveMs: Int = 0,
         pasteSettleMs: Int = 0,
@@ -122,6 +128,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
         self.modelWaitMs = max(0, modelWaitMs)
         self.audioPrepMs = max(0, audioPrepMs)
         self.asrMs = max(0, asrMs)
+        self.asrQueueMs = max(0, asrQueueMs)
+        self.asrInferenceMs = max(0, asrInferenceMs)
         self.postProcessMs = max(0, postProcessMs)
         self.axResolveMs = max(0, axResolveMs)
         self.pasteSettleMs = max(0, pasteSettleMs)
@@ -152,6 +160,8 @@ struct InteractionStageMetrics: Sendable, Equatable {
             "modelWaitMs=\(modelWaitMs)",
             "audioPrepMs=\(audioPrepMs)",
             "asrMs=\(asrMs)",
+            "asrQueueMs=\(asrQueueMs)",
+            "asrInferenceMs=\(asrInferenceMs)",
             "postProcessMs=\(postProcessMs)",
             "axResolveMs=\(axResolveMs)",
             "pasteSettleMs=\(pasteSettleMs)",

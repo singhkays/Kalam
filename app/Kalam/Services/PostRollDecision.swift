@@ -198,17 +198,20 @@ enum PostRollDecision {
         let trailingQuietMs: Int
         let trailingEnergyDropDb: Float
         let lastWindowDb: Float
+        let quietThresholdDb: Float
 
         init(
             snrDb: Float,
             trailingQuietMs: Int,
             trailingEnergyDropDb: Float = 0,
-            lastWindowDb: Float = -120
+            lastWindowDb: Float = -120,
+            quietThresholdDb: Float = -35
         ) {
             self.snrDb = snrDb
             self.trailingQuietMs = trailingQuietMs
             self.trailingEnergyDropDb = trailingEnergyDropDb
             self.lastWindowDb = lastWindowDb
+            self.quietThresholdDb = quietThresholdDb
         }
     }
 
@@ -265,7 +268,8 @@ enum PostRollDecision {
             snrDb: snrDb,
             trailingQuietMs: quietWindows * windowMs,
             trailingEnergyDropDb: trailingEnergyDropDb,
-            lastWindowDb: lastWindowDb
+            lastWindowDb: lastWindowDb,
+            quietThresholdDb: quietThreshold
         )
     }
 

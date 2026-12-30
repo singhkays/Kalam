@@ -3,6 +3,25 @@ import XCTest
 @testable import Kalam_test
 
 final class HexCleanupModelSupportTests: XCTestCase {
+    func testProfileVerifiedHexWhenLocalLibraryProvided() throws {
+        guard let path = ProcessInfo.processInfo.environment["KALAM_HEX_PROFILE_LIBRARY"] else {
+            throw XCTSkip("Optional timing probe requires a pinned local cleanup-v3 model")
+        }
+        let (verifier, suite) = try makeVerifier()
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let library = URL(fileURLWithPath: path)
+        func measure(full: Bool) throws -> Int {
+            let start = ContinuousClock.now
+            let status = HexCleanupModelSupport.verify(libraryURL: library, forceFullHash: full, verifier: verifier)
+            let us = Int(start.duration(to: .now).millisecondsDouble * 1_000)
+            guard status.isVerified else { throw CocoaError(.fileReadCorruptFile) }
+            return us
+        }
+        let initial = try measure(full: true)
+        let samples = try (0..<100).map { _ in try measure(full: false) }.sorted()
+        print("Hex verification fullUs=\(initial) count=100 medianUs=\(samples[49]) p95Us=\(samples[94]) maxUs=\(samples[99])")
+    }
+
     func testCompiledCacheChecksEveryFileAndJSONMustMatchPin() throws {
         let (verifier, suite) = try makeVerifier()
         defer { UserDefaults().removePersistentDomain(forName: suite) }

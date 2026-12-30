@@ -235,7 +235,7 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    (skipping when capture is active during load, under `.serious`/`.critical` thermal
    pressure, or in Low Power Mode), and key-down (`recordingAvailability`) plus any
    immediate `ASRService.transcribe` cancel an in-flight `warmupTask` so it cannot
-   contend with the user's real utterance. One priority-ordered inference gate covers warmup, previews and transcription. Cancelled work keeps its slot until the backend returns, including when a preview and a final decode share a window cache.
+   contend with the user's real utterance. Each ASR service grants one inference slot. On handoff, the current final decode goes first, followed by chunks and seams, speculative work (including window preparation), superseded dictation being preserved, and warm-up. Equal priorities run in arrival order. The gate checks queued requests again when a tail becomes a sealed chunk or a newer dictation supersedes one. A cancelled owner keeps the slot until its backend returns, including when a preview and a final decode share a window cache.
 2. `prepareAudioForRecording()` reads priority-ordered microphones from a topology-cached
    `MicrophoneCandidatesCache` (invalidated on `AudioDeviceMonitor` topology changes,
    system wake, `.microphonePriorityDidChange`, and bind fallback) with zero press-time
@@ -453,7 +453,11 @@ next recording.
    ≥160 ms of trailing quiet. At ≥12 s the Bluetooth pause threshold drops to
    ≥320 ms. A pending decode can become a sealed chunk only if it ends at or
    before the split, the ring covers the intervening audio and a separate
-   sample snapshot confirms that the gap is quiet. Finalization uses `ChunkedSeamReDecoder` and `PauseSeamPlanner`
+   sample snapshot confirms that the gap is quiet against both its own noise
+   floor and the original snapshot's quiet threshold. A delayed poll can miss
+   the earlier quiet background, making a soft ending look like room noise.
+   If either check fails, Kalam decodes the complete chunk through the split.
+   Finalization uses `ChunkedSeamReDecoder` and `PauseSeamPlanner`
    (modeled in `app/docs/specs/PauseChunkSeamRedecode.tla`) to keep contiguous
    `SealedChunkResult` sample spans, repair `?` boundaries across adjacent chunks
    (and across a trailing `?` chunk plus spoken tail), and fail closed to
@@ -1099,6 +1103,7 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
 - Cleanup, dictionary, and Hex hybrid unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
 - Startup checks ITN and discards the normalized smoke output.
-- End-to-end stop-to-delivery telemetry logs one privacy-safe `Interaction stages` summary per session (`captureDrainedMs`, `modelWaitMs`, `audioPrepMs`, `asrMs`, `postProcessMs`, `axResolveMs`, `pasteSettleMs`, `dispatchMs`, `verifiedInsertMs`, `longestMainThreadStallMs`, `totalMs`, `outcome`, `recovery`, `pasteLeg`, `speculative`, `transport` via `InteractionStageMetrics` + `MainThreadStallTracker`, counts/timings/statuses only).
+- End-to-end stop-to-delivery telemetry logs one privacy-safe `Interaction stages` summary per session (`captureDrainedMs`, `modelWaitMs`, `audioPrepMs`, `asrMs`, `asrQueueMs`, `asrInferenceMs`, `postProcessMs`, `axResolveMs`, `pasteSettleMs`, `dispatchMs`, `verifiedInsertMs`, `longestMainThreadStallMs`, `totalMs`, `outcome`, `recovery`, `pasteLeg`, `speculative`, `transport` via `InteractionStageMetrics` + `MainThreadStallTracker`, counts/timings/statuses only).
+- `asrMs` tracks elapsed time on the release path. `asrQueueMs` and `asrInferenceMs` sum wait time and backend occupancy for completed turns attributed to this session when the summary is taken. They include speculative work before release and may overlap other stages. Do not add them to `asrMs` or total delivery time. An abandoned waiter that never got a turn contributes neither.
 - **Resumed speech after pause (post-key-up causal tradeoff):** `PostRollDecision` uses `preKeyUpCredit` (down to a 15 ms hardware-flush floor when key-up occurs mid-pause) and `effectiveQuietToStopMs` (65 ms high-SNR / 100 ms moderate-SNR, back-dated across the cleared 60 ms tail window via `quietStartAfterTailClear`). Inserted pauses spanning or exceeding those quiet gates stop capture early before late resumed speech arrives; extending the gates past 100–300 ms pauses recovers capture completeness and `SpeculativeASR`/`AudioPreparation` parity at the cost of breaking the `< 65 ms` quiet-room exit contract (`ResumedSpeechEarlyStopTests` pins both behaviors).
 - Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary + `BatchWindowReuseContext` (`> 15 s` holds): offline assembly of a multifunction `1F-2` `encoderLadder` (`3s/7s/15s`) `0.6b-v2` `Encoder.mlmodelc` using `scripts/export-parakeet-v2-encoder-ladder.py` (runtime detection & multi-bucket warmup are already wired in `ASRService`, awaiting `.mlpackage` bucket inputs + `coremltools >= 8.0`). `ShimmerDots` uses a composited layer. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)

@@ -209,6 +209,7 @@ final class DictationRuntime {
 
         let securityEpoch: UInt64
         let id = SessionID()
+        let inferenceSession = InferenceSession()
         var diagnosticMode: SessionDiagnostics.Mode = .live
         let pressedAt: ContinuousClock.Instant
         var startProbe: RecordingStartLatencyProbe?
@@ -1099,6 +1100,7 @@ final class DictationRuntime {
             generation: generation, capture: capture, preparation: audioPreparation,
             asr: asr, recordingModel: session.capture?.processing?.model,
             asrOptions: session.capture?.processing?.asrOptions ?? .default,
+            inferenceSession: session.inferenceSession,
             vocabulary: { [weak session] in (session?.screenVocabularyTask == nil, session?.screenVocabulary) }
         )
         session.speculativeASR = speculative
@@ -1503,11 +1505,14 @@ final class DictationRuntime {
             let postRollDiagnostics = session.drainedCapture?.diagnostics.postRoll ?? .empty
             let specReason = session.speculativeASR?.lastDiagnosticReason ?? .off
             let specDetailDb = session.speculativeASR?.lastDetailDb ?? -120
+            let timing = session.inferenceSession.timing
             let metrics = InteractionStageMetrics(
                 captureDrainedMs: captureDrainedMs,
                 modelWaitMs: modelWaitMs,
                 audioPrepMs: audioPrepMs,
                 asrMs: asrStageMs,
+                asrQueueMs: Int(timing.queue.millisecondsDouble),
+                asrInferenceMs: Int(timing.inference.millisecondsDouble),
                 postProcessMs: postProcessMs,
                 axResolveMs: pasteMetrics.axResolveMs,
                 pasteSettleMs: pasteMetrics.pasteSettleMs,
@@ -1533,7 +1538,7 @@ final class DictationRuntime {
             )
             self.lastInteractionStageMetrics = metrics
             if stageTimingEnabled {
-                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public) postRollExit=\(metrics.postRollExit.rawValue, privacy: .public) keyUpSnrDb=\(metrics.keyUpSnrDb, privacy: .public) keyUpQuietMs=\(metrics.keyUpQuietMs, privacy: .public) tailFloorDb=\(metrics.tailFloorDb, privacy: .public) tailMaxDb=\(metrics.tailMaxDb, privacy: .public) quietResetCount=\(metrics.quietResetCount, privacy: .public) specReason=\(metrics.specReason.rawValue, privacy: .public) specDetailDb=\(metrics.specDetailDb, privacy: .public) screenVocabTerms=\(screenVocabTermsCount, privacy: .public) screenVocabMatches=\(screenVocabMatchesCount, privacy: .public)")
+                self.logger.info("Interaction stages captureDrainedMs=\(metrics.captureDrainedMs, privacy: .public) modelWaitMs=\(metrics.modelWaitMs, privacy: .public) audioPrepMs=\(metrics.audioPrepMs, privacy: .public) asrMs=\(metrics.asrMs, privacy: .public) asrQueueMs=\(metrics.asrQueueMs, privacy: .public) asrInferenceMs=\(metrics.asrInferenceMs, privacy: .public) postProcessMs=\(metrics.postProcessMs, privacy: .public) axResolveMs=\(metrics.axResolveMs, privacy: .public) pasteSettleMs=\(metrics.pasteSettleMs, privacy: .public) dispatchMs=\(metrics.dispatchMs, privacy: .public) verifiedInsertMs=\(metrics.verifiedInsertMs, privacy: .public) longestMainThreadStallMs=\(metrics.longestMainThreadStallMs, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) outcome=\(metrics.outcome.rawValue, privacy: .public) recovery=\(metrics.recovery.rawValue, privacy: .public) pasteLeg=\(metrics.pasteLeg.rawValue, privacy: .public) speculative=\(metrics.speculative.rawValue, privacy: .public) transport=\(metrics.transportTag, privacy: .public) postRollExit=\(metrics.postRollExit.rawValue, privacy: .public) keyUpSnrDb=\(metrics.keyUpSnrDb, privacy: .public) keyUpQuietMs=\(metrics.keyUpQuietMs, privacy: .public) tailFloorDb=\(metrics.tailFloorDb, privacy: .public) tailMaxDb=\(metrics.tailMaxDb, privacy: .public) quietResetCount=\(metrics.quietResetCount, privacy: .public) specReason=\(metrics.specReason.rawValue, privacy: .public) specDetailDb=\(metrics.specDetailDb, privacy: .public) screenVocabTerms=\(screenVocabTermsCount, privacy: .public) screenVocabMatches=\(screenVocabMatchesCount, privacy: .public)")
             }
         }
 
@@ -1754,17 +1759,18 @@ final class DictationRuntime {
                         await audioPrep.prepare(samples: consume slice, padMs: slicePadMs)
                     },
                     transcribe: { norm, reuse in
+                        let request = InferenceRequest(.chunk, session: session.inferenceSession)
                         if let recordingModel {
                             return try await asrService.transcribe(
                                 samples: consume norm,
                                 recordingModel: recordingModel,
                                 reuse: reuse,
-                                options: asrOptions
+                                options: asrOptions, request: request
                             )
                         } else {
                             return try await asrService.transcribe(
                                 samples: consume norm,
-                                reuse: reuse
+                                reuse: reuse, request: request
                             )
                         }
                     },
@@ -1911,17 +1917,18 @@ final class DictationRuntime {
                     swap(&normalized, &prepared.samples)
                     asrInputMs = Int(Double(normalized.count) / 16_000.0 * 1000)
                     let transcript: ASRTranscript
+                    let request = InferenceRequest(.final, session: session.inferenceSession)
                     if let recordingModel {
                         transcript = try await self.asr.transcribe(
                             samples: consume normalized,
                             recordingModel: recordingModel,
                             reuse: fullReuse,
-                            options: processing?.asrOptions ?? .default
+                            options: processing?.asrOptions ?? .default, request: request
                         )
                     } else {
                         transcript = try await self.asr.transcribe(
                             samples: consume normalized,
-                            reuse: fullReuse
+                            reuse: fullReuse, request: request
                         )
                     }
                     transcriptInput = TranscriptInput(text: transcript.text, timings: transcript.timings)
@@ -2324,6 +2331,7 @@ final class DictationRuntime {
                     holdTranscript(transcript, from: previous, notice: notice)
                 } else {
                     pendingPreservation?.transcriptionTask?.cancel()
+                    previous.inferenceSession.preserve()
                     pendingPreservation = previous
                 }
             case .cancelWork(let ids):
