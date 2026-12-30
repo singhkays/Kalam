@@ -133,7 +133,7 @@ final class DictationSessionRecoveryTests: XCTestCase {
         var currentField = fieldA
         var sentChunks: [[UInt16]] = []
         var cmdVPosts = 0
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
