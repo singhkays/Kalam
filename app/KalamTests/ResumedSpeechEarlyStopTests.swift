@@ -23,6 +23,8 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
                 let phase = (Float(i) / rateF) * (2 * Float.pi) * 220
                 buf.floatChannelData![0][i] = amplitude * sin(phase)
             }
+        } else {
+            buf.floatChannelData![0].update(repeating: 0, count: Int(frames))
         }
         return buf
     }
@@ -94,6 +96,16 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
     }
 
     func testPostKeyUpInsertedPauseExceedingHighSnrGateStopsEarlyWithinEffectiveMax() async {
+        await checkInsertedPause(wakeDelayMs: 0)
+    }
+
+    func testInsertedPauseWithLateTimerWakes() async {
+        // Model the first four timer wakes arriving 50 ms late.
+        // Four relative sleeps would stretch 80 ms of callbacks past 280 ms.
+        await checkInsertedPause(wakeDelayMs: 50)
+    }
+
+    private func checkInsertedPause(wakeDelayMs: Int) async {
         // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
         // followed by a 200 ms inserted pause before resumed speech.
         let recorder = AudioRecorder()
@@ -103,11 +115,32 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
         let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
 
-        let feeder = streamPostKeyUp(recorder: recorder, segments: [
-            (0.20, 0.0),  // 200 ms pause (> 65 ms high-SNR quiet target, well inside 450 ms effectiveMaxMs)
-            (0.24, 0.4),  // resumed speech
-            (0.16, 0.0),
-        ])
+        // Pin the timeline to the recorder's actual key-up snapshot. A late
+        // callback must not move the deadlines for subsequent audio.
+        let ready = AsyncStream<ContinuousClock.Instant>.makeStream()
+        recorder.syntheticPostRoll.withLock { hook in
+            hook = { ready.continuation.yield(.now); ready.continuation.finish() }
+        }
+        let silence = buffer(seconds: 0.02, amplitude: 0)
+        let speech = buffer(seconds: 0.02, amplitude: 0.4)
+        let feeder = Task { @MainActor in
+            for await origin in ready.stream {
+                let clock = ContinuousClock()
+                // 10 quiet frames, 12 voiced frames, then trailing silence.
+                for frame in 0..<30 {
+                    if frame > 0 {
+                        // Inject lateness only at the first four wakes. The
+                        // scheduled return of speech stays at exactly 200 ms.
+                        let delay = frame <= 4 ? wakeDelayMs : 0
+                        let deadline = origin + .milliseconds(frame * 20 + delay)
+                        do { try await clock.sleep(until: deadline) }
+                        catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
+                }
+            }
+        }
         defer { feeder.cancel() }
 
         let config = PostRollDecision.Config(
@@ -115,20 +148,27 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             maxMs: 150,
             extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
         )
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = ContinuousClock.now
         var captured = await recorder.stopWithEarlyExit(
             pinnedGeneration: generation,
             config: config,
             segmentEstimateMs: 1500
         )
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+        let elapsedMs = start.duration(to: .now).millisecondsDouble
         defer { captured.secureZero() }
 
         // Stops during the 200 ms pause (~65–110 ms, well inside 450 ms effectiveMaxMs) before
         // resumed speech arrives, with wide margin for shared-runner VM scheduling jitter.
+        let diagnostics = recorder.lastPostRollDiagnostics
+        XCTAssertEqual(diagnostics.exitReason, .quietSettled)
+        XCTAssertEqual(diagnostics.keyUpQuietMs, 0)
+        XCTAssertGreaterThanOrEqual(diagnostics.keyUpSnrDb, Int(PostRollDecision.ExtensionConstants().highSnrDb))
+        print("Gate elapsedMs=\(Int(elapsedMs)) tailFrames=\(captured.count - preKeyUpSamples) resets=\(diagnostics.quietResetCount)")
         XCTAssertGreaterThanOrEqual(elapsedMs, 55)
         XCTAssertLessThan(elapsedMs, 220)
         let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
+        XCTAssertGreaterThanOrEqual(postKeyUpTail.count, 5 * 320, "Clear the 60 ms tail and observe three fresh quiet callbacks")
+        XCTAssertLessThanOrEqual(postKeyUpTail.count, 10 * 320)
         XCTAssertEqual(countActiveSamples(in: postKeyUpTail), 0, "High-SNR quiet gate exited during inserted pause")
     }
 
