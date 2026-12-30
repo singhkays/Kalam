@@ -437,10 +437,15 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
 
         // 1. Active session: showRecording returns immediately on screenA, then moves to screenB when AX returns.
         controller.invalidatePlacementScreenForTesting()
-        let showStart = CFAbsoluteTimeGetCurrent()
+        // AX cannot complete until showRecording returns. Cold window creation
+        // on a shared runner is unrelated to whether placement blocks the UI.
+        let returned = DispatchSemaphore(value: 0)
+        hooks.withLock { $0.onResolve = {
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(returned.wait(timeout: .now() + 5), .success)
+        } }
         controller.showRecording(isHoldMode: true)
-        let showElapsedMs = (CFAbsoluteTimeGetCurrent() - showStart) * 1000.0
-        XCTAssertLessThan(showElapsedMs, 50.0, "showRecording must not block on AX placement")
+        returned.signal()
         XCTAssertEqual(controller.placementScreenForTesting, screenA)
         XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenA.frame.midX, accuracy: 2.0)
 
