@@ -75,6 +75,7 @@ Supporting cast:
 | File | Responsibility |
 |---|---|
 | `KalamApp.swift` | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
+| `Services/AudioCaptureCoordinator.swift` | Main-actor capture ownership, deferred refresh and device candidate cache. |
 | `Services/DictationRuntime.swift` | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, held-transcript recovery, and held-text lifetime/disposal observers. |
 | `Services/HeldTranscriptVault.swift` | Main-actor transcript retention, retry identity, expiry and lock/sleep revocation. |
 | `Services/HeldTranscriptMenuSection.swift` | `@MainActor`. Status-bar menu items (`Paste Held Transcript` / `Discard Held Transcript`) shown only while a held transcript is active. |
