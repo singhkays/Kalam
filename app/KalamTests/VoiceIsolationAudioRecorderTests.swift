@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import os
 import XCTest
 @testable import Kalam_test
 
@@ -199,19 +200,19 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertNil(recorder.voiceIsolationPolicySnapshotForTesting.fallbackReason)
     }
 
-    func testWarmPoolRuleStaysRawOnlyAndFallbackUsesRawSpare() throws {
-        XCTAssertFalse(AudioRecorder.shouldConsultWarmPool(wantedVoiceProcessing: true))
-        XCTAssertTrue(AudioRecorder.shouldConsultWarmPool(wantedVoiceProcessing: false))
-
-        let pool = WarmEnginePool(
-            debounceInterval: 0.25,
-            permissionCheck: { true },
-            currentDeviceProvider: { "A" },
-            engineFactory: { _ in AVAudioEngine() },
-            scheduler: { _, _ in NoopCancellable() }
+    func testVoiceIsolationFallbackPreparesInputOnlyWithoutAVAudioEngine() throws {
+        let preparedDevices = OSAllocatedUnfairLock<[AudioDeviceID]>(initialState: [])
+        let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let recorder = AudioRecorder(
+            makeInput: { _, _ in
+                StubLocalMicrophone(
+                    onPrepare: { device in preparedDevices.withLock { $0.append(device) } },
+                    onStart: { startCount.withLock { $0 += 1 } }
+                )
+            },
+            microphoneAuthorization: { .authorized },
+            transportTag: { _ in "builtin" }
         )
-        pool.prewarm(for: "A")
-        let recorder = AudioRecorder()
         recorder.syncVoiceIsolationEnabled(true)
         recorder.seedActiveVoiceIsolationDeviceForTesting("A")
         recorder.handleEngineConfigurationChange(at: 0)
@@ -220,9 +221,11 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         recorder.handleEngineConfigurationChange(at: 3_000)
         XCTAssertEqual(recorder.voiceIsolationPolicySnapshotForTesting.mode, .fallback)
 
-        // When latched in fallback, raw warm spare IS consulted and adopted.
-        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
-        XCTAssertNil(pool.spareForTesting)
+        // When latched in fallback, raw input-only prepare runs without constructing AVAudioEngine.
+        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A")
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertEqual(preparedDevices.withLock { $0 }, [42])
+        XCTAssertEqual(startCount.withLock { $0 }, 0)
         XCTAssertFalse(recorder.voiceIsolationPolicySnapshotForTesting.isPreparedWithVP)
         XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .fallback)
         XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingFallbackReason, .configChangeLoop)
@@ -371,6 +374,43 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
     }
 }
 
-private final class NoopCancellable: WarmEnginePoolCancellable {
-    func cancel() {}
+private final class StubLocalMicrophone: LocalMicrophone, @unchecked Sendable {
+    private let onPrepare: @Sendable (AudioDeviceID) -> Void
+    private let onStart: @Sendable () -> Void
+    private let state = OSAllocatedUnfairLock<(device: AudioDeviceID?, running: Bool)>(initialState: (nil, false))
+
+    init(
+        onPrepare: @escaping @Sendable (AudioDeviceID) -> Void = { _ in },
+        onStart: @escaping @Sendable () -> Void = {}
+    ) {
+        self.onPrepare = onPrepare
+        self.onStart = onStart
+    }
+
+    var currentDevice: AudioDeviceID? { state.withLock { $0.device } }
+    var running: Bool { state.withLock { $0.running } }
+
+    func prepare(device: AudioDeviceID) throws {
+        state.withLock { $0.device = device }
+        onPrepare(device)
+    }
+
+    func matches(_ device: AudioDeviceID) -> Bool {
+        state.withLock { $0.device == device && !$0.running }
+    }
+
+    func start(cancelled: () -> Bool) throws {
+        guard !cancelled() else { throw CancellationError() }
+        state.withLock { $0.running = true }
+        onStart()
+    }
+
+    func suspend() -> Bool {
+        state.withLock { $0.running = false }
+        return true
+    }
+
+    func stop() {
+        state.withLock { $0.running = false }
+    }
 }

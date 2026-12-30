@@ -178,36 +178,6 @@ enum AudioCaptureFormatValidation {
         }
         return nil
     }
-
-    /// Validates whether a warm-pool spare graph still matches the target device
-    /// and live hardware/bus format before adoption.
-    static func canAdoptWarmGraph(
-        preferredDeviceID: AudioDeviceID?,
-        graphBoundDeviceID: AudioDeviceID?,
-        liveInputBusFormat: AudioFormatSignature?,
-        hardwareNominalSampleRate: Double?,
-        converterSampleRate: Double,
-        converterChannelCount: AVAudioChannelCount
-    ) -> Bool {
-        if let preferredDeviceID, let graphBoundDeviceID, preferredDeviceID != graphBoundDeviceID {
-            return false
-        }
-        if let liveInputBusFormat {
-            guard liveInputBusFormat.isValid else { return false }
-            if let hardwareNominalSampleRate, hardwareNominalSampleRate.isFinite, hardwareNominalSampleRate > 0,
-               !liveInputBusFormat.matchesSampleRate(hardwareNominalSampleRate) {
-                return false
-            }
-            if converterSampleRate > 0 && converterChannelCount > 0,
-               !liveInputBusFormat.matchesRateAndChannels(
-                   sampleRate: converterSampleRate,
-                   channelCount: converterChannelCount
-               ) {
-                return false
-            }
-        }
-        return true
-    }
 }
 
 /// Decides whether `prepare()` must rebuild the audio graph. Extracted from
@@ -502,6 +472,7 @@ final class AudioRecorder: @unchecked Sendable {
     private let isReconfiguringGraph = OSAllocatedUnfairLock(initialState: 0)
     private let configChangeObserverLock = NSLock()
     private var configChangeObserver: NSObjectProtocol?
+    private var configChangeObserverGeneration: Int = 0
     private var preparedVoiceProcessing = false
     private var pinned: (any LocalMicrophone)?
     // Only the engine worker touches the stopped unit between prepare and start.
@@ -525,31 +496,40 @@ final class AudioRecorder: @unchecked Sendable {
 
     @MainActor private var closingInput = false
 
-    @MainActor private func closeInput(discard generation: Int? = nil) {
+    @MainActor private func closeInput(discard generation: Int? = nil, reuse: Bool = true) {
         guard let input = pinned else { return }
         pinned = nil
         closingInput = true
         engineOpQueue.async { [self] in
-            if input.suspend() {
+            self.dropIdleInput()
+            if reuse && input.suspend() {
                 self.idleInput = input
             } else {
                 input.stop()
             }
             if let generation { exchange.discardCapture(expectedGeneration: generation) }
-            Task { @MainActor in self.closingInput = false }
+            Task { @MainActor [weak self] in self?.closingInput = false }
         }
     }
     private var preparedDeviceKey: String?
     private let makeInput: @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone
+    private let microphoneAuthorization: @Sendable () -> AVAuthorizationStatus
+    private let transportTag: @Sendable (AudioDeviceID?) -> String
 
-    init(makeInput: @escaping @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone = {
-        try DeviceInput(exchange: $0, timing: $1)
-    }) {
+    init(
+        makeInput: @escaping @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone = {
+            try DeviceInput(exchange: $0, timing: $1)
+        },
+        microphoneAuthorization: @escaping @Sendable () -> AVAuthorizationStatus = {
+            AVCaptureDevice.authorizationStatus(for: .audio)
+        },
+        transportTag: @escaping @Sendable (AudioDeviceID?) -> String = {
+            AudioTransportTag.label(forDeviceID: $0)
+        }
+    ) {
         self.makeInput = makeInput
-    }
-
-    static func shouldConsultWarmPool(wantedVoiceProcessing: Bool) -> Bool {
-        !wantedVoiceProcessing
+        self.microphoneAuthorization = microphoneAuthorization
+        self.transportTag = transportTag
     }
 
     func syncVoiceIsolationEnabled(_ enabled: Bool) {
@@ -576,10 +556,11 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func installConfigurationChangeObserver(for targetEngine: AVAudioEngine) {
-        let previous = configChangeObserverLock.withLock { () -> NSObjectProtocol? in
+        let (previous, generation) = configChangeObserverLock.withLock { () -> (NSObjectProtocol?, Int) in
             let existing = configChangeObserver
             configChangeObserver = nil
-            return existing
+            configChangeObserverGeneration &+= 1
+            return (existing, configChangeObserverGeneration)
         }
         if let previous {
             NotificationCenter.default.removeObserver(previous)
@@ -591,8 +572,13 @@ final class AudioRecorder: @unchecked Sendable {
         ) { [weak self] _ in
             self?.handleEngineConfigurationChange()
         }
-        configChangeObserverLock.withLock {
+        let shouldRemove = configChangeObserverLock.withLock { () -> Bool in
+            guard configChangeObserverGeneration == generation else { return true }
             configChangeObserver = token
+            return false
+        }
+        if shouldRemove {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 
@@ -637,7 +623,11 @@ final class AudioRecorder: @unchecked Sendable {
         get { preparedInvalidationLock.withLock { $0 } }
         set { preparedInvalidationLock.withLock { $0 = newValue } }
     }
-    private var stoppedGeneration: Int?
+    private let stoppedGenerationLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
+    private var stoppedGeneration: Int? {
+        get { stoppedGenerationLock.withLock { $0 } }
+        set { stoppedGenerationLock.withLock { $0 = newValue } }
+    }
 
     // Bounded-start flight state (main-thread freeze hardening). Lock-guarded.
     // While the active attempt owns the graph, the engineOpQueue owns
@@ -724,13 +714,13 @@ final class AudioRecorder: @unchecked Sendable {
     
     private func detachCaptureTapOrSink() {
         if let sink = sinkNode {
-            engine.disconnectNodeInput(sink)
-            engine.detach(sink)
+            legacyEngine?.disconnectNodeInput(sink)
+            legacyEngine?.detach(sink)
             sinkNode = nil
         }
         attachedSinkFormat = nil
         if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
+            legacyEngine?.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
         attachedTapFormat = nil
@@ -739,8 +729,8 @@ final class AudioRecorder: @unchecked Sendable {
     private func tearDownCurrentEngineAndConverter(replaceEngine: Bool = false) {
         withReconfigureGuard {
             stoppedGeneration = nil
-            if engine.isRunning {
-                engine.stop()
+            if legacyEngine?.isRunning == true {
+                legacyEngine?.stop()
             }
             detachCaptureTapOrSink()
             hasBoundInputNode = false
@@ -757,23 +747,19 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     /// - Parameter preferredUID: pre-resolved device UID from the caller (K-61).
-    ///   When provided, the pool is consulted with zero extra CoreAudio
-    ///   enumerations; when nil, falls back to resolving from the device ID
-    ///   (one enumeration, old behavior).
-    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil, warmPool: WarmEnginePool? = nil) throws {
+    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil) throws {
         // Track 2A: steady-state same-device presses reuse the already-prepared
         // graph (preserving attached AVAudioSinkNode + prebuilt AVAudioConverter)
-        // without consuming the warm pool spare or scheduling a background
-        // CoreAudio rebuild on every session. Reconfigure immediately if the
-        // bound device, default input, attached sink format, or hardware nominal
-        // sample rate drifted since the graph was prepared.
+        // without scheduling a background CoreAudio rebuild on every session.
+        // Reconfigure immediately if the bound device, default input, attached
+        // sink format, or hardware nominal sample rate drifted since prepare.
         let deviceKey = preferredUID ?? preferredInputDeviceID.map { "id:\($0)" } ?? "default"
         let targetTransportDeviceID: AudioDeviceID? = {
             if let preferredInputDeviceID { return preferredInputDeviceID }
             let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
             return (status == noErr && def != kAudioObjectUnknown) ? def : nil
         }()
-        let targetTransportTag = AudioTransportTag.label(forDeviceID: targetTransportDeviceID)
+        let targetTransportTag = transportTag(targetTransportDeviceID)
         let vpSupportedForTransport = Self.supportsVoiceProcessing(transportTag: targetTransportTag)
         let desiredPath = voiceIsolationPolicy.withLock {
             $0.resolveDesiredPath(for: deviceKey, transportTag: targetTransportTag)
@@ -785,24 +771,46 @@ final class AudioRecorder: @unchecked Sendable {
             preparedInputDeviceID != preferredInputDeviceID {
             dropIdleInput()
         }
-        // Prepare only an authorized, selected raw microphone. Never start I/O
-        // until the bounded start owns the session. Cold start remains available.
-        defer {
-            if case .inputOnly = route, !preparedVoiceProcessing, isPrepared, !preparedStateInvalidated,
-               let device = preferredInputDeviceID, preparedInputDeviceID == device,
-               preparedDeviceKey == deviceKey, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-                if idleInput?.matches(device) != true {
-                    dropIdleInput()
-                    idleInput = try? configureInput(device)
-                }
-            }
-        }
         if vpSupportedForTransport {
             syncVoiceIsolationTimingMarks()
         } else {
             // Report honest `vp=off` telemetry on Bluetooth instead of leaking
             // the global policy state (`.active` or another mic's fallback).
             timingMarks.setVoiceProcessingTelemetry(mode: .off, fallbackReason: nil)
+        }
+
+        if case .inputOnly(let device) = route {
+            timingMarks.setTransportTag(targetTransportTag)
+            if isPrepared, !preparedStateInvalidated, !preparedVoiceProcessing,
+               preparedInputDeviceID == device, preparedDeviceKey == deviceKey,
+               idleInput?.matches(device) == true {
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Input-only microphone already prepared; skipping reconfigure") }
+                return
+            }
+            switch microphoneAuthorization() {
+            case .authorized:
+                break
+            case .denied, .restricted, .notDetermined:
+                throw AudioRecorderError.micPermissionDenied
+            @unknown default:
+                throw AudioRecorderError.micPermissionDenied
+            }
+            if legacyEngine != nil {
+                tearDownCurrentEngineAndConverter(replaceEngine: false)
+                legacyEngine = nil
+            }
+            if idleInput?.matches(device) != true {
+                dropIdleInput()
+                idleInput = try? configureInput(device)
+            }
+            isPrepared = true
+            hasBoundInputNode = false
+            preparedVoiceProcessing = false
+            preparedInputDeviceID = device
+            preparedBoundDeviceID = device
+            preparedDeviceKey = deviceKey
+            preparedStateInvalidated = false
+            return
         }
 
         let expectedBoundDeviceID: AudioDeviceID? = {
@@ -840,77 +848,9 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
             return
         }
-        // Task-1: consult pool when reconfiguration is needed — a fresh spare
-        // can be adopted without rebuilding the graph inline (device-change win).
-        // WarmEnginePool stays strictly raw-only so idle VPIO never runs.
-        if Self.shouldConsultWarmPool(wantedVoiceProcessing: wantedVP), let pool = warmPool {
-            let uid = preferredUID ?? pool.resolveUID(for: preferredInputDeviceID)
-            if let graph = pool.takeIfFresh(for: uid) {
-                let isHardwareGraph = graph.inspectsLiveHardware
-                let graphLiveBoundID: AudioDeviceID?
-                let graphLiveFormat: AudioFormatSignature?
-                let graphHardwareRate: Double?
-                let targetBoundID: AudioDeviceID?
-                if isHardwareGraph {
-                    graphLiveBoundID = Self.currentInputDeviceID(of: graph.engine) ?? graph.boundDeviceID
-                    graphLiveFormat = AudioFormatSignature(graph.engine.inputNode.inputFormat(forBus: 0))
-                    graphHardwareRate = graphLiveBoundID.flatMap { AudioDeviceDebug.nominalSampleRate(for: $0) }
-                    if let preferredInputDeviceID {
-                        targetBoundID = preferredInputDeviceID
-                    } else {
-                        let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
-                        targetBoundID = (status == noErr && def != kAudioObjectUnknown) ? def : nil
-                    }
-                } else {
-                    graphLiveBoundID = graph.boundDeviceID
-                    graphLiveFormat = graph.inputFormat
-                    graphHardwareRate = nil
-                    targetBoundID = preferredInputDeviceID
-                }
-
-                if AudioCaptureFormatValidation.canAdoptWarmGraph(
-                    preferredDeviceID: targetBoundID,
-                    graphBoundDeviceID: graphLiveBoundID,
-                    liveInputBusFormat: graphLiveFormat,
-                    hardwareNominalSampleRate: graphHardwareRate,
-                    converterSampleRate: graph.converterInputSampleRate,
-                    converterChannelCount: graph.converterInputChannelCount
-                ) {
-                    withReconfigureGuard {
-                        tearDownCurrentEngineAndConverter()
-                        replaceEngineInstance(graph.engine)
-                        hasBoundInputNode = isHardwareGraph
-                        preparedBoundDeviceID = graphLiveBoundID
-                        preparedVoiceProcessing = false
-                        preparedDeviceKey = deviceKey
-                        if let converter = graph.converter {
-                            exchange.installPrebuiltConverter(
-                                converter,
-                                inputSampleRate: graph.converterInputSampleRate,
-                                inputChannelCount: graph.converterInputChannelCount
-                            )
-                        }
-                        isPrepared = true
-                        preparedInputDeviceID = preferredInputDeviceID
-                        preparedStateInvalidated = false
-                    }
-                    syncVoiceIsolationTimingMarks()
-                    timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: preferredInputDeviceID ?? graphLiveBoundID))
-                    if KalamDiagnosticFlags.verboseAudio { logger.debug("Adopted warm pool graph") }
-                    return
-                } else {
-                    logger.warning(
-                        "Rejected stale warm pool graph converterRate=\(Int(graph.converterInputSampleRate), privacy: .public) liveInputRate=\(Int(graphLiveFormat?.sampleRate ?? 0), privacy: .public) hardwareRate=\(Int(graphHardwareRate ?? 0), privacy: .public)"
-                    )
-                    if graph.engine.isRunning {
-                        graph.engine.stop()
-                    }
-                }
-            }
-        }
         preparedStateInvalidated = false
 
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        switch microphoneAuthorization() {
         case .authorized:
             break
         case .denied, .restricted, .notDetermined:
@@ -1022,9 +962,10 @@ final class AudioRecorder: @unchecked Sendable {
                 voiceIsolationPolicy.withLock { $0.recordFailure(reason, for: deviceKey) }
                 syncVoiceIsolationTimingMarks()
                 logger.warning("Voice isolation fell back to raw capture reason=\(reason.rawValue, privacy: .public)")
-                tearDownCurrentEngineAndConverter(replaceEngine: true)
+                tearDownCurrentEngineAndConverter(replaceEngine: false)
+                legacyEngine = nil
                 preparedVoiceProcessing = false
-                try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: preferredUID, warmPool: warmPool)
+                try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: preferredUID)
                 return
             }
         }
@@ -1874,12 +1815,15 @@ final class AudioRecorder: @unchecked Sendable {
             start: { [self] in
                 if let isolatedDevice {
                     if isPrepared {
-                        tearDownCurrentEngineAndConverter(replaceEngine: true)
+                        if legacyEngine != nil {
+                            tearDownCurrentEngineAndConverter(replaceEngine: false)
+                            legacyEngine = nil
+                        }
                         isPrepared = false
                         preparedVoiceProcessing = false
                     }
                     timingMarks.setVoiceProcessingTelemetry(mode: .off, fallbackReason: nil)
-                    timingMarks.setTransportTag(AudioTransportTag.label(forDeviceID: isolatedDevice))
+                    timingMarks.setTransportTag(transportTag(isolatedDevice))
                 }
                 let route = isolatedDevice.map(MicrophoneRoute.inputOnly) ??
                     MicrophoneRoute.select(device: preparedInputDeviceID,
@@ -1998,9 +1942,9 @@ final class AudioRecorder: @unchecked Sendable {
     @MainActor
     private func stopEngineIfStillIdle(expectedGeneration: Int) {
         guard !engineIsBusy, captureGeneration == expectedGeneration else { return }
-        if engine.isRunning {
+        if legacyEngine?.isRunning == true {
             let stopStart = ContinuousClock.now
-            engine.stop()
+            legacyEngine?.stop()
             stoppedGeneration = expectedGeneration
             let stopElapsed = stopStart.duration(to: .now).millisecondsDouble
             if KalamDiagnosticFlags.verboseAudio {
@@ -2119,14 +2063,15 @@ final class AudioRecorder: @unchecked Sendable {
     /// capture drain — a stop that was superseded by a rapid re-record returns
     /// empty WITHOUT touching the newer session's buffers or engine.
     @MainActor
-    func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false, trace: CaptureDrainTrace? = nil) -> [Float] {
+    func finishStop(expectedGeneration: Int, deferEngineStop: Bool = false, trace: CaptureDrainTrace? = nil, reuseInput: Bool = true) -> [Float] {
         finishStop(expectedGeneration: expectedGeneration, deferEngineStop: deferEngineStop,
-                   trace: trace, ifCallbacksEqual: nil) ?? []
+                   trace: trace, ifCallbacksEqual: nil, reuseInput: reuseInput) ?? []
     }
 
     @MainActor
     private func finishStop(expectedGeneration: Int, deferEngineStop: Bool,
-                            trace: CaptureDrainTrace?, ifCallbacksEqual count: Int?) -> [Float]? {
+                            trace: CaptureDrainTrace?, ifCallbacksEqual count: Int?,
+                            reuseInput: Bool = true) -> [Float]? {
         guard !engineIsBusy, captureGeneration == expectedGeneration else {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Stop superseded by a newer capture session; skipping teardown") }
             return []
@@ -2181,11 +2126,21 @@ final class AudioRecorder: @unchecked Sendable {
         // When `deferEngineStop` is true (early-exit path), schedule teardown on
         // the next MainActor turn so AudioPreparation + ASR start immediately.
         if pinned != nil {
-            closeInput()
+            closeInput(reuse: reuseInput)
         } else if deferEngineStop {
-            if engine.isRunning {
-                Task { @MainActor [weak self] in
-                    self?.stopEngineIfStillIdle(expectedGeneration: expectedGeneration)
+            if legacyEngine?.isRunning == true {
+                closingInput = true
+                engineOpQueue.async { [self] in
+                    let stopStart = ContinuousClock.now
+                    if self.legacyEngine?.isRunning == true {
+                        self.legacyEngine?.stop()
+                        self.stoppedGeneration = expectedGeneration
+                        let stopElapsed = stopStart.duration(to: .now).millisecondsDouble
+                        if KalamDiagnosticFlags.verboseAudio {
+                            self.logger.debug("Audio engine stopped stopMs=\(Int(stopElapsed), privacy: .public)")
+                        }
+                    }
+                    Task { @MainActor [weak self] in self?.closingInput = false }
                 }
             }
         } else {
@@ -2452,10 +2407,10 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     @MainActor
-    func discardInput(expectedGeneration: Int) {
+    func discardInput(expectedGeneration: Int, reuseInput: Bool = true) {
         guard !engineIsBusy, captureGeneration == expectedGeneration else { return }
         if pinned != nil {
-            closeInput(discard: expectedGeneration)
+            closeInput(discard: expectedGeneration, reuse: reuseInput)
         } else {
             exchange.discardCapture(expectedGeneration: expectedGeneration)
         }
@@ -2468,6 +2423,10 @@ final class AudioRecorder: @unchecked Sendable {
     #if DEBUG
     var hasBufferedAudioForTesting: Bool {
         exchange.hasBufferedAudioForTesting
+    }
+
+    var hasLegacyEngineForTesting: Bool {
+        legacyEngine != nil
     }
     #endif
     
@@ -2529,6 +2488,7 @@ final class AudioRecorder: @unchecked Sendable {
         idleInput?.stop()
         pinned?.stop()
         if let observer = configChangeObserverLock.withLock({ () -> NSObjectProtocol? in
+            configChangeObserverGeneration &+= 1
             let old = configChangeObserver
             configChangeObserver = nil
             return old

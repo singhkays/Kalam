@@ -123,7 +123,7 @@ final class BackupMicrophone {
         start = nil
         guard let generation else { return nil }
         self.generation = nil
-        return CapturedPCM(recorder.finishStop(expectedGeneration: generation))
+        return CapturedPCM(recorder.finishStop(expectedGeneration: generation, reuseInput: false))
     }
 
     func discard() {
@@ -131,7 +131,7 @@ final class BackupMicrophone {
         start = nil
         guard let generation else { return }
         self.generation = nil
-        recorder.discardInput(expectedGeneration: generation)
+        recorder.discardInput(expectedGeneration: generation, reuseInput: false)
     }
 
     func terminate() {

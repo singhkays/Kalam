@@ -490,9 +490,6 @@ audited_public_diagnostics = {
     ("app/Kalam/Services/PasteService.swift", 'pid == nil ? "Cmd+V" : "PID-posted Cmd+V"'),
     ("app/Kalam/SettingsConfiguration.swift", "transportTag"),
     ("app/Kalam/SettingsConfiguration.swift", "summary"),
-    ("app/Kalam/Services/WarmEnginePool.swift", "successVerb"),
-    ("app/Kalam/Services/WarmEnginePool.swift", "context"),
-    ("app/Kalam/Services/WarmEnginePool.swift", "reason"),
 }
 
 

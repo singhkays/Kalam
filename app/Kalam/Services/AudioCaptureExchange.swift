@@ -530,24 +530,6 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
     }
 
-    /// Installs a converter prebuilt in `WarmEnginePool.PreparedGraph` (Track 2D)
-    /// when no active stream converter exists.
-    @discardableResult
-    func installPrebuiltConverter(
-        _ converter: AVAudioConverter,
-        inputSampleRate: Double,
-        inputChannelCount: AVAudioChannelCount
-    ) -> Bool {
-        guard inputSampleRate > 0, inputChannelCount > 0 else { return false }
-        return lock.withLock { state in
-            guard state.converter == nil else { return false }
-            state.converter = converter
-            state.converterInputSampleRate = inputSampleRate
-            state.converterInputChannelCount = inputChannelCount
-            return true
-        }
-    }
-
     /// The recorded input format of the converter currently in place, or nil
     /// when none exists.
     var converterFormatInfo: (sampleRate: Double, channelCount: AVAudioChannelCount)? {
