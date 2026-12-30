@@ -44,6 +44,9 @@ app/build_log.txt
 !scripts/export-parakeet-v2-encoder-ladder.py
 !app/docs/experiments/ending-replay/*.py
 !scripts/language-replay-fixtures.py
+!scripts/test-parakeet-smoke.py
+!scripts/test-release.py
+!scripts/verify_release.py
 
 # Local agent session artifacts (never commit)
 .grok/

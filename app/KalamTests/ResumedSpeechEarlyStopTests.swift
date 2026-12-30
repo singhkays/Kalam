@@ -96,16 +96,35 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
     }
 
     func testPostKeyUpInsertedPauseExceedingHighSnrGateStopsEarlyWithinEffectiveMax() async {
-        await checkInsertedPause(wakeDelayMs: 0)
+        await checkInsertedPause(replayLateWakes: false)
     }
 
     func testInsertedPauseWithLateTimerWakes() async {
         // Model the first four timer wakes arriving 50 ms late.
         // Four relative sleeps would stretch 80 ms of callbacks past 280 ms.
-        await checkInsertedPause(wakeDelayMs: 50)
+        await checkInsertedPause(replayLateWakes: true)
     }
 
-    private func checkInsertedPause(wakeDelayMs: Int) async {
+    @MainActor
+    private final class LateWakeReplay {
+        let silence: AVAudioPCMBuffer
+        let speech: AVAudioPCMBuffer
+        private(set) var elapsedMs = 0
+
+        init(silence: AVAudioPCMBuffer, speech: AVAudioPCMBuffer) {
+            self.silence = silence
+            self.speech = speech
+        }
+
+        func publish(_ frame: Int, to recorder: AudioRecorder) -> Duration {
+            let delay = (1...4).contains(frame) ? 50 : 0
+            elapsedMs = max(elapsedMs, frame * 20 + delay)
+            recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
+            return .milliseconds(elapsedMs)
+        }
+    }
+
+    private func checkInsertedPause(replayLateWakes: Bool) async {
         // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
         // followed by a 200 ms inserted pause before resumed speech.
         let recorder = AudioRecorder()
@@ -115,33 +134,42 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
         let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
 
-        // Pin the timeline to the recorder's actual key-up snapshot. A late
-        // callback must not move the deadlines for subsequent audio.
-        let ready = AsyncStream<ContinuousClock.Instant>.makeStream()
-        recorder.syntheticPostRoll.withLock { hook in
-            hook = { ready.continuation.yield(.now); ready.continuation.finish() }
-        }
         let silence = buffer(seconds: 0.02, amplitude: 0)
         let speech = buffer(seconds: 0.02, amplitude: 0.4)
-        let feeder = Task { @MainActor in
-            for await origin in ready.stream {
-                let clock = ContinuousClock()
-                // 10 quiet frames, 12 voiced frames, then trailing silence.
-                for frame in 0..<30 {
-                    if frame > 0 {
-                        // Inject lateness only at the first four wakes. The
-                        // scheduled return of speech stays at exactly 200 ms.
-                        let delay = frame <= 4 ? wakeDelayMs : 0
-                        let deadline = origin + .milliseconds(frame * 20 + delay)
-                        do { try await clock.sleep(until: deadline) }
-                        catch { return }
+        let replay = replayLateWakes ? LateWakeReplay(silence: silence, speech: speech) : nil
+        var feeder: Task<Void, Never>?
+        if let replay {
+            // A stalled runner can deliver all overdue frames in one burst.
+            // Step the same recorder one wake at a time so each intended quiet
+            // observation is distinct. The first four wakes arrive 50 ms late.
+            recorder.replayPostRollFrame.withLock { hook in
+                hook = { [weak recorder] frame in
+                    guard let recorder else { return .seconds(1) }
+                    return replay.publish(frame, to: recorder)
+                }
+            }
+        } else {
+            // Keep the independent wall-clock integration test, including the
+            // real arrival waiter, actor hops and teardown in its latency budget.
+            let ready = AsyncStream<ContinuousClock.Instant>.makeStream()
+            recorder.syntheticPostRoll.withLock { hook in
+                hook = { ready.continuation.yield(.now); ready.continuation.finish() }
+            }
+            feeder = Task { @MainActor in
+                for await origin in ready.stream {
+                    let clock = ContinuousClock()
+                    for frame in 0..<30 {
+                        if frame > 0 {
+                            do { try await clock.sleep(until: origin + .milliseconds(frame * 20)) }
+                            catch { return }
+                        }
+                        guard !Task.isCancelled else { return }
+                        recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
                     }
-                    guard !Task.isCancelled else { return }
-                    recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
                 }
             }
         }
-        defer { feeder.cancel() }
+        defer { feeder?.cancel() }
 
         let config = PostRollDecision.Config(
             minMs: 60,
@@ -154,11 +182,16 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             config: config,
             segmentEstimateMs: 1500
         )
-        let elapsedMs = start.duration(to: .now).millisecondsDouble
+        let wallMs = start.duration(to: .now).millisecondsDouble
+        let elapsedMs = replay.map { Double($0.elapsedMs) } ?? wallMs
         defer { captured.secureZero() }
 
-        // Stops during the 200 ms pause (~65–110 ms, well inside 450 ms effectiveMaxMs) before
-        // resumed speech arrives, with wide margin for shared-runner VM scheduling jitter.
+        // The replay must finish on the fifth callback, before overdue frames catch up.
+        if let replay {
+            XCTAssertEqual(replay.elapsedMs, 130)
+            XCTAssertEqual(captured.count - preKeyUpSamples, 5 * 320)
+            XCTAssertLessThan(wallMs, 220)
+        }
         let diagnostics = recorder.lastPostRollDiagnostics
         XCTAssertEqual(diagnostics.exitReason, .quietSettled)
         XCTAssertEqual(diagnostics.keyUpQuietMs, 0)

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Exit on error
-set -e
+set -eo pipefail
 
 PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 APP_DIR="$PROJECT_ROOT/app"
@@ -31,11 +31,15 @@ BUILD_SETTINGS=(
 )
 
 # CI builds are arm64-only to avoid universal binaries and keep artifacts smaller.
-if [ "$CI" = "true" ]; then
+if [ "${CI:-}" = "true" ]; then
     BUILD_SETTINGS+=(
         "ARCHS=arm64"
         "ONLY_ACTIVE_ARCH=YES"
     )
+fi
+
+if [[ -n "${KALAM_PACKAGE_CACHE:-}" ]]; then
+    BUILD_SETTINGS+=(-clonedSourcePackagesDirPath "$KALAM_PACKAGE_CACHE" -disableAutomaticPackageResolution)
 fi
 
 xcodebuild archive \
@@ -72,12 +76,27 @@ MASTER_DMG="$BUILD_DIR/Kalam_master.dmg"
 rm -f "$MASTER_DMG"
 hdiutil create -volname "$DMG_VOL_NAME" -srcfolder "$DMG_TEMP_DIR" -ov -format UDRW "$MASTER_DMG"
 
+# Finder addresses the volume by name. Do not modify an existing installer.
+if [[ -e "/Volumes/$DMG_VOL_NAME" ]]; then
+    echo "Eject the existing $DMG_VOL_NAME volume before packaging." >&2
+    exit 1
+fi
+
 # Mount the intermediate DMG
 echo "🔌 Mounting intermediate DMG..."
 # -noautoopen prevents Finder from popping up locally
-DEVICE=$(hdiutil attach -readwrite -noverify -noautoopen "$MASTER_DMG" | egrep '^/dev/' | sed 1q | awk '{print $1}')
-trap 'if [[ -n "$DEVICE" ]]; then hdiutil detach "$DEVICE" >/dev/null; fi' EXIT
-sleep 10 # More time for CI to register the disk
+# Read the entire response. The first device may be an unmounted APFS
+# partition, and closing the pipe early can interrupt attachment.
+DEVICE=$(hdiutil attach -readwrite -noverify -noautoopen -plist "$MASTER_DMG" |
+    python3 -c 'import plistlib,sys
+entities = plistlib.loads(sys.stdin.buffer.read())["system-entities"]
+mount, = [e["mount-point"] for e in entities if "mount-point" in e]
+print(mount)')
+trap 'if [[ -n "$DEVICE" && -d "$DEVICE" ]]; then hdiutil detach "$DEVICE" >/dev/null; fi' EXIT
+if [[ "$DEVICE" != "/Volumes/$DMG_VOL_NAME" || ! -d "$DEVICE/$APP_NAME.app" ]]; then
+    echo "Unexpected installer mount: $DEVICE" >&2
+    exit 1
+fi
 
 # Apply AppleScript for layout
 echo "✍️ Applying AppleScript layout..."
