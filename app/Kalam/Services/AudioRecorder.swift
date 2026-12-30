@@ -148,6 +148,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func dropIdleInput() {
         guard let idleInput else { return }
+        isPrepared = false
         backend = .stopping
         idleInput.stop()
         backend = .idle
@@ -299,10 +300,15 @@ final class AudioRecorder: @unchecked Sendable {
 
     private var preparedInputDeviceID: AudioDeviceID?
     private var preparedBoundDeviceID: AudioDeviceID?
-    private let preparedInvalidationLock = OSAllocatedUnfairLock(initialState: false)
+    // A prepare can only acknowledge invalidations that preceded its own work.
+    private let preparation = OSAllocatedUnfairLock(initialState: (requested: UInt64(0), completed: UInt64(0)))
     private var preparedStateInvalidated: Bool {
-        get { preparedInvalidationLock.withLock { $0 } }
-        set { preparedInvalidationLock.withLock { $0 = newValue } }
+        preparation.withLock { $0.requested != $0.completed }
+    }
+
+    private func markPrepared(_ generation: UInt64) {
+        preparation.withLock { $0.completed = generation }
+        isPrepared = true
     }
     private let stoppedGenerationLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
     private var stoppedGeneration: Int? {
@@ -409,6 +415,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func tearDownCurrentEngineAndConverter(replaceEngine: Bool = false) {
         withReconfigureGuard {
+            isPrepared = false
             stoppedGeneration = nil
             if legacyEngine?.isRunning == true {
                 legacyEngine?.stop()
@@ -436,6 +443,7 @@ final class AudioRecorder: @unchecked Sendable {
         // without scheduling a background CoreAudio rebuild on every session.
         // Reconfigure immediately if the bound device, default input, attached
         // sink format, or hardware nominal sample rate drifted since prepare.
+        let generation = preparation.withLock { $0.requested }
         let deviceKey = preferredUID ?? preferredInputDeviceID.map { "id:\($0)" } ?? "default"
         let targetTransportDeviceID: AudioDeviceID? = {
             if let preferredInputDeviceID { return preferredInputDeviceID }
@@ -496,11 +504,10 @@ final class AudioRecorder: @unchecked Sendable {
                 dropIdleInput()
                 backend = .preparedInput(try configureInput(device))
             }
-            isPrepared = true
             preparedInputDeviceID = device
             preparedBoundDeviceID = device
             preparedDeviceKey = deviceKey
-            preparedStateInvalidated = false
+            markPrepared(generation)
             return
         }
 
@@ -522,7 +529,7 @@ final class AudioRecorder: @unchecked Sendable {
             : nil
 
         if !AudioPrepareDecision.shouldReconfigure(
-            isPrepared: isPrepared,
+            isPrepared: isPrepared && backend.graph != nil,
             lastDeviceID: preparedInputDeviceID,
             preferredDeviceID: preferredInputDeviceID,
             invalidated: preparedStateInvalidated,
@@ -539,7 +546,7 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio graph already prepared; skipping reconfigure") }
             return
         }
-        preparedStateInvalidated = false
+        isPrepared = false
 
         switch microphoneAuthorization() {
         case .authorized:
@@ -642,10 +649,10 @@ final class AudioRecorder: @unchecked Sendable {
                         }
 
                         backend.graph?.hasBoundInputNode = true
-                        isPrepared = true
                         preparedDeviceKey = deviceKey
                     }
                 }
+                markPrepared(generation)
                 syncVoiceIsolationTimingMarks()
                 return
             } catch {
@@ -661,11 +668,17 @@ final class AudioRecorder: @unchecked Sendable {
             }
         }
 
-        try withReconfigureGuard {
+        let boundDeviceID: AudioDeviceID? = try withReconfigureGuard {
             // Replace AVAudioEngine on full reconfigure so prior device AUHAL
             // output-bus formats cannot linger across 48 kHz <-> 16 kHz switches.
             tearDownCurrentEngineAndConverter(replaceEngine: true)
             
+            #if DEBUG
+            if let prepareRawGraphForTesting {
+                try prepareRawGraphForTesting()
+                return preferredInputDeviceID
+            }
+            #endif
             // Log current default input device details (to confirm e.g. Logitech C920)
             AudioDeviceDebug.logDefaultInputDeviceSummary()
             
@@ -761,12 +774,13 @@ final class AudioRecorder: @unchecked Sendable {
             }
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine prepared tapBufferSize=\(self.tapBufferSizeFrames, privacy: .public)") }
             backend.graph?.hasBoundInputNode = true
-            isPrepared = true
-            preparedVoiceProcessing = false
-            preparedDeviceKey = deviceKey
-            preparedInputDeviceID = preferredInputDeviceID
-            preparedBoundDeviceID = boundDeviceID
+            return boundDeviceID
         }
+        preparedVoiceProcessing = false
+        preparedDeviceKey = deviceKey
+        preparedInputDeviceID = preferredInputDeviceID
+        preparedBoundDeviceID = boundDeviceID
+        markPrepared(generation)
         syncVoiceIsolationTimingMarks()
     }
 
@@ -775,7 +789,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// changes and system wake (microphone recovery after sleep or device change) — without it, prepare() early-returns
     /// on an unchanged device ID and stays bound to a stale device.
     func invalidatePreparedState() {
-        preparedStateInvalidated = true
+        preparation.withLock { $0.requested &+= 1 }
         stoppedGeneration = nil
     }
 
@@ -835,6 +849,9 @@ final class AudioRecorder: @unchecked Sendable {
         return applied
     }
 
+    #if DEBUG
+    var prepareRawGraphForTesting: (@Sendable () throws -> Void)?
+    #endif
     var isPreparedStateInvalidatedForTesting: Bool { preparedStateInvalidated }
     var attachedSinkFormatForTesting: AudioFormatSignature? { backend.graph?.attachedSinkFormat }
     var preparedBoundDeviceIDForTesting: AudioDeviceID? { preparedBoundDeviceID }
@@ -2292,7 +2309,7 @@ extension AudioRecorder {
     }
 
     func clearPreparedStateInvalidationForTesting() {
-        preparedStateInvalidated = false
+        preparation.withLock { $0.completed = $0.requested }
     }
 
     func performWithReconfigureGuardForTesting(_ body: () -> Void) {
@@ -2309,7 +2326,7 @@ extension AudioRecorder {
         preparedDeviceKey = deviceKey
         preparedVoiceProcessing = true
         isPrepared = true
-        preparedStateInvalidated = false
+        preparation.withLock { $0.completed = $0.requested }
         timingMarks.setTransportTag(transport)
         syncVoiceIsolationTimingMarks()
     }

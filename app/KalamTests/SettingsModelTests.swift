@@ -684,6 +684,8 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertNil(EngineHexCleanupCard.installActionTitle(for: .verified(manifestDigest: "abc"), isExpanded: false))
         XCTAssertNil(EngineHexCleanupCard.installActionTitle(for: .verified(manifestDigest: "abc"), isExpanded: true))
 
+        XCTAssertNil(EngineHexCleanupCard.installActionTitle(for: .needsVerification, isExpanded: false))
+        XCTAssertTrue(EngineHexCleanupCard.showsVerifyAction(for: .needsVerification))
         XCTAssertFalse(EngineHexCleanupCard.showsVerifyAction(for: .modelLibraryNotConfigured))
         XCTAssertFalse(EngineHexCleanupCard.showsVerifyAction(for: .missing))
         XCTAssertTrue(EngineHexCleanupCard.showsVerifyAction(for: .incomplete))

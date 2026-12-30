@@ -344,10 +344,9 @@ final class OnboardingFlowController: ObservableObject {
                 
                 // Update global configuration so availability checks and download 
                 // commands reflect the newly selected version.
-                var config = ModelsConfiguration.load()
+                let config = ModelsConfiguration.load()
                 if config.asrVersion != selectedDownloadVersion {
-                    config.asrVersion = selectedDownloadVersion
-                    config.save()
+                    ModelsConfiguration.select(selectedDownloadVersion)
                     
                     // Locally update the snapshot for immediate UI feedback.
                     // This ensures the checkmarks and status messages update instantly.
@@ -699,8 +698,9 @@ final class OnboardingFlowController: ObservableObject {
 
     private func applyModelLibraryFolder(_ folderURL: URL?) {
         do {
-            let config = try ModelSetupSupport.applyingModelLibraryFolder(folderURL, to: ModelsConfiguration.load())
-            config.save()
+            let original = ModelsConfiguration.load()
+            let config = try ModelSetupSupport.applyingModelLibraryFolder(folderURL, to: original)
+            guard config.saveSelection(replacing: original) else { return }
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         } catch {
             let alert = NSAlert(error: error)

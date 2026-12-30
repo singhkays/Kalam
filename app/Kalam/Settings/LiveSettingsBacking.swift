@@ -469,7 +469,7 @@ final class LiveSettingsBacking: SettingsBacking {
         guard let url else { return nil } // cancel → silent (D.5d)
         do {
             let updated = try ModelSetupSupport.applyingModelLibraryFolder(url, to: config)
-            updated.save(to: defaults)
+            guard updated.saveSelection(replacing: config, to: defaults) else { return nil }
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
             ping()
             let verifier = integrityVerifier
@@ -490,7 +490,7 @@ final class LiveSettingsBacking: SettingsBacking {
         let config = ModelsConfiguration.load(from: defaults)
         do {
             let updated = try ModelSetupSupport.applyingModelLibraryFolder(parent, to: config)
-            updated.save(to: defaults)
+            guard updated.saveSelection(replacing: config, to: defaults) else { return false }
             clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
             ping()
@@ -551,7 +551,7 @@ final class LiveSettingsBacking: SettingsBacking {
     var activeModelVersion: ASRModelVersion {
         get { loadedConfig().asrVersion }
         set {
-            var c = ModelsConfiguration.load(from: defaults); c.asrVersion = newValue; c.save(to: defaults)
+            ModelsConfiguration.select(newValue, in: defaults)
             clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         }
@@ -569,10 +569,8 @@ final class LiveSettingsBacking: SettingsBacking {
     var ultraAlternateChunking: Bool {
         get { loadedConfig().ultraAlternateChunking }
         set {
-            var config = ModelsConfiguration.load(from: defaults)
-            guard config.ultraAlternateChunking != newValue else { return }
-            config.ultraAlternateChunking = newValue
-            config.save(to: defaults)
+            guard ultraAlternateChunking != newValue else { return }
+            ModelsConfiguration.setAlternateChunking(newValue, in: defaults)
             clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         }
@@ -649,9 +647,7 @@ final class LiveSettingsBacking: SettingsBacking {
     var selectedDownloadVersion: ASRModelVersion {
         get { loadedConfig().asrVersion }
         set {
-            var config = ModelsConfiguration.load(from: defaults)
-            config.asrVersion = newValue
-            config.save(to: defaults)
+            ModelsConfiguration.select(newValue, in: defaults)
             clearDerivedCaches()
             // No explicit ping: the post below reaches this store's own
             // observer synchronously on the same thread, which pings once —

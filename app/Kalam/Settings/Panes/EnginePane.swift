@@ -190,7 +190,7 @@ struct EngineHexCleanupCard: View {
             return isExpanded ? "Close" : "Install…"
         case .tampered:
             return isExpanded ? "Close" : "Reinstall…"
-        case .verified:
+        case .needsVerification, .verified:
             return nil
         }
     }
@@ -199,7 +199,7 @@ struct EngineHexCleanupCard: View {
         for status: HexCleanupModelSupport.HexCleanupModelStatus
     ) -> Bool {
         switch status {
-        case .incomplete, .tampered:
+        case .needsVerification, .incomplete, .tampered:
             return true
         case .modelLibraryNotConfigured, .missing, .verified:
             return false
@@ -271,7 +271,7 @@ struct EngineHexCleanupCard: View {
                 .accessibilityLabel(isInstallDrawerOpen ? "Close Hex install instructions" : "Install Hex cleanup model")
             }
 
-        case .incomplete, .tampered:
+        case .needsVerification, .incomplete, .tampered:
             HStack(spacing: 8) {
                 if Self.showsVerifyAction(for: status) {
                     Button(verifying ? "Verifying…" : "Verify") {
@@ -380,7 +380,7 @@ struct EngineHexCleanupCard: View {
         switch status {
         case .verified: Color.kGreen
         case .tampered: Color.kBad
-        case .incomplete: Color.kWarn
+        case .needsVerification, .incomplete: Color.kWarn
         case .missing, .modelLibraryNotConfigured: Color.kInk3
         }
     }
@@ -398,7 +398,7 @@ struct EngineHexCleanupCard: View {
             return "Optional ~30 MB English neural cleanup · Choose a model folder above first."
         case .missing:
             return "Optional ~30 MB · English · Runs locally on CPU · Installs into cleanup-v3/"
-        case .incomplete:
+        case .needsVerification, .incomplete:
             return "Files found in cleanup-v3/ — click Verify to confirm upstream SHA-256."
         case .tampered(let reason):
             return reason

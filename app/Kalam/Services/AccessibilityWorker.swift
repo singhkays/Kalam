@@ -163,11 +163,13 @@ actor AccessibilityWorker {
         backend.setMessagingTimeout(token, seconds)
     }
 
+    nonisolated static let defaultMessagingTimeout: Float = 0.75
+
     func prepareInsert(
         token: AXElementToken,
         timeoutOverrideSeconds: Float?
     ) -> AccessibilityInsertBaseline? {
-        if let timeoutOverrideSeconds, !backend.setMessagingTimeout(token, timeoutOverrideSeconds) {
+        if !backend.setMessagingTimeout(token, timeoutOverrideSeconds ?? Self.defaultMessagingTimeout) {
             return nil
         }
         return AXBoundary.baseline(backend.elementValue(token), backend.elementSelection(token))
@@ -179,22 +181,26 @@ actor AccessibilityWorker {
               selection.location > 0, selection.location != NSNotFound else { return nil }
         let length = min(selection.location, 80)
         let range = NSRange(location: selection.location - length, length: length)
-        guard let prefix = backend.stringForRange(token, range),
+        guard backend.setMessagingTimeout(token, Self.defaultMessagingTimeout),
+              let prefix = backend.stringForRange(token, range),
               prefix.utf16.count == length else { return nil }
         return prefix
     }
 
-    func setSelectedText(token: AXElementToken, text: String) -> AXError {
-        backend.setSelectedText(token, text)
+    func setSelectedText(token: AXElementToken, text: String, timeout: Float = defaultMessagingTimeout) -> AXError? {
+        guard backend.setMessagingTimeout(token, timeout), !Task.isCancelled else { return nil }
+        return backend.setSelectedText(token, text)
     }
 
     func readAndVerifyEdit(
         token: AXElementToken,
         before: String,
         selection: NSRange?,
-        text: String
+        text: String,
+        timeout: Float = defaultMessagingTimeout
     ) -> Bool {
-        AXBoundary.verify(before: before, selection: selection, text: text, after: backend.elementValue(token)) {
+        guard backend.setMessagingTimeout(token, timeout) else { return false }
+        return AXBoundary.verify(before: before, selection: selection, text: text, after: backend.elementValue(token)) {
             backend.elementSelection(token)
         }
     }
@@ -282,10 +288,16 @@ actor AccessibilityWorker {
     }
 
     func classify(_ token: AXElementToken, budget: Duration = .milliseconds(750)) -> ContentKind {
-        let deadline = backend.now().advanced(by: budget)
+        let result = classifyWithinBudget(token, deadline: backend.now().advanced(by: budget))
+        // The target survives classification and can be used by later paste phases.
+        guard backend.setMessagingTimeout(token, Self.defaultMessagingTimeout) else { return .uncertain }
+        return result
+    }
+
+    private func classifyWithinBudget(_ token: AXElementToken, deadline: ContinuousClock.Instant) -> ContentKind {
         func prepare(_ node: AXElementToken) -> Bool {
             let remaining = backend.now().duration(to: deadline)
-            guard remaining > .zero, !Task.isCancelled else { return false }
+            guard remaining >= .milliseconds(1), !Task.isCancelled else { return false }
             return backend.setMessagingTimeout(node, Float(remaining.millisecondsDouble / 1000))
                 && backend.now() < deadline && !Task.isCancelled
         }

@@ -1204,7 +1204,7 @@ final class PasteService {
 
     private func readInsertBaseline(
         for element: AXUIElement,
-        timeoutOverrideSeconds: Float?
+        timeout: Float
     ) async -> AccessibilityInsertBaseline? {
         let token = AXElementToken(element)
         if strategies.setMessagingTimeout == nil
@@ -1212,15 +1212,13 @@ final class PasteService {
             && strategies.getSelection == nil {
             return await strategies.accessibilityWorker.prepareInsert(
                 token: token,
-                timeoutOverrideSeconds: timeoutOverrideSeconds
+                timeoutOverrideSeconds: timeout
             )
         }
-        if let timeoutOverrideSeconds {
-            if let customSetTimeout = strategies.setMessagingTimeout {
-                customSetTimeout(element, timeoutOverrideSeconds)
-            } else {
-                guard await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeoutOverrideSeconds) else { return nil }
-            }
+        if let customSetTimeout = strategies.setMessagingTimeout {
+            customSetTimeout(element, timeout)
+        } else {
+            guard await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeout) else { return nil }
         }
         let beforeValue: String?
         if let customGetValue = strategies.getElementValue {
@@ -1272,10 +1270,10 @@ final class PasteService {
     ) async throws -> AXInsertOutcome {
         let preReadStart = metrics?.mark() ?? 0
         let overrideMs = UserDefaults.standard.integer(forKey: "internal.paste.setVerifyTimeoutOverrideMs")
-        let timeoutOverrideSeconds: Float? = overrideMs > 0 ? Float(overrideMs) / 1000 : nil
+        let timeout = overrideMs > 0 ? Float(overrideMs) / 1000 : AccessibilityWorker.defaultMessagingTimeout
         let token = AXElementToken(element)
 
-        guard let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: timeoutOverrideSeconds) else {
+        guard let baseline = await readInsertBaseline(for: element, timeout: timeout) else {
             throw PasteServiceError.uncertainContent
         }
 
@@ -1294,7 +1292,13 @@ final class PasteService {
         if let customSet = strategies.axSetSelectedText {
             setResult = customSet(element, effectiveText)
         } else {
-            setResult = await strategies.accessibilityWorker.setSelectedText(token: token, text: effectiveText)
+            guard let result = await strategies.accessibilityWorker.setSelectedText(
+                token: token, text: effectiveText, timeout: timeout
+            ) else {
+                try Task.checkCancellation()
+                throw PasteServiceError.uncertainContent
+            }
+            setResult = result
         }
         if let metrics { metrics.addDispatch(since: setStart) }
         switch setResult {
@@ -1329,7 +1333,7 @@ final class PasteService {
                                              after: read(element)) { strategies.getSelection?(element) }
             } else {
                 verified = await strategies.accessibilityWorker.readAndVerifyEdit(
-                    token: token, before: before, selection: selected, text: effectiveText
+                    token: token, before: before, selection: selected, text: effectiveText, timeout: timeout
                 )
             }
             guard !Task.isCancelled else { throw PasteServiceError.deliveryUnconfirmed }

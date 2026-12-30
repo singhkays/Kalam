@@ -46,7 +46,7 @@ enum AccessibilityFocusResolver {
     private static let descendantSearchDepth = 12
     private static let maxDescendantNodes = 64
     static let descendantSearchBudget: Duration = .milliseconds(50)
-    private static let messagingTimeoutSeconds: Float = 0.75
+    private static let messagingTimeoutSeconds = AccessibilityWorker.defaultMessagingTimeout
 
     @MainActor
     static func focusedElement() -> AXUIElement? {

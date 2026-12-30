@@ -5,6 +5,45 @@ import XCTest
 
 @MainActor
 final class AccessibilityWorkerOffMainTests: XCTestCase {
+    func testRefusedPhaseTimeoutPreventsCaretAndWriteIPC() async {
+        let token = AXElementToken(AXUIElementCreateSystemWide())
+        var backend = AccessibilityWorker.Backend()
+        backend.setMessagingTimeout = { _, _ in false }
+        backend.stringForRange = { _, _ in XCTFail("Unbounded prefix read"); return "a" }
+        backend.setSelectedText = { _, _ in XCTFail("Unbounded write"); return .success }
+        let worker = AccessibilityWorker(backend: backend)
+        let prefix = await worker.caretPrefix(token, selection: NSRange(location: 1, length: 0))
+        XCTAssertNil(prefix)
+        let write = await worker.setSelectedText(token: token, text: "fixture")
+        XCTAssertNotEqual(write, .success)
+    }
+
+    func testClassificationDoesNotShortenInsertionTimeout() async {
+        let clock = LockedState(ContinuousClock.now)
+        let limit = LockedState(Float.zero)
+        let token = AXElementToken(AXUIElementCreateSystemWide())
+        let parent = AXElementToken(AXUIElementCreateApplication(123))
+        var backend = AccessibilityWorker.Backend()
+        backend.now = { clock.withLock { $0 } }
+        backend.setMessagingTimeout = { node, seconds in
+            if node == token { limit.withLock { $0 = seconds } }
+            return true
+        }
+        backend.attributeNames = { _ in clock.withLock { $0 += .milliseconds(745) }; return [] }
+        backend.elementRole = { $0 == token ? "AXTextArea" : "AXWindow" }
+        backend.parent = { _ in parent }
+        backend.elementValue = { _ in
+            XCTAssertEqual(limit.withLock { $0 }, 0.75, accuracy: 0.001)
+            return "before"
+        }
+        backend.elementSelection = { _ in nil }
+        let worker = AccessibilityWorker(backend: backend)
+        let kind = await worker.classify(token)
+        XCTAssertEqual(kind, .native)
+        XCTAssertEqual(limit.withLock { $0 }, 0.75, accuracy: 0.001)
+        _ = await worker.prepareInsert(token: token, timeoutOverrideSeconds: nil)
+    }
+
     func testRefusedInsertTimeoutStopsBeforeReadingAXValueOrSelection() async {
         var backend = AccessibilityWorker.Backend()
         backend.setMessagingTimeout = { _, _ in false }
@@ -75,9 +114,10 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
             let result = state.withLock { $0 }
             let expected = expireAt == "attributes" ? ["names"] : ["names", "role", "parent"]
             XCTAssertEqual(result.calls, expected + (expireAt == "never" ? ["role"] : []))
-            XCTAssertEqual(result.limits.count, result.calls.count)
+            XCTAssertEqual(result.limits.last, 0.75)
+            XCTAssertEqual(result.limits.dropLast().count, result.calls.count)
             XCTAssertEqual(result.limits.first ?? 0, 0.05, accuracy: 0.0001)
-            XCTAssertTrue(result.limits.dropFirst().allSatisfy { $0 <= 0.0401 && $0 > 0 })
+            XCTAssertTrue(result.limits.dropLast().dropFirst().allSatisfy { $0 <= 0.0401 && $0 > 0 })
         }
     }
 

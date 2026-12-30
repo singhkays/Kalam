@@ -5,6 +5,54 @@ import XCTest
 @testable import Kalam_test
 
 final class VoiceIsolationAudioRecorderTests: XCTestCase {
+    func testEngineCannotReuseDiscardedInputOnlyRouteWithSameDeviceID() throws {
+        let transport = OSAllocatedUnfairLock(initialState: "usb")
+        let recorder = AudioRecorder(makeInput: { _, _ in StubLocalMicrophone() },
+            microphoneAuthorization: { .authorized }, transportTag: { _ in transport.withLock { $0 } })
+        try recorder.prepareForTesting(preferredInputDeviceID: 42)
+        transport.withLock { $0 = "bluetooth" }
+        recorder.prepareRawGraphForTesting = { throw AudioRecorderError.invalidInputFormat }
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42))
+    }
+
+    func testSameEngineRebuildRetriesAfterFormatFailure() throws {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = AudioRecorder(microphoneAuthorization: { .authorized }, transportTag: { _ in "bluetooth" })
+        recorder.prepareRawGraphForTesting = {
+            let attempt = attempts.withLock { $0 += 1; return $0 }
+            if attempt == 2 { throw AudioRecorderError.invalidInputFormat }
+        }
+        try recorder.prepareForTesting(preferredInputDeviceID: 42)
+        recorder.invalidatePreparedState()
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42))
+        try recorder.prepareForTesting(preferredInputDeviceID: 42)
+        XCTAssertEqual(attempts.withLock { $0 }, 3)
+        XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, 42)
+    }
+
+    func testInvalidationDuringPrepareRequiresOneMoreRebuildOnBothRoutes() throws {
+        for transport in ["usb", "bluetooth"] {
+            let attempts = OSAllocatedUnfairLock(initialState: 0)
+            let target = OSAllocatedUnfairLock<AudioRecorder?>(initialState: nil)
+            let during: @Sendable () -> Void = {
+                if attempts.withLock({ $0 += 1; return $0 }) == 1 {
+                    target.withLock { $0 }?.invalidatePreparedState()
+                }
+            }
+            let recorder = AudioRecorder(makeInput: { _, _ in StubLocalMicrophone(onPrepare: { _ in during() }) },
+                microphoneAuthorization: { .authorized }, transportTag: { _ in transport })
+            target.withLock { $0 = recorder }
+            defer { target.withLock { $0 = nil } }
+            recorder.prepareRawGraphForTesting = during
+            try recorder.prepareForTesting(preferredInputDeviceID: 42)
+            XCTAssertTrue(recorder.isPreparedStateInvalidatedForTesting, transport)
+            try recorder.prepareForTesting(preferredInputDeviceID: 42)
+            XCTAssertFalse(recorder.isPreparedStateInvalidatedForTesting)
+            try recorder.prepareForTesting(preferredInputDeviceID: 42)
+            XCTAssertEqual(attempts.withLock { $0 }, 2, transport)
+        }
+    }
+
     func testIdleBluetoothPrepareLeavesEngineUninitialized() throws {
         let recorder = AudioRecorder(microphoneAuthorization: { .denied }, transportTag: { _ in "bluetooth" })
         recorder.syncVoiceIsolationEnabled(true)

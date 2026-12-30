@@ -6,6 +6,77 @@ import XCTest
 
 @MainActor
 final class ModelIntegrityTests: XCTestCase {
+    func testLegacyMigrationCannotReplaceInconsistentDigest() throws {
+        let root = try makeTempLibrary()
+        let file = root.appendingPathComponent("weights")
+        try Data([1]).write(to: file)
+        let store = ModelIntegrityStore(defaults: defaults)
+        let verifier = ModelIntegrityVerifier(store: store)
+        let key = ASRModelVersion.v2.rawValue
+        let manifest = ModelIntegrityManifest(modelVersion: key, entries: [
+            .init(relativePath: "weights", sha256: try ModelIntegrityVerifier.streamingSHA256Hex(for: file),
+                  byteCount: 1, modificationTimeIntervalSince1970: nil)
+        ], manifestDigest: "inconsistent")
+        store.save(.init(directoryPath: root.path, modelVersion: key, provenance: .customLocalVariant,
+                         manifest: manifest, trustedAt: Date()), forDirectory: root, version: .v2)
+        XCTAssertTrue(verifier.verifyForLaunch(modelDirectory: root, libraryURL: root, version: .v2).isTampered)
+        XCTAssertEqual(store.record(forDirectory: root, version: .v2)?.manifest, manifest)
+    }
+
+    func testImportRejectsSymlinkAboveNestedModelBeforeRecordingTrust() throws {
+        let library = try makeTempLibrary()
+        let real = try makeTempLibrary()
+        let model = ASRModelVersion.cohere2Nano.directory(in: library)
+        try FileManager.default.createSymbolicLink(at: model.deletingLastPathComponent(), withDestinationURL: real)
+        try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: .cohere2Nano), to: model)
+        var config = ModelsConfiguration.defaults
+        try config.setModelLibraryURL(library)
+        let store = ModelIntegrityStore(defaults: defaults)
+        let verifier = ModelIntegrityVerifier(store: store)
+        let results = ModelSetupSupport.verifyInstalledModelsOnImport(in: config, verifier: verifier)
+        XCTAssertEqual(results[.cohere2Nano]?.isTampered, true)
+        XCTAssertNil(store.record(forDirectory: model, version: .cohere2Nano))
+    }
+
+    func testLegacyFreshnessRequiresVerificationAgainstOriginalTrust() throws {
+        for pinned in [false, true] {
+            for modified in [false, true] {
+                let root = try makeTempLibrary()
+                let file = root.appendingPathComponent("weights")
+                try Data([1]).write(to: file)
+                let store = ModelIntegrityStore(defaults: defaults)
+                let verifier = ModelIntegrityVerifier(store: store)
+                let key = pinned ? "aux" : ASRModelVersion.v2.rawValue
+                let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                let manifest = ModelIntegrityManifest.make(modelVersion: key, entries: [
+                    .init(relativePath: "weights", sha256: try ModelIntegrityVerifier.streamingSHA256Hex(for: file),
+                          byteCount: 1, modificationTimeIntervalSince1970: modified ? nil : date?.timeIntervalSince1970)
+                ])
+                let record = ModelIntegrityRecord(directoryPath: root.path, modelVersion: key,
+                    provenance: pinned ? .upstreamPinned : .customLocalVariant, manifest: manifest, trustedAt: Date())
+                if pinned { store.save(record, forDirectory: root, modelKey: key) }
+                else { store.save(record, forDirectory: root, version: .v2) }
+                func status() -> ModelIntegrityStatus {
+                    pinned ? verifier.fastPinnedStatus(modelDirectory: root, libraryURL: root, modelKey: key, pinnedManifest: manifest)
+                           : verifier.fastStatus(modelDirectory: root, libraryURL: root, version: .v2)
+                }
+                XCTAssertEqual(status(), .needsVerification)
+                if modified { try Data([2]).write(to: file) }
+                let result = pinned
+                    ? verifier.verifyPinnedAuxiliary(modelDirectory: root, libraryURL: root, modelKey: key,
+                                                     pinnedManifest: manifest, forceFullHash: false)
+                    : verifier.verifyForLaunch(modelDirectory: root, libraryURL: root, version: .v2)
+                if modified {
+                    XCTAssertTrue(result.isTampered)
+                    XCTAssertFalse(status().isVerified)
+                } else {
+                    guard case .verified(_, _, _, false) = result else { return XCTFail("Expected full verification") }
+                    XCTAssertTrue(status().isVerified)
+                }
+            }
+        }
+    }
+
     func testDuplicatePathsInSidecarAndStoredRecordFailClosed() throws {
         let root = try makeTempLibrary()
         try Data([1]).write(to: root.appendingPathComponent("weights"))
