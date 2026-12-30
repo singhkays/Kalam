@@ -43,15 +43,10 @@ jobs:
       - name: Run KalamTextEngine tests
         run: ./scripts/test-engine.sh
 
-      - name: Run Xcode tests
-        # Keep serial test execution to match release.yml (runner resource stability).
-        shell: bash
+      - name: Check release tooling
         run: |
-          set -euo pipefail
-          xcodebuild test \
-            -project app/Kalam.xcodeproj \
-            -scheme Kalam \
-            -destination 'platform=macOS' \
-            -parallel-testing-enabled NO \
-            CODE_SIGNING_ALLOWED=NO \
-            2>&1 | xcbeautify
+          python3 -B scripts/test-parakeet-smoke.py
+          python3 -B scripts/test-release.py
+
+      - name: Run Xcode tests
+        run: ./scripts/ci-xcode-tests.sh

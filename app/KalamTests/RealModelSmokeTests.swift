@@ -102,8 +102,13 @@ final class RealModelSmokeTests: XCTestCase {
             let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
             // A silent receiver keeps sending buffers after release. Without
             // callbacks this would instead exercise the stalled-device timeout.
-            for _ in 0..<50 {
-                try await Task.sleep(for: .milliseconds(10))
+            // A late timer must not shift every later buffer. Exercise four
+            // late wakes on the backup path, then catch up to the sample clock.
+            let clock = ContinuousClock()
+            let origin = clock.now
+            for frame in 1...50 {
+                let delay = failover && frame <= 4 ? 45 : 0
+                try await clock.sleep(until: origin + .milliseconds(frame * 10 + delay))
                 guard backup.capturedSampleCount(expectedGeneration: backup.captureGeneration) > 0 else { break }
                 runtime.feedSyntheticBufferForTesting(quiet)
                 backup.process(buffer: quiet)

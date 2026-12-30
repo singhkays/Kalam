@@ -42,23 +42,13 @@ jobs:
       - name: Run KalamTextEngine tests
         run: ./scripts/test-engine.sh
 
-      - name: Run Xcode tests
-        # Serial test execution (2026-10-08): parallel workers die abruptly on
-        # GitHub runners (exit 65, zero failure lines, 470+ green — twice on
-        # two trees incl. a previously-green control). Local 7-worker runs are
-        # green, so this is runner resource pressure, not code. Serial is
-        # slower (~15-25 min) but deterministic; revisit if runners improve.
-        shell: bash
+      - name: Check release tooling
         run: |
-          set -euo pipefail
-          xcodebuild test \
-            -project app/Kalam.xcodeproj \
-            -scheme Kalam \
-            -destination 'platform=macOS' \
-            -parallel-testing-enabled NO \
-            -resultBundlePath TestResults.xcresult \
-            CODE_SIGNING_ALLOWED=NO \
-            2>&1 | xcbeautify
+          python3 -B scripts/test-parakeet-smoke.py
+          python3 -B scripts/test-release.py
+
+      - name: Run Xcode tests
+        run: ./scripts/ci-xcode-tests.sh
 
       - name: Build & Package
         env:
@@ -69,85 +59,17 @@ jobs:
           chmod +x build.sh
           ./build.sh
 
-      - name: Verify packaged app signing & entitlements
-        shell: bash
+      - name: Verify final DMG, signed app and release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           set -euo pipefail
-          APP_PATH="build/Kalam.xcarchive/Products/Applications/Kalam.app"
-          if [[ ! -d "$APP_PATH" ]]; then
-            echo "::error::Packaged app missing at $APP_PATH"
-            exit 1
+          if [[ -n "$RELEASE_TAG" ]]; then
+            python3 scripts/verify_release.py build/Kalam.dmg --tag "$RELEASE_TAG"
+            (cd build && shasum -a 256 Kalam.dmg > Kalam.dmg.sha256)
+          else
+            python3 scripts/verify_release.py build/Kalam.dmg
           fi
-
-          codesign --verify --deep --strict "$APP_PATH"
-
-          CODESIGN_INFO="$(codesign -dvv "$APP_PATH" 2>&1)"
-          printf '%s\n' "$CODESIGN_INFO"
-
-          if ! printf '%s\n' "$CODESIGN_INFO" | grep -Eq 'flags=.*runtime'; then
-            echo "::error::Hardened Runtime (runtime flag) is missing from packaged app signature"
-            exit 1
-          fi
-
-          ENTITLEMENTS_XML="$(codesign --display --entitlements - --xml "$APP_PATH" 2>/dev/null)"
-          printf '%s\n' "$ENTITLEMENTS_XML"
-
-          ENTITLEMENTS_XML="$ENTITLEMENTS_XML" python3 - <<'PYEOF'
-          import os
-          import plistlib
-          import sys
-
-          ent = plistlib.loads(os.environ["ENTITLEMENTS_XML"].encode("utf-8"))
-          if ent.get("com.apple.security.app-sandbox") is not True:
-              print("::error::Packaged app missing com.apple.security.app-sandbox=true", file=sys.stderr)
-              sys.exit(1)
-          if "com.apple.security.network.client" in ent:
-              print("::error::Packaged app unexpectedly contains com.apple.security.network.client", file=sys.stderr)
-              sys.exit(1)
-          if "com.apple.security.network.server" in ent:
-              print("::error::Packaged app unexpectedly contains com.apple.security.network.server", file=sys.stderr)
-              sys.exit(1)
-          if ent.get("com.apple.security.cs.disable-library-validation", False) is not False:
-              print("::error::Packaged app disables library validation", file=sys.stderr)
-              sys.exit(1)
-          print("Verified packaged app entitlements and hardened runtime.")
-          PYEOF
-
-      - name: Generate checksum and release notes
-        if: github.ref_type == 'tag'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          (cd build && shasum -a 256 Kalam.dmg > Kalam.dmg.sha256)
-          notes="app/docs/releases/${RELEASE_TAG}.md"
-          if [[ -f "$notes" ]]; then
-            cp "$notes" build/release-notes.md
-            exit 0
-          fi
-          RELEASE_DATE="$(date -u +'%Y-%m-%d')"
-          cat > build/release-notes.md <<EOF
-          Kalam ${RELEASE_TAG}
-
-          Released: ${RELEASE_DATE}
-
-          ## Download
-
-          - Kalam.dmg
-          - SHA-256: see \`Kalam.dmg.sha256\`
-
-          To verify:
-
-          \`\`\`bash
-          shasum -a 256 -c Kalam.dmg.sha256
-          gh attestation verify Kalam.dmg --owner singhkays
-          \`\`\`
-
-          ## Changes
-
-          - Add release highlights here.
-          - Add fixes here.
-          - Add known user-facing notes here.
-          EOF
 
       - name: Upload release artifacts
         if: github.ref_type == 'tag'

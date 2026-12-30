@@ -1010,7 +1010,15 @@ Run:
 ./scripts/parakeet-smoke.sh
 ```
 
-Exit codes: `0` = all present models transcribed correctly, `1` = failure, `2` = nothing ran (models/fixture missing). Transcripts and load/transcribe timings print to the log for inspection.
+Exit 0 requires a successful build and at least one passing smoke case with no failed cases. Exit 1 covers build, host and test failures, including failures after a pass. Exit 2 means the build succeeded but no smoke case ran. Check the skip count for missing versions. The runner reports case outcomes without printing transcripts. Run `python3 -B scripts/test-parakeet-smoke.py` to check reporting without loading models.
+
+## Release verification
+
+1. Match the production marketing version to the intended tag and add reviewed notes under `app/docs/releases/<tag>.md`. Run `python3 -B scripts/test-release.py` and the offline smoke suite. `ReleaseUpgradeTests` exercises a synthetic v1.5 profile with a new read-only bookmark and an isolated dictionary.
+2. Build on an Apple Silicon Mac with `CI=true ./build.sh`. The optional `KALAM_PACKAGE_CACHE` points at a populated Xcode SourcePackages directory. The default build is ad-hoc signed. Use a separate Apple Development identity for hands-on test variants and never transfer TCC permissions or model bookmarks.
+3. Run `python3 scripts/verify_release.py build/Kalam.dmg --tag v1.6` with the intended tag. The verifier mounts the final image read-only and checks the Applications link, architecture, signed identity, version, runtime, microphone, file permissions, sandbox and network restrictions. A tag mismatch or missing notes stops publication. A branch dispatch checks the packaged version without publishing.
+4. In a disposable test account, check an in-place upgrade from the previous release. Confirm the shortcut, dictionary, model folder and preferences after relaunch. Check a complete single insertion into a blank native editor and a browser field. With backup enabled, disconnect only the primary USB microphone during a phrase, finish speaking, reconnect, then repeat. Lock and unlock between attempts, sleep and wake, and verify the next recording. Record counts, timing and outcomes only.
+5. On a CI failure, inspect the serial Xcode step for the build and formatter statuses and failed case identifiers. A run with no assigned runner never exercised the code. Investigate failing assertions before rerunning. Keep raw result bundles local.
 
 ## Golden corpus and pipeline harness
 
