@@ -182,7 +182,7 @@ final class DictationRuntime {
 
     private let asr: ASRService
     private let selectedASRModel: () -> ASRModelSelection
-    private var audio = AudioRecorder()
+    private let coordinator = AudioCaptureCoordinator<Session>()
     private let audioPreparation = AudioPreparation()
     private let accessibilityWorker: AccessibilityWorker
     private let screenVocabularyWorker: ScreenVocabularyWorker
@@ -196,7 +196,7 @@ final class DictationRuntime {
     private(set) var lastInteractionStageMetrics: InteractionStageMetrics?
     #if DEBUG
     var onDeliveryPreparationForTesting: (() -> Void)?
-    var deliveryPreparationForTesting: Task<Void, Never>? { deliveryPreparation }
+    var deliveryPreparationForTesting: Task<Void, Never>? { coordinator.deliveryPreparation }
     var frontmostPIDOverrideForTesting: (() -> pid_t?)?
     #endif
 
@@ -207,19 +207,18 @@ final class DictationRuntime {
         static let earlyCaptureLimitSeconds = 60
         static let earlyCaptureLimitSamples = earlyCaptureLimitSeconds * 16_000
 
+        let securityEpoch: UInt64
         let id = SessionID()
         var diagnosticMode: SessionDiagnostics.Mode = .live
         let pressedAt: ContinuousClock.Instant
         var startProbe: RecordingStartLatencyProbe?
-        var destination: PasteService.Destination?
         var targetElement: AXUIElement?
-        var processing: RecordingProcessingConfiguration?
-        var startedWhileLoading = false
-        var fallbackPostProcessor: TranscriptPostProcessor?
+        var capture: ActiveCapture?
+        var discardedGeneration: Int?
+        var startedWhileLoading: Bool { capture?.startedWhileLoading == true }
         var bufferedPCM: CapturedPCM?
-        var captureGeneration: Int?
         var speculativeASR: SpeculativeASRSession?
-        var committedText: String?
+        var committedTranscript: ProcessedTranscript?
         var startTask: Task<Void, Never>?
         var focusCaptureTask: Task<Void, Never>?
         let screenVocabularyGeneration: UInt64
@@ -235,7 +234,7 @@ final class DictationRuntime {
         var primaryUID: String?
         var startedOnBackup = false
         var primaryDisconnected = false
-        var drainedCapture: DrainedCapture?
+        var drainedCapture: DrainedAudio?
         var micStallTask: Task<Void, Never>?
         var overlayWatchdogTask: Task<Void, Never>?
         var duckingTask: Task<Void, Never>?
@@ -244,8 +243,10 @@ final class DictationRuntime {
         init(
             pressedAt: ContinuousClock.Instant,
             defaults: UserDefaults = .standard,
+            securityEpoch: UInt64,
             screenVocabularyGeneration: UInt64 = 0
         ) {
+            self.securityEpoch = securityEpoch
             self.pressedAt = pressedAt
             self.screenVocabularyGeneration = screenVocabularyGeneration
             self.settings = SessionSettings(defaults: defaults)
@@ -269,14 +270,6 @@ final class DictationRuntime {
             screenVocabulary = nil
             return snapshot?.matching(generation: screenVocabularyGeneration)
         }
-    }
-
-    private struct DrainedCapture {
-        let stats: CaptureStats
-        let timing: SessionTimingSnapshot
-        let diagnostics: SessionDiagnostics
-        let expectedMs: Int
-        var postRollSNR: Float { diagnostics.snr }
     }
 
     /// Reads settings at their existing pipeline stages. A stage that starts
@@ -328,64 +321,9 @@ final class DictationRuntime {
 
     private var lifecycle: DictationState = .idle
     private var activeSession: Session?
-    private var deliveryPreparation: Task<Void, Never>?
     private var wakeWarmUpTask: Task<Void, Never>?
-    private var pendingStart: Session?
-    /// The audio graph can drain only one capture at a time. The drain is
-    /// independent of transcription and can outlive the current lifecycle.
-    private var drainingSession: Session?
     private var pendingPreservation: Session?
-    private var heldTranscript: PasteService.HeldTranscript?
-    private var heldDeliveryTask: Task<Void, Never>?
-    private var heldDeliveryID: UUID?
-    private var pendingHeldNotice = false
-    private var heldTranscriptGeneration: UInt64 = 0
-    private var heldExpiryTask: Task<Void, Never>?
-    private let heldExpiryCancelHandle = HeldTaskCancelHandle()
-    private let heldObserverBag = HeldObserverBag()
-    private let heldTranscriptTimeout: Duration
-    private let heldTranscriptSleep: @Sendable (Duration) async throws -> Void
-    private let distributedNotificationCenter: NotificationCenter
-    private let workspaceNotificationCenter: NotificationCenter
-
-    private final class HeldTaskCancelHandle: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: Task<Void, Never>?
-
-        func replace(with newTask: Task<Void, Never>?) {
-            let previous: Task<Void, Never>?
-            lock.lock()
-            previous = task
-            task = newTask
-            lock.unlock()
-            previous?.cancel()
-        }
-
-        func cancel() {
-            replace(with: nil)
-        }
-    }
-
-    private final class HeldObserverBag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
-
-        func add(_ token: NSObjectProtocol, to center: NotificationCenter) {
-            lock.lock()
-            tokens.append((center, token))
-            lock.unlock()
-        }
-
-        func removeAll() {
-            lock.lock()
-            let current = tokens
-            tokens.removeAll()
-            lock.unlock()
-            for (center, token) in current {
-                center.removeObserver(token)
-            }
-        }
-    }
+    private let vault: HeldTranscriptVault
 
     private var isRecording: Bool { pttState.isRecording }
     private enum PreparationState { case preparing, ready, failed }
@@ -409,9 +347,6 @@ final class DictationRuntime {
     private var pttState = PTTStateMachine.State()
 
     private var audioMonitor: AudioDeviceMonitor?
-    private var idleAudioRefreshTask: Task<Void, Never>?
-    private var inputRefreshPending = false
-    private var microphoneCandidatesCache = MicrophoneCandidatesCache()
     static let recordingCueURL = URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff")
     static let recordingCueAudibleDuration: TimeInterval = 0.16
     private let recordingChimeVolume: Float = 0.35
@@ -440,24 +375,18 @@ final class DictationRuntime {
         self.screenVocabularyWorker = screenVocabularyWorker
         self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
-        self.heldTranscriptTimeout = heldTranscriptTimeout
-        self.heldTranscriptSleep = heldTranscriptSleep ?? { duration in
-            try await ContinuousClock().sleep(for: duration)
-        }
-        self.distributedNotificationCenter = distributedNotificationCenter
-        self.workspaceNotificationCenter = workspaceNotificationCenter
+        vault = HeldTranscriptVault(distributed: distributedNotificationCenter, workspace: workspaceNotificationCenter,
+                                    timeout: heldTranscriptTimeout, sleep: heldTranscriptSleep)
         self.defaults = defaults
         self.dictionaryEngine = dictionaryEngine
-        startHeldTranscriptObservers()
+        vault.onBoundary = { [weak self] in self?.discardAtSecurityBoundary($0) }
+        vault.onExpire = { [weak self] in
+            self?.clearHeldTranscript(reason: .inactivityTimeout, clearPendingPreservation: false)
+        }
     }
 
-    deinit {
-        heldObserverBag.removeAll()
-        heldExpiryCancelHandle.cancel()
-    }
-
-    var hasHeldTranscript: Bool { heldTranscript != nil }
-    var heldTranscriptDestinationName: String? { heldTranscript?.destination?.name }
+    var hasHeldTranscript: Bool { vault.heldTranscript != nil }
+    var heldTranscriptDestinationName: String? { vault.heldTranscript?.destination?.name }
 
     func prepareForLaunch() {
         prepareRecordingChime()
@@ -483,7 +412,7 @@ final class DictationRuntime {
     }
 
     func recentWaveform() -> [Float] {
-        audio.recentWaveform(sampleCount: 512)
+        coordinator.audio.recentWaveform(sampleCount: 512)
     }
 
     func attachAudioMonitor(_ monitor: AudioDeviceMonitor) {
@@ -493,12 +422,11 @@ final class DictationRuntime {
     var canStartMicrophoneCheck: Bool { captureIsIdle }
 
     private var captureIsIdle: Bool {
-        pendingStart == nil && !isRecording && !pttState.isPending &&
-            !audio.engineIsBusy && drainingSession?.drainTask == nil
+        coordinator.isIdle(recording: isRecording, pending: pttState.isPending)
     }
 
     func microphonePriorityDidChange() {
-        microphoneCandidatesCache.invalidate()
+        coordinator.microphoneCandidatesCache.invalidate()
     }
 
     func hotkeyConfigurationDidChange() {
@@ -520,9 +448,9 @@ final class DictationRuntime {
         // HAL-wedged) attempt can never commit or surface UI during teardown.
         // Deliberately no engine.stop() here: the audio stack is the one thing
         // that can hang, and process death reclaims the mic indicator anyway.
-        deliveryPreparation?.cancel()
-        idleAudioRefreshTask?.cancel()
-        idleAudioRefreshTask = nil
+        coordinator.deliveryPreparation?.cancel()
+        coordinator.idleAudioRefreshTask?.cancel()
+        coordinator.idleAudioRefreshTask = nil
         wakeWarmUpTask?.cancel()
         wakeWarmUpTask = nil
         cancelPendingStartIfActive(reason: "terminate")
@@ -531,22 +459,22 @@ final class DictationRuntime {
         activeSession?.presentationTask?.cancel()
         activeSession?.overlayWatchdogTask?.cancel()
         pendingPreservation?.transcriptionTask?.cancel()
-        pendingPreservation?.committedText = nil
+        pendingPreservation?.committedTranscript = nil
         pendingPreservation = nil
-        heldDeliveryTask?.cancel()
+        vault.heldDeliveryTask?.cancel()
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
         activeSession?.transcriptionTask?.cancel()
         if let session = activeSession {
             clearEarlyRecording(session)
-            session.committedText = nil
+            session.committedTranscript = nil
         }
-        drainingSession?.drainTask?.cancel()
+        coordinator.drainingSession?.drainTask?.cancel()
         activeSession?.backup?.terminate()
-        drainingSession?.backup?.terminate()
-        audio.discardBufferedCapture()
+        coordinator.drainingSession?.backup?.terminate()
+        coordinator.audio.discardBufferedCapture()
         clearHeldTranscript(reason: .terminated, clearPendingPreservation: true)
-        stopHeldTranscriptObservers()
+        vault.stopHeldTranscriptObservers()
         cancelMicStallWatchdog(activeSession)
         activeSession = nil
         audioMonitor?.stop()
@@ -574,7 +502,7 @@ final class DictationRuntime {
         case .finalizing:
             // Interrupt post-roll. The existing stop task still owns the drain and teardown.
             cancelSpeculativeASR(session)
-            drainingSession?.drainTask?.cancel()
+            coordinator.drainingSession?.drainTask?.cancel()
         default:
             cancelSpeculativeASR(session)
         }
@@ -635,8 +563,8 @@ final class DictationRuntime {
             case .busy, .cancelled:
                 break
             }
-            if inputRefreshPending, !isRecording, !pttState.isPending,
-               !audio.engineIsBusy, drainingSession?.drainTask == nil {
+            if coordinator.inputRefreshPending, !isRecording, !pttState.isPending,
+               !coordinator.audio.engineIsBusy, coordinator.drainingSession?.drainTask == nil {
                 refreshDeferredInputWhenIdle()
             }
         }
@@ -659,22 +587,20 @@ final class DictationRuntime {
             await asr.reWarmIfIdle(afterIdleSeconds: 15 * 60, hasActiveRecording: !captureIsIdle)
         }
         if !status.isReady, isRecording, let session = activeSession,
-           session.startedWhileLoading, session.processing?.model.selection == selection {
+           session.startedWhileLoading, session.capture?.processing?.model.selection == selection {
             abandonEarlyRecording(message: status.recordingBlockMessage)
         }
     }
 
     func refreshAudioInputAfterDeviceChange() {
         ui?.dictationReadinessChanged()
-        microphoneCandidatesCache.invalidate()
-        deliveryPreparation?.cancel()
-        inputRefreshPending = true
+        coordinator.inputChanged()
 
         let action = AudioInputTopologyAction.afterChange(
-            starting: audio.isStartInFlight || pttState.isPending,
+            starting: coordinator.audio.isStartInFlight || pttState.isPending,
             recording: isRecording,
-            draining: drainingSession?.drainTask != nil,
-            streamIsLive: audio.captureEngineIsRunning && audioMonitor?.recordingDeviceIsAlive != false
+            draining: coordinator.drainingSession?.drainTask != nil,
+            streamIsLive: coordinator.audio.captureEngineIsRunning && audioMonitor?.recordingDeviceIsAlive != false
         )
         switch action {
         case .finishCapture where activeSession.map({ canUseBackup($0) }) == true:
@@ -688,7 +614,7 @@ final class DictationRuntime {
         case .abandonPendingStart:
             // A pinned unit validates its own binding on the bounded worker.
             // A notification about another input must not cancel that start.
-            if pendingStart?.pinnedInput == nil { cancelPendingStartIfActive(reason: "deviceChange") }
+            if coordinator.pendingStart?.pinnedInput == nil { cancelPendingStartIfActive(reason: "deviceChange") }
         case .deferRebuild:
             break
         case .finishCapture:
@@ -696,25 +622,25 @@ final class DictationRuntime {
         case .finishDrain:
             // An interrupted post-roll still owns the captured PCM. Cancel
             // its wait so its existing teardown hands the audio to ASR.
-            drainingSession?.interrupted = true
-            drainingSession?.drainTask?.cancel()
+            coordinator.drainingSession?.interrupted = true
+            coordinator.drainingSession?.drainTask?.cancel()
         }
     }
 
     private func refreshDeferredInputWhenIdle() {
-        guard inputRefreshPending, captureIsIdle, idleAudioRefreshTask == nil else { return }
+        guard coordinator.inputRefreshPending, captureIsIdle, coordinator.idleAudioRefreshTask == nil else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            inputRefreshPending = false
+            coordinator.inputRefreshPending = false
             audioState = .preparing
             ui?.dictationReadinessChanged()
             return
         }
-        idleAudioRefreshTask = Task { @MainActor [weak self] in
+        coordinator.idleAudioRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { if !Task.isCancelled { self.idleAudioRefreshTask = nil } }
+            defer { if !Task.isCancelled { self.coordinator.idleAudioRefreshTask = nil } }
             // Coalesce a burst into one refresh and at most one trailing pass.
             for _ in 0..<2 {
-                guard !Task.isCancelled, self.inputRefreshPending, self.captureIsIdle else { return }
+                guard !Task.isCancelled, self.coordinator.inputRefreshPending, self.captureIsIdle else { return }
                 await self.refreshIdleInput()
             }
         }
@@ -731,7 +657,7 @@ final class DictationRuntime {
     private func refreshIdleInput() async {
         let loaded = MicrophonePriorityConfiguration.load()
         let normalized = await priorityNormalizer.normalize(loaded)
-        guard !Task.isCancelled, captureIsIdle, inputRefreshPending else { return }
+        guard !Task.isCancelled, captureIsIdle, coordinator.inputRefreshPending else { return }
         if normalized != loaded, MicrophonePriorityConfiguration.load() == loaded { normalized.save() }
         let result = await prepareAudioForRecordingOffMain(
             deadline: .now + .milliseconds(AudioStartPolicy.idlePrepareTimeoutMs)
@@ -760,7 +686,7 @@ final class DictationRuntime {
     /// 2. A stale audio-graph binding — same refresh as a device change.
     func handleSystemWake() {
         ui?.dictationReadinessChanged()
-        microphoneCandidatesCache.invalidate()
+        coordinator.microphoneCandidatesCache.invalidate()
         logger.info("System wake: resetting PTT state and refreshing audio input")
         // A bounded start in flight across sleep cannot be trusted to commit:
         // abandon it (self-cleans) so the first post-wake press starts fresh.
@@ -769,11 +695,11 @@ final class DictationRuntime {
             if session.startedWhileLoading {
                 clearEarlyRecording(session)
             }
-            session.committedText = nil
+            session.committedTranscript = nil
         }
-        drainingSession?.drainTask?.cancel()
+        coordinator.drainingSession?.drainTask?.cancel()
         pendingPreservation?.transcriptionTask?.cancel()
-        pendingPreservation?.committedText = nil
+        pendingPreservation?.committedTranscript = nil
         pendingPreservation = nil
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
@@ -786,7 +712,7 @@ final class DictationRuntime {
         }
         if isRecording, let session = activeSession {
             cancelMicStallWatchdog(session)
-            // K-52: heldTranscript survives — same never-destroyed policy as
+            // K-52: vault.heldTranscript survives — same never-destroyed policy as
             // Escape (a parked transcript is a settled session's).
             discardRecordingAudio(session)
         }
@@ -797,7 +723,7 @@ final class DictationRuntime {
         syncAppNapActivity()
         activeSession?.overlayWatchdogTask?.cancel()
         activeSession = nil
-        pendingHeldNotice = false
+        vault.pendingHeldNotice = false
         // wake handler PTT field reset: abandon (recordingDidStop + flag clear), NOT
         // resetForConfigurationChange — the latter keeps isRecording == true,
         // so the first post-wake keypress acted as a STOP on a junk clip.
@@ -833,13 +759,12 @@ final class DictationRuntime {
         for event in events {
             switch event {
             case .start(let triggerMode):
-                deliveryPreparation?.cancel()
                 wakeWarmUpTask?.cancel()
                 wakeWarmUpTask = nil
                 if !isRecording { abandonEarlyRecording() }
-                pendingStart?.startTask?.cancel()
+                coordinator.pendingStart?.startTask?.cancel()
                 let session = makeSession(pressedAt: now)
-                pendingStart = session
+                coordinator.beginStart(session)
                 // Latch pending synchronously so a release can abandon a bounded start.
                 pttState.beginPending(triggerMode)
                 // Preserve any previous session's in-flight delivery UI until commit.
@@ -848,13 +773,13 @@ final class DictationRuntime {
                 session.startTask = Task { [weak self] in
                     guard let self else { return }
                     let started = await self.performStartRecording(session, frontmost: frontmost)
-                    guard self.pendingStart === session else { return }
+                    guard self.coordinator.pendingStart === session else { return }
                     if !started {
                         self.pttState.rollbackPending()
                         self.overlay.hideIfStarting()
                     }
                     session.startTask = nil
-                    self.pendingStart = nil
+                    self.coordinator.endStart(session)
                     self.syncAppNapActivity()
                 }
                 syncAppNapActivity()
@@ -892,17 +817,17 @@ final class DictationRuntime {
     private func prepareAudioForRecordingOffMain(
         deadline: ContinuousClock.Instant?, usesBackup: Bool? = nil
     ) async -> AudioRecorder.PrepareOffMainResult<String?> {
-        let stalledUID = audio.stalledPrimaryUID
+        let stalledUID = coordinator.audio.stalledPrimaryUID
         let hybrid = usesBackup ?? defaults.bool(forKey: GeneralSettingsKeys.backupMicrophone)
-        audio.syncVoiceIsolationEnabled(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
-        if inputRefreshPending {
-            audio.invalidatePreparedState()
-            microphoneCandidatesCache.invalidate()
-            inputRefreshPending = false
+        coordinator.audio.syncVoiceIsolationEnabled(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
+        if coordinator.inputRefreshPending {
+            coordinator.audio.invalidatePreparedState()
+            coordinator.microphoneCandidatesCache.invalidate()
+            coordinator.inputRefreshPending = false
         }
-        let cached = microphoneCandidatesCache.cached
+        let cached = coordinator.microphoneCandidatesCache.cached
         let idle = usesBackup == nil
-        let recorder = self.audio
+        let recorder = self.coordinator.audio
         let logger = self.logger
 
         let result = await recorder.runOnEngineOpQueue(deadline: deadline) { () throws -> (boundUID: String?, refreshedCandidates: [MicrophoneDeviceDescriptor]?) in
@@ -931,8 +856,8 @@ final class DictationRuntime {
 
         switch result {
         case .completed(let payload):
-            if let refreshed = payload.refreshedCandidates, !inputRefreshPending {
-                microphoneCandidatesCache.store(refreshed)
+            if let refreshed = payload.refreshedCandidates, !coordinator.inputRefreshPending {
+                coordinator.microphoneCandidatesCache.store(refreshed)
             }
             return .completed(payload.boundUID)
         case .failed(let error):
@@ -952,10 +877,10 @@ final class DictationRuntime {
     /// A failed start leaves the machine idle — the pre-hardening contract.
 
     private func performStartRecording(_ session: Session, frontmost: NSRunningApplication?) async -> Bool {
-        guard !isRecording, pendingStart === session, !Task.isCancelled else { return false }
+        guard !isRecording, coordinator.pendingStart === session, !Task.isCancelled else { return false }
         if ui?.hasActiveMicrophoneCheck == true {
             await ui?.stopMicrophoneCheckForDictation()
-            guard !isRecording, pendingStart === session, !Task.isCancelled else { return false }
+            guard !isRecording, coordinator.pendingStart === session, !Task.isCancelled else { return false }
         }
         guard ui?.dictationRequirementsAreMet() == true else {
             ui?.showDictationSetupRepair()
@@ -969,12 +894,12 @@ final class DictationRuntime {
         }
         let selection = selectedASRModel()
         var availability = await asr.recordingAvailability(for: selection)
-        guard pendingStart === session, !Task.isCancelled else { return false }
+        guard coordinator.pendingStart === session, !Task.isCancelled else { return false }
         if case .blocked = availability {
             let config = ModelsConfiguration.load()
             if config.asrSelection == selection, config.availability(for: selection.version).isInstalled {
                 availability = await asr.startOrJoinRecordingLoad(using: config)
-                guard pendingStart === session, !Task.isCancelled else { return false }
+                guard coordinator.pendingStart === session, !Task.isCancelled else { return false }
                 if case .loading = availability {
                     requestedASRSelection = selection
                     modelState = .preparing
@@ -1008,17 +933,17 @@ final class DictationRuntime {
         session.startProbe?.mark(.guardsCompleted)
 
         let deadline = ContinuousClock.now + .milliseconds(AudioStartPolicy.timeoutMs)
-        idleAudioRefreshTask?.cancel()
-        idleAudioRefreshTask = nil
+        coordinator.idleAudioRefreshTask?.cancel()
+        coordinator.idleAudioRefreshTask = nil
         // Finish the previous capture before preparing a new graph. Its PCM
         // and destination remain available to the previous transcription.
-        if let stopTask = drainingSession?.drainTask {
+        if let stopTask = coordinator.drainingSession?.drainTask {
             stopTask.cancel()
             _ = await stopTask.value
         }
-        let slotAvailable = await audio.waitForStartSlot(until: deadline)
-        guard pendingStart === session, !Task.isCancelled else { return false }
-        guard slotAvailable, !audio.engineIsBusy else {
+        let slotAvailable = await coordinator.audio.waitForStartSlot(until: deadline)
+        guard coordinator.pendingStart === session, !Task.isCancelled else { return false }
+        guard slotAvailable, !coordinator.audio.engineIsBusy else {
             overlay.showError("Microphone unavailable", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             return false
         }
@@ -1028,7 +953,7 @@ final class DictationRuntime {
         let prepareResult = await prepareAudioForRecordingOffMain(deadline: deadline, usesBackup: hybrid)
         switch prepareResult {
         case .completed(let uid):
-            guard pendingStart === session, !Task.isCancelled else { return false }
+            guard coordinator.pendingStart === session, !Task.isCancelled else { return false }
             pickedUID = uid
             session.startProbe?.mark(.audioPrepared)
         case .cancelled:
@@ -1043,29 +968,29 @@ final class DictationRuntime {
             return false
         }
 
-        let primary = hybrid ? microphoneCandidatesCache.cached?.first(where: { $0.uid == pickedUID }) : nil
+        let primary = hybrid ? coordinator.microphoneCandidatesCache.cached?.first(where: { $0.uid == pickedUID }) : nil
         session.primaryUID = primary?.uid
         session.pinnedInput = primary?.deviceID
-        let isolatedDevice = primary.flatMap { BackupMicrophone.rawPrimary($0, stalledUID: audio.stalledPrimaryUID) }
+        let isolatedDevice = primary.flatMap { BackupMicrophone.rawPrimary($0, stalledUID: coordinator.audio.stalledPrimaryUID) }
         let alternate = primary == nil ? nil : BackupMicrophone.candidate(
-            after: pickedUID, in: microphoneCandidatesCache.cached ?? []
+            after: pickedUID, in: coordinator.microphoneCandidatesCache.cached ?? []
         )
-        let alternateDevice = microphoneCandidatesCache.cached?.first { $0.deviceID == alternate }
+        let alternateDevice = coordinator.microphoneCandidatesCache.cached?.first { $0.deviceID == alternate }
         let (startOutcome, backup) = await BackupMicrophone.startCapture(
-            primary: audio, device: isolatedDevice, alternate: alternate,
+            primary: coordinator.audio, device: isolatedDevice, alternate: alternate,
             deadline: deadline, maxSamples: startsWhileLoading ? Session.earlyCaptureLimitSamples : nil
         ) { source in
-            let expected = source === audio ? primary?.deviceID : alternate
+            let expected = source === coordinator.audio ? primary?.deviceID : alternate
             guard expected == nil || source.captureInputDeviceID == expected,
-                  pendingStart === session, selection == selectedASRModel(),
+                  coordinator.pendingStart === session, selection == selectedASRModel(),
                   pttState.commitPending() else { return false }
-            if source !== audio, let alternateDevice {
+            if source !== coordinator.audio, let alternateDevice {
                 adoptBackup(source, alternate: alternateDevice, session: session)
             }
             return true
         }
         guard startOutcome == .started else {
-            if startOutcome != .superseded, pendingStart === session {
+            if startOutcome != .superseded, coordinator.pendingStart === session {
                 overlay.showError("Microphone unavailable", action: .openMicrophoneSettings, autoHideAfter: 4.0)
             }
             return false
@@ -1079,13 +1004,14 @@ final class DictationRuntime {
             defaults: defaults,
             dictionaryEngine: dictionaryEngine()
         )
-        session.processing = processing
-        session.startedWhileLoading = startsWhileLoading
-        let captureGeneration = audio.captureGeneration
-        session.captureGeneration = captureGeneration
+        let captureGeneration = coordinator.audio.captureGeneration
+        session.capture = ActiveCapture(
+            generation: captureGeneration, processing: processing, postProcessor: processing.postProcessor,
+            startedWhileLoading: startsWhileLoading, destination: frontmost.map { PasteService.Destination($0) }
+        )
         let settings = session.settings
         let triggerMode = pttState.recordingTriggerMode ?? .hold
-        let isBluetoothStart = audio.lastSessionTiming.transportTag == "bluetooth"
+        let isBluetoothStart = coordinator.audio.lastSessionTiming.transportTag == "bluetooth"
         let presentedHoldMode = triggerMode == .hold
         // K-52: the start committed — advance the machine (this is where a
         // superseded session's transcript gets preserved / its tasks killed).
@@ -1103,14 +1029,14 @@ final class DictationRuntime {
            pickedUID != defaults.string(forKey: GeneralSettingsKeys.selectedInputUID) {
             defaults.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         }
-        audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
+        audioMonitor?.trackRecordingDevice(coordinator.audio.captureInputDeviceID)
         // NOTE: indicatorShown + the latency summary line now live in
         // presentRecordingReady, so toIndicatorMs measures the honest "speak now"
         // signal rather than engine start.
         // Mid-hold stall watchdog starts only on a committed recording (same
         // gate as the lifecycle machine advance below).
         startMicStallWatchdog(for: session, isHoldMode: triggerMode == .hold)
-        startPrimarySpeculation(for: session, generation: captureGeneration, capture: audio,
+        startPrimarySpeculation(for: session, generation: captureGeneration, capture: coordinator.audio,
                                 isBluetooth: isBluetoothStart, postProcessor: processing.postProcessor)
 
         // record-time paste target capture - off-main via AccessibilityWorker so
@@ -1118,7 +1044,6 @@ final class DictationRuntime {
         // Every AX reference involved is timeout-bounded (AccessibilityFocusResolver
         // bounds the system-wide query AND every element it returns).
         if let frontmost {
-            session.destination = PasteService.Destination(frontmost)
             if let appSnapshot = AccessibilityAppSnapshot(application: frontmost) {
                 startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
                 startScreenVocabularyCapture(for: session, appSnapshot: appSnapshot)
@@ -1132,6 +1057,7 @@ final class DictationRuntime {
         return Session(
             pressedAt: pressedAt,
             defaults: defaults,
+            securityEpoch: vault.securityEpoch,
             screenVocabularyGeneration: nextScreenVocabularyGeneration
         )
     }
@@ -1171,8 +1097,8 @@ final class DictationRuntime {
         let settings = session.settings
         let speculative = SpeculativeASRSession(
             generation: generation, capture: capture, preparation: audioPreparation,
-            asr: asr, recordingModel: session.processing?.model,
-            asrOptions: session.processing?.asrOptions ?? .default,
+            asr: asr, recordingModel: session.capture?.processing?.model,
+            asrOptions: session.capture?.processing?.asrOptions ?? .default,
             vocabulary: { [weak session] in (session?.screenVocabularyTask == nil, session?.screenVocabulary) }
         )
         session.speculativeASR = speculative
@@ -1214,11 +1140,11 @@ final class DictationRuntime {
     /// only reachable while pending.
     @discardableResult
     func cancelPendingStartIfActive(reason: String) -> Bool {
-        guard pendingStart != nil || pttState.isPending else { return false }
+        guard coordinator.pendingStart != nil || pttState.isPending else { return false }
         pttState.rollbackPending()
-        pendingStart?.startTask?.cancel()
-        pendingStart?.startTask = nil
-        pendingStart = nil
+        coordinator.pendingStart?.startTask?.cancel()
+        coordinator.pendingStart?.startTask = nil
+        if let owner = coordinator.pendingStart { coordinator.endStart(owner) }
         overlay.hideIfStarting()
         syncAppNapActivity()
         logger.debug("Pending engine start abandoned reason=\(reason, privacy: .public)")
@@ -1233,8 +1159,10 @@ final class DictationRuntime {
     private func clearEarlyRecording(_ session: Session) {
         session.bufferedPCM?.discard()
         session.bufferedPCM = nil
-        session.startedWhileLoading = false
-        session.processing = nil
+        if let capture = session.capture {
+            session.discardedGeneration = capture.generation
+            session.capture = nil
+        }
     }
 
     private func abandonEarlyRecording(message: String? = nil, action: DictationOverlayController.OverlayAction? = nil) {
@@ -1249,12 +1177,12 @@ final class DictationRuntime {
             stopRecordingDucking(session)
             discardRecordingAudio(session)
         } else {
-            drainingSession?.drainTask?.cancel()
+            coordinator.drainingSession?.drainTask?.cancel()
         }
         if hasCommittedText { return }
         if let message {
             overlay.showError(message, action: action, autoHideAfter: 4.0)
-        } else if let heldTranscript {
+        } else if let heldTranscript = vault.heldTranscript {
             showHeldTranscript(heldTranscript)
         } else {
             overlay.hide()
@@ -1304,13 +1232,13 @@ final class DictationRuntime {
                     return
                 }
                 let secondaryCount = session.backup?.watchdogCallbacks(since: self.captureOnset(session)) ?? 0
-                switch monitor.observe(count: self.audio.publishedCallbackCount() + secondaryCount) {
+                switch monitor.observe(count: self.coordinator.audio.publishedCallbackCount() + secondaryCount) {
                 case .ok:
                     break
                 case .warn:
                     // Warning level (not gated): visible at default log levels
                     // without verboseAudio, with a route-filterable transport tag.
-                    let stalledTransport = self.audio.lastSessionTiming.transportTag
+                    let stalledTransport = self.coordinator.audio.lastSessionTiming.transportTag
                     self.logger.warning("Mic stall detected: no audio callbacks recently transport=\(stalledTransport, privacy: .public)")
                     // Transport-aware copy: the old text always blamed AirPods,
                     // which misleads on builtin/USB stalls (e.g. HAL overload
@@ -1367,7 +1295,7 @@ final class DictationRuntime {
             self.lifecycle = .idle
             self.activeSession = nil
             self.syncAppNapActivity()
-            self.pendingHeldNotice = false
+            self.vault.pendingHeldNotice = false
             self.pttState.abandonActiveSession()
         }
     }
@@ -1377,7 +1305,8 @@ final class DictationRuntime {
             cancelPendingStartIfActive(reason: "stopDuringPending")
             return
         }
-        guard isRecording, let session = activeSession, let generation = session.captureGeneration else { return }
+        guard isRecording, let session = activeSession, let active = session.capture else { return }
+        let generation = active.generation
         let stallTracker = MainThreadStallTracker()
         stallTracker.begin()
         pttState.recordingDidStop()
@@ -1390,7 +1319,7 @@ final class DictationRuntime {
         if !interruptedByDeviceChange, KalamDiagnosticFlags.verboseAudio {
             logger.debug("Post-roll computed segmentEstimateMs=\(segmentEstimateMs, privacy: .public) postRollMs=\(postRollMs, privacy: .public)")
         }
-        let transport = audio.lastSessionTiming.transportTag
+        let transport = coordinator.audio.lastSessionTiming.transportTag
         session.interrupted = interruptedByDeviceChange
         if interruptedByDeviceChange { cancelSpeculativeASR(session) }
         session.speculativeASR?.handoff(expectedGeneration: generation)
@@ -1406,41 +1335,42 @@ final class DictationRuntime {
         let onset = captureOnset(session)
         let expectedMs = session.backup == nil ? segmentEstimateMs :
             max(0, Int(onset.duration(to: releasedAt).millisecondsDouble))
-        let stopTask = audio.startDrain(
+        let stopTask = coordinator.audio.startDrain(
             generation: generation, config: config, segmentEstimateMs: segmentEstimateMs, trace: trace,
             backupCoverageMs: config != nil && canUseBackup(session) ? expectedMs : nil
         ) { [weak self] primary, pollBackup in
-            guard let self, self.drainingSession === session else {
+            guard let self, self.coordinator.drainingSession === session else {
                 session.drainTask = nil
                 return primary
             }
             defer {
                 session.drainTask = nil
-                self.drainingSession = nil
-                self.audioMonitor?.trackRecordingDevice(nil)
-                Task { [weak self] in self?.refreshDeferredInputWhenIdle() }
+                if self.coordinator.endDrain(session) {
+                    self.audioMonitor?.trackRecordingDevice(nil)
+                    Task { [weak self] in self?.refreshDeferredInputWhenIdle() }
+                }
             }
-            guard self.audio.captureGeneration == generation else {
+            guard self.coordinator.audio.captureGeneration == generation else {
                 session.backup?.discard()
                 session.backup = nil
                 return primary
             }
             var pcm = primary
-            var source = self.audio
+            var source = self.coordinator.audio
             if session.backup != nil, !session.primaryDisconnected, !session.interrupted {
-                self.audio.recordHybridCoverage(uid: session.primaryUID, expectedMs: expectedMs)
+                self.coordinator.audio.recordHybridCoverage(uid: session.primaryUID, expectedMs: expectedMs)
             }
-            if !BackupMicrophone.needsRecovery(self.audio.lastCaptureStats, expectedMs: expectedMs) {
+            if !BackupMicrophone.needsRecovery(self.coordinator.audio.lastCaptureStats, expectedMs: expectedMs) {
                 session.backup?.discard()
             } else if let backup = session.backup,
                       let alternate = await backup.finish(config: pollBackup ? config : nil,
                                                           segmentMs: segmentEstimateMs, trace: trace) {
-                guard self.drainingSession === session, self.audio.captureGeneration == generation else {
+                guard self.coordinator.drainingSession === session, self.coordinator.audio.captureGeneration == generation else {
                     alternate.discard()
                     return primary
                 }
                 pcm = BackupMicrophone.selectForDelivery(
-                    primary: pcm, stats: self.audio.lastCaptureStats,
+                    primary: pcm, stats: self.coordinator.audio.lastCaptureStats,
                     backup: alternate, backupStats: backup.recorder.lastCaptureStats, holdMs: expectedMs,
                     openingLagMs: backup.openingLagMs(after: onset)
                 )
@@ -1451,20 +1381,20 @@ final class DictationRuntime {
                 }
             }
             session.backup = nil
-            session.drainedCapture = DrainedCapture(
+            session.drainedCapture = DrainedAudio(
                 stats: source.lastCaptureStats,
                 timing: source.lastSessionTiming,
                 diagnostics: SessionDiagnostics(
                     attempt: session.id,
                     path: interruptedByDeviceChange ? .interrupted :
-                        (source !== self.audio || session.startedOnBackup ? .backup : .primary),
+                        (source !== self.coordinator.audio || session.startedOnBackup ? .backup : .primary),
                     mode: session.diagnosticMode,
                     startedWhileLoading: session.startedWhileLoading,
                     speculationEnabled: settings.speculativeASREnabled,
                     policy: config?.extensionPolicy ?? .fixed,
                     recorderSNR: source.lastPostRollSNR,
                     recorderDiagnostics: source.lastPostRollDiagnostics,
-                    backupPolled: config != nil && (session.startedOnBackup || (pollBackup && source !== self.audio)),
+                    backupPolled: config != nil && (session.startedOnBackup || (pollBackup && source !== self.coordinator.audio)),
                     primaryPolled: config != nil && !pollBackup
                 ),
                 expectedMs: expectedMs
@@ -1473,14 +1403,14 @@ final class DictationRuntime {
             return pcm
         }
         session.drainTask = stopTask
-        drainingSession = session
+        coordinator.beginDrain(session)
 
         trace?.mark { $0.duckStart = .now }
         stopRecordingDucking(session)
         trace?.mark { $0.duckEnd = .now }
 
         let showsModelPreparation = session.startedWhileLoading
-            && !(isASRReady && requestedASRSelection == session.processing?.model.selection)
+            && !(isASRReady && requestedASRSelection == session.capture?.processing?.model.selection)
         if showsModelPreparation {
             overlay.showPreparingModel()
         } else {
@@ -1498,7 +1428,7 @@ final class DictationRuntime {
                 self.cancelSpeculativeASR(session)
                 self.clearEarlyRecording(session)
                 session.transcriptionTask = nil
-                session.committedText = nil
+                session.committedTranscript = nil
                 if self.pendingPreservation === session {
                     self.pendingPreservation = nil
                 }
@@ -1507,7 +1437,7 @@ final class DictationRuntime {
                 self.settlePendingHeldNotice()
             }
             await self.finalizeTranscription(
-                session, releasedAt: releasedAt, segmentEstimateMs: segmentEstimateMs, postRollMs: postRollMs,
+                session, active: active, releasedAt: releasedAt, segmentEstimateMs: segmentEstimateMs, postRollMs: postRollMs,
                 captureTransport: transport, showsModelPreparation: showsModelPreparation,
                 stopTask: stopTask, stallTracker: stallTracker
             )
@@ -1516,21 +1446,19 @@ final class DictationRuntime {
     }
 
     private func finalizeTranscription(
-        _ session: Session, releasedAt pttUp: ContinuousClock.Instant, segmentEstimateMs: Int, postRollMs: Int,
+        _ session: Session, active: ActiveCapture, releasedAt pttUp: ContinuousClock.Instant, segmentEstimateMs: Int, postRollMs: Int,
         captureTransport: String, showsModelPreparation: Bool, stopTask: Task<CapturedPCM, Never>,
         stallTracker: MainThreadStallTracker
     ) async {
         session.drainTrace?.mark { $0.finalizeStart = .now }
         let stopSessionID = session.id
         let pttDown = session.pressedAt
-        let processing = session.processing
+        let processing = active.processing
         let recordingModel = processing?.model
-        let startedWhileLoading = session.startedWhileLoading
-        let destination = session.destination
+        let startedWhileLoading = active.startedWhileLoading
+        let destination = active.destination
         let settings = session.settings
-        let postProcessor = processing?.postProcessor
-            ?? session.fallbackPostProcessor
-            ?? settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
+        let postProcessor = active.postProcessor
         session.screenVocabularyTask?.cancel()
         defer { session.clearScreenVocabulary() }
         let stageTimingEnabled = settings.stageTimingEnabled
@@ -2075,7 +2003,9 @@ final class DictationRuntime {
             }
 
             let preserving = pendingPreservation === session
-            guard acceptTranscribedText(post.text, for: session) else {
+            let transcript = ProcessedTranscript(text: post.text, destination: destination,
+                                                 protectedLeadingWords: postProcessor.protectedLeadingWords)
+            guard acceptTranscribedText(transcript, for: session) else {
                 if preserving { finalOutcome = .held }
                 return
             }
@@ -2107,7 +2037,7 @@ final class DictationRuntime {
             stageMark("paste-wait")
 
             let deliveryOutcome = await self.deliverCommittedTranscript(
-                post.text,
+                transcript.text,
                 session: stopSessionID,
                 route: route,
                 destination: destination,
@@ -2117,7 +2047,7 @@ final class DictationRuntime {
                 pidPostingEnabled: settings.pidPostingEnabled,
                 prefetchedClipboard: prefetchedClipboard,
                 protectedLeadingWords: effectiveProtectedLeadingWords,
-                heldProtectedLeadingWords: postProcessor.protectedLeadingWords,
+                heldProtectedLeadingWords: transcript.protectedLeadingWords,
                 metrics: pasteMetrics
             )
             finalOutcome = deliveryOutcome
@@ -2149,6 +2079,7 @@ final class DictationRuntime {
         heldProtectedLeadingWords: Set<String>? = nil,
         metrics: PasteService.PasteMetricsCollector? = nil
     ) async -> InteractionStageMetrics.Outcome {
+        let epoch = vault.securityEpoch
         // A late callback may run outside the task cancelled at a security boundary.
         guard lifecycle == .inserting(session: stopSessionID), !Task.isCancelled else { return .cancelled }
         do {
@@ -2204,7 +2135,7 @@ final class DictationRuntime {
                     metrics: metrics
                 )
             }
-            if heldTranscript?.session == stopSessionID {
+            if vault.heldTranscript?.session == stopSessionID {
                 clearHeldTranscript(reason: .delivered, clearPendingPreservation: false)
                 // Delivery may have completed before Escape was observed.
                 if lifecycle == .done(session: stopSessionID, outcome: .held) {
@@ -2229,13 +2160,13 @@ final class DictationRuntime {
                 protectedLeadingWords: heldProtectedLeadingWords ?? protectedLeadingWords
             )
             if lifecycle == .inserting(session: stopSessionID), !Task.isCancelled {
-                setHeldTranscript(held)
+                guard setHeldTranscript(held, epoch: epoch) else { return .cancelled }
                 dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
                 showHeldTranscript(held)
-            } else if unconfirmed, heldTranscript?.session == stopSessionID {
+            } else if unconfirmed, vault.heldTranscript?.session == stopSessionID {
                 // A write may already have happened. Keep the held
                 // transcript and warn before the user explicitly retries.
-                setHeldTranscript(held)
+                guard setHeldTranscript(held, epoch: epoch) else { return .cancelled }
                 if lifecycle.phase == nil { showHeldTranscript(held) }
             }
             let reason = holdReason?.logName ?? "pasteFailed"
@@ -2248,30 +2179,30 @@ final class DictationRuntime {
     private func scheduleAudioPreparation(after session: SessionID) {
         guard !Task.isCancelled, captureIsIdle,
               case .done(session, _) = lifecycle else { return }
-        let generation = audio.captureGeneration
-        deliveryPreparation = Task { @MainActor [weak self] in
+        let generation = coordinator.audio.captureGeneration
+        coordinator.deliveryPreparation = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.captureIsIdle,
-                  !self.inputRefreshPending, !self.isPreparingRuntime,
+                  !self.coordinator.inputRefreshPending, !self.isPreparingRuntime,
                   case .done(session, _) = self.lifecycle else { return }
             #if DEBUG
             self.onDeliveryPreparationForTesting?()
             #endif
-            await self.audio.prepareAfterDelivery(expectedGeneration: generation)
+            await self.coordinator.audio.prepareAfterDelivery(expectedGeneration: generation)
             self.refreshDeferredInputWhenIdle()
         }
     }
 
     /// Returns true when this result may continue through automatic delivery.
     /// A superseded recognizer can still supply text for an explicit held paste.
-    private func acceptTranscribedText(_ text: String, for session: Session) -> Bool {
+    private func acceptTranscribedText(_ transcript: ProcessedTranscript, for session: Session) -> Bool {
         guard !Task.isCancelled else { return false }
         if lifecycle == .transcribing(session: session.id) {
-            session.committedText = text
+            session.committedTranscript = transcript
             return dispatchLifecycle(.asrFinished(session: session.id, result: .text), context: "asr-done")
         }
         if pendingPreservation === session {
             pendingPreservation = nil
-            holdTranscript(text, from: session, notice: .deferredUntilSettled)
+            holdTranscript(transcript, from: session, notice: .deferredUntilSettled)
             settlePendingHeldNotice()
         }
         return false
@@ -2344,8 +2275,8 @@ final class DictationRuntime {
         session.backup?.discard()
         session.backup = nil
         cancelSpeculativeASR(session)
-        if let generation = session.captureGeneration {
-            var samples = audio.finishStop(expectedGeneration: generation)
+        if let generation = session.capture?.generation ?? session.discardedGeneration {
+            var samples = coordinator.audio.finishStop(expectedGeneration: generation)
             samples.secureZero()
         }
         audioMonitor?.trackRecordingDevice(nil)
@@ -2355,7 +2286,7 @@ final class DictationRuntime {
     // MARK: - K-52 lifecycle plumbing
 
     private func syncAppNapActivity() {
-        let active = isPreparingRuntime || pendingStart != nil || lifecycle.isActive
+        let active = isPreparingRuntime || coordinator.pendingStart != nil || lifecycle.isActive
         let keepAlwaysAwake = defaults.bool(forKey: AppNapActivityGuard.keepAlwaysAwakeDefaultsKey)
         appNapGuard.sync(active: active, keepAlwaysAwake: keepAlwaysAwake)
     }
@@ -2388,9 +2319,9 @@ final class DictationRuntime {
             switch effect {
             case .preserveTranscript(let id, let notice):
                 guard let previous, previous.id == id else { continue }
-                if let text = previous.committedText {
-                    previous.committedText = nil
-                    holdTranscript(text, from: previous, notice: notice)
+                if let transcript = previous.committedTranscript {
+                    previous.committedTranscript = nil
+                    holdTranscript(transcript, from: previous, notice: notice)
                 } else {
                     pendingPreservation?.transcriptionTask?.cancel()
                     pendingPreservation = previous
@@ -2418,61 +2349,23 @@ final class DictationRuntime {
         return true
     }
 
-    private func holdTranscript(_ text: String, from session: Session, notice: HoldNoticePolicy) {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let protected = session.processing?.postProcessor.protectedLeadingWords
-            ?? session.fallbackPostProcessor?.protectedLeadingWords
-            ?? []
-        setHeldTranscript(
+    private func holdTranscript(_ transcript: ProcessedTranscript, from session: Session, notice: HoldNoticePolicy) {
+        guard !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard setHeldTranscript(
             PasteService.HeldTranscript(
                 session: session.id,
-                text: text,
-                destination: session.destination,
-                protectedLeadingWords: protected
-            )
-        )
-        if notice != .never { pendingHeldNotice = true }
+                text: transcript.text,
+                destination: transcript.destination,
+                protectedLeadingWords: transcript.protectedLeadingWords
+            ), epoch: session.securityEpoch
+        ) else { return }
+        if notice != .never { vault.pendingHeldNotice = true }
     }
 
-    private func setHeldTranscript(_ held: PasteService.HeldTranscript) {
-        if let existing = heldTranscript, existing.session != held.session {
-            heldDeliveryTask?.cancel()
-            heldDeliveryTask = nil
-        }
-        heldTranscriptGeneration &+= 1
-        heldTranscript = held
-        scheduleHeldTranscriptExpiry()
+    private func setHeldTranscript(_ held: PasteService.HeldTranscript, epoch: UInt64) -> Bool {
+        guard vault.park(held, afterSecurityEpoch: epoch) else { return false }
         ui?.heldTranscriptStateChanged()
-    }
-
-    private func scheduleHeldTranscriptExpiry() {
-        cancelHeldTranscriptExpiry()
-        guard heldTranscript != nil else { return }
-        let generation = heldTranscriptGeneration
-        let timeout = heldTranscriptTimeout
-        let sleep = heldTranscriptSleep
-        let task = Task { [weak self] in
-            do {
-                try await sleep(timeout)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.expireHeldTranscriptIfCurrent(generation: generation)
-        }
-        heldExpiryTask = task
-        heldExpiryCancelHandle.replace(with: task)
-    }
-
-    private func cancelHeldTranscriptExpiry() {
-        heldExpiryTask?.cancel()
-        heldExpiryTask = nil
-        heldExpiryCancelHandle.cancel()
-    }
-
-    private func expireHeldTranscriptIfCurrent(generation: UInt64) {
-        guard heldTranscriptGeneration == generation, heldTranscript != nil else { return }
-        clearHeldTranscript(reason: .inactivityTimeout, clearPendingPreservation: false)
+        return true
     }
 
     private func clearHeldTranscript(
@@ -2480,20 +2373,11 @@ final class DictationRuntime {
         clearPendingPreservation: Bool,
         cancelDeliveryTask: Bool = true
     ) {
-        let hadHeld = heldTranscript != nil
+        let hadHeld = vault.heldTranscript != nil
         let hadPendingPreservation = clearPendingPreservation && pendingPreservation != nil
-        let hadDelivery = cancelDeliveryTask && heldDeliveryTask != nil
+        let hadDelivery = cancelDeliveryTask && vault.heldDeliveryTask != nil
 
-        cancelHeldTranscriptExpiry()
-        if heldTranscript != nil {
-            heldTranscriptGeneration &+= 1
-            heldTranscript = nil
-        }
-        if cancelDeliveryTask {
-            heldDeliveryTask?.cancel()
-            heldDeliveryTask = nil
-        }
-        pendingHeldNotice = false
+        vault.clear(cancelDeliveryTask: cancelDeliveryTask)
         if clearPendingPreservation {
             pendingPreservation?.transcriptionTask?.cancel()
             pendingPreservation = nil
@@ -2511,9 +2395,9 @@ final class DictationRuntime {
         cancelPendingStartIfActive(reason: reason.rawValue)
         let recording = isRecording
         pttState.abandonActiveSession()
-        drainingSession?.drainTask?.cancel()
+        coordinator.drainingSession?.drainTask?.cancel()
         if let session = activeSession {
-            session.committedText = nil
+            session.committedTranscript = nil
             cancelSpeculativeASR(session)
             cancelMicStallWatchdog(session)
             stopRecordingDucking(session)
@@ -2521,58 +2405,15 @@ final class DictationRuntime {
             if recording { discardRecordingAudio(session) }
             overlay.hide()
         }
-        pendingPreservation?.committedText = nil
+        pendingPreservation?.committedTranscript = nil
         pendingPreservation?.clearScreenVocabulary()
         clearHeldTranscript(reason: reason, clearPendingPreservation: true)
     }
 
-    private func startHeldTranscriptObservers() {
-        stopHeldTranscriptObservers()
-        registerHeldLifetimeObserver(
-            center: distributedNotificationCenter,
-            name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
-            reason: .screenLocked
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.willSleepNotification,
-            reason: .systemWillSleep
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.screensDidSleepNotification,
-            reason: .screensDidSleep
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.sessionDidResignActiveNotification,
-            reason: .sessionResigned
-        )
-    }
-
-    private func registerHeldLifetimeObserver(
-        center: NotificationCenter,
-        name: Notification.Name,
-        reason: SessionRecoveryPolicy.HeldTranscriptLifetime.ClearReason
-    ) {
-        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.discardAtSecurityBoundary(reason) }
-            } else {
-                Task { @MainActor [weak self] in self?.discardAtSecurityBoundary(reason) }
-            }
-        }
-        heldObserverBag.add(token, to: center)
-    }
-
-    private func stopHeldTranscriptObservers() {
-        heldObserverBag.removeAll()
-    }
-
     private func settlePendingHeldNotice() {
-        guard pendingHeldNotice, lifecycle.phase == nil else { return }
-        pendingHeldNotice = false
-        if let heldTranscript { showHeldTranscript(heldTranscript) }
+        guard vault.pendingHeldNotice, lifecycle.phase == nil else { return }
+        vault.pendingHeldNotice = false
+        if let heldTranscript = vault.heldTranscript { showHeldTranscript(heldTranscript) }
     }
 
     private func showHeldTranscript(_ held: PasteService.HeldTranscript) {
@@ -2602,35 +2443,31 @@ final class DictationRuntime {
     }
 
     func pasteHeldTranscript() {
-        guard let held = heldTranscript, heldDeliveryTask == nil else { return }
-        cancelHeldTranscriptExpiry()
+        guard let held = vault.heldTranscript, vault.heldDeliveryTask == nil else { return }
+        vault.cancelHeldTranscriptExpiry()
         let deliveryID = UUID()
-        heldDeliveryID = deliveryID
-        heldDeliveryTask = Task { @MainActor [weak self] in
+        vault.heldDeliveryID = deliveryID
+        vault.heldDeliveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.heldDeliveryID == deliveryID {
-                    self.heldDeliveryTask = nil
-                    self.heldDeliveryID = nil
+                if self.vault.heldDeliveryID == deliveryID {
+                    self.vault.heldDeliveryTask = nil
+                    self.vault.heldDeliveryID = nil
                 }
             }
             do {
                 try await held.deliver(using: self.paster, bringToFront: self.bringDestinationToFront) {
-                    self.heldTranscript?.session == held.session
+                    self.vault.heldTranscript?.session == held.session
                 }
-                if self.heldTranscript?.session == held.session {
+                if self.vault.heldTranscript?.session == held.session {
                     self.clearHeldTranscript(reason: .delivered, clearPendingPreservation: false, cancelDeliveryTask: false)
                     if self.lifecycle.phase == nil { self.overlay.hide() }
                     self.scheduleAudioPreparation(after: held.session)
                 }
             } catch {
-                guard self.heldTranscript?.session == held.session else { return }
-                if self.heldTranscript?.holdReason != .deliveryUnconfirmed {
-                    self.heldTranscript?.holdReason = PasteService.HeldTranscript.HoldReason(error: error)
-                }
-                self.heldTranscriptGeneration &+= 1
-                self.scheduleHeldTranscriptExpiry()
-                if let current = self.heldTranscript, self.lifecycle.phase == nil {
+                guard self.vault.heldTranscript?.session == held.session else { return }
+                self.vault.retryFailed(error)
+                if let current = self.vault.heldTranscript, self.lifecycle.phase == nil {
                     self.showHeldTranscript(current)
                 }
             }
@@ -2638,15 +2475,15 @@ final class DictationRuntime {
     }
 
     private func adoptBackup(_ source: AudioRecorder, alternate: MicrophoneDeviceDescriptor, session: Session) {
-        source.inheritStalledPrimary(from: audio)
-        audio = source
+        source.inheritStalledPrimary(from: coordinator.audio)
+        coordinator.audio = source
         session.primaryUID = alternate.uid
         session.startedOnBackup = true
         session.pinnedInput = alternate.deviceID
     }
 
     private func captureOnset(_ session: Session) -> ContinuousClock.Instant {
-        let timing = audio.lastSessionTiming
+        let timing = coordinator.audio.lastSessionTiming
         return timing.firstBufferAt ?? timing.engineStartAt ?? session.pressedAt
     }
 
@@ -2657,21 +2494,21 @@ final class DictationRuntime {
     private func whenPrimaryReady(_ session: Session, ready: @escaping @MainActor () -> Void) {
         // Present immediately if the first audio buffer already arrived; otherwise
         // arm a user-initiated wakeup before CoreAudio listener/AX/speculative work.
-        if audio.lastSessionTiming.firstBufferAt != nil {
+        if coordinator.audio.lastSessionTiming.firstBufferAt != nil {
             ready()
         } else {
             session.presentationTask = Task(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 defer { session.presentationTask = nil }
-                var lastCallbacks = self.audio.publishedCallbackCount()
+                var lastCallbacks = self.coordinator.audio.publishedCallbackCount()
                 let grace = ContinuousClock.now + .milliseconds(BackupMicrophone.stallMs)
-                while self.audio.lastSessionTiming.firstBufferAt == nil {
+                while self.coordinator.audio.lastSessionTiming.firstBufferAt == nil {
                     if .now >= grace, self.canUseBackup(session) { break }
-                    await self.audio.waitForNextBufferOrTimeout(
+                    await self.coordinator.audio.waitForNextBufferOrTimeout(
                         afterCallbackCount: lastCallbacks,
                         timeoutNanoseconds: session.backup == nil ? 500_000_000 : 50_000_000
                     )
-                    lastCallbacks = self.audio.publishedCallbackCount()
+                    lastCallbacks = self.coordinator.audio.publishedCallbackCount()
                     guard self.activeSession === session, !Task.isCancelled,
                           case .recording = self.lifecycle.phase else { return }
                 }
@@ -2695,7 +2532,7 @@ final class DictationRuntime {
         session.startProbe?.mark(.indicatorShown)
         if settings.startTimingEnabled,
            let line = session.startProbe?.summaryLine() {
-            let timing = self.audio.lastSessionTiming
+            let timing = self.coordinator.audio.lastSessionTiming
             if let vpFallback = timing.voiceProcessingFallbackReason {
                 logger.info("Recording start latency \(line, privacy: .public) transport=\(timing.transportTag, privacy: .public) vp=\(timing.voiceProcessingMode.rawValue, privacy: .public) vpFallback=\(vpFallback.rawValue, privacy: .public)")
             } else {
@@ -2713,9 +2550,9 @@ final class DictationRuntime {
     }
 
     #if DEBUG
-    var drainTraceForTesting: CaptureDrainTrace? { drainingSession?.drainTrace }
-    var drainTaskForTesting: Task<CapturedPCM, Never>? { drainingSession?.drainTask }
-    var captureStatsForTesting: CaptureStats { audio.lastCaptureStats }
+    var drainTraceForTesting: CaptureDrainTrace? { coordinator.drainingSession?.drainTrace }
+    var drainTaskForTesting: Task<CapturedPCM, Never>? { coordinator.drainingSession?.drainTask }
+    var captureStatsForTesting: CaptureStats { coordinator.audio.lastCaptureStats }
     var chimeProbe: (() -> Void)?
     func presentReadyForTesting(bluetooth: Bool) {
         guard let session = activeSession else { return }
@@ -2810,27 +2647,22 @@ extension DictationRuntime {
         let releasedAt = ContinuousClock.now
         let duration = buffer.map { Double($0.frameLength) / $0.format.sampleRate } ?? 0
         let session = beginTestSession(phase: .recording(locked: false), pressedAt: releasedAt - .secondsInterval(duration))
-        if let load {
-            session.processing = RecordingProcessingConfiguration(
-                model: load,
-                defaults: defaults,
-                dictionaryEngine: dictionaryEngine()
-            )
-            session.startedWhileLoading = true
-        } else {
-            session.fallbackPostProcessor = session.settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
-            session.startedWhileLoading = false
+        let processing = load.map {
+            RecordingProcessingConfiguration(model: $0, defaults: defaults, dictionaryEngine: dictionaryEngine())
         }
-        session.destination = destination
         session.targetElement = targetElement
         pttState.beginPending(.hold)
         _ = pttState.commitPending()
         if let transportTag {
-            audio.setTransportTagForTesting(transportTag)
+            coordinator.audio.setTransportTagForTesting(transportTag)
         }
-        audio.beginCollectingForTesting(maxSamples: load == nil ? nil : Session.earlyCaptureLimitSamples)
-        session.captureGeneration = audio.captureGeneration
-        if let buffer { audio.process(buffer: buffer) }
+        coordinator.audio.beginCollectingForTesting(maxSamples: load == nil ? nil : Session.earlyCaptureLimitSamples)
+        session.capture = ActiveCapture(
+            generation: coordinator.audio.captureGeneration, processing: processing,
+            postProcessor: processing?.postProcessor ?? session.settings.makePostProcessor(dictionaryEngine: dictionaryEngine()),
+            startedWhileLoading: load != nil, destination: destination
+        )
+        if let buffer { coordinator.audio.process(buffer: buffer) }
         if let backup { session.backup = BackupMicrophone(synthetic: backup) }
         stopRecordingAndTranscribe(releasedAt: releasedAt, interruptedByDeviceChange: interrupted)
         return (session.id, session.transcriptionTask)
@@ -2848,34 +2680,24 @@ extension DictationRuntime {
         abandonEarlyRecording()
         let pressedAt = ContinuousClock.now
         let session = beginTestSession(phase: .recording(locked: false), pressedAt: pressedAt)
-        let frozenPostProcessor: TranscriptPostProcessor
-        if let recordingModel {
-            let processing = RecordingProcessingConfiguration(
-                model: recordingModel,
-                defaults: defaults,
-                dictionaryEngine: dictionaryEngine()
-            )
-            session.processing = processing
-            frozenPostProcessor = processing.postProcessor
-        } else {
-            let processor = session.settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
-            session.fallbackPostProcessor = processor
-            frozenPostProcessor = processor
+        let processing = recordingModel.map {
+            RecordingProcessingConfiguration(model: $0, defaults: defaults, dictionaryEngine: dictionaryEngine())
         }
-        session.destination = destination
+        let frozenPostProcessor = processing?.postProcessor ?? session.settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
         session.targetElement = targetElement
         pttState.beginPending(.hold)
         _ = pttState.commitPending()
         if let transportTag {
-            audio.setTransportTagForTesting(transportTag)
+            coordinator.audio.setTransportTagForTesting(transportTag)
         }
-        audio.beginCollectingForTesting()
-        let generation = audio.captureGeneration
-        session.captureGeneration = generation
+        coordinator.audio.beginCollectingForTesting()
+        let generation = coordinator.audio.captureGeneration
+        session.capture = ActiveCapture(generation: generation, processing: processing, postProcessor: frozenPostProcessor,
+                                        startedWhileLoading: false, destination: destination)
         if let backup { session.backup = BackupMicrophone(synthetic: backup) }
         if watchSpeculative {
             startPrimarySpeculation(
-                for: session, generation: generation, capture: speculativeCapture?(generation) ?? audio,
+                for: session, generation: generation, capture: speculativeCapture?(generation) ?? coordinator.audio,
                 isBluetooth: transportTag == "bluetooth", postProcessor: frozenPostProcessor
             )
         }
@@ -2885,16 +2707,16 @@ extension DictationRuntime {
     func adoptBackupForTesting(_ source: AudioRecorder, devices: [MicrophoneDeviceDescriptor])
         -> (actual: String?, stalled: String?, next: String?) {
         guard let session = activeSession else { return (nil, nil, nil) }
-        microphoneCandidatesCache.store(devices)
+        coordinator.microphoneCandidatesCache.store(devices)
         session.primaryUID = devices.first?.uid
-        audio.recordHybridCoverage(uid: session.primaryUID, expectedMs: 1000)
+        coordinator.audio.recordHybridCoverage(uid: session.primaryUID, expectedMs: 1000)
         // A topology notification can clear the cache during bounded startup.
-        microphoneCandidatesCache.invalidate()
+        coordinator.microphoneCandidatesCache.invalidate()
         guard let alternate = devices.last else { return (nil, nil, nil) }
         adoptBackup(source, alternate: alternate, session: session)
-        _ = microphoneCandidatesCache.resolve { devices }
-        session.captureGeneration = audio.captureGeneration
-        return (session.primaryUID, audio.stalledPrimaryUID, microphoneCandidatesCache.cached?.first?.uid)
+        _ = coordinator.microphoneCandidatesCache.resolve { devices }
+        session.capture = session.capture?.replacingGeneration(coordinator.audio.captureGeneration)
+        return (session.primaryUID, coordinator.audio.stalledPrimaryUID, coordinator.microphoneCandidatesCache.cached?.first?.uid)
     }
 
     func stopAndReadDiagnosticsForTesting() async -> SessionDiagnostics? {
@@ -2916,51 +2738,52 @@ extension DictationRuntime {
     }
 
     func feedSyntheticBufferForTesting(_ buffer: AVAudioPCMBuffer) {
-        audio.process(buffer: buffer)
+        coordinator.audio.process(buffer: buffer)
     }
 
     func stopSyntheticRecordingForTesting(
         interrupted: Bool = false, elapsedMs: Int? = nil,
         postRoll: (@MainActor @Sendable () async -> Void)? = nil
     ) -> Task<Void, Never>? {
-        audio.syntheticPostRoll.withLock { $0 = postRoll }
+        coordinator.audio.syntheticPostRoll.withLock { $0 = postRoll }
         defer {
             if interrupted || activeSession == nil {
-                audio.syntheticPostRoll.withLock { $0 = nil }
+                coordinator.audio.syntheticPostRoll.withLock { $0 = nil }
             }
         }
         let taskBefore = activeSession?.transcriptionTask
-        let origin = audio.lastSessionTiming.firstBufferAt ?? activeSession?.pressedAt ?? .now
+        let origin = coordinator.audio.lastSessionTiming.firstBufferAt ?? activeSession?.pressedAt ?? .now
         stopRecordingAndTranscribe(releasedAt: elapsedMs.map { origin + .milliseconds($0) } ?? .now,
                                    interruptedByDeviceChange: interrupted)
         return activeSession?.transcriptionTask ?? taskBefore
     }
 
     var overlayMessageForTesting: String { overlay.presentationStateForTesting.presentation.message }
-    var heldDeliveryForTesting: Task<Void, Never>? { heldDeliveryTask }
-    var startWorkForTesting: Task<Void, Never>? { pendingStart?.startTask }
+    var heldDeliveryForTesting: Task<Void, Never>? { vault.heldDeliveryTask }
+    var startWorkForTesting: Task<Void, Never>? { coordinator.pendingStart?.startTask }
     var earlyPCMForTesting: CapturedPCM? { activeSession?.bufferedPCM }
 
     func setPendingStartForTesting(_ task: Task<Void, Never>, pinnedInput: AudioDeviceID? = nil) {
         pttState.beginPending(.hold)
-        let session = Session(pressedAt: .now, defaults: defaults)
+        let session = Session(pressedAt: .now, defaults: defaults, securityEpoch: vault.securityEpoch)
         session.startTask = task
         session.pinnedInput = pinnedInput
-        pendingStart = session
+        coordinator.beginStart(session)
     }
 
     func setDictationWorkForTesting(session id: SessionID, transcription: Task<Void, Never>, stop: Task<CapturedPCM, Never>? = nil) {
         guard let session = activeSession, session.id == id else { return }
         session.transcriptionTask = transcription
         session.drainTask = stop
-        if stop != nil { drainingSession = session }
+        if stop != nil { coordinator.beginDrain(session) }
     }
 
     func acceptTranscribedText(_ text: String, session id: SessionID, destination: PasteService.Destination?) -> Bool {
         let owner = activeSession?.id == id ? activeSession : pendingPreservation
         guard let owner, owner.id == id else { return false }
-        owner.destination = destination
-        return acceptTranscribedText(text, for: owner)
+        let transcript = ProcessedTranscript(text: text, destination: destination,
+                                             protectedLeadingWords: owner.capture?.postProcessor.protectedLeadingWords ?? [])
+        return acceptTranscribedText(transcript, for: owner)
     }
 
     func bringDestinationToFrontForTesting(_ destination: PasteService.Destination) async -> Bool {
@@ -2987,15 +2810,15 @@ extension DictationRuntime {
 
     var postRollBoundsForTesting: ClosedRange<Int> { SessionSettings(defaults: defaults).postRollBounds }
     var dictationStateForTesting: DictationState { lifecycle }
-    var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
-    var heldTranscriptGenerationForTesting: UInt64 { heldTranscriptGeneration }
+    var heldTranscriptForTesting: PasteService.HeldTranscript? { vault.heldTranscript }
+    var heldTranscriptGenerationForTesting: UInt64 { vault.heldTranscriptGeneration }
     var hasPendingPreservationForTesting: Bool { pendingPreservation != nil }
     var focusCaptureForTesting: Task<Void, Never>? { activeSession?.focusCaptureTask }
     var targetElementForTesting: AXUIElement? { activeSession?.targetElement }
-    var hasBufferedAudioForTesting: Bool { audio.hasBufferedAudioForTesting }
+    var hasBufferedAudioForTesting: Bool { coordinator.audio.hasBufferedAudioForTesting }
 
     func recordHeldTranscriptForTesting(_ held: PasteService.HeldTranscript) {
-        setHeldTranscript(held)
+        _ = setHeldTranscript(held, epoch: vault.securityEpoch)
     }
 
     func beginRecordingFocusCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {

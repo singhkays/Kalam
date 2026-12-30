@@ -4,6 +4,17 @@ import XCTest
 
 @MainActor
 final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testVaultRejectsLateParkingAfterSleepEvenAfterAnotherSessionStarts() {
+        let center = NotificationCenter()
+        let vault = HeldTranscriptVault(distributed: center, workspace: center)
+        let before = vault.securityEpoch
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        let current = PasteService.HeldTranscript(session: UUID(), text: "new", destination: nil)
+        XCTAssertTrue(vault.park(current, afterSecurityEpoch: vault.securityEpoch))
+        XCTAssertFalse(vault.park(.init(session: UUID(), text: "late", destination: nil), afterSecurityEpoch: before))
+        XCTAssertEqual(vault.heldTranscript?.session, current.session)
+    }
+
     func testRevokedSessionCannotDeliverFromUncancelledCallback() async {
         let center = NotificationCenter()
         var posts = 0

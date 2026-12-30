@@ -112,7 +112,7 @@ final class MonotonicClockPolicyTests: XCTestCase {
         }
 
         let service = PasteService(strategies: strategies)
-        let committed = await service.waitForPasteboardCommit(
+        let committed = await service.clipboard.waitForPasteboardCommit(
             pasteboard: pasteboard,
             targetChangeCount: unreachableTarget,
             timeoutSeconds: 0.15,
@@ -152,7 +152,7 @@ final class MonotonicClockPolicyTests: XCTestCase {
         }
 
         let service = PasteService(strategies: strategies)
-        let committed = await service.waitForPasteboardCommit(
+        let committed = await service.clipboard.waitForPasteboardCommit(
             pasteboard: pasteboard,
             targetChangeCount: target,
             timeoutSeconds: 0.15,
