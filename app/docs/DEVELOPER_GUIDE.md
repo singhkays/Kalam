@@ -1014,6 +1014,8 @@ Exit 0 requires a successful build and at least one passing smoke case with no f
 
 ## Release verification
 
+Use the [offline dictation benchmark](experiments/ending-replay/BENCHMARK.md) to compare the same clips and model on two revisions. Keep measured microphone and insertion timings separate from offline decoding. PR and release CI check the scorer and shared Swift sources. The actual model replay runs locally with user-provided weights.
+
 1. Match the production marketing version to the intended tag and add reviewed notes under `app/docs/releases/<tag>.md`. Run `python3 -B scripts/test-release.py` and the offline smoke suite. `ReleaseUpgradeTests` exercises a synthetic v1.5 profile with a new read-only bookmark and an isolated dictionary.
 2. Build on an Apple Silicon Mac with `CI=true ./build.sh`. The optional `KALAM_PACKAGE_CACHE` points at a populated Xcode SourcePackages directory. The default build is ad-hoc signed. Use a separate Apple Development identity for hands-on test variants and never transfer TCC permissions or model bookmarks.
 3. Run `python3 scripts/verify_release.py build/Kalam.dmg --tag v1.6` with the intended tag. The verifier mounts the final image read-only and checks the Applications link, architecture, signed identity, version, runtime, microphone, file permissions, sandbox and network restrictions. A tag mismatch or missing notes stops publication. A branch dispatch checks the packaged version without publishing.

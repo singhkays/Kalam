@@ -190,25 +190,47 @@ class ScoreScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("NEWLY LOST ENDINGS vs baseline: none", proc.stdout)
 
+    def test_mismatched_reference_lengths_cannot_pass_comparison(self):
+        rows = make_v8_rows()
+        write_csv(self.tmp / "base.csv", rows)
+        for row in rows:
+            if row["clip"] == 2:
+                row["refWords"] += 1
+        write_csv(self.tmp / "candidate.csv", rows)
+        result = run_score(str(self.tmp / "candidate.csv"), "--baseline",
+                           str(self.tmp / "base.csv"), "--fail-on-regression")
+        self.assertEqual(result.returncode, 2)
+
+    def test_rejects_invalid_metrics_without_echoing_private_cells(self):
+        for key, value in [("last", 2), ("errors", -1), ("decodeMs", "private-phrase")]:
+            with self.subTest(key=key):
+                rows = make_v8_rows()
+                rows[0][key] = value
+                path = self.tmp / "bad.csv"
+                write_csv(path, rows)
+                result = run_score(str(path))
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("private-phrase", result.stderr + result.stdout)
+
     def test_error_handling(self) -> None:
         # 1. Missing normalized=1 set.
         missing_norm = [r for r in make_v8_rows() if r["normalized"] == 0]
         p1 = self.tmp / "missing_norm.csv"
         write_csv(p1, missing_norm)
-        self.assertNotEqual(run_score(str(p1)).returncode, 0)
+        self.assertEqual(run_score(str(p1)).returncode, 2)
 
         # 2. Missing cutMs=0 control.
         missing_zero = [r for r in make_v8_rows() if r["cutMs"] != 0]
         p2 = self.tmp / "missing_zero.csv"
         write_csv(p2, missing_zero)
-        self.assertNotEqual(run_score(str(p2)).returncode, 0)
+        self.assertEqual(run_score(str(p2)).returncode, 2)
 
         # 3. Duplicate row.
         dup_rows = make_v8_rows()
         dup_rows.append(dict(dup_rows[0]))
         p3 = self.tmp / "dup.csv"
         write_csv(p3, dup_rows)
-        self.assertNotEqual(run_score(str(p3)).returncode, 0)
+        self.assertEqual(run_score(str(p3)).returncode, 2)
 
         # 4. Mismatched baseline keys.
         full_path = self.tmp / "full.csv"
@@ -216,7 +238,7 @@ class ScoreScriptTests(unittest.TestCase):
         short_base = [r for r in make_v8_rows() if r["cutMs"] != 320]
         p4 = self.tmp / "short_base.csv"
         write_csv(p4, short_base)
-        self.assertNotEqual(run_score(str(full_path), "--baseline", str(p4)).returncode, 0)
+        self.assertEqual(run_score(str(full_path), "--baseline", str(p4)).returncode, 2)
 
         # 5. --fail-on-regression without --baseline.
         self.assertEqual(run_score(str(full_path), "--fail-on-regression").returncode, 2)

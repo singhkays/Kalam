@@ -169,6 +169,25 @@ private func loadMono16kAudio(_ url: URL) throws -> [Float] {
     return Array(UnsafeBufferPointer(start: channel, count: count))
 }
 
+private struct ProcessSample {
+    let cpu = clock()
+    var footprint: UInt64 = 0
+    var energy: UInt64 = 0
+
+    init() {
+        var usage = rusage_info_v6()
+        let status = withUnsafeMutablePointer(to: &usage) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0)
+            }
+        }
+        if status == 0 {
+            footprint = usage.ri_phys_footprint
+            energy = usage.ri_energy_nj
+        }
+    }
+}
+
 @main
 struct EndingReplayProbe {
     static func main() async throws {
@@ -195,6 +214,8 @@ struct EndingReplayProbe {
             failRuntime("references file is empty: \(referencesURL.path)")
         }
 
+        let benchmark = ProcessInfo.processInfo.environment["KALAM_REPLAY_BENCHMARK"] == "1"
+        var written: [[String]] = []
         var refs: [[String]] = []
         refs.reserveCapacity(rawLines.count)
         for (idx, line) in rawLines.enumerated() {
@@ -203,6 +224,13 @@ struct EndingReplayProbe {
                 failRuntime("references line \(idx + 1) does not have at least 2 tab-separated columns")
             }
             refs.append(tokens(String(cols[1])))
+            if benchmark {
+                guard cols.count == 3, Int(cols[0]) == idx + 1,
+                      !refs[idx].isEmpty, !tokens(String(cols[2])).isEmpty else {
+                    failRuntime("invalid benchmark reference at row \(idx + 1)")
+                }
+                written.append(tokens(String(cols[2])))
+            }
         }
 
         // Validate every %03d.wav exists in both fixture sets before loading models.
@@ -236,7 +264,8 @@ struct EndingReplayProbe {
         let manager = AsrManager(config: config, models: models)
         let decoderLayers = await manager.decoderLayerCount
 
-        print("clip,normalized,cutMs,refWords,errors,last,last3,decodeMs,preparedSamples,identical")
+        let extra = ",first,normalizedWords,normalizedErrors,cpuUs,footprintBytes,energyNj"
+        print("clip,normalized,cutMs,refWords,errors,last,last3,decodeMs,preparedSamples,identical" + (benchmark ? extra : ""))
 
         let offsets = opts.cutsMs
         for i in 1...refs.count {
@@ -271,9 +300,11 @@ struct EndingReplayProbe {
                     defer { input.secureZero() }
 
                     var state = TdtDecoderState.make(decoderLayers: decoderLayers)
+                    let before = benchmark ? ProcessSample() : nil
                     let start = DispatchTime.now().uptimeNanoseconds
                     let result = try await manager.transcribe(input, decoderState: &state, reuse: nil)
                     let decodeMs = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+                    let after = benchmark ? ProcessSample() : nil
 
                     if cut < 0 { continue }
 
@@ -283,7 +314,7 @@ struct EndingReplayProbe {
                     let lastMatch = (!expected.isEmpty && expected.last == observed.last) ? 1 : 0
                     let last3Match = expected.suffix(3).elementsEqual(observed.suffix(3)) ? 1 : 0
                     let identicalMatch = (observed == fullTokens) ? 1 : 0
-                    let counts = [
+                    var counts = [
                         i,
                         level,
                         cut,
@@ -295,6 +326,17 @@ struct EndingReplayProbe {
                         input.count,
                         identicalMatch
                     ]
+                    if let before, let after {
+                        let target = written[i - 1]
+                        let cpuUs = (after.cpu - before.cpu) * 1_000_000 / CLOCKS_PER_SEC
+                        let energy = after.energy >= before.energy && before.energy > 0
+                            ? after.energy - before.energy : 0
+                        counts += [
+                            expected.first == observed.first ? 1 : 0,
+                            target.count, edits(target, observed),
+                            Int(cpuUs), Int(after.footprint), Int(energy)
+                        ]
+                    }
                     print(counts.map(String.init).joined(separator: ","))
                 }
             }

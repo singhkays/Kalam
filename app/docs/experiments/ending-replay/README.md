@@ -1,11 +1,13 @@
 # Portable Offline Final-Word Ending Replay
 
+For matched release runs, see the [offline dictation benchmark](BENCHMARK.md). It adds a synthetic corpus, separate spoken and written references, process measurements and a way to score observed live sessions without saving their text.
+
 Offline regression suite for evaluating how trailing audio cutoffs affect Parakeet word errors and final-word retention across two paired fixture sets (**original** and **normalized** level) with full-length (`cutMs=0`) controls. Ported from the local `latency-drain-v8/offline/` harness into repo tooling with zero hardcoded build paths or SDK versions.
 
 ## Files
 
 - `Replay.swift` — Standalone Swift 6 CLI probe running `SilenceTrimmer.trimAndNormalize` and FluidAudio ASR offline.
-- `replay.sh` — Parameterized build-and-run wrapper (links built FluidAudio objects from an existing Xcode DerivedData directory and generates `Support.swift` from `Kalam/Services/AudioRecorder.swift`).
+- `replay.sh` — Links local FluidAudio objects and extracts buffer clearing and capture statistics from `AudioRecorder.swift` and `AudioCapturePolicy.swift`. Run `bash replay.sh --check-sources` from this directory to typecheck shared Swift sources without models or DerivedData.
 - `score.py` — Standard-library Python 3 scorer emitting the summary table, per-clip regressions vs. `cutMs=0`, and optional paired `--baseline` comparisons.
 - `test_score.py` — `unittest` suite verifying summary parity, regression flagging, and error handling.
 
