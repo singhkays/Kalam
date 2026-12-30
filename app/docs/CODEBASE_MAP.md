@@ -76,6 +76,7 @@ Supporting cast:
 |---|---|
 | `KalamApp.swift` | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
 | `Services/DictationRuntime.swift` | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, held-transcript recovery, and held-text lifetime/disposal observers. |
+| `Services/HeldTranscriptVault.swift` | Main-actor transcript retention, retry identity, expiry and lock/sleep revocation. |
 | `Services/HeldTranscriptMenuSection.swift` | `@MainActor`. Status-bar menu items (`Paste Held Transcript` / `Discard Held Transcript`) shown only while a held transcript is active. |
 | `Services/SessionRecoveryPolicy.swift` | Pure recovery rules (`OverlayWatchdog`, `HeldTranscriptLifetime` constants and clear reasons). |
 | `DictationOverlayController.swift` | Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction` (incl. `pasteHeldTranscript` support for record-time paste target capture). Rendering lives in the `Indicator*` files below — the AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |

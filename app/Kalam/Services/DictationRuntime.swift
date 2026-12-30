@@ -207,6 +207,7 @@ final class DictationRuntime {
         static let earlyCaptureLimitSeconds = 60
         static let earlyCaptureLimitSamples = earlyCaptureLimitSeconds * 16_000
 
+        let securityEpoch: UInt64
         let id = SessionID()
         var diagnosticMode: SessionDiagnostics.Mode = .live
         let pressedAt: ContinuousClock.Instant
@@ -244,8 +245,10 @@ final class DictationRuntime {
         init(
             pressedAt: ContinuousClock.Instant,
             defaults: UserDefaults = .standard,
+            securityEpoch: UInt64,
             screenVocabularyGeneration: UInt64 = 0
         ) {
+            self.securityEpoch = securityEpoch
             self.pressedAt = pressedAt
             self.screenVocabularyGeneration = screenVocabularyGeneration
             self.settings = SessionSettings(defaults: defaults)
@@ -335,57 +338,7 @@ final class DictationRuntime {
     /// independent of transcription and can outlive the current lifecycle.
     private var drainingSession: Session?
     private var pendingPreservation: Session?
-    private var heldTranscript: PasteService.HeldTranscript?
-    private var heldDeliveryTask: Task<Void, Never>?
-    private var heldDeliveryID: UUID?
-    private var pendingHeldNotice = false
-    private var heldTranscriptGeneration: UInt64 = 0
-    private var heldExpiryTask: Task<Void, Never>?
-    private let heldExpiryCancelHandle = HeldTaskCancelHandle()
-    private let heldObserverBag = HeldObserverBag()
-    private let heldTranscriptTimeout: Duration
-    private let heldTranscriptSleep: @Sendable (Duration) async throws -> Void
-    private let distributedNotificationCenter: NotificationCenter
-    private let workspaceNotificationCenter: NotificationCenter
-
-    private final class HeldTaskCancelHandle: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: Task<Void, Never>?
-
-        func replace(with newTask: Task<Void, Never>?) {
-            let previous: Task<Void, Never>?
-            lock.lock()
-            previous = task
-            task = newTask
-            lock.unlock()
-            previous?.cancel()
-        }
-
-        func cancel() {
-            replace(with: nil)
-        }
-    }
-
-    private final class HeldObserverBag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
-
-        func add(_ token: NSObjectProtocol, to center: NotificationCenter) {
-            lock.lock()
-            tokens.append((center, token))
-            lock.unlock()
-        }
-
-        func removeAll() {
-            lock.lock()
-            let current = tokens
-            tokens.removeAll()
-            lock.unlock()
-            for (center, token) in current {
-                center.removeObserver(token)
-            }
-        }
-    }
+    private let vault: HeldTranscriptVault
 
     private var isRecording: Bool { pttState.isRecording }
     private enum PreparationState { case preparing, ready, failed }
@@ -440,24 +393,18 @@ final class DictationRuntime {
         self.screenVocabularyWorker = screenVocabularyWorker
         self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
-        self.heldTranscriptTimeout = heldTranscriptTimeout
-        self.heldTranscriptSleep = heldTranscriptSleep ?? { duration in
-            try await ContinuousClock().sleep(for: duration)
-        }
-        self.distributedNotificationCenter = distributedNotificationCenter
-        self.workspaceNotificationCenter = workspaceNotificationCenter
+        vault = HeldTranscriptVault(distributed: distributedNotificationCenter, workspace: workspaceNotificationCenter,
+                                    timeout: heldTranscriptTimeout, sleep: heldTranscriptSleep)
         self.defaults = defaults
         self.dictionaryEngine = dictionaryEngine
-        startHeldTranscriptObservers()
+        vault.onBoundary = { [weak self] in self?.discardAtSecurityBoundary($0) }
+        vault.onExpire = { [weak self] in
+            self?.clearHeldTranscript(reason: .inactivityTimeout, clearPendingPreservation: false)
+        }
     }
 
-    deinit {
-        heldObserverBag.removeAll()
-        heldExpiryCancelHandle.cancel()
-    }
-
-    var hasHeldTranscript: Bool { heldTranscript != nil }
-    var heldTranscriptDestinationName: String? { heldTranscript?.destination?.name }
+    var hasHeldTranscript: Bool { vault.heldTranscript != nil }
+    var heldTranscriptDestinationName: String? { vault.heldTranscript?.destination?.name }
 
     func prepareForLaunch() {
         prepareRecordingChime()
@@ -533,7 +480,7 @@ final class DictationRuntime {
         pendingPreservation?.transcriptionTask?.cancel()
         pendingPreservation?.committedText = nil
         pendingPreservation = nil
-        heldDeliveryTask?.cancel()
+        vault.heldDeliveryTask?.cancel()
         cancelSpeculativeASR(activeSession)
         stopRecordingDucking(activeSession)
         activeSession?.transcriptionTask?.cancel()
@@ -546,7 +493,7 @@ final class DictationRuntime {
         drainingSession?.backup?.terminate()
         audio.discardBufferedCapture()
         clearHeldTranscript(reason: .terminated, clearPendingPreservation: true)
-        stopHeldTranscriptObservers()
+        vault.stopHeldTranscriptObservers()
         cancelMicStallWatchdog(activeSession)
         activeSession = nil
         audioMonitor?.stop()
@@ -786,7 +733,7 @@ final class DictationRuntime {
         }
         if isRecording, let session = activeSession {
             cancelMicStallWatchdog(session)
-            // K-52: heldTranscript survives — same never-destroyed policy as
+            // K-52: vault.heldTranscript survives — same never-destroyed policy as
             // Escape (a parked transcript is a settled session's).
             discardRecordingAudio(session)
         }
@@ -797,7 +744,7 @@ final class DictationRuntime {
         syncAppNapActivity()
         activeSession?.overlayWatchdogTask?.cancel()
         activeSession = nil
-        pendingHeldNotice = false
+        vault.pendingHeldNotice = false
         // wake handler PTT field reset: abandon (recordingDidStop + flag clear), NOT
         // resetForConfigurationChange — the latter keeps isRecording == true,
         // so the first post-wake keypress acted as a STOP on a junk clip.
@@ -1132,6 +1079,7 @@ final class DictationRuntime {
         return Session(
             pressedAt: pressedAt,
             defaults: defaults,
+            securityEpoch: vault.securityEpoch,
             screenVocabularyGeneration: nextScreenVocabularyGeneration
         )
     }
@@ -1254,7 +1202,7 @@ final class DictationRuntime {
         if hasCommittedText { return }
         if let message {
             overlay.showError(message, action: action, autoHideAfter: 4.0)
-        } else if let heldTranscript {
+        } else if let heldTranscript = vault.heldTranscript {
             showHeldTranscript(heldTranscript)
         } else {
             overlay.hide()
@@ -1367,7 +1315,7 @@ final class DictationRuntime {
             self.lifecycle = .idle
             self.activeSession = nil
             self.syncAppNapActivity()
-            self.pendingHeldNotice = false
+            self.vault.pendingHeldNotice = false
             self.pttState.abandonActiveSession()
         }
     }
@@ -2149,6 +2097,7 @@ final class DictationRuntime {
         heldProtectedLeadingWords: Set<String>? = nil,
         metrics: PasteService.PasteMetricsCollector? = nil
     ) async -> InteractionStageMetrics.Outcome {
+        let epoch = vault.securityEpoch
         // A late callback may run outside the task cancelled at a security boundary.
         guard lifecycle == .inserting(session: stopSessionID), !Task.isCancelled else { return .cancelled }
         do {
@@ -2204,7 +2153,7 @@ final class DictationRuntime {
                     metrics: metrics
                 )
             }
-            if heldTranscript?.session == stopSessionID {
+            if vault.heldTranscript?.session == stopSessionID {
                 clearHeldTranscript(reason: .delivered, clearPendingPreservation: false)
                 // Delivery may have completed before Escape was observed.
                 if lifecycle == .done(session: stopSessionID, outcome: .held) {
@@ -2229,13 +2178,13 @@ final class DictationRuntime {
                 protectedLeadingWords: heldProtectedLeadingWords ?? protectedLeadingWords
             )
             if lifecycle == .inserting(session: stopSessionID), !Task.isCancelled {
-                setHeldTranscript(held)
+                guard setHeldTranscript(held, epoch: epoch) else { return .cancelled }
                 dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .held), context: "paste-held")
                 showHeldTranscript(held)
-            } else if unconfirmed, heldTranscript?.session == stopSessionID {
+            } else if unconfirmed, vault.heldTranscript?.session == stopSessionID {
                 // A write may already have happened. Keep the held
                 // transcript and warn before the user explicitly retries.
-                setHeldTranscript(held)
+                guard setHeldTranscript(held, epoch: epoch) else { return .cancelled }
                 if lifecycle.phase == nil { showHeldTranscript(held) }
             }
             let reason = holdReason?.logName ?? "pasteFailed"
@@ -2423,56 +2372,21 @@ final class DictationRuntime {
         let protected = session.processing?.postProcessor.protectedLeadingWords
             ?? session.fallbackPostProcessor?.protectedLeadingWords
             ?? []
-        setHeldTranscript(
+        guard setHeldTranscript(
             PasteService.HeldTranscript(
                 session: session.id,
                 text: text,
                 destination: session.destination,
                 protectedLeadingWords: protected
-            )
-        )
-        if notice != .never { pendingHeldNotice = true }
+            ), epoch: session.securityEpoch
+        ) else { return }
+        if notice != .never { vault.pendingHeldNotice = true }
     }
 
-    private func setHeldTranscript(_ held: PasteService.HeldTranscript) {
-        if let existing = heldTranscript, existing.session != held.session {
-            heldDeliveryTask?.cancel()
-            heldDeliveryTask = nil
-        }
-        heldTranscriptGeneration &+= 1
-        heldTranscript = held
-        scheduleHeldTranscriptExpiry()
+    private func setHeldTranscript(_ held: PasteService.HeldTranscript, epoch: UInt64) -> Bool {
+        guard vault.park(held, afterSecurityEpoch: epoch) else { return false }
         ui?.heldTranscriptStateChanged()
-    }
-
-    private func scheduleHeldTranscriptExpiry() {
-        cancelHeldTranscriptExpiry()
-        guard heldTranscript != nil else { return }
-        let generation = heldTranscriptGeneration
-        let timeout = heldTranscriptTimeout
-        let sleep = heldTranscriptSleep
-        let task = Task { [weak self] in
-            do {
-                try await sleep(timeout)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.expireHeldTranscriptIfCurrent(generation: generation)
-        }
-        heldExpiryTask = task
-        heldExpiryCancelHandle.replace(with: task)
-    }
-
-    private func cancelHeldTranscriptExpiry() {
-        heldExpiryTask?.cancel()
-        heldExpiryTask = nil
-        heldExpiryCancelHandle.cancel()
-    }
-
-    private func expireHeldTranscriptIfCurrent(generation: UInt64) {
-        guard heldTranscriptGeneration == generation, heldTranscript != nil else { return }
-        clearHeldTranscript(reason: .inactivityTimeout, clearPendingPreservation: false)
+        return true
     }
 
     private func clearHeldTranscript(
@@ -2480,20 +2394,11 @@ final class DictationRuntime {
         clearPendingPreservation: Bool,
         cancelDeliveryTask: Bool = true
     ) {
-        let hadHeld = heldTranscript != nil
+        let hadHeld = vault.heldTranscript != nil
         let hadPendingPreservation = clearPendingPreservation && pendingPreservation != nil
-        let hadDelivery = cancelDeliveryTask && heldDeliveryTask != nil
+        let hadDelivery = cancelDeliveryTask && vault.heldDeliveryTask != nil
 
-        cancelHeldTranscriptExpiry()
-        if heldTranscript != nil {
-            heldTranscriptGeneration &+= 1
-            heldTranscript = nil
-        }
-        if cancelDeliveryTask {
-            heldDeliveryTask?.cancel()
-            heldDeliveryTask = nil
-        }
-        pendingHeldNotice = false
+        vault.clear(cancelDeliveryTask: cancelDeliveryTask)
         if clearPendingPreservation {
             pendingPreservation?.transcriptionTask?.cancel()
             pendingPreservation = nil
@@ -2526,53 +2431,10 @@ final class DictationRuntime {
         clearHeldTranscript(reason: reason, clearPendingPreservation: true)
     }
 
-    private func startHeldTranscriptObservers() {
-        stopHeldTranscriptObservers()
-        registerHeldLifetimeObserver(
-            center: distributedNotificationCenter,
-            name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
-            reason: .screenLocked
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.willSleepNotification,
-            reason: .systemWillSleep
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.screensDidSleepNotification,
-            reason: .screensDidSleep
-        )
-        registerHeldLifetimeObserver(
-            center: workspaceNotificationCenter,
-            name: NSWorkspace.sessionDidResignActiveNotification,
-            reason: .sessionResigned
-        )
-    }
-
-    private func registerHeldLifetimeObserver(
-        center: NotificationCenter,
-        name: Notification.Name,
-        reason: SessionRecoveryPolicy.HeldTranscriptLifetime.ClearReason
-    ) {
-        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.discardAtSecurityBoundary(reason) }
-            } else {
-                Task { @MainActor [weak self] in self?.discardAtSecurityBoundary(reason) }
-            }
-        }
-        heldObserverBag.add(token, to: center)
-    }
-
-    private func stopHeldTranscriptObservers() {
-        heldObserverBag.removeAll()
-    }
-
     private func settlePendingHeldNotice() {
-        guard pendingHeldNotice, lifecycle.phase == nil else { return }
-        pendingHeldNotice = false
-        if let heldTranscript { showHeldTranscript(heldTranscript) }
+        guard vault.pendingHeldNotice, lifecycle.phase == nil else { return }
+        vault.pendingHeldNotice = false
+        if let heldTranscript = vault.heldTranscript { showHeldTranscript(heldTranscript) }
     }
 
     private func showHeldTranscript(_ held: PasteService.HeldTranscript) {
@@ -2602,35 +2464,31 @@ final class DictationRuntime {
     }
 
     func pasteHeldTranscript() {
-        guard let held = heldTranscript, heldDeliveryTask == nil else { return }
-        cancelHeldTranscriptExpiry()
+        guard let held = vault.heldTranscript, vault.heldDeliveryTask == nil else { return }
+        vault.cancelHeldTranscriptExpiry()
         let deliveryID = UUID()
-        heldDeliveryID = deliveryID
-        heldDeliveryTask = Task { @MainActor [weak self] in
+        vault.heldDeliveryID = deliveryID
+        vault.heldDeliveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.heldDeliveryID == deliveryID {
-                    self.heldDeliveryTask = nil
-                    self.heldDeliveryID = nil
+                if self.vault.heldDeliveryID == deliveryID {
+                    self.vault.heldDeliveryTask = nil
+                    self.vault.heldDeliveryID = nil
                 }
             }
             do {
                 try await held.deliver(using: self.paster, bringToFront: self.bringDestinationToFront) {
-                    self.heldTranscript?.session == held.session
+                    self.vault.heldTranscript?.session == held.session
                 }
-                if self.heldTranscript?.session == held.session {
+                if self.vault.heldTranscript?.session == held.session {
                     self.clearHeldTranscript(reason: .delivered, clearPendingPreservation: false, cancelDeliveryTask: false)
                     if self.lifecycle.phase == nil { self.overlay.hide() }
                     self.scheduleAudioPreparation(after: held.session)
                 }
             } catch {
-                guard self.heldTranscript?.session == held.session else { return }
-                if self.heldTranscript?.holdReason != .deliveryUnconfirmed {
-                    self.heldTranscript?.holdReason = PasteService.HeldTranscript.HoldReason(error: error)
-                }
-                self.heldTranscriptGeneration &+= 1
-                self.scheduleHeldTranscriptExpiry()
-                if let current = self.heldTranscript, self.lifecycle.phase == nil {
+                guard self.vault.heldTranscript?.session == held.session else { return }
+                self.vault.retryFailed(error)
+                if let current = self.vault.heldTranscript, self.lifecycle.phase == nil {
                     self.showHeldTranscript(current)
                 }
             }
@@ -2920,13 +2778,13 @@ extension DictationRuntime {
     }
 
     var overlayMessageForTesting: String { overlay.presentationStateForTesting.presentation.message }
-    var heldDeliveryForTesting: Task<Void, Never>? { heldDeliveryTask }
+    var heldDeliveryForTesting: Task<Void, Never>? { vault.heldDeliveryTask }
     var startWorkForTesting: Task<Void, Never>? { pendingStart?.startTask }
     var earlyPCMForTesting: CapturedPCM? { activeSession?.bufferedPCM }
 
     func setPendingStartForTesting(_ task: Task<Void, Never>, pinnedInput: AudioDeviceID? = nil) {
         pttState.beginPending(.hold)
-        let session = Session(pressedAt: .now, defaults: defaults)
+        let session = Session(pressedAt: .now, defaults: defaults, securityEpoch: vault.securityEpoch)
         session.startTask = task
         session.pinnedInput = pinnedInput
         pendingStart = session
@@ -2970,15 +2828,15 @@ extension DictationRuntime {
 
     var postRollBoundsForTesting: ClosedRange<Int> { SessionSettings(defaults: defaults).postRollBounds }
     var dictationStateForTesting: DictationState { lifecycle }
-    var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
-    var heldTranscriptGenerationForTesting: UInt64 { heldTranscriptGeneration }
+    var heldTranscriptForTesting: PasteService.HeldTranscript? { vault.heldTranscript }
+    var heldTranscriptGenerationForTesting: UInt64 { vault.heldTranscriptGeneration }
     var hasPendingPreservationForTesting: Bool { pendingPreservation != nil }
     var focusCaptureForTesting: Task<Void, Never>? { activeSession?.focusCaptureTask }
     var targetElementForTesting: AXUIElement? { activeSession?.targetElement }
     var hasBufferedAudioForTesting: Bool { audio.hasBufferedAudioForTesting }
 
     func recordHeldTranscriptForTesting(_ held: PasteService.HeldTranscript) {
-        setHeldTranscript(held)
+        _ = setHeldTranscript(held, epoch: vault.securityEpoch)
     }
 
     func beginRecordingFocusCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {
