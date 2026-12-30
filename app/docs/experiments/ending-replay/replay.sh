@@ -21,6 +21,8 @@ baseline=""
 fail_on_regression=0
 no_score=0
 build_only=0
+benchmark=0
+check_sources=0
 
 usage() {
     cat <<'EOF'
@@ -42,7 +44,9 @@ Options:
   --output <file>           CSV output path (default: ./ending-replay-results.csv)
   --baseline <file>         Baseline CSV forwarded to score.py --baseline
   --fail-on-regression      Forward --fail-on-regression to score.py
+  --benchmark               Require id, spoken and written TSV columns and emit extended metrics
   --no-score                Skip running score.py after replay
+  --check-sources           Typecheck shared production Swift sources without DerivedData
   --build-only              Compile the replay binary into a temp dir and exit 0
   -h, --help                Show this help and exit
 EOF
@@ -71,7 +75,9 @@ while [ "$#" -gt 0 ]; do
         --output) require_value "$@"; output="$2"; shift 2 ;;
         --baseline) require_value "$@"; baseline="$2"; shift 2 ;;
         --fail-on-regression) fail_on_regression=1; shift ;;
+        --benchmark) benchmark=1; shift ;;
         --no-score) no_score=1; shift ;;
+        --check-sources) check_sources=1; shift ;;
         --build-only) build_only=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -88,6 +94,39 @@ case "$configuration" in
     Release|Debug) ;;
     *) echo "error: invalid --configuration '$configuration' (expected Release or Debug)" >&2; exit 2 ;;
 esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/kalam-ending-replay.XXXXXXXX")
+tmp_output=""
+cleanup() {
+    rm -rf "$work"
+    if [ -n "$tmp_output" ] && [ -f "$tmp_output" ]; then
+        rm -f "$tmp_output"
+    fi
+}
+trap cleanup EXIT
+
+{
+    echo 'import Darwin'
+    echo 'import Foundation'
+    echo 'enum KalamDiagnosticFlags { static let verboseAudio = false }'
+    sed -n '/^extension Array where Element == Float {$/,/^}$/p; /^struct CaptureStats:/,/^}$/p' \
+        "$app/Kalam/Services/AudioRecorder.swift" "$app/Kalam/Services/AudioCapturePolicy.swift"
+} > "$work/Support.swift"
+
+swift_flags=(-swift-version 6 -O -whole-module-optimization -module-cache-path "$work/cache")
+if [ -n "$target" ]; then
+    swift_flags+=(-target "$target")
+fi
+
+sources=(
+    "$app/Kalam/Services/SilenceTrimmer.swift"
+    "$app/Kalam/Services/SpeechQualityGuard.swift"
+    "$work/Support.swift"
+)
+if [ "$check_sources" -eq 1 ]; then
+    xcrun swiftc "${swift_flags[@]}" -typecheck "${sources[@]}"
+    exit 0
+fi
 
 if [ -z "$derived" ]; then
     echo "error: --derived-data (or KALAM_DERIVED_DATA) is required" >&2
@@ -149,29 +188,6 @@ if [ "$build_only" -eq 0 ]; then
     model_dir=$(cd "$model_dir" && pwd)
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/kalam-ending-replay.XXXXXXXX")
-tmp_output=""
-cleanup() {
-    rm -rf "$work"
-    if [ -n "$tmp_output" ] && [ -f "$tmp_output" ]; then
-        rm -f "$tmp_output"
-    fi
-}
-trap cleanup EXIT
-
-{
-    echo 'import Darwin'
-    echo 'import Foundation'
-    echo 'enum KalamDiagnosticFlags { static let verboseAudio = false }'
-    sed -n '/^extension Array where Element == Float {$/,/^}$/p; /^struct CaptureStats:/,/^}$/p' \
-        "$app/Kalam/Services/AudioRecorder.swift"
-} > "$work/Support.swift"
-
-swift_flags=(-swift-version 6 -O -whole-module-optimization -module-cache-path "$work/cache")
-if [ -n "$target" ]; then
-    swift_flags+=(-target "$target")
-fi
-
 swift_flags+=(-I "$objects")
 if [ -d "$objects/include" ]; then
     swift_flags+=(-I "$objects/include")
@@ -199,10 +215,7 @@ fi
 
 xcrun swiftc "${swift_flags[@]}" "${link_inputs[@]}" \
     -lc++ -framework Accelerate \
-    "$app/Kalam/Services/SilenceTrimmer.swift" \
-    "$app/Kalam/Services/SpeechQualityGuard.swift" \
-    "$work/Support.swift" \
-    "$here/Replay.swift" \
+    "${sources[@]}" "$here/Replay.swift" \
     -o "$work/replay"
 
 if [ "$build_only" -eq 1 ]; then
@@ -219,7 +232,7 @@ fi
 expected_lines=$((1 + 2 * num_clips * (1 + num_cuts)))
 
 tmp_output="${output}.tmp"
-LLVM_PROFILE_FILE=/dev/null "$work/replay" \
+KALAM_REPLAY_BENCHMARK=$benchmark LLVM_PROFILE_FILE=/dev/null "$work/replay" \
     --model-dir "$model_dir" \
     --model-version "$model_version" \
     --original-dir "$original_dir" \

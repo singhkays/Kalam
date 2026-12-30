@@ -30,62 +30,74 @@ Key = Tuple[int, int, int]  # (normalized, clip, cutMs)
 SET_NAMES = {0: "original", 1: "normalized"}
 
 
-def load_results(path: Path) -> Tuple[Dict[Key, Dict[str, int]], List[int], List[int]]:
+def load_results(path: Path, columns=REQUIRED_COLUMNS) -> Tuple[Dict[Key, Dict[str, int]], List[int], List[int]]:
     if not path.is_file():
         raise ValueError(f"results file not found: {path}")
 
     with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None:
-            raise ValueError(f"empty CSV file: {path}")
-        missing = [col for col in REQUIRED_COLUMNS if col not in reader.fieldnames]
+        reader = csv.DictReader(handle, strict=True)
+        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError(f"empty or duplicate CSV header: {path}")
+        missing = [col for col in columns if col not in reader.fieldnames]
         if missing:
             raise ValueError(f"{path}: missing required columns: {', '.join(missing)}")
 
         data: Dict[Key, Dict[str, int]] = {}
         for line_no, raw in enumerate(reader, start=2):
+            if None in raw or None in raw.values():
+                raise ValueError(f"invalid row width at line {line_no}")
             row: Dict[str, int] = {}
-            for col in REQUIRED_COLUMNS:
+            for col in columns:
                 val = raw.get(col)
                 if val is None or val.strip() == "":
                     raise ValueError(f"{path}:{line_no}: empty value for column '{col}'")
                 try:
                     row[col] = int(val)
                 except ValueError as exc:
-                    raise ValueError(f"{path}:{line_no}: non-integer value for '{col}': {val!r}") from exc
-            if row["normalized"] not in SET_NAMES:
-                raise ValueError(
-                    f"{path}:{line_no}: invalid normalized flag {row['normalized']} (expected 0 or 1)"
-                )
-            key = (row["normalized"], row["clip"], row["cutMs"])
-            if key in data:
-                raise ValueError(f"{path}:{line_no}: duplicate row for key {key}")
-            data[key] = row
+                    raise ValueError(f"{path}:{line_no}: non-integer value for '{col}'") from exc
+            add_row(data, row, line_no)
+    return validate_matrix(data)
 
+
+def add_row(data, row, line_no):
+    if (any(type(value) is not int or value < 0 for value in row.values())
+            or not row["clip"] or not row["refWords"]
+            or any(row[key] > 1 for key in ("normalized", "last", "last3", "identical"))):
+        raise ValueError(f"invalid metric at row {line_no}")
+    key = (row["normalized"], row["clip"], row["cutMs"])
+    if key in data:
+        raise ValueError(f"duplicate row for key {key}")
+    data[key] = row
+
+
+def validate_matrix(data):
     if not data:
-        raise ValueError(f"{path}: no data rows found")
+        raise ValueError("no data rows found")
 
     present_sets = sorted({k[0] for k in data})
     if present_sets != [0, 1]:
-        raise ValueError(f"{path}: both fixture sets (normalized=0 and normalized=1) are required, got {present_sets}")
+        raise ValueError(f"both fixture sets (normalized=0 and normalized=1) are required, got {present_sets}")
 
     clips_by_set = {s: sorted({k[1] for k in data if k[0] == s}) for s in (0, 1)}
     if clips_by_set[0] != clips_by_set[1]:
-        raise ValueError(f"{path}: original and normalized fixture sets have mismatched clip sets")
+        raise ValueError("original and normalized fixture sets have mismatched clip sets")
 
     cuts_by_set = {s: sorted({k[2] for k in data if k[0] == s}) for s in (0, 1)}
     if cuts_by_set[0] != cuts_by_set[1]:
-        raise ValueError(f"{path}: original and normalized fixture sets have mismatched cut offsets")
+        raise ValueError("original and normalized fixture sets have mismatched cut offsets")
 
     clips = clips_by_set[0]
     cuts = cuts_by_set[0]
     if 0 not in cuts:
-        raise ValueError(f"{path}: missing required cutMs=0 full-length control")
+        raise ValueError("missing required cutMs=0 full-length control")
 
     expected_count = 2 * len(clips) * len(cuts)
     if len(data) != expected_count:
-        raise ValueError(f"{path}: incomplete matrix (got {len(data)} rows, expected {expected_count})")
+        raise ValueError(f"incomplete matrix (got {len(data)} rows, expected {expected_count})")
 
+    for (_, clip, _), row in data.items():
+        if row["refWords"] != data[0, clip, 0]["refWords"]:
+            raise ValueError("reference lengths must match across cuts and levels")
     return data, clips, cuts
 
 
@@ -157,6 +169,9 @@ def print_baseline_comparison(
 ) -> List[Tuple[int, int, int, int, int]]:
     if set(candidate.keys()) != set(baseline.keys()):
         raise ValueError("baseline and candidate CSVs have mismatched (normalized, clip, cutMs) keys")
+
+    if any(row["refWords"] != baseline[key]["refWords"] for key, row in candidate.items()):
+        raise ValueError("baseline and candidate reference lengths differ")
 
     print("\npaired comparison (candidate - baseline):")
     print("set cut dErrors dWER% dFinal dLast3 dMedianMS newlyLostFinal newlyGainedFinal")
@@ -243,6 +258,9 @@ def main(argv: List[str] | None = None) -> int:
         if args.baseline:
             baseline, _, _ = load_results(Path(args.baseline))
             newly_lost_final = print_baseline_comparison(candidate, baseline, clips, cuts)
+    except (csv.Error, UnicodeError, OSError, OverflowError):
+        print("error: cannot read or score CSV", file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

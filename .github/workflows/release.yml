@@ -46,6 +46,7 @@ jobs:
         run: |
           python3 -B scripts/test-parakeet-smoke.py
           python3 -B scripts/test-release.py
+          python3 -B -m unittest discover -s app/docs/experiments/ending-replay
 
       - name: Run Xcode tests
         run: ./scripts/ci-xcode-tests.sh
