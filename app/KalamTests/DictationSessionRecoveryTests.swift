@@ -4,6 +4,18 @@ import XCTest
 
 @MainActor
 final class DictationSessionRecoveryTests: XCTestCase {
+    func testRejectedSecondResultCannotRedirectCommittedRecovery() {
+        let runtime = DictationRuntime()
+        let session = runtime.beginDictationForTesting(phase: .transcribing)
+        let original = PasteService.Destination(pid: 42, name: "Original", isAlive: { true })
+        let other = PasteService.Destination(pid: 43, name: "Other", isAlive: { true })
+        XCTAssertTrue(runtime.acceptTranscribedText("first", session: session, destination: original))
+        XCTAssertFalse(runtime.acceptTranscribedText("late", session: session, destination: other))
+        _ = runtime.beginDictationForTesting(phase: .recording(locked: false))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "first")
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.destination?.pid, original.pid)
+    }
+
     func testReplacingPendingPreservationCancelsOldWork() {
         let runtime = DictationRuntime()
         let a = runtime.beginDictationForTesting(phase: .transcribing)
