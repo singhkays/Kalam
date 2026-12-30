@@ -208,6 +208,7 @@ final class DictationRuntime {
         static let earlyCaptureLimitSamples = earlyCaptureLimitSeconds * 16_000
 
         let id = SessionID()
+        var diagnosticMode: SessionDiagnostics.Mode = .live
         let pressedAt: ContinuousClock.Instant
         var startProbe: RecordingStartLatencyProbe?
         var destination: PasteService.Destination?
@@ -274,8 +275,9 @@ final class DictationRuntime {
     private struct DrainedCapture {
         let stats: CaptureStats
         let timing: SessionTimingSnapshot
-        let postRollSNR: Float
+        let diagnostics: SessionDiagnostics
         let expectedMs: Int
+        var postRollSNR: Float { diagnostics.snr }
     }
 
     /// Reads settings at their existing pipeline stages. A stage that starts
@@ -1431,7 +1433,17 @@ final class DictationRuntime {
             session.drainedCapture = DrainedCapture(
                 stats: source.lastCaptureStats,
                 timing: source.lastSessionTiming,
-                postRollSNR: source.lastPostRollSNR, expectedMs: expectedMs
+                diagnostics: SessionDiagnostics(
+                    attempt: session.id,
+                    path: source !== self.audio ? .backup : (interruptedByDeviceChange ? .interrupted : .primary),
+                    mode: session.diagnosticMode,
+                    startedWhileLoading: session.startedWhileLoading,
+                    speculationEnabled: settings.speculativeASREnabled,
+                    policy: config?.extensionPolicy ?? .fixed,
+                    recorderSNR: source.lastPostRollSNR,
+                    recorderDiagnostics: source.lastPostRollDiagnostics
+                ),
+                expectedMs: expectedMs
             )
             trace?.mark { $0.delivered = .now }
             return pcm
@@ -1538,7 +1550,7 @@ final class DictationRuntime {
                 }
             }
             let totalMs = elapsedMs(from: pttUp, to: .now)
-            let postRollDiagnostics = self.audio.lastPostRollDiagnostics
+            let postRollDiagnostics = session.drainedCapture?.diagnostics.postRoll ?? .empty
             let specReason = session.speculativeASR?.lastDiagnosticReason ?? .off
             let specDetailDb = session.speculativeASR?.lastDetailDb ?? -120
             let metrics = InteractionStageMetrics(
