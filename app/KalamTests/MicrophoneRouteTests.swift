@@ -3,6 +3,28 @@ import XCTest
 @testable import Kalam_test
 
 final class MicrophoneRouteTests: XCTestCase {
+    @MainActor
+    func testPrepareCannotReplaceAnActiveInput() async {
+        let first = TestMicrophone(), second = TestMicrophone()
+        let recorder = AudioRecorder(
+            makeInput: { _, _ in first.preparations == 0 ? first : second },
+            microphoneAuthorization: { .authorized }, transportTag: { _ in "usb" }
+        )
+        recorder.selectInputForTesting(97, transport: "usb")
+        let result = await recorder.startCollectingBounded(deadline: .now + .seconds(2)) { true }
+        XCTAssertEqual(result, .started)
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 122))
+        XCTAssertEqual(second.preparations, 0)
+        XCTAssertTrue(recorder.captureEngineIsRunning)
+        XCTAssertEqual(recorder.captureInputDeviceID, 97)
+        _ = recorder.finishStop(expectedGeneration: recorder.captureGeneration)
+        let stopped = await recorder.waitForStartSlot(until: .now + .seconds(2))
+        XCTAssertTrue(stopped)
+        XCTAssertNoThrow(try recorder.prepareForTesting(preferredInputDeviceID: 122))
+        XCTAssertEqual(first.disposals, 1)
+        XCTAssertEqual(second.preparations, 1)
+    }
+
     func testAutoAggregateExcludedEvenWithoutRecognizableName() {
         XCTAssertTrue(AudioDeviceDebug.isLikelyVirtualOrAggregate(
             uid: "anonymous", name: "Test", transportType: kAudioDeviceTransportTypeAutoAggregate

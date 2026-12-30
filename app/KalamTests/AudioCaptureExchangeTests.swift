@@ -944,7 +944,7 @@ final class AudioCaptureExchangeTests: XCTestCase {
         let genA = recorder.captureGeneration
         XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 16_000, frames: 1024)))
 
-        let samplesA = recorder.finishStop(expectedGeneration: genA, deferEngineStop: true)
+        let samplesA = recorder.finishStop(expectedGeneration: genA)
         XCTAssertEqual(samplesA.count, 1024)
         XCTAssertGreaterThan(recorder.lastCaptureStats.nonZeroCount, 0)
 
@@ -953,9 +953,9 @@ final class AudioCaptureExchangeTests: XCTestCase {
         let genB = recorder.captureGeneration
         XCTAssertNotEqual(genA, genB)
         XCTAssertTrue(recorder.process(buffer: makeSyntheticBuffer(sampleRate: 16_000, frames: 512)))
-        XCTAssertTrue(recorder.finishStop(expectedGeneration: genA, deferEngineStop: true).isEmpty)
+        XCTAssertTrue(recorder.finishStop(expectedGeneration: genA).isEmpty)
 
-        let samplesB = recorder.finishStop(expectedGeneration: genB, deferEngineStop: true)
+        let samplesB = recorder.finishStop(expectedGeneration: genB)
         XCTAssertEqual(samplesB.count, 512)
     }
 
