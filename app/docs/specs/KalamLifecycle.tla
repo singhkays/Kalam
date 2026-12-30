@@ -15,13 +15,12 @@ VARIABLES
     engineRunning,           \* AudioRecorder AVAudioEngine.isRunning
     startInFlight,           \* AudioRecorder bounded off-main start in flight
     stopInFlight,            \* AppDelegate.recordingStopTask in flight (post-roll + finishStop)
-    warmPoolRecordingActive, \* WarmEnginePool._isRecordingActive gate
     escapeMonitorInstalled   \* AppDelegate local/global Escape monitors installed
 
 vars == <<
     lifecycle, pttState, overlayVis, overlayGen, hideGen, staleFadePending,
     presentedState, animationsActive, engineRunning, startInFlight,
-    stopInFlight, warmPoolRecordingActive, escapeMonitorInstalled
+    stopInFlight, escapeMonitorInstalled
 >>
 
 RestingLifecycles == {"idle", "done", "cancelled", "failed"}
@@ -39,7 +38,6 @@ TypeOK ==
     /\ engineRunning \in BOOLEAN
     /\ startInFlight \in BOOLEAN
     /\ stopInFlight \in BOOLEAN
-    /\ warmPoolRecordingActive \in BOOLEAN
     /\ escapeMonitorInstalled \in BOOLEAN
 
 Init ==
@@ -54,7 +52,6 @@ Init ==
     /\ engineRunning = FALSE
     /\ startInFlight = FALSE
     /\ stopInFlight = FALSE
-    /\ warmPoolRecordingActive = FALSE
     /\ escapeMonitorInstalled = FALSE
 
 (* Helper expressions for overlay transitions *)
@@ -91,16 +88,15 @@ KeyDown ==
     /\ UNCHANGED <<
         lifecycle, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, startInFlight,
-        stopInFlight, warmPoolRecordingActive
+        stopInFlight
     >>
 
-(* 2. Pending start claims warmPool gate & begins off-main engine start once prior stop finishes *)
+(* 2. Pending start begins off-main engine start once prior stop finishes *)
 BeginBoundedStart ==
     /\ pttState = "pending"
     /\ ~startInFlight
     /\ ~stopInFlight
     /\ startInFlight' = TRUE
-    /\ warmPoolRecordingActive' = TRUE
     /\ UNCHANGED <<
         lifecycle, pttState, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, stopInFlight,
@@ -116,7 +112,7 @@ StartSucceeded ==
     /\ pttState' = "recording"
     /\ lifecycle' = "recording"
     /\ ShowOverlay("recording")
-    /\ UNCHANGED <<stopInFlight, warmPoolRecordingActive, escapeMonitorInstalled>>
+    /\ UNCHANGED <<stopInFlight, escapeMonitorInstalled>>
 
 (* 4. Bounded start fails, times out, or is abandoned/rolled back before commit *)
 StartFailedOrAbandoned ==
@@ -125,7 +121,6 @@ StartFailedOrAbandoned ==
     /\ engineRunning' = FALSE
     /\ pttState' = "idle"
     /\ escapeMonitorInstalled' = FALSE
-    /\ warmPoolRecordingActive' = stopInFlight
     /\ \/ ShowOverlay("infoError")
        \/ UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
     /\ UNCHANGED <<lifecycle, stopInFlight>>
@@ -135,7 +130,6 @@ KeyUpDuringPending ==
     /\ pttState = "pending"
     /\ pttState' = "idle"
     /\ escapeMonitorInstalled' = FALSE
-    /\ warmPoolRecordingActive' = (startInFlight \/ stopInFlight)
     /\ UNCHANGED <<
         lifecycle, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, startInFlight,
@@ -151,15 +145,14 @@ KeyUpRecording ==
     /\ lifecycle' = "finalizing"
     /\ stopInFlight' = TRUE
     /\ ShowOverlay("transcribing")
-    /\ UNCHANGED <<engineRunning, startInFlight, warmPoolRecordingActive>>
+    /\ UNCHANGED <<engineRunning, startInFlight>>
 
-(* 6. Post-roll + finishStop completes: stops engine, releases warmPool only if no pending/active start *)
+(* 6. Post-roll + finishStop completes: stops engine *)
 StopCompletedDelivered ==
     /\ stopInFlight
     /\ lifecycle = "finalizing"
     /\ stopInFlight' = FALSE
     /\ engineRunning' = FALSE
-    /\ warmPoolRecordingActive' = (pttState # "idle")
     /\ lifecycle' = "transcribing"
     /\ UNCHANGED <<
         pttState, overlayVis, overlayGen, hideGen, staleFadePending,
@@ -171,7 +164,6 @@ StopCompletedEmpty ==
     /\ lifecycle = "finalizing"
     /\ stopInFlight' = FALSE
     /\ engineRunning' = FALSE
-    /\ warmPoolRecordingActive' = (pttState # "idle")
     /\ lifecycle' = "done"
     /\ ShowOverlay("infoError")
     /\ UNCHANGED <<pttState, startInFlight, escapeMonitorInstalled>>
@@ -181,7 +173,6 @@ CancelStopCompleted ==
     /\ lifecycle \in {"cancelled", "idle"}
     /\ stopInFlight' = FALSE
     /\ engineRunning' = FALSE
-    /\ warmPoolRecordingActive' = (pttState # "idle")
     /\ IF lifecycle = "cancelled" THEN
            ShowOverlay("infoError")
        ELSE
@@ -195,7 +186,7 @@ ASRDelivered ==
     /\ UNCHANGED <<
         pttState, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, startInFlight,
-        stopInFlight, warmPoolRecordingActive, escapeMonitorInstalled
+        stopInFlight, escapeMonitorInstalled
     >>
 
 ASREmptyOrFailed ==
@@ -204,7 +195,7 @@ ASREmptyOrFailed ==
     /\ ShowOverlay("infoError")
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
-        warmPoolRecordingActive, escapeMonitorInstalled
+        escapeMonitorInstalled
     >>
 
 (* 8. Paste outcome *)
@@ -214,7 +205,7 @@ PasteSucceeded ==
     /\ BeginHideOverlay
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
-        warmPoolRecordingActive, escapeMonitorInstalled
+        escapeMonitorInstalled
     >>
 
 PasteHeldOrError ==
@@ -223,7 +214,7 @@ PasteHeldOrError ==
     /\ ShowOverlay("held")
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
-        warmPoolRecordingActive, escapeMonitorInstalled
+        escapeMonitorInstalled
     >>
 
 (* 9. Escape pressed while Esc monitor is active (pending or recording) *)
@@ -239,7 +230,7 @@ EscPressed ==
             /\ UNCHANGED <<
                  overlayVis, overlayGen, hideGen, staleFadePending,
                  presentedState, animationsActive, engineRunning,
-                 startInFlight, warmPoolRecordingActive
+                 startInFlight
                >> )
 
 (* 10. System wake clears active/pending session and hides active overlay *)
@@ -251,15 +242,12 @@ SystemWake ==
     /\ lifecycle' = "idle"
     /\ IF lifecycle = "recording" THEN
            /\ stopInFlight' = TRUE
-           /\ warmPoolRecordingActive' = TRUE
            /\ BeginHideOverlay
        ELSE IF lifecycle \notin RestingLifecycles THEN
            /\ stopInFlight' = stopInFlight
-           /\ warmPoolRecordingActive' = (startInFlight \/ stopInFlight)
            /\ BeginHideOverlay
        ELSE
            /\ stopInFlight' = stopInFlight
-           /\ warmPoolRecordingActive' = (startInFlight \/ stopInFlight)
            /\ UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
     /\ UNCHANGED <<engineRunning, startInFlight>>
 
@@ -272,7 +260,7 @@ HideFadeCompleted ==
     /\ UNCHANGED <<
         lifecycle, pttState, overlayGen, hideGen, staleFadePending,
         engineRunning, startInFlight, stopInFlight,
-        warmPoolRecordingActive, escapeMonitorInstalled
+        escapeMonitorInstalled
     >>
 
 StaleHideFadeCompleted ==
@@ -281,7 +269,7 @@ StaleHideFadeCompleted ==
     /\ UNCHANGED <<
         lifecycle, pttState, overlayVis, overlayGen, hideGen,
         presentedState, animationsActive, engineRunning, startInFlight,
-        stopInFlight, warmPoolRecordingActive, escapeMonitorInstalled
+        stopInFlight, escapeMonitorInstalled
     >>
 
 AutoHideFired ==
@@ -290,7 +278,7 @@ AutoHideFired ==
     /\ BeginHideOverlay
     /\ UNCHANGED <<
         lifecycle, pttState, engineRunning, startInFlight, stopInFlight,
-        warmPoolRecordingActive, escapeMonitorInstalled
+        escapeMonitorInstalled
     >>
 
 Next ==
@@ -339,14 +327,10 @@ RecordingVisibleInvariant ==
 NoAudioOverlapInvariant ==
     ~(startInFlight /\ stopInFlight)
 
-\* 4. WarmEnginePool recording gate stays active across start, recording, and stop
-WarmPoolGateInvariant ==
-    (startInFlight \/ lifecycle = "recording" \/ stopInFlight) => warmPoolRecordingActive
-
-\* 5. Resting idle system holds no running engine, pool gate, or global Esc monitor
+\* 5. Resting idle system holds no running engine or global Esc monitor
 IdleResourcesReleasedInvariant ==
     (lifecycle \in RestingLifecycles /\ ~startInFlight /\ ~stopInFlight /\ pttState = "idle")
-        => (~engineRunning /\ ~warmPoolRecordingActive /\ ~escapeMonitorInstalled)
+        => (~engineRunning /\ ~escapeMonitorInstalled)
 
 (* === Liveness Property === *)
 \* Once the system reaches a resting lifecycle with no active audio work, it eventually settles quietly

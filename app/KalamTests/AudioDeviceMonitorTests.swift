@@ -7,6 +7,23 @@ import XCTest
 // monitor is MainActor-isolated (dictionary data-loss edge cases pattern).
 @MainActor
 final class AudioDeviceMonitorTests: XCTestCase {
+    func testLiveDeviceChurnSoak() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KALAM_DEVICE_CHURN_SOAK"] == "1",
+                          "Opt in and disconnect/reconnect an input twice over 60 seconds.")
+        let monitor = AudioDeviceMonitor()
+        var events = 0
+        var topologies = Set<Set<String>>()
+        func sample() {
+            topologies.insert(Set(MicrophoneDeviceService.availableInputDevices().map(\.uid)))
+        }
+        sample()
+        monitor.start(onDeviceChange: { events += 1; sample() }, onWake: {})
+        defer { monitor.stop() }
+        for _ in 0..<120 { try await Task.sleep(for: .milliseconds(500)) }
+        XCTAssertGreaterThanOrEqual(events, 4)
+        XCTAssertGreaterThanOrEqual(topologies.count, 2)
+    }
+
     func testListenerFromStoppedGenerationCannotRefreshReplacement() async {
         var listener: AudioObjectPropertyListenerBlock?
         let monitor = AudioDeviceMonitor(debounceInterval: 0, properties: .init(

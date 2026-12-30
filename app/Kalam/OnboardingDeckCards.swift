@@ -697,7 +697,7 @@ struct OnboardingDeckCards: View {
         if case .partialDownload(let expectedPath, let missing, let total, _, _) = controller.modelSetupPresentationState {
             let folderName = (expectedPath as NSString).lastPathComponent
             OnboardingManifestPanel(
-                title: "Folder found, \(total - missing.count) of \(total) files short",
+                title: "Folder found, \(missing.count) of \(total) files missing",
                 statusTag: "incomplete",
                 tagTone: .warning,
                 entries: ModelSetupSupport.requiredModelFiles(for: controller.snapshot.selectedModelVersion)
@@ -763,6 +763,7 @@ private struct HotkeyCardContent: View {
                         selection: activationModeBinding,
                         options: PTTActivationMode.allCases.map { ($0, $0.displayName) }
                     )
+                    .accessibilityLabel("Activation mode")
                 }
             }
         } footer: {

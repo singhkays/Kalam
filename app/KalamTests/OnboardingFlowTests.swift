@@ -3,6 +3,19 @@ import XCTest
 @testable import Kalam_test
 
 final class OnboardingFlowTests: XCTestCase {
+    func testClearingPrioritySurvivesRefresh() {
+        let empty = MicrophonePriorityConfiguration(priorityUIDs: [], knownDeviceNames: [:])
+        MicrophoneDeviceService.normalize(config: empty, available: microphoneFixtures).save(to: defaults)
+        XCTAssertTrue(MicrophonePriorityConfiguration.load(from: defaults).priorityUIDs.isEmpty)
+    }
+
+    @MainActor
+    func testCannotConfirmWithoutPersistingShortcut() {
+        let controller = makeController(saveHotkeyConfiguration: { _ in false })
+        XCTAssertFalse(controller.confirmHotkey())
+    }
+
+
     private var defaults: UserDefaults!
     private var suiteName: String!
 

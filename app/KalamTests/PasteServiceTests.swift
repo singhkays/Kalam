@@ -11,6 +11,36 @@ import XCTest
 /// is never touched.
 @MainActor
 final class PasteServiceTests: XCTestCase {
+    func testFailedClipboardWriteRestoresOnlyAnUnchangedEmptyBoard() async throws {
+        for externalCopy in [false, true] {
+            let board = makeIsolatedPasteboard()
+            board.clearContents()
+            board.setString("original", forType: .string)
+            var s = PasteService.PasteStrategies(activeModifierFlags: { [] })
+            s.isProcessTrusted = { true }
+            s.postUnicodeText = { _ in false }
+            s.postCmdV = { _ in XCTFail("Unexpected paste"); return false }
+            s.pasteboard = board
+            s.resolveFocusedElement = { _ in .failure(AccessibilityFocusResolutionError(reason: "no field")) }
+            s.resolveFocusedElementWithoutDescendantSearch = s.resolveFocusedElement
+            s.frontmostPID = { nil }
+            s.isSecureEventInputEnabled = { false }
+            s.secureInputOwnerPID = { nil }
+            s.writeString = { board, _ in
+                if externalCopy {
+                    board.clearContents()
+                    board.setString("external", forType: .string)
+                }
+                return false
+            }
+            do {
+                try await PasteService(strategies: s).paste("fixture")
+                XCTFail("Write failed")
+            } catch PasteServiceError.pasteExecutionFailed {}
+            XCTAssertEqual(board.string(forType: .string), externalCopy ? "external" : "original")
+        }
+    }
+
     func testDescendantFallbackAfterFirstBurstStopsWithoutReplay() async throws {
         let element = AXUIElementCreateSystemWide()
         var s = makeFailingUnicodeStrategies()
@@ -192,7 +222,7 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), original)
     }
 
-    func testRestoreReturnsOriginalWhenPasteboardUnchanged() {
+    func testRestoreReturnsOriginalWhenPasteboardUnchanged() throws {
         let pasteboard = makeIsolatedPasteboard()
         let original = "original-\(UUID().uuidString)"
         pasteboard.clearContents()
@@ -201,7 +231,7 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0.05))
-        let inserted = service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript-\(UUID().uuidString)")
+        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript-\(UUID().uuidString)", snapshot: snapshot)
         XCTAssertTrue(pasteboard.string(forType: .string)?.hasPrefix("transcript-") == true)
 
         service.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV)
@@ -214,7 +244,7 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), original)
     }
 
-    func testRestoreSkippedWhenUserCopiesNewContent() {
+    func testRestoreSkippedWhenUserCopiesNewContent() throws {
         let pasteboard = makeIsolatedPasteboard()
         pasteboard.clearContents()
         pasteboard.setString("original", forType: .string)
@@ -222,7 +252,7 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0.05))
-        let inserted = service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript")
+        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript", snapshot: snapshot)
 
         // User copies something new before the scheduled restore fires.
         pasteboard.clearContents()
@@ -1804,7 +1834,7 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "keep-me")
     }
 
-    func testRestoreSkippedWhenChangeCountChangedEvenWithIdenticalContent() {
+    func testRestoreSkippedWhenChangeCountChangedEvenWithIdenticalContent() throws {
         let pasteboard = makeIsolatedPasteboard()
         pasteboard.clearContents()
         pasteboard.setString("original", forType: .string)
@@ -1813,7 +1843,7 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0))
-        let inserted = service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "same-text")
+        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "same-text", snapshot: snapshot)
 
         // Another app copies the exact same text, advancing changeCount.
         pasteboard.clearContents()

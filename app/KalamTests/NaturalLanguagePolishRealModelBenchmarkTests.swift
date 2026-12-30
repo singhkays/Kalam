@@ -11,11 +11,8 @@ import XCTest
 /// - Tier B: macOS `say`-synthesized targeted pause-period, proper-noun, date/time/phone,
 ///   and adversarial negative-control `.wav` clips
 ///
-/// Writes a full side-by-side report to `/tmp/kalam-nl-polish-ab-report.txt`.
+/// Set KALAM_NL_POLISH_REPORT to explicitly retain a local comparison report.
 final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
-    private static let reportPath = "/tmp/kalam-nl-polish-ab-report.txt"
-    private static let defaultFluidAudioFixtures = "/Users/k/Library/Developer/Xcode/DerivedData/Kalam-adlopkxbvetmumgmgrzqslldkdrs/SourcePackages/checkouts/FluidAudio/Tests/FluidAudioTests/ASR/Parakeet/SlidingWindow/Fixtures"
-
     private struct Clip {
         let tier: String
         let id: String
@@ -48,7 +45,7 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         if let env = ProcessInfo.processInfo.environment["KALAM_MODEL_LIBRARY"], !env.isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
-        return URL(fileURLWithPath: "/Users/k/Developer/Models", isDirectory: true)
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Developer/Models", isDirectory: true)
     }
 
     func testRealASRPolishABBenchmark() async throws {
@@ -156,8 +153,9 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         }
 
         let report = reportLines.joined(separator: "\n") + "\n"
-        try report.write(toFile: Self.reportPath, atomically: true, encoding: .utf8)
-        print(report)
+        if let path = ProcessInfo.processInfo.environment["KALAM_NL_POLISH_REPORT"], !path.isEmpty {
+            try report.write(toFile: path, atomically: true, encoding: .utf8)
+        }
         XCTAssertGreaterThan(testedModels, 0, "Expected at least one installed ASR model to run.")
     }
 
@@ -172,8 +170,8 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
             clips.append(Clip(tier: "A", id: "dictation_fixture", url: repoFixture, note: "repo TTS fixture"))
         }
 
-        let fluidRootPath = ProcessInfo.processInfo.environment["KALAM_FLUIDAUDIO_FIXTURES"]
-            ?? Self.defaultFluidAudioFixtures
+        guard let fluidRootPath = ProcessInfo.processInfo.environment["KALAM_FLUIDAUDIO_FIXTURES"],
+              !fluidRootPath.isEmpty else { return clips }
         let fluidRoot = URL(fileURLWithPath: fluidRootPath, isDirectory: true)
         let relativeFixtures: [(String, String, String)] = [
             ("01-validation-request-21.4s.wav", "01-validation-request", "human long-form"),

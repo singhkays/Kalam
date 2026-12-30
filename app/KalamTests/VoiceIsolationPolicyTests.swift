@@ -154,16 +154,4 @@ final class VoiceIsolationPolicyTests: XCTestCase {
         XCTAssertFalse(policy.isFallbackLatched)
     }
 
-    func testResetForDeviceChangeClearsFallbackAndWindow() {
-        var policy = VoiceIsolationPolicy(enabled: true)
-        _ = policy.resolveDesiredPath(for: "usb")
-        policy.recordFailure(.enableThrew, for: "usb")
-        XCTAssertTrue(policy.isFallbackLatched)
-
-        policy.resetForDeviceChange()
-        XCTAssertFalse(policy.isFallbackLatched)
-        XCTAssertNil(policy.activeDeviceKey)
-        XCTAssertNil(policy.fallbackReason)
-        XCTAssertEqual(policy.telemetryMode, .active)
-    }
 }

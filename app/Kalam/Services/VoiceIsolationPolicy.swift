@@ -173,8 +173,4 @@ struct VoiceIsolationPolicy: Sendable, Equatable {
         return .keepVoiceProcessing
     }
 
-    mutating func resetForDeviceChange() {
-        guard isEnabled else { return }
-        mode = .active(deviceKey: nil, reconfigureTimestampsMs: [])
-    }
 }

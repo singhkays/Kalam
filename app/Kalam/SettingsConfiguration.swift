@@ -171,8 +171,14 @@ enum MicrophoneDeviceService {
     static func mergedPriorityList(
         config: MicrophonePriorityConfiguration,
         liveTransportTagsByUID: [String: String]? = nil,
-        available: [MicrophoneDeviceDescriptor] = availableInputDevices()
+        available: [MicrophoneDeviceDescriptor] = availableInputDevices(),
+        defaultInput: () -> UInt32 = { AudioDeviceDebug.defaultInputDeviceID().0 }
     ) -> [MicrophoneDeviceDescriptor] {
+        if config.priorityUIDs.isEmpty {
+            let id = defaultInput()
+            guard let first = available.first(where: { $0.deviceID == id }) else { return available }
+            return [first] + available.filter { $0.uid != first.uid }
+        }
         let availableByUID = Dictionary(uniqueKeysWithValues: available.map { ($0.uid, $0) })
 
         // Presence sweep runs ONLY when some priority UID fell out of the live
@@ -237,15 +243,24 @@ enum MicrophoneDeviceService {
         return result
     }
 
-    static func normalize(config: MicrophonePriorityConfiguration) -> MicrophonePriorityConfiguration {
-        let merged = mergedPriorityList(config: config)
+    static func setupInputUID(
+        config: MicrophonePriorityConfiguration = .load(),
+        available: [MicrophoneDeviceDescriptor] = availableInputDevices(),
+        defaultInput: () -> UInt32 = { AudioDeviceDebug.defaultInputDeviceID().0 }
+    ) -> String? {
+        mergedPriorityList(config: config, available: available, defaultInput: defaultInput)
+            .first(where: \.isAvailable)?.uid
+    }
+
+    static func normalize(config: MicrophonePriorityConfiguration, available: [MicrophoneDeviceDescriptor] = availableInputDevices()) -> MicrophonePriorityConfiguration {
+        let merged = mergedPriorityList(config: config, available: available)
         let allowedUIDs = Set(merged.map(\.uid))
         var names = config.knownDeviceNames.filter { allowedUIDs.contains($0.key) }
         for device in merged where device.isAvailable {
             names[device.uid] = device.name
         }
         return MicrophonePriorityConfiguration(
-            priorityUIDs: merged.map(\.uid),
+            priorityUIDs: config.priorityUIDs.isEmpty ? [] : merged.map(\.uid),
             knownDeviceNames: names
         )
     }
@@ -637,7 +652,9 @@ enum AudioDeviceDebug {
     private static let enumerationLogLock = NSLock()
 
     static func isLikelyVirtualOrAggregate(uid: String, name: String?, transportType: UInt32?) -> Bool {
-        if transportType == kAudioDeviceTransportTypeAggregate || transportType == kAudioDeviceTransportTypeVirtual {
+        if transportType == kAudioDeviceTransportTypeAggregate ||
+            transportType == kAudioDeviceTransportTypeAutoAggregate ||
+            transportType == kAudioDeviceTransportTypeVirtual {
             return true
         }
 

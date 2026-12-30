@@ -163,49 +163,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
             self.refreshOnboardingState(reopenIfNeeded: false)
         }
 
-        notificationObservers.append(NotificationCenter.default.addObserver(
-            forName: .modelsConfigurationDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self = self else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Coalesce rapid posts (e.g. browsing the Step-3 picker fires
-                // one per tap): cancel the pending run so snapshot refresh +
-                // ASR prep execute once for the settled selection instead of
-                // once per tap (~520ms of MainActor work each). Settings UI
-                // itself updates synchronously via store ping and never waits
-                // on this path.
-                self.invalidateOnboardingSnapshot()
-                self.dictation.modelConfigurationDidChange()
-                self.modelsConfigCoalesceTask?.cancel()
-                let run = Task { @MainActor [weak self] in
+        for name in [Notification.Name.modelsConfigurationDidChange, .modelIntegrityDidChange] {
+            notificationObservers.append(NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    guard !Task.isCancelled else { return }
-                    // Refresh first so the UI reflects the new config immediately
-                    // (availability is a fast disk check); ASR prep runs in the
-                    // background, then a final refresh flips isASRReady.
-                    self.refreshOnboardingState(reopenIfNeeded: false)
-                    await self.dictation.prepareRuntimeIfPossible()
-                    guard !Task.isCancelled else { return }
-                    let cleanupConfig = TextCleanupConfiguration.load()
-                    if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled {
-                        await HexCleanupService.shared.warmUpIfEnabled(
-                            cleanupConfig: cleanupConfig,
-                            libraryURL: ModelsConfiguration.loadASRSelection().library
-                        )
-                    } else {
-                        await HexCleanupService.shared.unload()
+                    // Coalesce rapid posts (e.g. browsing the Step-3 picker fires
+                    // one per tap): cancel the pending run so snapshot refresh +
+                    // ASR prep execute once for the settled selection instead of
+                    // once per tap (~520ms of MainActor work each). Settings UI
+                    // itself updates synchronously via store ping and never waits
+                    // on this path.
+                    self.invalidateOnboardingSnapshot()
+                    if name == .modelsConfigurationDidChange { self.dictation.modelConfigurationDidChange() }
+                    self.modelsConfigCoalesceTask?.cancel()
+                    let run = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        // Refresh first so the UI reflects the new config immediately
+                        // (availability is a fast disk check); ASR prep runs in the
+                        // background, then a final refresh flips isASRReady.
+                        self.refreshOnboardingState(reopenIfNeeded: false)
+                        if name == .modelsConfigurationDidChange || !self.dictation.isASRReady {
+                            await self.dictation.prepareRuntimeIfPossible()
+                        }
+                        guard !Task.isCancelled else { return }
+                        let cleanupConfig = TextCleanupConfiguration.load()
+                        if cleanupConfig.enabled && cleanupConfig.hexCleanupEnabled, let library = ModelsConfiguration.loadASRSelection().library {
+                            await HexCleanupService.shared.warmUpIfEnabled(
+                                cleanupConfig: cleanupConfig,
+                                libraryURL: library
+                            )
+                        } else {
+                            await HexCleanupService.shared.unload()
+                        }
+                        guard !Task.isCancelled else { return }
+                        self.refreshOnboardingState(reopenIfNeeded: false)
                     }
-                    guard !Task.isCancelled else { return }
-                    self.refreshOnboardingState(reopenIfNeeded: false)
+                    self.modelsConfigCoalesceTask = run
+                    await run.value
                 }
-                self.modelsConfigCoalesceTask = run
-                await run.value
-            }
-        })
+            })
+        }
 
         notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .generalSettingsConfigurationDidChange,
@@ -380,13 +384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         let hotkeyConfig = hotkeyRegistration.configuration
         let (selectedAvailability, installedModels) = ModelSetupSupport.onboardingAvailability(for: selection)
         
-        let selectedInputUID = UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID)
-        let selectedMicName = MicrophoneDeviceService.availableInputDevices().first(where: { $0.uid == selectedInputUID })?.name
-        
+        let priority = MicrophonePriorityConfiguration.load()
+        let selected = priority.priorityUIDs.isEmpty ? nil :
+            MicrophoneDeviceService.mergedPriorityList(config: priority).first(where: \.isAvailable)
+
         return OnboardingStatusSnapshot.evaluate(
             microphoneAuthorization: AVCaptureDevice.authorizationStatus(for: .audio),
-            selectedMicrophoneUID: selectedInputUID,
-            selectedMicrophoneName: selectedMicName,
+            selectedMicrophoneUID: selected?.uid,
+            selectedMicrophoneName: selected?.name,
             accessibilityTrusted: AccessibilityHelper.isTrusted,
             hasAttemptedAccessibilitySetup: onboardingConfig.hasAttemptedAccessibilitySetup,
             hotkeyConfig: hotkeyConfig,

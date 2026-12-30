@@ -17,7 +17,7 @@ enum ASRError: LocalizedError, Sendable {
         case .notInitialized:
             return "ASR not initialized yet."
         case .modelLibraryNotConfigured:
-            return "No model library folder selected. Open Settings > Models and choose your model library folder."
+            return "No model library folder selected. Open Settings → The engine and choose your model library folder."
         case .modelFolderMissing(let version, let expectedPath):
             return "Missing \(version.displayName) model folder at \(expectedPath)."
         case .invalidModelFiles(let version, let expectedPath):

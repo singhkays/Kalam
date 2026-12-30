@@ -171,12 +171,12 @@ final class SettingsModelTests: XCTestCase {
         let missing = makeModel(InMemorySettingsStore.fixtureEngineMissing())
         XCTAssertEqual(
             missing.mapCardDescription(for: .engine),
-            "Put the five Parakeet files in ~/Kalam/models/ and Kalam will load them from disk."
+            "Add the selected model to your model library folder."
         )
         let incomplete = makeModel(InMemorySettingsStore.fixtureEngineIncomplete())
         XCTAssertEqual(
             incomplete.mapCardDescription(for: .engine),
-            "This folder has part of a model; add the rest of the Parakeet files so Kalam can load it from disk."
+            "This folder has part of a model; add the remaining files so Kalam can load it from disk."
         )
         let settled = makeModel(InMemorySettingsStore.fixtureSettled())
         XCTAssertEqual(settled.mapCardDescription(for: .engine), "Recognition runs on this Mac.") // wide fill
@@ -210,7 +210,7 @@ final class SettingsModelTests: XCTestCase {
         let model = makeModel(InMemorySettingsStore.fixtureSettled())
         XCTAssertEqual(model.contentsState(for: .beingHeard), "Ready")
         XCTAssertEqual(model.contentsState(for: .trigger), "Right Cmd")
-        XCTAssertEqual(model.contentsState(for: .cleanup), "3/4")
+        XCTAssertEqual(model.contentsState(for: .cleanup), "3 rules")
         XCTAssertEqual(model.contentsState(for: .dictionary), "3 rules")
         XCTAssertEqual(model.contentsState(for: .engine), "Ultra")
 
@@ -349,9 +349,9 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(m.activeInstalledVersions.count, 2)
         XCTAssertEqual(m.activeInstalledVersions, [.v2, .ultra])
         XCTAssertEqual(m.activeSelection, .v2)
-        XCTAssertTrue(m.isModelVersionInstalled(.v2))
-        XCTAssertTrue(m.isModelVersionInstalled(.ultra))
-        XCTAssertFalse(m.isModelVersionInstalled(.tdtCtc110m))
+        XCTAssertTrue(m.activeInstalledVersions.contains(.v2))
+        XCTAssertTrue(m.activeInstalledVersions.contains(.ultra))
+        XCTAssertFalse(m.activeInstalledVersions.contains(.tdtCtc110m))
     }
 
     func testFixtureDistinguishesActiveInstalledAndIncompleteVersions() {
@@ -365,11 +365,11 @@ final class SettingsModelTests: XCTestCase {
         let store = InMemorySettingsStore()
         store.testSetInstalledVersions([.ultra])
         let m = makeModel(store)
-        XCTAssertFalse(m.isModelVersionInstalled(.v2))
-        XCTAssertTrue(m.isModelVersionInstalled(.ultra))
-        XCTAssertFalse(m.isModelVersionInstalled(.tdtCtc110m))
+        XCTAssertFalse(m.activeInstalledVersions.contains(.v2))
+        XCTAssertTrue(m.activeInstalledVersions.contains(.ultra))
+        XCTAssertFalse(m.activeInstalledVersions.contains(.tdtCtc110m))
         store.testSetInstalledVersions([])
-        XCTAssertFalse(m.isModelVersionInstalled(.ultra))
+        XCTAssertFalse(m.activeInstalledVersions.contains(.ultra))
     }
 
     func testApplyModelFolderForTestingStillWorks() {
@@ -562,21 +562,6 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertTrue(model.engineDiskSpace.summary.hasPrefix("Needed ~220 MB · Free "))
     }
 
-    func testUninstalledModelVersionsAndPreferredAdditionalDownload() {
-        let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()
-        let model = makeModel(store)
-
-        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m, .cohere2Nano])
-        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
-
-        store.testSetInstalledVersions([.ultra])
-        XCTAssertEqual(model.uninstalledModelVersions, [.v2, .tdtCtc110m, .cohere2Nano])
-        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .v2)
-
-        store.testSetInstalledVersions([.v2, .ultra, .tdtCtc110m, .cohere2Nano])
-        XCTAssertTrue(model.uninstalledModelVersions.isEmpty)
-        XCTAssertNil(model.preferredAdditionalDownloadVersion)
-    }
 
     func testDownloadCommandForVersionIsNonDestructive() {
         let store = InMemorySettingsStore.fixtureSetupVerifiedSingle()

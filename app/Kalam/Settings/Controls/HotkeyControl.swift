@@ -89,6 +89,7 @@ struct HotkeyControl: View {
     @State private var capturing = false
     @State private var rejectFlash = false
     @State private var monitor: Any?
+    @State private var captureWindow: NSWindow?
     @State private var capture = ShortcutCapture()
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -158,6 +159,12 @@ struct HotkeyControl: View {
         }
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : SettingsLayout.hoverAnim, value: hovering)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if let captureWindow, note.object as? NSWindow === captureWindow { stopCapture(commit: nil) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if let captureWindow, note.object as? NSWindow === captureWindow { stopCapture(commit: nil) }
+        }
         .onDisappear { stopCapture(commit: nil) }
     }
 
@@ -198,11 +205,14 @@ struct HotkeyControl: View {
     }
 
     private func startCapture() {
+        guard let window = NSApp.keyWindow else { return }
         capturing = true
         rejectFlash = false
         removeMonitor()
+        captureWindow = window
         capture = ShortcutCapture()
         monitor = NSEvent.addLocalMonitorForEvents(matching: ShortcutCapture.eventMask) { event in
+            guard let captureWindow, captureWindow.isKeyWindow, event.window === captureWindow else { return event }
             switch capture.handle(event) {
             case .waiting: break
             case .cancel: stopCapture(commit: nil)
@@ -215,6 +225,7 @@ struct HotkeyControl: View {
 
     private func stopCapture(commit: KeyChord?) {
         removeMonitor()
+        captureWindow = nil
         capturing = false
         rejectFlash = false
         if let commit {

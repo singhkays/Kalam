@@ -46,7 +46,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
         XCTAssertEqual(lines.first, "Kalam diagnostics")
         XCTAssertEqual(lines.dropFirst().map { $0.components(separatedBy: "=")[0] }, [
             "app", "os", "model", "engine", "verboseAudio", "stageTiming", "startStageTiming", "voiceIsolationFlag",
-            "duckEnabled", "muteOtherAudio", "cleanupEnabled", "hexCleanupEnabled", "hexCleanupModel",
+            "backupMicrophone", "ultraLanguagesCount", "ultraAlternateChunking", "muteOtherAudio", "cleanupEnabled", "hexCleanupEnabled", "hexCleanupModel",
             "dictionaryTotal", "dictionaryEnabled",
             "micPermission", "usableInputs", "connectedTransport", "connectedChannels",
             "removeFillers", "handleBacktracks", "formatLists", "normalizePunctuation",
@@ -77,7 +77,7 @@ final class DiagnosticsSnapshotTests: XCTestCase {
             model: SettingsModel(store: store), dictionaryEntries: [], defaults: defaults
         )
         XCTAssertTrue(bundle.contains("connectedTransport=unknown"))
-        XCTAssertTrue(bundle.contains("voiceIsolationFlag=true"))
+        XCTAssertTrue(bundle.contains("voiceIsolationFlag=false"))
         XCTAssertFalse(bundle.contains(unexpected))
         for field in ["lastASRInitError", "lastAudioError", "lastPasteError"] {
             XCTAssertFalse(bundle.contains("\(field)="), "\(field) is not tracked")

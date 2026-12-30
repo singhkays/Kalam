@@ -78,6 +78,7 @@ final class PasteService {
         var postCmdVToPid: (pid_t, CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $1, toPid: $0) }
         var pasteboard: NSPasteboard = .general
         var maxClipboardSnapshotBytes: Int = PasteService.defaultMaxSnapshotBytes
+        var writeString: (NSPasteboard, String) -> Bool = { $0.setString($1, forType: .string) }
         var writePasteboardObjects: (NSPasteboard, [NSPasteboardItem]) -> Bool = { $0.writeObjects($1) }
         /// Grace delay before restoring the user's clipboard after a Cmd+V
         /// paste, giving the target app time to read the pasteboard. Only the
@@ -869,7 +870,7 @@ final class PasteService {
         let writeStart = metrics?.mark() ?? 0
         try requireReleasedModifiers()
         try validateFrontmost()
-        let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: deliveryText)
+        let inserted = try writeAndTrackPasteboardState(pasteboard: pasteboard, text: deliveryText, snapshot: snapshot)
         if let metrics { metrics.addDispatch(since: writeStart) }
         restoration = (snapshot, inserted)
         let afterWriteRan: Bool
@@ -1297,9 +1298,17 @@ final class PasteService {
             strategies.pasteboard.string(forType: .string) == inserted.text
     }
 
-    func writeAndTrackPasteboardState(pasteboard: NSPasteboard, text: String) -> InsertedPasteboardState {
+    func writeAndTrackPasteboardState(
+        pasteboard: NSPasteboard, text: String, snapshot: PasteboardSnapshot
+    ) throws -> InsertedPasteboardState {
         let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        pasteboard.setString(text, forType: .string)
+        guard strategies.writeString(pasteboard, text) else {
+            // Only the empty generation created by prepare belongs to us on failure.
+            if pasteboard.pasteboardItems?.isEmpty != false, pasteboard.changeCount == changeCount {
+                snapshot.restore(to: pasteboard, writeObjects: strategies.writePasteboardObjects)
+            }
+            throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard rejected the write.")
+        }
         return InsertedPasteboardState(text: text, changeCount: changeCount)
     }
 
@@ -1475,7 +1484,13 @@ final class PasteService {
             if let customGetValue = strategies.getElementValue {
                 if var after = customGetValue(element) {
                     if range != nil { Self.makeAXValueContiguous(&after) }
-                    guard after != before else { continue }
+                    if after == before {
+                        if let selected, let range, !range.isEmpty, before[range] == effectiveText,
+                           strategies.getSelection?(element) == NSRange(location: NSMaxRange(selected), length: 0) {
+                            return .inserted(count: effectiveText.count)
+                        }
+                        continue
+                    }
                     if let range {
                         if Self.matchesEditBytes(before: before, range: range, text: effectiveText, after: after) {
                             return .inserted(count: effectiveText.count)

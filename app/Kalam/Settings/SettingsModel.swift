@@ -164,7 +164,6 @@ final class SettingsModel {
         return store.hexCleanupInstallCommand
     }
 
-    func rescanHexCleanupModel() { store.rescanHexCleanupModel() }
     func verifyHexCleanupModel() async { await store.verifyHexCleanupModel() }
 
     var removeFillers: Bool {
@@ -187,6 +186,7 @@ final class SettingsModel {
         set { store.normalizePunctuation = newValue }
     }
 
+    var enabledRuleCount: Int { _ = revision; return store.enabledRuleCount }
     var rules: [ReplacementRule] { _ = revision; return store.rules }
     func addRule(_ rule: ReplacementRule) { store.addRule(rule) }
     func updateRule(_ rule: ReplacementRule) { store.updateRule(rule) }
@@ -200,28 +200,12 @@ final class SettingsModel {
     var downloadCommand: String { _ = revision; return store.downloadCommand }
     func downloadCommand(for version: ASRModelVersion) -> String { _ = revision; return store.downloadCommand(for: version) }
 
-    var uninstalledModelVersions: [ASRModelVersion] {
-        _ = revision
-        let installed = Set(store.installedModelVersions)
-        return store.availableModelVersions.filter { !installed.contains($0) }
-    }
-
-    var preferredAdditionalDownloadVersion: ASRModelVersion? {
-        let uninstalled = uninstalledModelVersions
-        if uninstalled.contains(.ultra) { return .ultra }
-        return uninstalled.first
-    }
-
     var selectedDownloadVersion: ASRModelVersion {
         get { _ = revision; return store.selectedDownloadVersion }
         set { store.selectedDownloadVersion = newValue }
     }
 
     var availableModelVersions: [ASRModelVersion] { _ = revision; return store.availableModelVersions }
-
-    func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool {
-        store.isModelVersionInstalled(version)
-    }
 
     var activeInstalledVersions: [ASRModelVersion] { _ = revision; return store.installedModelVersions }
 
@@ -609,11 +593,11 @@ final class SettingsModel {
                     : "Runs on this Mac."
             case .missing:
                 return isLargeAttention
-                    ? "Put the five Parakeet files in ~/Kalam/models/ and Kalam will load them from disk."
+                    ? "Add the selected model to your model library folder."
                     : "No model found."
             case .incomplete:
                 return isLargeAttention
-                    ? "This folder has part of a model; add the rest of the Parakeet files so Kalam can load it from disk."
+                    ? "This folder has part of a model; add the remaining files so Kalam can load it from disk."
                     : "Incomplete."
             }
         case .updates:
@@ -635,7 +619,7 @@ final class SettingsModel {
                 .replacingOccurrences(of: "⌃", with: "Ctrl")
                 .replacingOccurrences(of: "⇧", with: "Shift")
         case .cleanup:
-            return cleanupEnabled ? "\(cleanupRulesOnCount)/4" : "Off"
+            return cleanupMapTitle
         case .dictionary:
             if rules.isEmpty { return "Empty" }
             return rules.count == 1 ? "1 rule" : "\(rules.count) rules"

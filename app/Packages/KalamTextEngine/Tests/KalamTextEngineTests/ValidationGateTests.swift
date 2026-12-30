@@ -95,9 +95,14 @@ private enum GoldenCorpus {
     let m = ValidationGate.metrics(raw: raw, cleaned: cleaned)
     #expect(m.tokenContainment < 0.30)
     #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned) != .accept)
-    // Sharing 4/10 =0.4 >0.30 => accept if length/trigram pass
-    let cleaned2 = "alpha beta gamma delta other1 other2 other3 other4"
-    #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned2) == .accept || ValidationGate.verdict(raw: raw, cleaned: cleaned2) != .accept) // just no crash
+    for (candidate, fraction) in [("alpha beta gamma other1 other2", 0.3),
+                                  ("alpha beta gamma delta other1", 0.4)] {
+        let metrics = ValidationGate.metrics(raw: raw, cleaned: candidate)
+        #expect(metrics.tokenContainment == fraction)
+        #expect((0.18...1.65).contains(metrics.lengthRatio))
+        #expect((metrics.trigramOverlap ?? 0) >= 0.05)
+        #expect(ValidationGate.verdict(raw: raw, cleaned: candidate) == .accept)
+    }
 }
 
 @Test func trigramFloor() {

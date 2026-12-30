@@ -15,9 +15,6 @@ struct SettingsRoot: View {
     @State private var path: [Destination] = []
     /// Rolled once per window lifetime; shared Map + Dive (do not re-roll on navigation).
     @State private var privacyLine: PrivacyLine = PrivacyLine.allCases.randomElement()!
-    /// Local monitor for Cmd-W (borderless windows have no native key equivalent).
-    @State private var cmdWMonitor: Any?
-
     var onClose: () -> Void
 
     init(store: any SettingsBacking, onClose: @escaping () -> Void = {}) {
@@ -48,32 +45,13 @@ struct SettingsRoot: View {
         .dynamicTypeSize(.large) // fixed utility chrome; mockups are not Dynamic Type
         .onAppear {
             SettingsFont.ensureBrandFontRegistered() // Instrument Serif (bundled)
-            installCmdWMonitor(install: true)
             model.refreshMicrophones()
             model.rescanEngine()
-        }
-        .onDisappear {
-            installCmdWMonitor(install: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard (note.object as? NSWindow)?.identifier == NSUserInterfaceItemIdentifier("KalamSettingsWindow") else { return }
             model.refreshMicrophones()
             model.rescanEngine()
-        }
-    }
-
-    private func installCmdWMonitor(install: Bool) {
-        if install, cmdWMonitor == nil {
-            cmdWMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                if event.keyCode == 13, event.modifierFlags.contains(.command) {
-                    onClose()
-                    return nil
-                }
-                return event
-            }
-        } else if !install, let monitor = cmdWMonitor {
-            NSEvent.removeMonitor(monitor)
-            cmdWMonitor = nil
         }
     }
 }
@@ -82,6 +60,15 @@ struct SettingsRoot: View {
 
 /// Borderless NSWindow that accepts key/main status (required for text fields, menus, Cmd-W).
 final class SettingsWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.window === self, isKeyWindow, event.keyCode == 13,
+              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+            return super.performKeyEquivalent(with: event)
+        }
+        close()
+        return true
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 

@@ -512,12 +512,6 @@ public enum SmartSpacing {
         return lowerToken
     }
 
-    private static func lowercaseFirst(_ text: String) -> String {
-        guard let first = text.first else { return text }
-        let afterFirst = text.index(after: text.startIndex)
-        return String(first).lowercased() + text[afterFirst...]
-    }
-
     private static func isASCIIAlphanumeric(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
         let v = scalar.value

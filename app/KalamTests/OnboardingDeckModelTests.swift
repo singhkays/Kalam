@@ -3,6 +3,12 @@ import XCTest
 @testable import Kalam_test
 
 final class OnboardingDeckModelTests: XCTestCase {
+    func testRepairChecksModelBeforeShortcut() {
+        let snapshot = makeSnapshot(microphoneAuthorization: .authorized, accessibilityTrusted: true)
+        XCTAssertEqual(initialDeckRoute(mode: .repair, snapshot: snapshot), .modelFolder)
+    }
+
+
     func testInitialRouteShowsWelcomeOnAnEmptyFirstRun() {
         XCTAssertEqual(initialDeckRoute(mode: .firstRun, snapshot: makeSnapshot()), .welcome)
     }
@@ -218,30 +224,6 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
         )
     }
 
-    func testDebugResetKeepsDeckOnWelcomeThroughSnapshotRefresh() {
-        let snapshot = makeSnapshot(
-            microphoneAuthorization: .authorized,
-            accessibilityTrusted: true,
-            hasPickedHotkey: true,
-            modelLibraryURL: URL(fileURLWithPath: "/tmp/models", isDirectory: true),
-            selectedModelAvailability: .installed(path: "/tmp/models/parakeet-tdt-0.6b-v2"),
-            isAudioReady: true,
-            isASRReady: true
-        )
-
-        XCTAssertEqual(
-            routeAfterSnapshotUpdate(current: .ready, snapshot: snapshot, preservingDebugResetWelcome: true),
-            .welcome
-        )
-        // Welcome is pinned IN THE ROUTER since 2026-08-21 (was a View-level
-        // guard): Begin setup is the only exit; snapshot refreshes never move
-        // the deck off the promise card.
-        XCTAssertEqual(
-            routeAfterSnapshotUpdate(current: .welcome, snapshot: snapshot),
-            .welcome
-        )
-    }
-
     func testDeckProgressUsesTheFourLiveRequirements() {
         let snapshot = makeSnapshot(
             microphoneAuthorization: .authorized,
@@ -251,14 +233,7 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
             selectedModelAvailability: .installed(path: "/tmp/models/parakeet-tdt-0.6b-v2")
         )
 
-        XCTAssertEqual(
-            deckProgress(for: snapshot),
-            OnboardingDeckProgress(
-                completedRequirements: 4,
-                totalRequirements: 4,
-                activeRequirement: nil
-            )
-        )
+        XCTAssertEqual(snapshot.completedRequirements, 4)
     }
 
     // MARK: - Carried-over model acknowledgment (2026-08-22)
@@ -360,10 +335,7 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
             selectedModelAvailability: carriedOverModelFixture.availability
         )
 
-        XCTAssertEqual(
-            deckProgress(for: snapshot),
-            OnboardingDeckProgress(completedRequirements: 4, totalRequirements: 4, activeRequirement: nil)
-        )
+        XCTAssertEqual(snapshot.completedRequirements, 4)
     }
 
     func testBackFromHotkeySkipsSatisfiedModelStep() {
@@ -377,7 +349,7 @@ func testFirstRunAlwaysOpensWelcomeEvenWhenConfigSurvives() {
             selectedModelAvailability: carriedOverModelFixture.availability
         )
 
-        XCTAssertEqual(previousDeckRoute(before: .hotkey, snapshot: snapshot), .accessibility)
+        XCTAssertEqual(previousDeckRoute(before: .hotkey, snapshot: snapshot), .microphoneSelection)
     }
 
     func testBackFromHotkeyLandsOnBrokenModelStep() {

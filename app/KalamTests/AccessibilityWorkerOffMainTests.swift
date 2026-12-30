@@ -427,6 +427,14 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
             frontmostAppSnapshotProvider: { AccessibilityAppSnapshot(pid: 42, localizedName: "Editor") }
         )
 
+        let secondary = DictationOverlayController(
+            accessibilityWorker: worker,
+            screensProvider: { [screenB, screenA] },
+            mainScreenProvider: { screenB },
+            frontmostAppSnapshotProvider: { nil }
+        )
+        XCTAssertEqual(secondary.flipAXRect(CGRect(x: 0, y: 100, width: 2, height: 10)).minY, 790)
+
         // 1. Active session: showRecording returns immediately on screenA, then moves to screenB when AX returns.
         controller.invalidatePlacementScreenForTesting()
         let showStart = CFAbsoluteTimeGetCurrent()
@@ -455,7 +463,7 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         controller.hide()
         XCTAssertTrue(placementTask2.isCancelled)
         await placementTask2.value
-        XCTAssertEqual(controller.placementScreenForTesting, screenA, "Stale placement must not move a hidden overlay to screenB")
+        XCTAssertNil(controller.placementScreenForTesting)
         XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenA.frame.midX, accuracy: 2.0)
         XCTAssertFalse(controller.presentationStateForTesting.isAnimating)
 

@@ -9,6 +9,19 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testIdenticalSelectionConfirmedOnlyAfterCaretCollapses() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var selection = NSRange(location: 0, length: 5)
+        s.getElementValue = { _ in "hello" }
+        s.getSelection = { _ in selection }
+        s.axSetSelectedText = { _, _ in
+            selection = NSRange(location: 5, length: 0)
+            return .success
+        }
+        try await PasteService(strategies: s).paste("hello", preferPid: 42, pidPostingEnabled: false)
+    }
+
     func testCapturedTimeoutSurvivesActivationAndClipboardFallback() async throws {
         let element = AXUIElementCreateSystemWide()
         let board = isolatedPasteboard()

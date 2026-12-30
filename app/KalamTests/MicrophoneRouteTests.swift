@@ -3,6 +3,26 @@ import XCTest
 @testable import Kalam_test
 
 final class MicrophoneRouteTests: XCTestCase {
+    func testAutoAggregateExcludedEvenWithoutRecognizableName() {
+        XCTAssertTrue(AudioDeviceDebug.isLikelyVirtualOrAggregate(
+            uid: "anonymous", name: "Test", transportType: kAudioDeviceTransportTypeAutoAggregate
+        ))
+    }
+
+    func testFollowSystemChangesWithoutOverwritingExplicitPriority() {
+        let devices = microphoneFixtures
+        for order in [[], ["Alpha", "Zulu"]] {
+            let config = MicrophonePriorityConfiguration(priorityUIDs: order, knownDeviceNames: [:])
+            let normalized = MicrophoneDeviceService.normalize(config: config, available: devices)
+            XCTAssertEqual(normalized.priorityUIDs, order)
+            for id: UInt32 in [2, 1] {
+                let resolved = MicrophoneDeviceService.mergedPriorityList(config: normalized, available: devices, defaultInput: { id })
+                XCTAssertEqual(resolved.first?.deviceID, order.isEmpty ? id : 1)
+            }
+        }
+    }
+
+
     func testSelectedRawMicrophoneDoesNotFollowOutput() {
         for transport in ["usb", "builtin"] {
             XCTAssertEqual(MicrophoneRoute.select(device: 97, transport: transport, voiceProcessing: false),
@@ -116,7 +136,6 @@ extension MicrophoneRouteTests {
             var progress = false
             var available = true
         }
-        let route = MicrophoneRoute.select(device: 97, transport: "usb", voiceProcessing: false)
         var queue = [State()]
         var seen = Set(queue)
         var index = 0
@@ -137,7 +156,10 @@ extension MicrophoneRouteTests {
             if state.phase == .idle, state.available, state.generation < 2 {
                 visit {
                     $0.phase = .starting
-                    $0.unit = 97
+                    switch MicrophoneRoute.select(device: 97, transport: "usb", voiceProcessing: false) {
+                    case .inputOnly(let id): $0.unit = id
+                    case .engine: $0.unit = state.system
+                    }
                     $0.generation += 1
                     $0.owner = $0.generation
                     $0.progress = false
@@ -149,6 +171,7 @@ extension MicrophoneRouteTests {
             for device: AudioDeviceID in [97, 122] {
                 visit {
                     $0.system = device
+                    let route = MicrophoneRoute.select(device: state.unit, transport: "usb", voiceProcessing: false)
                     if $0.phase == .live, route == .engine { $0.unit = device }
                 }
             }
@@ -305,4 +328,8 @@ extension MicrophoneRouteTests {
         XCTAssertEqual(loads, 3)
     }
 
+}
+
+let microphoneFixtures = ["Alpha", "Zulu"].enumerated().map { index, uid in
+    MicrophoneDeviceDescriptor(uid: uid, name: uid, deviceID: UInt32(index + 1), isAvailable: true, channelCount: 2)
 }

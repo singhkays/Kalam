@@ -178,7 +178,7 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         defaults.set(true, forKey: "internal.latency.snrAwareEnabled")
         defaults.set(60, forKey: "internal.latency.postRollMinMs")
         defaults.set(120, forKey: "internal.latency.postRollMaxMs")
-        defaults.set(false, forKey: "duckEnabled")
+        defaults.set(false, forKey: GeneralSettingsKeys.muteWhileRecording)
         defaults.set(true, forKey: "textCleanup.enabled")
         defaults.set(false, forKey: "internal.itn.enabled")
         defaults.set(true, forKey: GeneralSettingsKeys.escapeCancelsRecording)

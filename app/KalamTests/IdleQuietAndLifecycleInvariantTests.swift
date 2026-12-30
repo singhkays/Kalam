@@ -3,6 +3,15 @@ import XCTest
 
 @MainActor
 final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
+    func testNewPressResetsElapsedBeforeFirstTimerTick() {
+        let state = IndicatorPresentationState()
+        state.publishElapsed("02:35")
+        var starting = IndicatorPresentationState.Presentation()
+        starting.isStarting = true
+        state.publish(presentation: starting, session: .init())
+        XCTAssertEqual(state.elapsed, "00:00")
+    }
+
 
     private func waitUntil(
         timeoutSeconds: TimeInterval = 1.5,
@@ -126,6 +135,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
 
+        XCTAssertEqual(controller.windowAlphaForTesting, 1)
         XCTAssertTrue(controller.isWindowVisibleForTesting, "Stale hide completion must not orderOut a newly shown recording capsule")
         XCTAssertTrue(state.isVisible)
         XCTAssertTrue(state.isAnimating)
@@ -176,7 +186,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
         var engineRunning: Bool = false
         var startInFlight: Bool = false
         var stopInFlight: Bool = false
-        var warmPoolRecordingActive: Bool = false
         var escapeMonitorInstalled: Bool = false
 
         mutating func showOverlay(_ next: ModelPresented) {
@@ -217,7 +226,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             if ptt == .pending && !startInFlight && !stopInFlight {
                 var s = self
                 s.startInFlight = true
-                s.warmPoolRecordingActive = true
                 out.append(s)
             }
 
@@ -239,7 +247,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 silent.engineRunning = false
                 silent.ptt = .idle
                 silent.escapeMonitorInstalled = false
-                silent.warmPoolRecordingActive = stopInFlight
                 out.append(silent)
 
                 var errored = silent
@@ -252,7 +259,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var s = self
                 s.ptt = .idle
                 s.escapeMonitorInstalled = false
-                s.warmPoolRecordingActive = (s.startInFlight || s.stopInFlight)
                 out.append(s)
             }
 
@@ -272,7 +278,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var delivered = self
                 delivered.stopInFlight = false
                 delivered.engineRunning = false
-                delivered.warmPoolRecordingActive = (ptt != .idle)
                 delivered.lifecycle = .transcribing
                 out.append(delivered)
 
@@ -285,7 +290,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var s = self
                 s.stopInFlight = false
                 s.engineRunning = false
-                s.warmPoolRecordingActive = (ptt != .idle)
                 if lifecycle == .cancelled {
                     s.showOverlay(.infoError)
                 }
@@ -328,7 +332,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                     var s = self
                     s.ptt = .idle
                     s.escapeMonitorInstalled = false
-                    s.warmPoolRecordingActive = (s.startInFlight || s.stopInFlight)
                     out.append(s)
                 } else if ptt == .recording && lifecycle == .recording {
                     var s = self
@@ -354,7 +357,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 if wasActive {
                     s.beginHideOverlay()
                 }
-                s.warmPoolRecordingActive = (s.startInFlight || s.stopInFlight)
                 out.append(s)
             }
 
@@ -393,12 +395,9 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             if startInFlight && stopInFlight {
                 return "NoAudioOverlapInvariant violated: startInFlight && stopInFlight"
             }
-            if (startInFlight || lifecycle == .recording || stopInFlight) && !warmPoolRecordingActive {
-                return "WarmPoolGateInvariant violated"
-            }
             if lifecycle.isResting && !startInFlight && !stopInFlight && ptt == .idle {
-                if engineRunning || warmPoolRecordingActive || escapeMonitorInstalled {
-                    return "IdleResourcesReleasedInvariant violated: engine=\(engineRunning) pool=\(warmPoolRecordingActive) esc=\(escapeMonitorInstalled)"
+                if engineRunning || escapeMonitorInstalled {
+                    return "IdleResourcesReleasedInvariant violated: engine=\(engineRunning) esc=\(escapeMonitorInstalled)"
                 }
             }
             return nil
@@ -415,6 +414,13 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             let current = queue[index]
             index += 1
 
+            let indicator = IndicatorPresentationState()
+            if current.overlayVis != .hidden {
+                indicator.publish(presentation: .init(), session: .init(style: .whisper, reduceMotion: false))
+                if current.overlayVis == .fadingOut { indicator.pauseAnimations() }
+            }
+            XCTAssertEqual(indicator.isVisible, current.overlayVis != .hidden)
+            XCTAssertEqual(indicator.isAnimating, current.animationsActive)
             if let violation = current.invariantViolation() {
                 XCTFail("Invariant violation at state \(current): \(violation)")
                 return

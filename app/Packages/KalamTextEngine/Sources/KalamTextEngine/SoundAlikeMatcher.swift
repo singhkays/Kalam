@@ -106,13 +106,11 @@ public struct SoundAlikeIndex: Sendable {
 
     private static func isUnknownWord(_ lowerWord: String, using tagger: NLTagger) -> Bool {
         tagger.string = lowerWord
-        let range = lowerWord.startIndex..<lowerWord.endIndex
         let (tag, _) = tagger.tag(at: lowerWord.startIndex, unit: .word, scheme: .lemma)
         guard let lemma = tag?.rawValue, !lemma.isEmpty else {
             return true
         }
         // Treat unchanged words only as unknown when lemma tag is absent; non-nil lemma means known.
-        _ = range
         return false
     }
 }

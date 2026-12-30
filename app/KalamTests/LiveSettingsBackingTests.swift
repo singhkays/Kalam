@@ -7,6 +7,18 @@ import KalamTextEngine
 /// stores without a second UserDefaults schema. Isolated defaults + temp dictionary files.
 @MainActor
 final class LiveSettingsBackingTests: XCTestCase {
+    func testCLIConfirmationMigratesOnceAndSharesOnboardingState() {
+        suite.set(true, forKey: "engine.hfCLIConfirmed")
+        let backing = makeBacking()
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+        XCTAssertNil(suite.object(forKey: "engine.hfCLIConfirmed"))
+        backing.hasConfirmedHFCLIInstall = false
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+        backing.hasConfirmedHFCLIInstall = true
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+    }
+
+
 
     private var suite: UserDefaults!
     private var manager: CustomDictionaryManager!
@@ -726,16 +738,16 @@ final class LiveSettingsBackingTests: XCTestCase {
 
     func testHFCLIConfirmedDefaultsFalse() {
         XCTAssertFalse(makeBacking().hasConfirmedHFCLIInstall)
-        XCTAssertFalse(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
     }
 
     func testHFCLIConfirmedRoundTrip() {
         let backing = makeBacking()
         backing.hasConfirmedHFCLIInstall = true
-        XCTAssertTrue(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
         XCTAssertTrue(makeBacking().hasConfirmedHFCLIInstall)
         backing.hasConfirmedHFCLIInstall = false
-        XCTAssertFalse(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
         XCTAssertFalse(makeBacking().hasConfirmedHFCLIInstall)
     }
 
@@ -751,7 +763,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         try config.setModelLibraryURL(dir)
         config.save(to: suite)
 
-        XCTAssertTrue(suite.bool(forKey: "engine.hfCLIConfirmed"), "choosing a folder must not reset the machine-wide attestation")
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall, "choosing a folder must not reset the machine-wide attestation")
         XCTAssertTrue(makeBacking().hasConfirmedHFCLIInstall)
     }
 
@@ -987,8 +999,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         let model = SettingsModel(store: makeBacking())
         XCTAssertEqual(model.activeSelection, .v2)
         if case .verified = model.engine {} else { XCTFail("Expected verified v2 engine") }
-        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m, .cohere2Nano])
-        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
+        XCTAssertEqual(model.activeInstalledVersions, [.v2])
 
         let ultraCommand = model.downloadCommand(for: .ultra)
         XCTAssertTrue(ultraCommand.contains("FluidInference/parakeet-ultra-coreml"))
@@ -1014,6 +1025,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         let ok = await backing.useParentModelFolder()
         XCTAssertTrue(ok)
         XCTAssertEqual(backing.modelFolder.standardizedFileURL, library)
-        XCTAssertTrue(backing.isModelVersionInstalled(.cohere2Nano))
+        XCTAssertTrue(backing.installedModelVersions.contains(.cohere2Nano))
     }
 }

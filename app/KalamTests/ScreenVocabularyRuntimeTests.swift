@@ -27,7 +27,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         let suite = "ScreenVocabularyRuntimeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
-        defaults.set(false, forKey: "duckEnabled")
+        defaults.set(false, forKey: GeneralSettingsKeys.muteWhileRecording)
         defaults.set(true, forKey: GeneralSettingsKeys.escapeCancelsRecording)
         defaults.set(60, forKey: "internal.latency.postRollMinMs")
         defaults.set(120, forKey: "internal.latency.postRollMaxMs")

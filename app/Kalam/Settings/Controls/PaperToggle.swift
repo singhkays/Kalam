@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PaperToggle: View {
+    let label: String
     @Binding var isOn: Bool
     var disabled: Bool = false
 
@@ -31,6 +32,7 @@ struct PaperToggle: View {
         .disabled(disabled)
         .opacity(disabled ? SettingsLayout.dimOpacity : 1)
         .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(Text(label))
         .accessibilityValue(isOn ? "On" : "Off")
         .frame(minHeight: 28)
     }

@@ -42,14 +42,14 @@ Read the [dictation experiment decisions](app/docs/experiments/dictation-decisio
 | `IndicatorPresentationState.swift` | The single published state the controller pushes once per transition; the indicator's only state source. |
 | `Services/AudioRecorder.swift` | `AudioRecorder` (AVAudioEngine + 16 kHz mono resample, tap callback, secureZero'd buffers) + `AudioRecorderError` + `Array<Float>.secureZero()`. |
 | `Services/SilenceTrimmer.swift` | `SilenceTrimmer` — energy-based endpointer with hysteresis + `normalizePeak`. |
-| `Services/SystemAudioDucker.swift` | `SystemAudioDucker` — CoreAudio virtual-main-volume ducking + `Float.clamped(to:)`. |
+| `Services/SystemAudioDucker.swift` | `SystemAudioDucker` — Mute confirmed speakers and restore only an unchanged output. |
 | `Services/HotkeyListener.swift` | `HotkeyListener` — HotKey package + modifier-only (side-key) monitoring, PTT callbacks. |
 | `Services/PTTStateMachine.swift` | `PTTStateMachine` — pure hold/toggle/doubleTap/holdOrToggle decision logic emitting events (PTT state machine test coverage); `AppDelegate` applies them. |
 | `AccessibilityHelper.swift` | `AccessibilityHelper` — AX trust check/prompt + explainer. |
 | `AppRelauncher.swift` | `AppRelauncher` — relaunch via `NSWorkspace.openApplication` + orderly `NSApp.terminate` gated on launch success (relaunch lifecycle rework). |
-| `AppMetadata.swift` | `KalamExternalLinks` + `KalamAppVersion` (used by Settings UI and AppDelegate). |
-| `SettingsWindow.swift` | Settings window hosting: `SettingsRoot` (map/dive `NavigationStack`) in a borderless window owned by AppDelegate. Per-dive panes live in `Kalam/Settings/Panes/`. |
-| `OnboardingFlow.swift` | 4-step setup (Microphone, Accessibility, Hotkey, Model) + `OnboardingFlowController`. |
+| `AppMetadata.swift` | `KalamExternalLinks` (used by Settings UI and AppDelegate). |
+| `Settings/SettingsWindow.swift` | Settings window hosting: `SettingsRoot` (map/dive `NavigationStack`) in a borderless window owned by AppDelegate. Per-dive panes live in `Kalam/Settings/Panes/`. |
+| `OnboardingFlow.swift` | 4-step setup (Microphone, Accessibility, Model, Hotkey) + `OnboardingFlowController`. |
 | `ModelsConfiguration.swift` | Model version metadata, security-scoped bookmark (UserDefaults `models.modelLibraryBookmark`), availability checks. |
 | `ModelSetupSupport.swift`, `ModelAcquisitionPanel.swift` | Model folder picker + **copy-paste-only** `hf download` command (the app never executes shell commands). |
 | `CustomDictionaryManager.swift` | `@MainActor`; `~/Library/Application Support/Kalam/user_dictionary.json`; debounced save; compiles rules via `ReplacementCompiler`. |
@@ -61,13 +61,16 @@ Read the [dictation experiment decisions](app/docs/experiments/dictation-decisio
 | `Services/PasteService.swift` | `@MainActor` — CGEvent/Cmd+V/AX paste + clipboard snapshot/restore. |
 | `AccessibilityFocusResolver.swift` | AX focused-element resolution for paste targeting and overlay placement. |
 | `RuntimeCapabilities.swift` | Sandbox/entitlement introspection. |
-| `KalamControlStyles.swift`, `KalamTheme.swift`, `SetupDropdownField.swift`, `OnboardingActionStyles.swift`, `CommandCopyRow.swift` | Shared UI components/styles. |
-| `KalamTestRunner.swift` | Special-mode pipeline test harness. |
+| `Settings/SettingsTokens.swift`, `Settings/Controls/` | Shared presentation tokens and controls. |
+| `Services/DictationRuntime.swift` | Session ownership, capture, transcription and delivery orchestration. |
+| `CarbonHotkeyRegistrar.swift`, `HotkeyRegistrationController.swift` | Global shortcut registration, rollback and persistence. |
+| `ModelIntegrityVerifier.swift`, `HexCleanupService.swift` | Local ASR trust, verified Hex assets and on-device cleanup. |
+| `LanguageAllowlist`, `ScreenVocabularyMatcher`, `ValidationGate` | Ultra language constraints, screen term matching and cleanup validation. |
 
 ## Pipeline order — do not reorder without updating `app/docs/DEVELOPER_GUIDE.md`
 
 ```
-ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager.apply → PasteService.paste
+ASR → optional deterministic or verified Hex cleanup → optional ITN → screen vocabulary with explicit dictionary triggers protected → dictionary replacements → caret formatting and delivery
 ```
 
 ## Concurrency posture (Swift 6 language mode)
@@ -81,7 +84,7 @@ ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager
 
 | Command | When | Notes |
 |---|---|---|
-| `./scripts/test-engine.sh` | Engine package tests (headless, no Xcode) | From repo root; needs brew Swift (`/opt/homebrew/opt/swift/bin/swift`); 41 tests green |
+| `./scripts/test-engine.sh` | Engine package tests (headless, no Xcode) | From repo root; needs brew Swift (`/opt/homebrew/opt/swift/bin/swift`); Swift Testing |
 | `cd app && xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO` | Full suite (Xcode) | Covers ITN/onboarding/integration; requires Xcode |
 | `./build.sh` (or CI) | DMG build | arm64, ad-hoc signing when `SIGNING_IDENTITY` unset |
 | `cd landing-page && npm ci && npm run build` | Landing page | |
@@ -91,7 +94,7 @@ ASR → TextCleanupEngine.clean → ITN (if enabled) → CustomDictionaryManager
 - **Add a cleanup rule** → engine package: `app/Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` + an `@Test` in `Tests/KalamTextEngineTests/` + run `./scripts/test-engine.sh`.
 - **Add a dictionary feature** → `DictionaryEntry.swift` / `ReplacementCompiler.swift` + tests.
 - **Change paste behavior** → `Services/PasteService.swift`; respect the clipboard guard; test the failure path (clipboard restore on failed paste).
-- **Add Settings UI** → one dive pane per destination in `Kalam/Settings/Panes/` (shared controls in `Kalam/Settings/Controls/`); state flows through `SettingsModel` over the `SettingsBacking` protocol, never direct store access. Use `KalamTheme`/`KalamControlStyles`; label icon-only buttons (accessibility labels for icon-only buttons). Offline HTML mock-ups live in `app/docs/plans/kalam-compass-1.7/` (indexed with build/commit correspondence in `app/docs/CODEBASE_MAP.md`; Engine post-install Option A is synced to **Kalam 1.2 build 1 · `cc53300` / PR #74**).
+- **Add Settings UI** → one dive pane per destination in `Kalam/Settings/Panes/` (shared controls in `Kalam/Settings/Controls/`); state flows through `SettingsModel` over the `SettingsBacking` protocol, never direct store access. Use `SettingsTokens.swift` and shared controls; label icon-only buttons (accessibility labels for icon-only buttons). Offline HTML mock-ups live in `app/docs/plans/kalam-compass-1.7/` (indexed with build/commit correspondence in `app/docs/CODEBASE_MAP.md`; Engine post-install Option A is synced to **Kalam 1.2 build 1 · `cc53300` / PR #74**).
 - **Fix a concurrency / timing bug, or write a regression test for one** → read `app/docs/dev-design/2026-10-03-investigation-discipline.md` FIRST. Non-negotiable core rule: **a test that passes on the broken code is worthless — revert the fix and watch it fail before you trust it.** Also covers: force the condition deterministically instead of by thread timing; know which lock each call takes or your test deadlocks (`sample` the hung pid); and when a "fix" would contradict an adjacent code comment, the comment is evidence about intent — simulate both variants before editing.
 
 ## Shared-mount git workflow (IMPORTANT)
@@ -112,6 +115,6 @@ This repo lives on a shared VirtIOFS mount; **other agent sessions may commit/ed
 - `app/.grok/` and `app/.hermes/` are local session artifacts — never commit them (gitignore gap tracked as session-artifact gitignore gap).
 - `.build/`, `xcuserdata/`, `DerivedData/` are gitignored.
 - The `hf download` command shown in the Models UI is **copy-paste only** — the app never executes it.
-- Models are user-provisioned; the app validates required `.mlmodelc` directory presence, not content integrity (documented in `SECURITY.md`).
+- Models are user-provisioned; Parakeet and Cohere Nano use local trust on first import with metadata checks and on-demand hashing. Hex uses pinned hashes (documented in `SECURITY.md`).
 - `app/docs/DEVELOPER_GUIDE.md` is the architecture source of truth — keep it in sync when the pipeline or configuration changes.
 - When manually signing or re-signing any sandboxed local test `.app` (`codesign --entitlements` or `signing-check/sign.sh`), always ensure the entitlements plist includes `com.apple.security.files.user-selected.read-only = true` alongside `com.apple.security.files.bookmarks.app-scope = true`, and verify both in `codesign -d --entitlements -` before launching (missing `user-selected.read-only` silently breaks `NSOpenPanel` / "Choose Folder…" in onboarding and Settings).

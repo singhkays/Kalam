@@ -81,7 +81,7 @@ final class ReleaseReplayRegressionTests: XCTestCase {
         defaults.set(true, forKey: "internal.latency.snrAwareEnabled")
         defaults.set(60, forKey: "internal.latency.postRollMinMs")
         defaults.set(120, forKey: "internal.latency.postRollMaxMs")
-        defaults.set(false, forKey: "duckEnabled")
+        defaults.set(false, forKey: GeneralSettingsKeys.muteWhileRecording)
         defaults.set(true, forKey: "textCleanup.enabled")
         defaults.set(false, forKey: "internal.itn.enabled")
         defaults.set(escapeCancels, forKey: GeneralSettingsKeys.escapeCancelsRecording)
@@ -488,14 +488,20 @@ final class ReleaseReplayRegressionTests: XCTestCase {
             buffer: makeSpeechBuffer(),
             destination: destB
         )
+        // Wave 3 permits a second capture but only one backend inference.
+        // Require actual contention before releasing A, even on a slow runner.
         let workBTask = try XCTUnwrap(workB)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await asr.queuedInferenceCountForTesting == 0, .now < deadline { await Task.yield() }
+        let queued = await asr.queuedInferenceCountForTesting
+        XCTAssertEqual(queued, 1)
+        XCTAssertEqual(invocation.withLock { $0 }, 1)
+        XCTAssertTrue(pastedToB.isEmpty)
+        publishRelease.finish()
         await workBTask.value
         XCTAssertEqual(runtime.dictationStateForTesting, .done(session: sessionB, outcome: .pasted))
         XCTAssertEqual(pastedToB, ["beta dictation"])
 
-        // Release Session A's ASR: must surface as held for App A without touching App B
-        publishRelease.yield(())
-        publishRelease.finish()
         let workATask = try XCTUnwrap(workA)
         await workATask.value
         XCTAssertEqual(runtime.heldTranscriptForTesting?.session, sessionA)

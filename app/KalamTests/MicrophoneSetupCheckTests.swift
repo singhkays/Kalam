@@ -4,6 +4,19 @@ import XCTest
 
 @MainActor
 final class MicrophoneSetupCheckTests: XCTestCase {
+    func testMeterAndRecordingFollowSameDefault() {
+        let config = MicrophonePriorityConfiguration(priorityUIDs: [], knownDeviceNames: [:])
+        for id: UInt32 in [2, 1] {
+            let route = MicrophoneDeviceService.mergedPriorityList(config: config, available: microphoneFixtures, defaultInput: { id })
+            let meter = MicrophoneDeviceService.setupInputUID(
+                config: config, available: microphoneFixtures, defaultInput: { id }
+            )
+            XCTAssertEqual(meter, microphoneFixtures[Int(id) - 1].uid)
+            XCTAssertEqual(route.first?.uid, meter)
+        }
+    }
+
+
     func testStopDuringStartupSkipsReadingAndKeepsOwnershipUntilTeardown() async throws {
         let capture = TestLevelCapture(holdStartup: true)
         let check = MicrophoneSetupCheck(capture: capture, isAuthorized: { true })

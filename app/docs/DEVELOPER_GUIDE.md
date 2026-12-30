@@ -10,7 +10,7 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
 
 - On-device transcription (no cloud speech service required)
 - Menu bar UX with global hotkey activation
-- Premium 4-step guided onboarding (Microphone, Accessibility, Hotkey, Model)
+- Premium 4-step guided onboarding (Microphone, Accessibility, Model, Hotkey)
 - Activation modes:
   - Hold
   - Toggle
@@ -26,7 +26,7 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
 - Cleanup configuration persisted in UserDefaults
 - System audio ducking while recording (optional; runtime-verified because sandboxed/CoreAudio behavior can vary)
 - Destination-checked AX and keyboard insertion with guarded clipboard snapshot and restore
-- Recording indicator with premium translucent design and noise texture (Top center or Bottom center placement)
+- Recording indicator with flat obsidian styling (Top center or Bottom center placement)
 
 ## Usage Benefits
 
@@ -115,14 +115,14 @@ Core files:
   - `SettingsModel.swift` — `@Observable` façade; attention priority (engine > mic > key > empty dictionary), spanning, hero, map strings
   - `MapView` / `DiveView` / `ContentsNav` + `Controls/` + `Panes/` — settings UI views (typography and visual spec: Instrument Serif display-only, dark shell chrome; see `SettingsTokens.swift` for the authoritative values)
   - Typography (settings v1.2 visual alignment, 2026-08-13; supersedes the earlier web-font stack): the v1.2 locked design — **Instrument Serif display-only** (map hero 36 / dive display 34 / updates figure 48, bundled under `Resources/Fonts/`, lazy-registered once per process by `SettingsFont.ensureBrandFontRegistered()`), **New York** (`SettingsFont.book`) for small serif roles (map card titles, map foot, model name), body = SF Pro, kickers/states = SF Mono. CSS→AppKit weight mapping is anchor-piecewise (`nsWeight` in `SettingsTokens.swift`; probe-verified — the linear formula renders 500→476, 640→682). SF Symbols stay on the system font (icons are not typography)
-  - Window presentation: AppDelegate `openSettingsWindow` hosts `SettingsRoot` (menu-bar "Settings…"); `.selectModelsSettingsTab` deep-links to the Engine dive
+  - Window presentation: AppDelegate `openSettingsWindow` hosts `SettingsRoot` (menu-bar "Settings…")
 - `Packages/KalamTextEngine/Sources/KalamTextEngine/TextCleanupEngine.swift` / `TextCleanupConfiguration.swift`
   - Deterministic low-latency transcript cleanup pipeline (`TextCleanupEngine.production(...)` enables §2.4 polish in `TranscriptPostProcessor`; default `init()` keeps opt-in flags `false`)
   - `ProtectedSpanDetector.swift` — typed `NSDataDetector` spans (`.link`, `.date`, `.phoneNumber`) behind a fast UTF-8 trigger pre-filter
   - `ASRFormatPolish.swift` — removes dangling pause commas after unambiguous conjunctions (protecting parenthetical asides), normalizes dot/space 12-hour clock times with explicit meridiem (`10.30 a.m.`/`9.15am`/`10 30 a.m.`), and normalizes spelled-out honorifics (`mister`/`missus` before capitalized surnames)
   - `ProperNounRestorer.swift` — O(1) allowlist (days, 9 unambiguous months, unambiguous languages) + bounded `NLTagger` `.placeName` verifier (skips `.link`/`.phoneNumber`/code/case-sensitive dictionary triggers; deliberately excludes `.date`)
   - `SentenceBoundaryRepair.swift` — clause patterns, infinitive `to.`, and `NLTagger`-guarded dangling-word pause-period repair with `SmartSpacing` mid-sentence casing reuse
-  - `LinguisticHelpers.swift` — shared ICU `CFStringTransform` diacritic/script folding (`foldForMatching`) and bounded `NLTagger` screen-vocabulary extraction (`extractScreenVocabulary`) (fillers, backtracks, lists, punctuation) and hybrid Hex pre/post stages
+
 - `app/Kalam/SettingsConfiguration.swift` — `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration`, and `MicrophoneDeviceService` all live here (no separate mic files; the old `SettingsUI.swift` tabbed shell was deleted in the settings redesign)
 
 ## Runtime Flow
@@ -243,7 +243,7 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    to active listening with zero fade-in. The 500 ms wait timeout only rechecks session
    ownership; the stall watchdog handles missing input. Start timing still measures listening.
 4. On non-Bluetooth inputs, the first buffer also triggers the preloaded macOS
-   `/System/Library/Sounds/Pop.aiff` cue. Stop and Escape reuse this cue. When enabled,
+   `/System/Library/Sounds/Pop.aiff` cue. Stop and Escape are silent. When enabled,
    muting waits at least 120 ms, then checks actual playback progress (`isPlaying` and
    `currentTime < 0.16 s`) every 20 ms up to a total of 600 ms so `Pop.aiff`'s silent
    tail does not stall speaker ducking. Stopping cancels the wait. Bluetooth starts
@@ -309,7 +309,7 @@ recording. A loaded manager stays available to the recordings that captured it.
 Once microphone, accessibility, shortcut, and model setup are ready, the hotkey
 can start capture while the selected model initializes. The recording indicator
 and paste-destination capture follow the regular path. An early recording is
-limited to 30 seconds of 16 kHz mono PCM, and release can wait up to 15 seconds
+limited to 60 seconds of 16 kHz mono PCM. Release can wait up to 30 seconds for Parakeet or 60 seconds for Cohere
 for the shared load. A recording that reaches the limit is discarded instead
 of producing a partial transcript. Escape (when enabled), an interrupted
 capture, system wake, and a new dictation discard untranscribed early
@@ -571,7 +571,7 @@ directory predates the removal, it is orphaned data — safe to delete manually.
 unreliable trigger).** The `fn` preset is gone from `KeyCombination` and
 `HotkeyPreset` (menu, capture already excluded keyCode 63, listener Fn paths
 removed); stored Fn residue (preset raw value or legacy F12-no-mod alias)
-migrates to the app default (⇧ + ⌘) at load. `Services/FnUsageAdvisor` +
+migrates to the app default (Right Option) at load. `Services/FnUsageAdvisor` +
 tests + launch/active/Karabiner observers + `OverlayAction.openKeyboardSettings`
 + `SystemSettingsDestination.keyboard` removed with it (the advisor only
 protected Fn users). Stale `fnAdvisor.*` defaults keys are inert. Restore via
@@ -685,12 +685,12 @@ Output:
 book me Friday
 ```
 
-`backtrack` (`actually`)
+`backtrack` (`scratch that`)
 
 Input:
 
 ```text
-I want to leave at five actually make it six
+I want to leave at five scratch that make it six
 ```
 
 Output:
@@ -734,9 +734,7 @@ hello, world! this is fine
 
 UserDefaults keys include:
 
-- `duckEnabled` (`Bool`, default `true`)
-- `duckFactor` (`Float`, default `0.1`)
-- `fadeMs` (`Int`, default `150`)
+- `general.muteWhileRecording` controls muting for supported speakers. Playback continues.
 - `pttHotkey.activationMode`
 - `pttHotkey.keyCombination`
 - `pttHotkey.key`
@@ -756,7 +754,7 @@ UserDefaults keys include:
 - `internal.latency.snrAbsoluteCapMs` (`Int`, default `1500`)
 - `internal.latency.snrQuietToStopMs` (`Int`, default `100`)
 - `internal.latency.snrRelativeCap` (`Float`, default `0.30`)
-- `internal.latency.snrFloorMarginDb` (`Float`, default `3`)
+- `internal.latency.snrFloorMarginDb` (`Float`, default `5`)
 - `internal.latency.speculativeAsrEnabled` (`Bool`, default `true`) — speculative pre-key-up ASR on trailing pause
 - `internal.paste.setVerifyTimeoutOverrideMs` (`Int`, default `0` unset) — K-56 per-reference SET+verify override (1.2–1.5 s when set)
 - `retention.enabled` — REMOVED with K-57 (2026-10-02); no writer remains, a stale key is inert
@@ -879,35 +877,17 @@ ITN is enabled by default and converts spoken forms to written forms.
 Kalam's `NemoTextProcessing.swift` wrapper calls the C API from FluidAudio's bundled XCFramework.
 If the module is unavailable, the app skips ITN and continues with cleanup and dictionary processing.
 
-Internal (non-UI) override keys:
-
-- `internal.itn.enabled` (`Bool`, default `true`)
-- `internal.itn.maxSpanTokens` (`Int`, clamped `4...64`, default `16`)
-
-Example:
-
-```bash
-defaults write singhkays.Kalam internal.itn.enabled -bool false
-defaults write singhkays.Kalam internal.itn.maxSpanTokens -int 20
-```
-
-When enabled, pipeline will be:
-
-1. ASR
-2. Deterministic cleanup (existing)
-3. ITN (`NemoTextProcessing.normalizeSentence`)
-4. Dictionary replacements
-5. Paste
+ASR → optional deterministic or verified Hex cleanup → optional ITN → screen vocabulary with explicit dictionary triggers protected → dictionary replacements → caret formatting and delivery. Cleanup controls ITN. A saved Hex opt-out wins even with verified assets.
 
 ## Onboarding State And Reset
 
-The onboarding deck is a presentation layer over `OnboardingFlowController`; it does not own a second workflow or persistence schema. The four live requirements are Microphone, Accessibility, Hotkey, and AI model. Informational and model-acquisition cards are skipped when the current snapshot is already ready, while repair mode opens at the first broken requirement.
+The onboarding deck is a presentation layer over `OnboardingFlowController`; it does not own a second workflow or persistence schema. The four live requirements are Microphone, Accessibility, AI model, and Hotkey. Informational and model-acquisition cards are skipped when the current snapshot is already ready, while repair mode opens at the first broken requirement.
 
 `OnboardingStatusSnapshot.evaluate(...)` is the status seam. A card action never marks a requirement complete by itself; the controller invokes the real permission/configuration action and the app refreshes the snapshot through `refresh → prepareRuntimeIfPossible → refresh`. The final card shows the setup summary immediately. After 300 ms of waiting it shows progress beside the pending microphone or model, with additional guidance at 5 and 15 seconds. Only a runtime failure offers retry and input or model selection. Once all four requirements, audio and ASR are ready, the card shows the configured shortcut instructions and **Done**. Done closes onboarding without starting a recording.
 
-Microphone selection uses the saved Core Audio UID. Rows with the same name show transport and channel count when available. The optional input check opens a separate AVFoundation session for up to ten seconds and reads only channel power. It stops on selection or device changes, when the card or window loses focus through navigation, when dictation takes over, and when permission or capture fails.
+An empty priority list follows the current Mac input. An explicit list selects the first available device in priority order. Backup takeover leaves priorities intact. Rows with the same name show transport and channel count when available. The optional input check opens a separate AVFoundation session for up to ten seconds and reads only channel power. It stops on selection or device changes, when the card or window loses focus through navigation, when dictation takes over, and when permission or capture fails.
 
-The DEBUG Option/Alt reset clears only onboarding progress flags: `hasCompletedRequiredSetup`, `hasAttemptedAccessibilitySetup`, `hasPickedHotkey`, and `hasConfirmedHFCLIInstall`. It never clears the selected microphone, hotkey chord, model version, or security-scoped model-library bookmark.
+The DEBUG reset clears onboarding progress and the model-library bookmark. It leaves model files on disk. Confirming a shortcut persists the registered configuration. Settings and onboarding share `internal.hasConfirmedHFCLIInstall` and migrate an earlier positive `engine.hfCLIConfirmed` once.
 
 ## Sandbox, Network, And Permissions
 
@@ -1003,14 +983,7 @@ The shared golden corpus: named input/expected pairs covering nested backtracks,
 
 Because the corpus is shared, a cleanup change that improves one rule and regresses another shows up as a single named failure rather than a pile of individual assertions. Each entry carries a `description` explaining what it pins down; keep those accurate when adding cases.
 
-### `KalamTestRunner`
-
-`Kalam/KalamTestRunner.swift` is a special-mode harness for exercising the pipeline without going through ASR or the UI:
-
-- `runTextPipeline(_:configuration:)` starts from a transcript string, as if ASR had already run.
-- The audio variant starts from raw samples.
-
-Both return an `EngineResult` carrying `afterCleanup`, `afterITN`, and `final`, so intermediate stages can be inspected instead of only the end of the chain. This is the tool to reach for when a bug reproduces only at a specific pipeline stage.
+Use `TranscriptPostProcessorTests` for pipeline fixtures and `scripts/test-engine.sh` for headless text tests.
 
 ## Repository layout
 
@@ -1087,7 +1060,7 @@ After changing an indicator surface, update `app/docs/plans/kalam-indicator-v1/i
 - Clipboard restore is guarded by pasteboard text and change count so user or target-app clipboard changes are left untouched.
 - Audio ducking requires output devices with settable scalar volume and is runtime-verified under sandbox.
 - Cleanup, dictionary, and Hex hybrid unit tests run headlessly via `./scripts/test-engine.sh` (`Packages/KalamTextEngine/Tests/`); the remaining app integration tests run via the `KalamTests` target.
-- Startup logs print ITN status/version and a smoke normalization example.
+- Startup checks ITN and discards the normalized smoke output.
 - End-to-end stop-to-delivery telemetry logs one privacy-safe `Interaction stages` summary per session (`captureDrainedMs`, `modelWaitMs`, `audioPrepMs`, `asrMs`, `postProcessMs`, `axResolveMs`, `pasteSettleMs`, `dispatchMs`, `verifiedInsertMs`, `longestMainThreadStallMs`, `totalMs`, `outcome`, `recovery`, `pasteLeg`, `speculative`, `transport` via `InteractionStageMetrics` + `MainThreadStallTracker`, counts/timings/statuses only).
 - **Resumed speech after pause (post-key-up causal tradeoff):** `PostRollDecision` uses `preKeyUpCredit` (down to a 15 ms hardware-flush floor when key-up occurs mid-pause) and `effectiveQuietToStopMs` (65 ms high-SNR / 100 ms moderate-SNR, back-dated across the cleared 60 ms tail window via `quietStartAfterTailClear`). Inserted pauses spanning or exceeding those quiet gates stop capture early before late resumed speech arrives; extending the gates past 100–300 ms pauses recovers capture completeness and `SpeculativeASR`/`AudioPreparation` parity at the cost of breaking the `< 65 ms` quiet-room exit contract (`ResumedSpeechEarlyStopTests` pins both behaviors).
-- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary + `BatchWindowReuseContext` (`> 15 s` holds): offline assembly of a multifunction `1F-2` `encoderLadder` (`3s/7s/15s`) `0.6b-v2` `Encoder.mlmodelc` using `scripts/export-parakeet-v2-encoder-ladder.py` (runtime detection & multi-bucket warmup are already wired in `ASRService`, awaiting `.mlpackage` bucket inputs + `coremltools >= 8.0`), and optional GPU-composited `ShimmerDots` layer conversion. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)
+- Zero-accuracy-loss performance roadmap beyond Track 1E + Track 1F (`1F-1` + `1F-3`) + Track 2 (2A–2D) + Mic Cache + Track 3A + 3B (parallel warm load + warmup preemption) + Track 4 (4A–4C) + Indexed Custom Dictionary + `BatchWindowReuseContext` (`> 15 s` holds): offline assembly of a multifunction `1F-2` `encoderLadder` (`3s/7s/15s`) `0.6b-v2` `Encoder.mlmodelc` using `scripts/export-parakeet-v2-encoder-ladder.py` (runtime detection & multi-bucket warmup are already wired in `ASRService`, awaiting `.mlpackage` bucket inputs + `coremltools >= 8.0`). `ShimmerDots` uses a composited layer. (`1E-5` / `parakeet-tdt-ctc-110m` stays intentionally deferred to preserve full `0.6b` accuracy.)

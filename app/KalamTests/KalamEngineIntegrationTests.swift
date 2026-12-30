@@ -28,9 +28,7 @@ final class KalamEngineIntegrationTests: XCTestCase {
     }
 
     func testCleanupMasterGatesITNInProductionPipeline() throws {
-        guard NemoTextProcessing.isAvailable else {
-            throw XCTSkip("NemoTextProcessing is unavailable.")
-        }
+        try requireNemoTextProcessing()
 
         var config = TextCleanupConfiguration.defaults
         let input = "um call sam at five"
@@ -134,5 +132,13 @@ final class KalamEngineIntegrationTests: XCTestCase {
             }
             return samples[lowerIndex] + ((samples[upperIndex] - samples[lowerIndex]) * fraction)
         }
+    }
+}
+
+/// The macOS target ships the linked ITN framework. A missing dependency must fail CI.
+func requireNemoTextProcessing() throws {
+    guard NemoTextProcessing.isAvailable else {
+        XCTFail("NemoTextProcessing must be linked")
+        throw CocoaError(.executableLoad)
     }
 }

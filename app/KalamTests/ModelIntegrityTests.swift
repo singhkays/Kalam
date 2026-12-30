@@ -349,7 +349,9 @@ final class ModelIntegrityTests: XCTestCase {
             return XCTFail("Expected unverifiedCustom before import/on-demand verify, got \(model.activeModelIntegrity)")
         }
 
+        let changed = expectation(forNotification: .modelIntegrityDidChange, object: nil)
         await model.verifyActiveModelIntegrity()
+        await fulfillment(of: [changed], timeout: 1)
         guard case .verified(let provenance, _, _, let fast) = model.activeModelIntegrity else {
             return XCTFail("Expected verified after on-demand check, got \(model.activeModelIntegrity)")
         }

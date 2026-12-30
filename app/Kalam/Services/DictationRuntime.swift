@@ -267,10 +267,7 @@ final class DictationRuntime {
             screenVocabularyTask = nil
             let snapshot = screenVocabulary
             screenVocabulary = nil
-            guard let snapshot, snapshot.generation == screenVocabularyGeneration else {
-                return nil
-            }
-            return snapshot
+            return snapshot?.matching(generation: screenVocabularyGeneration)
         }
     }
 
@@ -296,7 +293,7 @@ final class DictationRuntime {
         var snrConstants: PostRollDecision.ExtensionConstants { LatencyTuningOptions.snrConstants(from: defaults) }
         var snrAware: Bool { LatencyTuningOptions.isSnrAwareEnabled(defaults: defaults) }
         var speculativeASREnabled: Bool { LatencyTuningOptions.isSpeculativeAsrEnabled(defaults: defaults) }
-        var duckEnabled: Bool { defaults.bool(forKey: "duckEnabled") }
+        var duckEnabled: Bool { GeneralSettingsConfiguration.load(from: defaults).muteWhileRecording }
         var stageTimingEnabled: Bool {
             guard defaults.object(forKey: LatencyTuningOptions.enableStageTimingKey) != nil else {
                 return LatencyTuningOptions.defaultEnableStageTiming
@@ -1102,7 +1099,8 @@ final class DictationRuntime {
             guard let self else { return }
             self.presentRecordingReady(for: session, isHoldMode: presentedHoldMode, isBluetoothStart: isBluetoothStart, settings: settings)
         }
-        if !session.startedOnBackup, pickedUID != defaults.string(forKey: GeneralSettingsKeys.selectedInputUID) {
+        if !session.startedOnBackup, !MicrophonePriorityConfiguration.load(from: defaults).priorityUIDs.isEmpty,
+           pickedUID != defaults.string(forKey: GeneralSettingsKeys.selectedInputUID) {
             defaults.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         }
         audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
@@ -1492,6 +1490,7 @@ final class DictationRuntime {
         session.drainTrace?.mark { $0.overlayEnd = .now }
         session.transcriptionTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else {
+                defer { _ = stallTracker.finish() }
                 (await stopTask.value).discard()
                 return
             }
@@ -1782,8 +1781,9 @@ final class DictationRuntime {
             // and fall back cleanly to whole-clip ASR on any failed chunk or seam.
             var chunkedOutcome: (input: TranscriptInput, asrInputMs: Int, asrMs: Int, ranTailASR: Bool)?
             let sealedWaitStart = ContinuousClock.now
+            let hadCommittedChunks = (speculativeSession?.committedSampleOffset ?? 0) > 0
             let sealedChunkResults = await speculativeSession?.sealedChunkResults()
-            if let session = speculativeSession, sealedChunkResults == nil, session.committedSampleOffset > 0 {
+            if hadCommittedChunks, sealedChunkResults == nil {
                 stageRecovery = .chunkFallback
             }
             if let speculativeSession, let sealedChunkResults {

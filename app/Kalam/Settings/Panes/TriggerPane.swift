@@ -100,6 +100,7 @@ struct TriggerPane: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
         .padding(.horizontal, 10)
         .padding(.top, 4)
         .padding(.bottom, bottomMargin)

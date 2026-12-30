@@ -1,6 +1,6 @@
 # Kalam Formal Specifications (TLA+)
 
-This directory holds formal TLA+ models for Kalam's cross-component state machines. Each `.tla` model is paired with an exhaustive Swift BFS state-space checker inside the automated test suite so CI verifies every invariant with zero external dependencies (no Java/TLC required).
+This directory holds formal TLA+ models for Kalam's cross-component state machines. Swift model tests cover selected transitions and invariants. They complement TLC and do not establish hardware behavior.
 
 ## 1. Dictation Lifecycle (`KalamLifecycle.tla`)
 
@@ -11,17 +11,16 @@ Bridges four Swift components whose individual unit tests did not previously cov
 | `pttState` (`idle` / `pending` / `recording`) | [`PTTStateMachine.swift`](../../Kalam/Services/PTTStateMachine.swift) |
 | `lifecycle` (`idle` → `warming` → `recording` → `finalizing` → `transcribing` → `inserting` → terminal) | [`DictationStateMachine.swift`](../../Kalam/Services/DictationStateMachine.swift) |
 | `overlayVis`, `overlayGen`, `hideGen`, `staleFadePending`, `presentedState`, `animationsActive` | [`DictationOverlayController.swift`](../../Kalam/DictationOverlayController.swift), [`IndicatorPresentationState.swift`](../../Kalam/IndicatorPresentationState.swift), [`IndicatorSurfaces.swift`](../../Kalam/IndicatorSurfaces.swift) |
-| `engineRunning`, `startInFlight`, `stopInFlight`, `warmPoolRecordingActive`, `escapeMonitorInstalled` | [`AudioRecorder.swift`](../../Kalam/Services/AudioRecorder.swift), [`WarmEnginePool.swift`](../../Kalam/Services/WarmEnginePool.swift), [`KalamApp.swift`](../../Kalam/KalamApp.swift) |
+| `engineRunning`, `startInFlight`, `stopInFlight`, `escapeMonitorInstalled` | [`AudioRecorder.swift`](../../Kalam/Services/AudioRecorder.swift), [`KalamApp.swift`](../../Kalam/KalamApp.swift) |
 
 ### Invariants
 
 1. **`IdleQuietInvariant`** — When `overlayVis = "hidden"`, `presentedState = "idle"` and `animationsActive = FALSE`. When `overlayVis = "fadingOut"`, `animationsActive = FALSE`. Prevents the ~10% idle CPU leak from retained `TimelineView(.animation)` / `.repeatForever` SwiftUI surfaces inside an ordered-out `NSWindow`.
 2. **`RecordingVisibleInvariant`** — While `lifecycle = "recording"`, `overlayVis = "visible"` and `presentedState = "recording"`. Prevents a stale 0.18 s fade-out completion callback (`StaleHideFadeCompleted`) from calling `orderOut(nil)` on a newly started recording capsule.
 3. **`NoAudioOverlapInvariant`** — `~(startInFlight /\ stopInFlight)`. Guarantees `performStartRecording` drains `recordingStopTask` before starting a new engine capture.
-4. **`WarmPoolGateInvariant`** — `warmPoolRecordingActive` stays `TRUE` throughout `startInFlight`, `recording`, and `stopInFlight`, preventing a finishing teardown from releasing the pool while a rapid re-record is pending.
-5. **`IdleResourcesReleasedInvariant`** — At rest (`RestingLifecycles`, `pttState = "idle"`, no audio start/stop in flight), `engineRunning`, `warmPoolRecordingActive`, and `escapeMonitorInstalled` are all `FALSE`.
+4. **`IdleResourcesReleasedInvariant`** — At rest (`RestingLifecycles`, `pttState = "idle"`, no audio start/stop in flight), `engineRunning` and `escapeMonitorInstalled` are all `FALSE`.
 
-Verified automatically by `IdleQuietAndLifecycleInvariantTests.testBFSProductStateMachineInvariants`.
+`IdleQuietAndLifecycleInvariantTests.testBFSProductStateMachineInvariants` checks the lifecycle model and exercises indicator publication. `AudioStartPolicyTests.testPrimaryReadinessReachability` explores 186 states from `PrimaryReadiness.tla`, including the production device and callback eligibility decisions.
 
 ## 2. Pause-Chunk `?` Seam Re-Decoding (`PauseChunkSeamRedecode.tla`)
 
@@ -73,13 +72,13 @@ Verified automatically by `TextCleanupPolishModelTests` (via `./scripts/test-eng
 
 ## 4. Apple Voice Processing / Voice Isolation (`VoiceIsolation.tla`)
 
-Models `VoiceIsolationPolicy`, raw-only `WarmEnginePool` interaction, post-`engine.start()` `kAudioOutputUnitProperty_CurrentDevice` verification, single inline VP → raw fallback inside `AudioRecorder`'s bounded start, and the sliding-window `AVAudioEngineConfigurationChange` storm latch (`>3` events in `30 s`).
+Models `VoiceIsolationPolicy`, the historical spare-engine constraint, post-`engine.start()` `kAudioOutputUnitProperty_CurrentDevice` verification, single inline VP → raw fallback inside `AudioRecorder`'s bounded start, and the sliding-window `AVAudioEngineConfigurationChange` storm latch (`>3` events in `30 s`).
 
 | TLA+ Variable / Action | Swift Source |
 |---|---|
 | `flag`, `vpPolicy`, `policyDevice`, `reconfigCount`, `ToggleFlag`, `SwitchDevice`, `ExternalConfigChangeVP`, `WindowExpire` | [`VoiceIsolationPolicy.swift`](../../Kalam/Services/VoiceIsolationPolicy.swift) |
 | `preparedGraph`, `preparedDevice`, `engineState`, `boundDevice`, `attemptOutcome`, `fallbackUsedInAttempt`, `VPStart*`, `RawStart*`, `FinishSelfClean` | [`AudioRecorder.swift`](../../Kalam/Services/AudioRecorder.swift) |
-| `warmPoolSpare` (`none` / `raw`) | [`WarmEnginePool.swift`](../../Kalam/Services/WarmEnginePool.swift) |
+| `warmPoolSpare` (`none` / `raw`) | Historical model only. The production spare has been removed. |
 
 ### Invariants
 

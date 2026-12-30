@@ -5,7 +5,7 @@ import KalamTextEngine
 final class ChunkedTranscriptProcessingTests: XCTestCase {
     @MainActor
     func testChunkBoundariesUseTheWholeTranscriptPipeline() async throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        try requireNemoTextProcessing()
         let config = TextCleanupConfiguration.defaults
         let dictionary = ReplacementCompiler.compile(entries: [
             DictionaryEntry(trigger: "open ai", replacement: "OpenAI", preserveCase: false),

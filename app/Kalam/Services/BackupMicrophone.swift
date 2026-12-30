@@ -34,9 +34,13 @@ final class BackupMicrophone {
     }
 
     func watchdogCallbacks(since onset: ContinuousClock.Instant) -> Int {
-        guard let generation, recorder.lastSessionTiming.firstBufferAt != nil,
-              openingLagMs(after: onset) <= Self.openingBudgetMs else { return 0 }
-        return recorder.usableBackupCallbacks(expectedGeneration: generation)
+        guard let generation, recorder.lastSessionTiming.firstBufferAt != nil else { return 0 }
+        return Self.eligibleCallbacks(openingLagMs: openingLagMs(after: onset),
+                                     usable: recorder.usableBackupCallbacks(expectedGeneration: generation))
+    }
+
+    static func eligibleCallbacks(openingLagMs: Int, usable: @autoclosure () -> Int) -> Int {
+        openingLagMs <= openingBudgetMs ? usable() : 0
     }
 
     let recorder: AudioRecorder

@@ -5,6 +5,31 @@ import XCTest
 
 @MainActor
 final class SystemAudioDuckerTests: XCTestCase {
+    func testRestoresOnlyWhenOriginalSpeakerReturnsAfterStop() throws {
+        let output = VolumeFixture()
+        let ducker = output.makeDucker()
+        ducker.startDucking()
+        let speaker = output.speakers[1]
+        output.speakers[1] = nil
+        output.notifySource?()
+        ducker.stopDucking()
+        XCTAssertEqual(output.writes, [1])
+        output.speakers[1] = speaker
+        output.notifySource?()
+        XCTAssertEqual(output.volumes[1], 0.6)
+        XCTAssertNil(output.notifySource)
+    }
+
+    func testReleaseRestoresAndUnregisters() {
+        let output = VolumeFixture()
+        var ducker: SystemAudioDucker? = output.makeDucker()
+        ducker?.startDucking()
+        ducker = nil
+        XCTAssertEqual(output.volumes[1], 0.6)
+        XCTAssertNil(output.notifySource)
+        XCTAssertNil(output.notifyDefault)
+    }
+
     func testListenerQueueIsNotMainQueue() {
         XCTAssertTrue(SystemAudioDucker.listenerQueue !== DispatchQueue.main)
         let key = DispatchSpecificKey<Bool>()
@@ -12,13 +37,11 @@ final class SystemAudioDuckerTests: XCTestCase {
         defer { SystemAudioDucker.listenerQueue.setSpecific(key: key, value: nil) }
         XCTAssertNil(DispatchQueue.getSpecific(key: key))
         let done = expectation(description: "listener queue ran asynchronously off main")
-        var ranOffMain = false
         SystemAudioDucker.listenerQueue.async {
-            ranOffMain = !Thread.isMainThread
+            XCTAssertFalse(Thread.isMainThread)
             done.fulfill()
         }
         wait(for: [done], timeout: 2)
-        XCTAssertTrue(ranOffMain)
     }
 
     func testOnlyPositiveSpeakerEvidenceQualifies() {

@@ -53,7 +53,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testLiteralPeriodAndNumericMultiplier() throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        try requireNemoTextProcessing()
         let processor = makeProcessor()
         XCTAssertEqual(processor.process("Did you say period?").text, "Did you say period?")
         let out = processor.process("5 million on january fifth twenty twenty five")
@@ -149,7 +149,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testLiteralPeriodAndSpokenTerminator() throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        try requireNemoTextProcessing()
         let processor = makeProcessor()
         for input in ["We extended the trial period.", "The court approved a grace period.",
                       "The warranty lasts for a fixed period.", "It was an unusually quiet period.",
@@ -162,7 +162,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testDecimalPercentageSpacing() throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        try requireNemoTextProcessing()
         let processor = makeProcessor()
         XCTAssertEqual(processor.process("The target is 12.75 percent.").text, "The target is 12.75%.")
         XCTAssertEqual(processor.process("The target is 0.05%.").text, "The target is 0.05%.")
@@ -178,7 +178,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testITNSpanLimitIsCapturedWhenProcessorIsCreated() throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
+        try requireNemoTextProcessing()
         let suite = "KalamITNSpan-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -218,7 +218,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testSpokenTimeAndSpanCollisionsThroughFullPipeline() throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing is not linked.")
+        try requireNemoTextProcessing()
         let config = TextCleanupConfiguration.defaults
         let processor = makeProcessor(config: config)
         let cases = [
@@ -477,7 +477,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
     }
 
     func testPostGateCompoundPreservesLiteralAndSpokenPeriod() async throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        try requireNemoTextProcessing()
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
         let processor = TranscriptPostProcessor(

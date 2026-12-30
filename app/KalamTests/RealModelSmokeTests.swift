@@ -305,24 +305,10 @@ final class RealModelSmokeTests: XCTestCase {
         let wordCount = text.split(separator: " ").count
         let report = "[RealModelSmoke] \(version.rawValue): load=\(String(format: "%.1f", loadTime))s "
             + "transcribe=\(String(format: "%.1f", transcribeTime))s words=\(wordCount)"
-        NSLog("%@", report)
-        // App-hosted test stdout is not captured by xcodebuild and env vars do
-        // not propagate through testmanagerd (Xcode 26), so evidence goes to a
-        // deterministic path: /tmp/parakeet-smoke-report.txt (the runner cats
-        // it). KALAM_SMOKE_OUTPUT overrides when env propagation works.
-        let outputPath = ProcessInfo.processInfo.environment["KALAM_SMOKE_OUTPUT"]
-            ?? "/tmp/parakeet-smoke-report.txt"
-        let outputURL = URL(fileURLWithPath: outputPath)
-        let line = report + "\n"
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            if let handle = try? FileHandle(forWritingTo: outputURL) {
-                defer { try? handle.close() }
-                handle.seekToEndOfFile()
-                handle.write(Data(line.utf8))
-            }
-        } else {
-            try? line.write(to: outputURL, atomically: true, encoding: .utf8)
-        }
+        let metrics = XCTAttachment(string: report)
+        metrics.name = "Offline model timing and word count"
+        metrics.lifetime = .keepAlways
+        add(metrics)
 
         XCTAssertFalse(text.isEmpty, "transcript must be non-empty")
         XCTAssertGreaterThanOrEqual(wordCount, 5, "transcript implausibly short")

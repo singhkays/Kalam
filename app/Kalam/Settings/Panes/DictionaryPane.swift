@@ -23,7 +23,7 @@ struct DictionaryPane: View {
                 titlePrefix: "Teach Kalam the words ",
                 titleItalic: "it keeps getting wrong.",
                 lede: "When you say a rule’s phrase, Kalam types the replacement instead.",
-                kickerIsHeader: false
+                kickerIsHeader: true
             )
 
             if model.rules.isEmpty && phase == .browsing && query.isEmpty {

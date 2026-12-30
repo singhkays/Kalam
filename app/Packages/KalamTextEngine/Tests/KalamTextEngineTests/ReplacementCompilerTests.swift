@@ -264,3 +264,19 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
     #expect(output.0 == "hello there Keiran")
     #expect(output.1 == 1)
 }
+
+@Test func punctuationAtTriggerEdges() {
+    for token in ["c++", "c#", ".net", "use c++"] {
+        let engine = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: token, replacement: "custom", caseInsensitive: false, preserveCase: false)
+        ])
+        let output = engine.apply(to: "try \(token), not x\(token)y")
+        #expect(output.0 == "try custom, not x\(token)y")
+        #expect(output.1 == 1)
+    }
+}
+
+@Test func keepQuestionAndAnswerSeparate() {
+    let input = "Where did you go? To the store."
+    #expect(EnglishSentencePolish.afterHex(input, input: TranscriptInput(text: input)) == input)
+}

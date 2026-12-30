@@ -46,12 +46,6 @@ enum OnboardingDeckRoute: Equatable {
     case ready
 }
 
-struct OnboardingDeckProgress: Equatable {
-    let completedRequirements: Int
-    let totalRequirements: Int
-    let activeRequirement: OnboardingRequirement?
-}
-
 func initialDeckRoute(
     mode: OnboardingMode,
     snapshot: OnboardingStatusSnapshot
@@ -71,12 +65,8 @@ func initialDeckRoute(
 func routeAfterSnapshotUpdate(
     current route: OnboardingDeckRoute,
     snapshot: OnboardingStatusSnapshot,
-    reviewingStep: Bool = false,
-    preservingDebugResetWelcome: Bool = false
+    reviewingStep: Bool = false
 ) -> OnboardingDeckRoute {
-    if preservingDebugResetWelcome {
-        return .welcome
-    }
     // A background load finishing must not advance past Back or a recovery picker.
     if reviewingStep, snapshot.microphoneStatus.isReady, snapshot.accessibilityStatus.isReady {
         return route
@@ -141,7 +131,7 @@ func previousDeckRoute(
         if !snapshot.modelStatus.isReady {
             return snapshot.modelLibraryURL == nil ? .modelFolder : .modelAcquisition
         }
-        return .accessibility
+        return snapshot.accessibilityStatus.isReady ? .microphoneSelection : .accessibility
     case .ready: return .hotkey
     }
 }
@@ -226,17 +216,6 @@ func routeAfterBack(
     return previousDeckRoute(before: route, snapshot: snapshot)
 }
 
-func deckProgress(for snapshot: OnboardingStatusSnapshot) -> OnboardingDeckProgress {
-    OnboardingDeckProgress(
-        completedRequirements: snapshot.completedRequirements,
-        totalRequirements: 4,
-        // The rail reports REAL requirements only — the first-run model
-        // acknowledgment stop is routing metadata, not an unmet requirement,
-        // so it must never tint the Speech-model column as active.
-        activeRequirement: firstBrokenRequirement(for: snapshot)
-    )
-}
-
 private func firstIncompleteDeckRoute(
     for snapshot: OnboardingStatusSnapshot,
     acknowledgingCarriedOverModel: Bool = false
@@ -300,12 +279,8 @@ private func firstBrokenRequirement(for snapshot: OnboardingStatusSnapshot) -> O
     if !snapshot.accessibilityStatus.isReady {
         return .accessibility
     }
-    if !snapshot.hotkeyStatus.isReady {
-        return .hotkey
-    }
-    if !snapshot.modelStatus.isReady {
-        return .model
-    }
+    if !snapshot.modelStatus.isReady { return .model }
+    if !snapshot.hotkeyStatus.isReady { return .hotkey }
     return nil
 }
 

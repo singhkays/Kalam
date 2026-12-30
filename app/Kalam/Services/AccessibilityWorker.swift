@@ -207,7 +207,11 @@ actor AccessibilityWorker {
         if selection != nil {
             PasteService.makeAXValueContiguous(&after)
         }
-        guard after != before else { return false }
+        if after == before {
+            guard let selection, let range = Range(selection, in: before),
+                  !range.isEmpty, before[range] == text else { return false }
+            return backend.elementSelection(token) == NSRange(location: NSMaxRange(selection), length: 0)
+        }
         if let selection, let range = Range(selection, in: before) {
             if PasteService.matchesEditBytes(before: before, range: range, text: text, after: after) {
                 return true

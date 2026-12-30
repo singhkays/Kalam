@@ -18,9 +18,6 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export KALAM_MODEL_LIBRARY="${KALAM_MODEL_LIBRARY:-$ROOT/Models}"
 LOG="${TMPDIR:-/tmp}/parakeet-smoke.log"
-REPORT="/tmp/parakeet-smoke-report.txt"
-rm -f "$REPORT"
-
 cd "$ROOT"
 echo "Model library: $KALAM_MODEL_LIBRARY"
 
@@ -30,12 +27,6 @@ xcodebuild test -project app/Kalam.xcodeproj -scheme Kalam \
   | grep -E "Test case|Test Suite|TEST|skipped|error:" || true
 
 echo "---"
-if [ -f "$REPORT" ]; then
-  echo "=== transcription evidence ==="
-  cat "$REPORT"
-else
-  echo "(no transcript report written)"
-fi
 passed=$(grep -c "RealModelSmokeTests.*passed" "$LOG" || true)
 failed=$(grep -c "RealModelSmokeTests.*failed" "$LOG" || true)
 skipped=$(grep -c "RealModelSmokeTests.*skipped" "$LOG" || true)
