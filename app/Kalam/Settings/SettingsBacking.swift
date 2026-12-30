@@ -172,7 +172,7 @@ enum ActivationMode: String, CaseIterable, Codable, Sendable {
         case .holdOrToggle: "Hold to talk and release to type, or tap once for a longer take."
         case .toggle: "Tap once to start, tap again to stop."
         case .hold: "Records only while the key is held down."
-        case .doubleTap: "Double-tap to start, double-tap again to stop."
+        case .doubleTap: "Double-tap to start, tap once to stop."
         }
     }
 

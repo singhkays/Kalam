@@ -186,7 +186,8 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
         var engineRunning: Bool = false
         var startInFlight: Bool = false
         var stopInFlight: Bool = false
-        var escapeMonitorInstalled: Bool = false
+        let escapeMonitorInstalled = true
+        var escapeEligible: Bool { ptt == .pending || !lifecycle.isResting }
 
         mutating func showOverlay(_ next: ModelPresented) {
             if overlayVis == .fadingOut {
@@ -219,7 +220,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var s = self
                 s.ptt = .pending
                 if lifecycle.isResting && presented != .held { s.showOverlay(.starting) }
-                s.escapeMonitorInstalled = true
                 out.append(s)
             }
 
@@ -247,7 +247,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 silent.startInFlight = false
                 silent.engineRunning = false
                 silent.ptt = .idle
-                silent.escapeMonitorInstalled = false
                 if presented == .starting { silent.beginHideOverlay() }
                 out.append(silent)
 
@@ -260,7 +259,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             if ptt == .pending {
                 var s = self
                 s.ptt = .idle
-                s.escapeMonitorInstalled = false
                 if presented == .starting { s.beginHideOverlay() }
                 out.append(s)
             }
@@ -269,7 +267,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             if ptt == .recording && lifecycle == .recording {
                 var s = self
                 s.ptt = .idle
-                s.escapeMonitorInstalled = false
                 s.lifecycle = .finalizing
                 s.stopInFlight = true
                 s.showOverlay(.transcribing)
@@ -327,20 +324,28 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             }
 
             // 9. EscPressed
-            if escapeMonitorInstalled {
+            if escapeMonitorInstalled && escapeEligible {
                 if ptt == .pending {
                     var s = self
                     s.ptt = .idle
-                    s.escapeMonitorInstalled = false
                     if presented == .starting { s.beginHideOverlay() }
                     out.append(s)
                 } else if ptt == .recording && lifecycle == .recording {
                     var s = self
                     s.ptt = .idle
-                    s.escapeMonitorInstalled = false
                     s.lifecycle = .cancelled
                     s.showOverlay(.infoError)
                     s.stopInFlight = true
+                    out.append(s)
+                } else if lifecycle == .finalizing || lifecycle == .transcribing {
+                    var s = self
+                    s.lifecycle = .cancelled
+                    s.showOverlay(.infoError)
+                    out.append(s)
+                } else if lifecycle == .inserting {
+                    var s = self
+                    s.lifecycle = .done
+                    s.showOverlay(.held)
                     out.append(s)
                 }
             }
@@ -351,7 +356,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 let wasRecording = (lifecycle == .recording)
                 let wasActive = !lifecycle.isResting
                 s.ptt = .idle
-                s.escapeMonitorInstalled = false
                 s.lifecycle = .idle
                 if wasRecording {
                     s.stopInFlight = true
@@ -398,11 +402,21 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 return "NoAudioOverlapInvariant violated: startInFlight && stopInFlight"
             }
             if lifecycle.isResting && !startInFlight && !stopInFlight && ptt == .idle {
-                if engineRunning || escapeMonitorInstalled {
-                    return "IdleResourcesReleasedInvariant violated: engine=\(engineRunning) esc=\(escapeMonitorInstalled)"
+                if engineRunning || escapeEligible {
+                    return "IdleResourcesReleasedInvariant violated: engine=\(engineRunning) esc=\(escapeEligible)"
                 }
             }
             return nil
+        }
+    }
+
+    func testEscapeMonitorsStayInstalledAndHandleWorkAfterRelease() {
+        let idle = ProductState()
+        XCTAssertTrue(idle.escapeMonitorInstalled)
+        XCTAssertNil(idle.invariantViolation())
+        for phase in [ModelLifecycle.finalizing, .transcribing] {
+            let active = ProductState(lifecycle: phase, stopInFlight: phase == .finalizing)
+            XCTAssertTrue(active.nextStates().contains { $0.lifecycle == .cancelled && $0.escapeMonitorInstalled })
         }
     }
 

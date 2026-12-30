@@ -109,13 +109,13 @@ Supporting cast:
 | `UltraGapRecovery.swift` | Checks uncovered audio and retries up to two slices with fresh decoder state. |
 | `UltraGreekReview.swift` | Rechecks low-confidence Greek spans when no gap retry is planned. |
 | `GreekSibilant.swift` | Detects acoustic evidence for a missing final sigma. |
-| `ASRModelRegistry.swift`, `ASRInferenceGate.swift` | ASRService owns load generations, encoder metadata, and one priority-ordered inference slot. |
+| `ASRModelRegistry.swift`, `ASRInferenceGate.swift` | ASRService owns load generations, encoder metadata, independently cancellable waits and one priority-ordered inference slot. |
 | `ASRService.swift` | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
 | `ModelIntegrityVerifier.swift` | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `RecordingProcessingConfiguration.swift` | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
-| `TranscriptPostProcessor.swift` | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
+| `TranscriptPostProcessor.swift` | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → screen vocabulary → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
 | `ClipboardTransaction.swift`, `AXBoundary.swift` | Clipboard ownership through restoration, AX timeout configuration and shared Unicode edit verification. |
-| `PasteService.swift` | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
+| `PasteService.swift` | `@MainActor`. Eligible native AX insertion → CGEvent Unicode → Cmd+V with guarded clipboard restoration (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AppActivationWaiter.swift` | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
 | `AudioDeviceMonitor.swift` | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
 | `SystemAudioDucker.swift` | Mutes supported speakers. Restores unchanged volume when the same speaker returns. |
@@ -138,7 +138,7 @@ no tabbed settings UI anymore; `SettingsUI.swift` was deleted in the settings re
 
 | File | Role |
 |---|---|
-| `SettingsWindow.swift` | `SettingsRoot` (NavigationStack, path depth 0=map / 1=dive) + borderless window hosting from AppDelegate. |
+| `SettingsWindow.swift` | `SettingsRoot` (NavigationStack, path depth 0=map / 1=dive) + borderless window hosting from AppDelegate. The key window handles layout-aware Cmd+W in `performKeyEquivalent`. |
 | `LiveSettingsBacking.swift` | **The only live-store access.** Adapts `GeneralSettingsConfiguration` / `MicrophonePriorityConfiguration` / `PTTHotkeyConfiguration` / textCleanup / dictionary manager behind `SettingsBacking`; `onChange` stream drives revision counting. |
 | `InMemorySettingsStore.swift` | Test/fake store implementing the same protocol. |
 | `SettingsBacking.swift` | Protocol + `IndicatorPlacement` (:59). the settings UI owns no UserDefaults keys — rule stated at top of file. |

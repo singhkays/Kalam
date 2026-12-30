@@ -124,9 +124,9 @@ AppendToken ==
     /\ Len(tokens) < MaxTokens
     /\ \E kind \in TokenKinds,
           sep \in (IF Len(tokens) = 0 THEN {"break"} ELSE SepKinds),
-          sentStart \in (IF Len(tokens) = 0 THEN {TRUE} ELSE BOOLEAN),
-          knownEnt \in (IF kind = "midCapName" THEN BOOLEAN ELSE {FALSE}),
-          exactM \in BOOLEAN,
+          sentStart \in (IF Len(tokens) = 0 THEN {TRUE} ELSE BOOLEAN) :
+       \E knownEnt \in (IF kind = "midCapName" THEN BOOLEAN ELSE {FALSE}) :
+       \E exactM \in BOOLEAN,
           s4 \in MatchStatuses,
           s3 \in MatchStatuses,
           s2 \in MatchStatuses,
@@ -240,9 +240,12 @@ Next ==
     \/ RunProtectScan
     \/ FuzzyStep
     \/ FinishFuzzy
+    \/ (phase = "done" /\ UNCHANGED vars)
 
 Spec ==
     Init /\ [][Next]_vars
+    \* Empty input has no pass to begin. Require progress to the first token.
+    /\ WF_vars(AppendToken)
     /\ WF_vars(BeginExactPass)
     /\ WF_vars(RunExactPass)
     /\ WF_vars(RunProtectScan)

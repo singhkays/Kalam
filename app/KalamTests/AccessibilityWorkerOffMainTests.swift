@@ -487,7 +487,8 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         XCTAssertEqual(secondary.flipAXRect(CGRect(x: 0, y: 100, width: 2, height: 10)).minY, 790)
 
         // 1. Active session: showRecording returns immediately on screenA, then moves to screenB when AX returns.
-        controller.invalidatePlacementScreenForTesting()
+        controller.prewarm()
+        XCTAssertNil(controller.placementScreenForTesting)
         // AX cannot complete until showRecording returns. Cold window creation
         // on a shared runner is unrelated to whether placement blocks the UI.
         let returned = DispatchSemaphore(value: 0)
@@ -495,8 +496,12 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
             XCTAssertFalse(Thread.isMainThread)
             XCTAssertEqual(returned.wait(timeout: .now() + 5), .success)
         } }
+        controller.showStarting()
+        let startingPlacement = controller.placementTaskForTesting
         controller.showRecording(isHoldMode: true)
         returned.signal()
+        XCTAssertNotNil(startingPlacement)
+        XCTAssertEqual(startingPlacement, controller.placementTaskForTesting)
         XCTAssertEqual(controller.placementScreenForTesting, screenA)
         XCTAssertEqual(controller.windowFrameForTesting?.midX ?? 0, screenA.frame.midX, accuracy: 2.0)
 
@@ -527,7 +532,7 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         hooks.withLock { $0.onResolve = nil }
         controller.invalidatePlacementScreenForTesting()
         controller.prewarm()
-        XCTAssertEqual(controller.placementScreenForTesting, screenA)
+        XCTAssertNil(controller.placementScreenForTesting)
 
         let (refineEnteredStream, refineEnteredCont) = AsyncStream<Void>.makeStream()
         hooks.withLock { $0.onFrame = { refineEnteredCont.yield() } }

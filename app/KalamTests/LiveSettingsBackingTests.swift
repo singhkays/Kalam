@@ -7,6 +7,59 @@ import KalamTextEngine
 /// stores without a second UserDefaults schema. Isolated defaults + temp dictionary files.
 @MainActor
 final class LiveSettingsBackingTests: XCTestCase {
+    func testCloseShortcutUsesLayoutAndIgnoresCapsLock() throws {
+        func matches(_ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> Bool {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: 0, context: nil, characters: key, charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: code
+            ))
+            return SettingsWindow.isCloseShortcut(event)
+        }
+        XCTAssertTrue(try matches("w", 13, .command))
+        XCTAssertTrue(try matches("w", 6, .command))
+        XCTAssertTrue(try matches("W", 13, [.command, .capsLock]))
+        XCTAssertFalse(try matches("z", 13, .command))
+        for extra in [NSEvent.ModifierFlags.shift, .control, .option, .function] {
+            XCTAssertFalse(try matches("w", 13, [.command, extra]))
+        }
+        XCTAssertFalse(try matches("w", 13, []))
+    }
+
+    func testDoubleTapExplainsSinglePressStop() {
+        XCTAssertEqual(ActivationMode.doubleTap.detail, "Double-tap to start, tap once to stop.")
+    }
+
+    func testExternalPriorityNotificationUpdatesOpenSettings() {
+        let backing = makeBacking()
+        let uid = UUID().uuidString
+        fallbackConfig(priorities: [(uid, "Offline mic")]).save(to: suite)
+        NotificationCenter.default.post(name: .microphonePriorityDidChange, object: nil)
+        XCTAssertEqual(backing.microphones.first?.id, uid)
+    }
+
+    func testSavingAfterRecoveryPublishesClearedNoticeWithoutAnotherEdit() async throws {
+        try Data("broken".utf8).write(to: dictURL)
+        manager.bootstrap()
+        let backing = makeBacking()
+        XCTAssertTrue(backing.rules.isEmpty)
+        XCTAssertNotNil(backing.dictionaryLoadFailureNotice)
+        manager.addEntry(DictionaryEntry(trigger: "sam", replacement: "Sam"))
+        let changes = backing.onChange
+        let updated = expectation(description: "notice changed")
+        let listener = Task {
+            for await _ in changes {
+                if Task.isCancelled { return }
+                updated.fulfill()
+                return
+            }
+        }
+        defer { listener.cancel() }
+        XCTAssertTrue(manager.flushPendingSave())
+        await fulfillment(of: [updated], timeout: 1)
+        XCTAssertNil(backing.dictionaryLoadFailureNotice)
+    }
+
     func testIntegrityRefreshCannotSwallowConfigurationReload() {
         var batch = ModelRefreshBatch()
         batch.enqueue(.modelsConfigurationDidChange)

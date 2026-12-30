@@ -26,6 +26,17 @@ struct DictionaryPane: View {
                 kickerIsHeader: true
             )
 
+            if let notice = model.dictionaryLoadFailureNotice {
+                // dictionary data-loss edge cases: corrupt-store recovery notice — quiet ink-3 line (no error chrome).
+                Text(notice)
+                    .font(SettingsFont.mono(10))
+                    .foregroundStyle(Color.kInk3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .overlay(alignment: .bottom) { Divider().background(Color.kHair) }
+            }
+
             if model.rules.isEmpty && phase == .browsing && query.isEmpty {
                 emptyState
             } else {
@@ -131,17 +142,6 @@ struct DictionaryPane: View {
             // lives in the header's own padding so it shows regardless of
             // what follows (rules, notice, form).
             .overlay(alignment: .bottom) { HeaderWash() }
-
-            if let notice = model.dictionaryLoadFailureNotice {
-                // dictionary data-loss edge cases: corrupt-store recovery notice — quiet ink-3 line (no error chrome).
-                Text(notice)
-                    .font(SettingsFont.mono(10))
-                    .foregroundStyle(Color.kInk3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
-                    .overlay(alignment: .bottom) { Divider().background(Color.kHair) }
-            }
 
             if case .adding = phase {
                 form(isNew: true)

@@ -34,12 +34,22 @@ Read the [dictation experiment decisions](app/docs/experiments/dictation-decisio
 
 | File | Responsibility |
 |---|---|
-| `KalamApp.swift` | Entry, AppDelegate, hotkey event application (decision logic in `Services/PTTStateMachine.swift`), recording orchestration, paste pipeline, chime. Pure orchestration since god-file extraction (2026-08-11); components live in the files below. |
+| `KalamApp.swift` | App entry point, windows, system notifications and shortcut forwarding. Installs Escape monitors at launch. `DictationRuntime` decides which sessions can be cancelled. |
 | `DictationOverlayController.swift` | Dictation overlay orchestration (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction`. Content is SwiftUI, not AppKit (see the `Indicator*` files). |
 | `IndicatorSurfaces.swift`, `IndicatorTokens.swift`, `IndicatorWaveformView.swift` | Indicator presentation: SwiftUI surfaces (`IndicatorDeckSurface`/`IndicatorPillSurface`/`IndicatorCapsuleRootView`, ring/shimmer/glyph), design tokens, waveform view. The AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |
 | `IndicatorStateModel.swift`, `IndicatorStyle.swift` | Pure indicator model: the 5 canonical states + fallback law, and the persisted style enum (`machined`/`whisper`). The at-the-caret chip was rejected and removed 2026-09-12. |
 | `IndicatorWaveformMath.swift` | Framework-free waveform/level math (envelope, adaptive dB ceiling, 3-bar glyph levels) so the meter stays headless-testable. Do not retune constants here without updating the tests. |
 | `IndicatorPresentationState.swift` | The single published state the controller pushes once per transition; the indicator's only state source. |
+| `Services/AudioCaptureCoordinator.swift` | Tracks which session owns microphone start and drain, plus pending device refreshes. |
+| `Services/DictationHandoffs.swift` | Carries immutable snapshots across capture, transcription and delivery. |
+| `Services/HeldTranscriptVault.swift` | Owns held text, retry identity, inactivity expiry and revocation on lock or sleep. |
+| `Services/CaptureBackend.swift` | Represents the active recorder backend. |
+| `Services/AudioCapturePolicy.swift` | Checks format compatibility and capture startup decisions. |
+| `Services/CapturedPCM.swift` | Transfers samples out of the completed stop task so the consumer can wipe them. |
+| `Services/ASRModelRegistry.swift` | Tracks the selected backend, load generation and pending recording handle. |
+| `Services/ASRInferenceGate.swift` | Serializes inference on an ASR service, including warm-up. |
+| `Services/ClipboardTransaction.swift` | Restores the clipboard only while the change count and content still match. |
+| `Services/AXBoundary.swift` | Applies Accessibility timeouts and compares edits against the original selection. |
 | `Services/AudioRecorder.swift` | `AudioRecorder` (AVAudioEngine + 16 kHz mono resample, tap callback, secureZero'd buffers) + `AudioRecorderError` + `Array<Float>.secureZero()`. |
 | `Services/SilenceTrimmer.swift` | `SilenceTrimmer` — energy-based endpointer with hysteresis + `normalizePeak`. |
 | `Services/SystemAudioDucker.swift` | `SystemAudioDucker` — Mute confirmed speakers and restore only an unchanged output. |
@@ -48,7 +58,7 @@ Read the [dictation experiment decisions](app/docs/experiments/dictation-decisio
 | `AccessibilityHelper.swift` | `AccessibilityHelper` — AX trust check/prompt + explainer. |
 | `AppRelauncher.swift` | `AppRelauncher` — relaunch via `NSWorkspace.openApplication` + orderly `NSApp.terminate` gated on launch success (relaunch lifecycle rework). |
 | `AppMetadata.swift` | `KalamExternalLinks` (used by Settings UI and AppDelegate). |
-| `Settings/SettingsWindow.swift` | Settings window hosting: `SettingsRoot` (map/dive `NavigationStack`) in a borderless window owned by AppDelegate. Per-dive panes live in `Kalam/Settings/Panes/`. |
+| `Settings/SettingsWindow.swift` | Settings window hosting: `SettingsRoot` (map/dive `NavigationStack`) in a borderless window owned by AppDelegate. The key window handles layout-aware Cmd+W in `performKeyEquivalent`. Per-dive panes live in `Kalam/Settings/Panes/`. |
 | `OnboardingFlow.swift` | 4-step setup (Microphone, Accessibility, Model, Hotkey) + `OnboardingFlowController`. |
 | `ModelsConfiguration.swift` | Model version metadata, security-scoped bookmark (UserDefaults `models.modelLibraryBookmark`), availability checks. |
 | `ModelSetupSupport.swift`, `ModelAcquisitionPanel.swift` | Model folder picker + **copy-paste-only** `hf download` command (the app never executes shell commands). |
@@ -58,7 +68,7 @@ Read the [dictation experiment decisions](app/docs/experiments/dictation-decisio
 | `Packages/KalamTextEngine` | Deterministic cleanup engine, Hex `CleanupTaggerV3` decoder/hybrid pipeline, dictionary compiler, ITN span protector, validation gate; headless-testable. |
 | `NemoTextProcessing.swift` | ITN bridge to `NemoTextProcessing.xcframework` (optional at runtime). |
 | `Services/ASRService.swift` | **Actor** — FluidAudio integration, model warmup. |
-| `Services/PasteService.swift` | `@MainActor` — CGEvent/Cmd+V/AX paste + clipboard snapshot/restore. |
+| `Services/PasteService.swift` | `@MainActor` — Eligible native AX insertion → CGEvent Unicode → Cmd+V with guarded clipboard restoration. |
 | `AccessibilityFocusResolver.swift` | AX focused-element resolution for paste targeting and overlay placement. |
 | `RuntimeCapabilities.swift` | Sandbox/entitlement introspection. |
 | `Settings/SettingsTokens.swift`, `Settings/Controls/` | Shared presentation tokens and controls. |
