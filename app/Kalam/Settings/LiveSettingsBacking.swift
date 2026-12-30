@@ -43,9 +43,10 @@ final class LiveSettingsBacking: SettingsBacking {
         self.integrityVerifier = integrityVerifier ?? (defaults === UserDefaults.standard ? .shared : ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
         DictionaryRuleMigration.runIfNeeded(manager: manager, defaults: defaults)
         refreshMicrophones()
-        dictionarySink = manager.$entries.sink { [weak self] _ in
-            self?.ping()
-        }
+        dictionarySink = manager.$entries.combineLatest(manager.$loadFailureNotice.removeDuplicates())
+            .sink { [weak self] _ in
+                self?.ping()
+            }
         let center = NotificationCenter.default
         for name in [
             Notification.Name.generalSettingsConfigurationDidChange,
@@ -58,7 +59,11 @@ final class LiveSettingsBacking: SettingsBacking {
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
                         self?.clearDerivedCaches()
-                        self?.ping()
+                        if name == .microphonePriorityDidChange {
+                            self?.refreshMicrophones()
+                        } else {
+                            self?.ping()
+                        }
                     }
                 }
             )
@@ -191,8 +196,6 @@ final class LiveSettingsBacking: SettingsBacking {
         let updated = MicrophonePriorityConfiguration(priorityUIDs: mics.map(\.id), knownDeviceNames: names)
         updated.save(to: defaults)
         NotificationCenter.default.post(name: .microphonePriorityDidChange, object: nil)
-        cachedMics = mics
-        ping()
     }
 
     func refreshMicrophones() {

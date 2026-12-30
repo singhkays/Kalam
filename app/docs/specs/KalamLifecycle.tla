@@ -14,7 +14,7 @@ VARIABLES
     animationsActive,        \* IndicatorPresentationState.isAnimating (TimelineView / repeatForever)
     engineRunning,           \* AudioRecorder AVAudioEngine.isRunning
     startInFlight,           \* AudioRecorder bounded off-main start in flight
-    stopInFlight,            \* AppDelegate.recordingStopTask in flight (post-roll + finishStop)
+    stopInFlight,            \* DictationRuntime drain task in flight (post-roll + finishStop)
     escapeMonitorInstalled   \* AppDelegate local/global Escape monitors installed
 
 vars == <<
@@ -52,7 +52,7 @@ Init ==
     /\ engineRunning = FALSE
     /\ startInFlight = FALSE
     /\ stopInFlight = FALSE
-    /\ escapeMonitorInstalled = FALSE
+    /\ escapeMonitorInstalled = TRUE
 
 (* Helper expressions for overlay transitions *)
 ShowOverlay(nextPresented) ==
@@ -89,7 +89,7 @@ HideIfStarting == IF presentedState = "starting" THEN BeginHideOverlay ELSE Keep
 KeyDown ==
     /\ pttState = "idle"
     /\ pttState' = "pending"
-    /\ escapeMonitorInstalled' = TRUE
+    /\ UNCHANGED escapeMonitorInstalled
     /\ IF lifecycle \in RestingLifecycles /\ presentedState # "held"
        THEN ShowOverlay("starting")
        ELSE KeepOverlay
@@ -124,7 +124,7 @@ StartFailedOrAbandoned ==
     /\ startInFlight' = FALSE
     /\ engineRunning' = FALSE
     /\ pttState' = "idle"
-    /\ escapeMonitorInstalled' = FALSE
+    /\ UNCHANGED escapeMonitorInstalled
     /\ \/ ShowOverlay("infoError")
        \/ HideIfStarting
     /\ UNCHANGED <<lifecycle, stopInFlight>>
@@ -133,7 +133,7 @@ StartFailedOrAbandoned ==
 KeyUpDuringPending ==
     /\ pttState = "pending"
     /\ pttState' = "idle"
-    /\ escapeMonitorInstalled' = FALSE
+    /\ UNCHANGED escapeMonitorInstalled
     /\ HideIfStarting
     /\ UNCHANGED <<lifecycle, engineRunning, startInFlight, stopInFlight>>
 
@@ -142,7 +142,7 @@ KeyUpRecording ==
     /\ pttState = "recording"
     /\ lifecycle = "recording"
     /\ pttState' = "idle"
-    /\ escapeMonitorInstalled' = FALSE
+    /\ UNCHANGED escapeMonitorInstalled
     /\ lifecycle' = "finalizing"
     /\ stopInFlight' = TRUE
     /\ ShowOverlay("transcribing")
@@ -215,25 +215,39 @@ PasteHeldOrError ==
         escapeMonitorInstalled
        >>
 
-(* 9. Escape pressed while Esc monitor is active (pending or recording) *)
+(* 9. The model starts after launch and ends before termination. Both
+   monitors stay installed. A pending start takes precedence. The remaining
+   transitions model sessions with Escape cancellation enabled. *)
+EscapeEligible == pttState = "pending" \/ lifecycle \notin RestingLifecycles
+
 EscPressed ==
     /\ escapeMonitorInstalled
+    /\ EscapeEligible
     /\ \/ (pttState = "pending" /\ KeyUpDuringPending)
        \/ ( /\ pttState = "recording"
             /\ lifecycle = "recording"
             /\ pttState' = "idle"
-            /\ escapeMonitorInstalled' = FALSE
+            /\ UNCHANGED escapeMonitorInstalled
             /\ lifecycle' = "cancelled"
             /\ stopInFlight' = TRUE
             /\ ShowOverlay("infoError")
             /\ UNCHANGED <<engineRunning, startInFlight>> )
+
+       \/ ( /\ pttState = "idle"
+            /\ lifecycle \in {"finalizing", "transcribing"}
+            /\ lifecycle' = "cancelled"
+            /\ ShowOverlay("infoError")
+            /\ UNCHANGED <<pttState, engineRunning, startInFlight, stopInFlight, escapeMonitorInstalled>> )
+       \/ ( /\ pttState = "idle"
+            /\ lifecycle = "inserting"
+            /\ PasteHeldOrError )
 
 (* 10. System wake clears active/pending session and hides active overlay *)
 SystemWake ==
     /\ \/ pttState # "idle"
        \/ lifecycle \notin RestingLifecycles
     /\ pttState' = "idle"
-    /\ escapeMonitorInstalled' = FALSE
+    /\ UNCHANGED escapeMonitorInstalled
     /\ lifecycle' = "idle"
     /\ IF lifecycle = "recording" THEN
            /\ stopInFlight' = TRUE
@@ -322,10 +336,12 @@ RecordingVisibleInvariant ==
 NoAudioOverlapInvariant ==
     ~(startInFlight /\ stopInFlight)
 
-\* 4. Resting idle system holds no running engine or global Esc monitor
+\* 4. Resting sessions release audio and have no work eligible for Escape
 IdleResourcesReleasedInvariant ==
     (lifecycle \in RestingLifecycles /\ ~startInFlight /\ ~stopInFlight /\ pttState = "idle")
-        => (~engineRunning /\ ~escapeMonitorInstalled)
+        => (~engineRunning /\ ~EscapeEligible)
+
+EscapeMonitorsPersist == escapeMonitorInstalled
 
 (* === Liveness Property === *)
 \* Once the system reaches a resting lifecycle with no active audio work, it eventually settles quietly

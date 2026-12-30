@@ -18,7 +18,8 @@ Bridges four Swift components whose individual unit tests did not previously cov
 1. **`IdleQuietInvariant`** — When `overlayVis = "hidden"`, `presentedState = "idle"` and `animationsActive = FALSE`. When `overlayVis = "fadingOut"`, `animationsActive = FALSE`. Prevents the ~10% idle CPU leak from retained `TimelineView(.animation)` / `.repeatForever` SwiftUI surfaces inside an ordered-out `NSWindow`.
 2. **`RecordingVisibleInvariant`** — While `lifecycle = "recording"`, `overlayVis = "visible"` and `presentedState = "recording"`. Prevents a stale 0.18 s fade-out completion callback (`StaleHideFadeCompleted`) from calling `orderOut(nil)` on a newly started recording capsule.
 3. **`NoAudioOverlapInvariant`** — `~(startInFlight /\ stopInFlight)`. Guarantees `performStartRecording` drains `recordingStopTask` before starting a new engine capture.
-4. **`IdleResourcesReleasedInvariant`** — At rest (`RestingLifecycles`, `pttState = "idle"`, no audio start/stop in flight), `engineRunning` and `escapeMonitorInstalled` are all `FALSE`.
+4. **`IdleResourcesReleasedInvariant`** — At rest (`RestingLifecycles`, `pttState = "idle"`, no audio start/stop in flight), the engine is stopped and Escape has no eligible work.
+5. **`EscapeMonitorsPersist`** — The local and global monitors remain installed throughout the modeled app lifetime. Pending starts can always be abandoned. With cancellation enabled, Escape discards unfinished dictation or holds text already committed for insertion.
 
 `IdleQuietAndLifecycleInvariantTests.testBFSProductStateMachineInvariants` checks the lifecycle model and exercises indicator publication. `AudioStartPolicyTests.testPrimaryReadinessReachability` explores 186 states from `PrimaryReadiness.tla`, including the production device and callback eligibility decisions.
 
@@ -116,7 +117,7 @@ Models Kalam's two-phase dictionary replacement pipeline (`exactPass` → `prote
 8. **`DisjointOrderedCoverage`** — Emitted spans are strictly contiguous, non-overlapping, ordered, and cover `1..Len(tokens)` at termination.
 9. **`LongestSplitPriority`** — Eligible unique 4-word exact split compounds beat 3-word splits, which beat 2-word splits, which beat single-word rewrites (unless blocked by a higher-length ambiguity).
 
-Verified automatically by `DictionarySoundAlikeModelTests` (via `./scripts/test-engine.sh`), including 6 fault-injection tests and a parity test pinning `SoundAlikeMatcher` to the model transition relation.
+The Swift mirror runs automatically in `DictionarySoundAlikeModelTests` (via `./scripts/test-engine.sh`), including 6 fault-injection tests and a parity test pinning `SoundAlikeMatcher` to the model transition relation.
 
 ## 6. Focused-Window Screen Vocabulary (`ScreenVocabulary.tla`)
 

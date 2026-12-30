@@ -60,9 +60,13 @@ struct SettingsRoot: View {
 
 /// Borderless NSWindow that accepts key/main status (required for text fields, menus, Cmd-W).
 final class SettingsWindow: NSWindow {
+    static func isCloseShortcut(_ event: NSEvent) -> Bool {
+        event.charactersIgnoringModifiers?.lowercased() == "w" &&
+            event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.window === self, isKeyWindow, event.keyCode == 13,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+        guard event.window === self, isKeyWindow, Self.isCloseShortcut(event) else {
             return super.performKeyEquivalent(with: event)
         }
         close()

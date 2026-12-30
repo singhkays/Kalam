@@ -42,7 +42,7 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
   - Corrects recurring domain terms, names, and product language consistently.
 - ITN normalization (`NemoTextProcessing`)
   - Converts spoken forms into written forms (numbers, currency, emails), reducing manual edits.
-- Selected-text AX insertion → CGEvent Unicode → Cmd+V via the clipboard.
+- Eligible native AX insertion → CGEvent Unicode → Cmd+V with guarded clipboard restoration.
   A final AX attempt can serve a newly resolved field or an app that prefers key events.
 - System audio ducking while recording
   - The ready cue plays only at the start of non-Bluetooth capture. Release, interruption and Escape are silent.
@@ -56,8 +56,14 @@ Core files:
   - Forwards shortcut, Escape, model change, audio topology, and wake events to the dictation runtime
 - `Services/DictationRuntime.swift`
   - Applies the PTT and dictation state machines on the main actor
-  - Owns capture, finalization, destination-bound delivery, held transcripts, and session recovery
+  - Coordinates capture, finalization, destination-bound delivery and recovery.
+  - `AudioCaptureCoordinator` tracks start and drain ownership. `DictationHandoffs` carries immutable snapshots. `HeldTranscriptVault` pauses expiry during a retry and accepts completion only from that attempt.
+- `Services/ASRService.swift`
+  - `ASRModelRegistry` tracks the current and loading models. A caller can cancel its wait while other callers and recordings keep the shared load. `ASRInferenceGate` serializes inference. Each warm-up has its own cancellation handle.
+- `Services/PasteService.swift`
+  - `AXBoundary` applies timeouts and verifies edits. `ClipboardTransaction` checks both the change count and content before restoring clipboard data.
 - `DictationOverlayController.swift`
+  - Prewarm positions the hidden window on a fallback display. Starting and recording share a focus lookup. Hiding or superseding the overlay invalidates the lookup.
   - Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry, and style-gated 30 Hz waveform/glyph ingestion). Content is SwiftUI — see the `Indicator*` files below.
 - `IndicatorSurfaces.swift` / `IndicatorTokens.swift` / `IndicatorWaveformView.swift`
   - SwiftUI indicator surfaces (`IndicatorDeckSurface` / `IndicatorPillSurface`), leaf-scoped waveform/glyph observers (`IndicatorWaveformView` single batched path / `IndicatorLiveLevelGlyph`), GPU-composited `IndicatorRing` over cached conic/glow textures (`IndicatorRingTextureCache`), design tokens (the AppKit content layer was deleted at the SwiftUI cutover `556d70a`)
@@ -68,6 +74,7 @@ Core files:
 - `IndicatorPresentationState.swift`
   - The single state published once per transition; the indicator's only state source
 - `Services/AudioRecorder.swift`
+  - `CaptureBackend` represents the active capture path. `AudioCapturePolicy` checks startup and format compatibility. `CapturedPCM` transfers sample ownership for wiping after use.
   - Coordinates the recording engine and input-only capture, 16 kHz mono resampling, buffer wiping, and bounded start and stop.
 - `Services/MicrophoneRoute.swift` and `Services/DeviceInput.swift`
   - Keep a selected raw USB or built-in microphone bound across output changes. Processed capture stays on Apple Voice Processing.
@@ -110,7 +117,7 @@ Core files:
   - Activation mode and key-combination modeling (incl. settings redesign custom captured chords under `pttHotkey.custom*`)
   - UserDefaults load/save and normalization
 - `Settings/` (settings redesign, 2026-08-13 — replaces the old tabbed settings UI)
-  - `SettingsWindow.swift` — `SettingsRoot` (map/dive `NavigationStack`, path 0 or 1) + `SettingsWindow` (borderless 980×660 NSWindow subclass, injected `onClose`, Cmd-W local monitor)
+  - `SettingsWindow.swift` — `SettingsRoot` (map/dive `NavigationStack`, path 0 or 1) + `SettingsWindow` (borderless 980×660 NSWindow subclass, injected `onClose`). The key window handles Cmd+W in `performKeyEquivalent` using the current layout. Caps Lock is ignored.
   - `LiveSettingsBacking.swift` — the ONLY live-store access: settings store protocol over `GeneralSettingsConfiguration` / `MicrophonePriorityConfiguration` / `PTTHotkeyConfiguration` / `ModelsConfiguration.textCleanup` / `CustomDictionaryManager`; `onChange` stream drives `SettingsModel`'s revision counter
   - `SettingsModel.swift` — `@Observable` façade; attention priority (engine > mic > key > empty dictionary), spanning, hero, map strings
   - `MapView` / `DiveView` / `ContentsNav` + `Controls/` + `Panes/` — settings UI views (typography and visual spec: Instrument Serif display-only, dark shell chrome; see `SettingsTokens.swift` for the authoritative values)
@@ -499,7 +506,7 @@ buckets (`warmUpSampleCounts(forLadderSeconds:)`). Offline model packaging to as
 multifunction `0.6b-v2` `Encoder.mlmodelc` from per-bucket `3 s / 7 s / 15 s` `.mlpackage`
 exports lives in `scripts/export-parakeet-v2-encoder-ladder.py` (`coremltools >= 8.0` required).
 
-**Escape cancellation.** With the Escape preference enabled, either keyboard monitor
+**Escape cancellation.** AppDelegate installs the local and global monitors once at launch. They remain installed while idle. With the Escape preference enabled, either keyboard monitor
 can cancel a recording, finalization, or transcription. A late result from a canceled
 recognizer cannot reach automatic paste or become a held transcript. If text was already
 committed, Escape stops automatic delivery and presents the held transcript for the

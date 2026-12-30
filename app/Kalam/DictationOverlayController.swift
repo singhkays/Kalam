@@ -92,10 +92,9 @@ final class DictationOverlayController {
     private var sessionReduceMotion = false
     /// Phase 2/3: published presentation for the (sole) SwiftUI surfaces.
     private let presentationState = IndicatorPresentationState()
-    /// Monotonic generation bumped on every show transition and hide request so
-    /// a stale fade-out completion handler or AX placement lookup cannot hide,
-    /// wipe, or move a hidden or newer session's overlay.
+    /// Each show invalidates old fades. Starting and recording share a focus lookup.
     private var visibilityGeneration: UInt64 = 0
+    private var placementGeneration: UInt64 = 0
     private var isPresentingHeldTranscript = false
     private var isOverlayActive = false
     private var ceilingAdaptHoldUntil: ContinuousClock.Instant?
@@ -144,17 +143,11 @@ final class DictationOverlayController {
     /// Builds the overlay window once at launch so the first recording start
     /// never pays window construction. The window stays unordered (invisible).
     func prewarm() {
+        guard !isOverlayActive else { return }
         ensureWindow()
-        // Stale-screen guard: a persisted placementScreen from a previous
-        // launch never survives (new process), but a live window can outlive
-        // a display reconfiguration between prewarm and first show — always
-        // position on a screen that exists right now.
-        if validatedPlacementScreen() == nil {
-            placementScreen = fallbackScreen()
-        }
-        if let screen = validatedPlacementScreen() ?? fallbackScreen() {
-            positionWindow(on: screen)
-        }
+        // Prewarm has no destination. Resolve focus when the first session starts.
+        if let screen = fallbackScreen() { positionWindow(on: screen) }
+        placementScreen = nil
         window?.alphaValue = 0.0
     }
 
@@ -259,8 +252,7 @@ final class DictationOverlayController {
         isOverlayActive = false
         stateTask?.cancel()
         stateTask = nil
-        placementTask?.cancel()
-        placementTask = nil
+        cancelPlacement()
         stopWaveformUpdates()
         stopTimerUpdates()
         // Pause frame-driven SwiftUI animations (TimelineView) immediately
@@ -296,7 +288,7 @@ final class DictationOverlayController {
     private func transition(to state: OverlayState, autoHideAfter: TimeInterval?,
                             targetAppName: String = "", targetAppIcon: NSImage? = nil) {
         visibilityGeneration &+= 1
-        let showGeneration = visibilityGeneration
+        let continuesStart = isOverlayActive && presentationState.presentation.isStarting && isRecordingState(state)
         isOverlayActive = true
         stateTask?.cancel()
         stateTask = nil
@@ -305,8 +297,7 @@ final class DictationOverlayController {
         } else {
             isPresentingHeldTranscript = false
         }
-        placementTask?.cancel()
-        placementTask = nil
+        if !continuesStart { cancelPlacement() }
         ensureWindow()
         let showsWaveform = isRecordingState(state)
         // K-48: whisper shrinks listening+transcribing to the pill; everything else keeps the deck.
@@ -338,7 +329,7 @@ final class DictationOverlayController {
         }
         if validatedPlacementScreen() == nil {
             placementScreen = fallbackScreen()
-            schedulePlacementResolution(generation: showGeneration)
+            if placementTask == nil { schedulePlacementResolution() }
         }
         if let screen = validatedPlacementScreen() ?? fallbackScreen() {
             positionWindow(on: screen)
@@ -634,18 +625,25 @@ final class DictationOverlayController {
         mainScreenProvider() ?? screensProvider().first
     }
 
-    private func schedulePlacementResolution(generation: UInt64) {
+    private func cancelPlacement() {
+        placementGeneration &+= 1
+        placementTask?.cancel()
+        placementTask = nil
+    }
+
+    private func schedulePlacementResolution() {
+        let generation = placementGeneration
         let appSnapshot = frontmostAppSnapshotProvider()
         placementTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.visibilityGeneration == generation {
+                if self.placementGeneration == generation {
                     self.placementTask = nil
                 }
             }
             let rect = await self.accessibilityWorker.focusedElementFrame(appSnapshot: appSnapshot)
             guard !Task.isCancelled,
-                  self.visibilityGeneration == generation,
+                  self.placementGeneration == generation,
                   self.isOverlayActive,
                   let rect,
                   let screen = self.screenContainingAXRect(rect),
@@ -658,22 +656,22 @@ final class DictationOverlayController {
     /// Called once the bounded record-time focus capture lands. Repositions
     /// silently ONLY if the freshly learned screen differs from the one the
     /// capsule was placed on. No second system-wide AX walk, and AX frame lookup
-    /// runs off `@MainActor` gated on `visibilityGeneration`.
+    /// runs off `@MainActor` gated on `placementGeneration`.
     func refinePlacementIfMoved(focusHint: AXUIElement?) {
         guard isOverlayActive, let element = focusHint else { return }
-        let generation = visibilityGeneration
+        cancelPlacement()
+        let generation = placementGeneration
         let token = AXElementToken(element)
-        placementTask?.cancel()
         placementTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.visibilityGeneration == generation {
+                if self.placementGeneration == generation {
                     self.placementTask = nil
                 }
             }
             let rect = await self.accessibilityWorker.elementFrame(token)
             guard !Task.isCancelled,
-                  self.visibilityGeneration == generation,
+                  self.placementGeneration == generation,
                   self.isOverlayActive,
                   let rect,
                   let screen = self.screenContainingAXRect(rect),
