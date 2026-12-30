@@ -111,7 +111,11 @@ final class RealModelSmokeTests: XCTestCase {
                 backup.process(buffer: quiet)
             }
             await work.value
-            if failover { XCTAssertEqual(runtime.lastInteractionStageMetrics?.postRollExit, .quietSettled) }
+            if failover {
+                // Backup failover intentionally sets postRoll = .empty (.none) in
+                // SessionDiagnostics so it never inherits primary recorder diagnostics.
+                XCTAssertEqual(runtime.lastInteractionStageMetrics?.postRollExit, PostRollDecision.ExitReason.none)
+            }
             let held = try XCTUnwrap(runtime.heldTranscriptForTesting)
             XCTAssertEqual(held.session, session)
             XCTAssertTrue(held.text.localizedCaseInsensitiveContains("quick"))

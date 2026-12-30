@@ -211,6 +211,7 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
             scheduler: { _, _ in NoopCancellable() }
         )
         pool.prewarm(for: "A")
+        pool.waitForLifecycleIdleForTesting()
         let recorder = AudioRecorder()
         recorder.syncVoiceIsolationEnabled(true)
         recorder.seedActiveVoiceIsolationDeviceForTesting("A")
