@@ -356,6 +356,16 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         XCTAssertNil(runtime.activeSessionScreenVocabularyForTesting)
     }
 
+    func testReleasedSessionCannotAuthorizeSpeculativeCleanup() throws {
+        var runtime: DictationRuntime? = DictationRuntime(defaults: makeDefaults())
+        _ = runtime?.beginSyntheticRecordingForTesting(transportTag: "builtin")
+        let provider = try XCTUnwrap(runtime?.vocabularyProviderForTesting)
+        XCTAssertTrue(provider().settled)
+        runtime = nil
+        XCTAssertFalse(provider().settled)
+        XCTAssertNil(provider().snapshot)
+    }
+
     func testEscapeScreenLockSleepAndTerminateClearVocabularyAndHeldExcludesScreenTerms() async throws {
         let distributed = NotificationCenter()
         let workspace = NotificationCenter()

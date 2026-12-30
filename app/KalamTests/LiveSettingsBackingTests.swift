@@ -7,6 +7,20 @@ import KalamTextEngine
 /// stores without a second UserDefaults schema. Isolated defaults + temp dictionary files.
 @MainActor
 final class LiveSettingsBackingTests: XCTestCase {
+    func testFolderChoiceKeepsModelSelectedWhilePickerWasOpen() async {
+        ModelsConfiguration.select(.v2, in: suite)
+        let backing = makeBacking()
+        let folder = dictURL.deletingLastPathComponent()
+        let result = await backing.chooseModelFolder { _ in
+            ModelsConfiguration.select(.cohere2Nano, in: self.suite)
+            return folder
+        }
+        XCTAssertEqual(result, folder)
+        let saved = ModelsConfiguration.load(from: suite)
+        XCTAssertEqual(saved.asrVersion, .cohere2Nano)
+        XCTAssertEqual(saved.modelLibraryURL?.resolvingSymlinksInPath().path, folder.resolvingSymlinksInPath().path)
+    }
+
     func testCloseShortcutUsesLayoutAndIgnoresCapsLock() throws {
         func matches(_ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> Bool {
             let event = try XCTUnwrap(NSEvent.keyEvent(

@@ -436,6 +436,32 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         XCTAssertEqual(finalState.document, "first|second|third")
     }
 
+    func testNewRecordingRefreshesScreenBeforePreviousToastHides() {
+        let frame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let a = DictationOverlayController.PlacementScreen(id: "a", frame: frame, visibleFrame: frame)
+        let b = DictationOverlayController.PlacementScreen(id: "b", frame: frame, visibleFrame: frame)
+        var current = a
+        let controller = DictationOverlayController(
+            screensProvider: { [a, b] }, mainScreenProvider: { current },
+            frontmostAppSnapshotProvider: { nil }
+        )
+        defer { controller.hide() }
+        controller.showInfoAndAutoHide("Done")
+        XCTAssertEqual(controller.placementScreenForTesting, a)
+        current = b
+        controller.showStarting()
+        XCTAssertEqual(controller.placementScreenForTesting, b)
+        current = a
+        controller.showRecording(isHoldMode: true)
+        XCTAssertEqual(controller.placementScreenForTesting, b)
+        controller.showError("Stalled", action: .openMicrophoneSettings, autoHideAfter: nil)
+        controller.showRecording(isHoldMode: true, recoveringFromStall: true)
+        XCTAssertEqual(controller.placementScreenForTesting, b)
+        controller.showInfoAndAutoHide("Done")
+        controller.showRecording(isHoldMode: false)
+        XCTAssertEqual(controller.placementScreenForTesting, a)
+    }
+
     func testStalledOverlayPlacementUpdatesWhenActiveAndIgnoresStaleResultAfterHideOrNewShow() async throws {
         let screenA = DictationOverlayController.PlacementScreen(
             id: "screen-a",

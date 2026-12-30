@@ -463,16 +463,24 @@ final class LiveSettingsBacking: SettingsBacking {
     }
 
     func chooseModelFolder() async -> URL? {
-        let config = ModelsConfiguration.load(from: defaults)
-        let url = await withCheckedContinuation { continuation in
-            ModelSetupSupport.chooseModelLibraryFolder(currentURL: config.modelLibraryURL) { picked in
-                continuation.resume(returning: picked)
+        await chooseModelFolder { currentURL in
+            await withCheckedContinuation { continuation in
+                ModelSetupSupport.chooseModelLibraryFolder(currentURL: currentURL) { picked in
+                    continuation.resume(returning: picked)
+                }
             }
         }
-        guard let url else { return nil } // cancel → silent (D.5d)
+    }
+
+    func chooseModelFolder(using picker: @MainActor (URL?) async -> URL?) async -> URL? {
+        let initialURL = ModelsConfiguration.load(from: defaults).modelLibraryURL
+        guard let url = await picker(initialURL) else { return nil }
+        // A model change or bookmark renewal can occur while the panel is open.
+        let config = ModelsConfiguration.load(from: defaults)
         do {
             let updated = try ModelSetupSupport.applyingModelLibraryFolder(url, to: config)
             guard updated.saveSelection(replacing: config, to: defaults) else { return nil }
+            clearDerivedCaches()
             NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
             ping()
             let verifier = integrityVerifier
@@ -483,7 +491,7 @@ final class LiveSettingsBacking: SettingsBacking {
                 }
             }
         } catch {
-            // Keep silent UI-wise (same posture as the old Models tab); state stays as-is.
+            return nil
         }
         return url
     }

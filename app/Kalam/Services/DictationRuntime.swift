@@ -225,6 +225,12 @@ final class DictationRuntime {
         let screenVocabularyGeneration: UInt64
         var screenVocabulary: ScreenVocabularySnapshot?
         var screenVocabularyTask: Task<Void, Never>?
+        var vocabularyProvider: @MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?) {
+            { [weak self] in
+                guard let self else { return (false, nil) }
+                return (screenVocabularyTask == nil, screenVocabulary)
+            }
+        }
         var presentationTask: Task<Void, Never>?
         var transcriptionTask: Task<Void, Never>?
         var drainTrace: CaptureDrainTrace?
@@ -1101,7 +1107,7 @@ final class DictationRuntime {
             asr: asr, recordingModel: session.capture?.processing?.model,
             asrOptions: session.capture?.processing?.asrOptions ?? .default,
             inferenceSession: session.inferenceSession,
-            vocabulary: { [weak session] in (session?.screenVocabularyTask == nil, session?.screenVocabulary) }
+            vocabulary: session.vocabularyProvider
         )
         session.speculativeASR = speculative
         speculative.watchRecording(
@@ -1259,7 +1265,7 @@ final class DictationRuntime {
                     self.overlay.showError(stallMessage, action: .openMicrophoneSettings, autoHideAfter: nil)
                 case .recovered:
                     self.logger.info("Mic stall recovered; signal flowing again")
-                    self.overlay.showRecording(isHoldMode: isHoldMode)
+                    self.overlay.showRecording(isHoldMode: isHoldMode, recoveringFromStall: true)
                 }
             }
         }
@@ -2824,6 +2830,10 @@ extension DictationRuntime {
     func beginRecordingFocusCaptureForTesting(session id: SessionID, appSnapshot: AccessibilityAppSnapshot) {
         guard let session = activeSession, session.id == id else { return }
         startRecordingFocusCapture(for: session, appSnapshot: appSnapshot)
+    }
+
+    var vocabularyProviderForTesting: (@MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?))? {
+        activeSession?.vocabularyProvider
     }
 
     var activeSessionScreenVocabularyForTesting: ScreenVocabularySnapshot? {
