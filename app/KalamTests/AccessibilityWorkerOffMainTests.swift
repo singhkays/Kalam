@@ -269,10 +269,12 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
             $0.setCalls = 0
             $0.onResolveEnter = { enteredContinuation.yield(CFAbsoluteTimeGetCurrent()) }
         }
-        let runtime = DictationRuntime(paster: paster, accessibilityWorker: worker)
+        let runtime = DictationRuntime(paster: paster, overlay: makeSessionOverlay(), accessibilityWorker: worker)
+        defer { runtime.overlay.hide() }
         runtime.overlay.prewarm()
         let defaults = makeDefaults(escapeCancels: true)
         let session = runtime.beginDictationForTesting(phase: .transcribing)
+        runtime.overlay.showTranscribing()
         let destination = PasteService.Destination(pid: 42, name: "StalledEditor", isAlive: { true })
         XCTAssertTrue(runtime.acceptTranscribedText("Dictated text", session: session, destination: destination))
 
@@ -289,6 +291,8 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         let maybeEnteredAt = await enteredIterator.next()
         let axEnteredAt = try XCTUnwrap(maybeEnteredAt)
 
+        XCTAssertTrue(runtime.overlay.isWindowVisibleForTesting)
+        XCTAssertEqual(runtime.overlay.presentationStateForTesting.presentation.canonicalState, .transcribing)
         let escStart = CFAbsoluteTimeGetCurrent()
         runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
         let escNow = CFAbsoluteTimeGetCurrent()
@@ -309,6 +313,16 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         XCTAssertEqual(state.withLock { $0.setCalls }, 0, "Cancelled paste must not write to stalled editor")
     }
 
+    // A real session presents its indicator before Escape. Prewarming alone
+    // leaves the first window presentation inside the timed cancellation.
+    // Don't let window placement trigger the simulated session's AX stall.
+    private func makeSessionOverlay() -> DictationOverlayController {
+        var placement = AccessibilityWorker.Backend()
+        placement.isProcessTrusted = { false }
+        let worker = AccessibilityWorker(backend: placement, queueLabel: "test.ax.overlay.placement")
+        return DictationOverlayController(accessibilityWorker: worker, frontmostAppSnapshotProvider: { nil })
+    }
+
     func testStalledRecordingFocusCaptureDoesNotBlockMainActorOrEscape() async throws {
         let (enteredStream, enteredContinuation) = AsyncStream<CFAbsoluteTime>.makeStream()
         let ranOffMain = LockedState(true)
@@ -326,10 +340,12 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         }
 
         let worker = AccessibilityWorker(backend: backend, queueLabel: "test.ax.stalled.recording")
-        let runtime = DictationRuntime(accessibilityWorker: worker)
+        let runtime = DictationRuntime(overlay: makeSessionOverlay(), accessibilityWorker: worker)
+        defer { runtime.overlay.hide() }
         runtime.overlay.prewarm()
         let defaults = makeDefaults(escapeCancels: true)
         let session = runtime.beginDictationForTesting(phase: .recording(locked: false))
+        runtime.overlay.showRecording(isHoldMode: true)
 
         runtime.beginRecordingFocusCaptureForTesting(
             session: session,
@@ -348,6 +364,8 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.ticks, 5, "MainActor ticks must continue while recording focus capture is stalled")
         XCTAssertLessThan(metrics.maxGapMs, 50.0)
 
+        XCTAssertTrue(runtime.overlay.isWindowVisibleForTesting)
+        XCTAssertEqual(runtime.overlay.presentationStateForTesting.presentation.canonicalState, .listening)
         let escStart = CFAbsoluteTimeGetCurrent()
         runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
         let escNow = CFAbsoluteTimeGetCurrent()

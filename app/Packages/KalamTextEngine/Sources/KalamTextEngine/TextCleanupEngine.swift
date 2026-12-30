@@ -380,6 +380,15 @@ public struct TextCleanupEngine: Sendable {
             return true
         }
 
+        guard !ranges.isEmpty else { return (text, 0) }
+        // NLTokenizer splits paths and identifiers at punctuation. Check both
+        // the single-word and phrase candidates before expanding over commas.
+        let protected = ProtectedSpanDetector.detect(in: text, kinds: [.link, .phoneNumber])
+        ranges.removeAll { range in
+            Self.isTechnicalComponent(range, in: text)
+                || ProtectedSpanDetector.containsIntersection(protected, with: NSRange(range, in: text))
+        }
+        guard !ranges.isEmpty else { return (text, 0) }
         var out = ""
         var cursor = text.startIndex
         var edits: [(range: NSRange, replacementLength: Int)] = []
@@ -414,6 +423,24 @@ public struct TextCleanupEngine: Sendable {
         }
         out += text[cursor...]
         return (out, ranges.count)
+    }
+
+    private static func isTechnicalComponent(_ range: Range<String.Index>, in text: String) -> Bool {
+        func attached(_ separator: Character, _ neighbor: Character?) -> Bool {
+            switch separator {
+            case "/", "\\", "_", "@": return true
+            case ".", "-":
+                // A terminal period or a spaced dash can still delimit a filler.
+                guard let neighbor else { return false }
+                return neighbor.isLetter || neighbor.isNumber
+            default: return false
+            }
+        }
+        let before = text[..<range.lowerBound]
+        let after = text[range.upperBound...]
+        if let previous = before.last, attached(previous, before.dropLast().last) { return true }
+        if let next = after.first, attached(next, after.dropFirst().first) { return true }
+        return false
     }
 
     private func applyBacktrack(in text: String, pauses: inout TranscriptPauses) -> (String, Int) {
@@ -731,9 +758,14 @@ public struct TextCleanupEngine: Sendable {
         "fifth": 5
     ]
 
-    private static let spaceBeforePunctuationPattern = try! NSRegularExpression(pattern: "\\s+([,.;:!?])", options: [])
-    private static let missingSpaceAfterPunctuationPattern = try! NSRegularExpression(pattern: "(?<![\\p{N}])(?!\\.(?:swift|md|json|csv|txt|pdf|py|js|ts|html|css|xml|yaml|yml|png|jpg|zip)\\b)([,.;:!?])(?=[\\p{L}\\p{N}])", options: [])
-    private static let repeatedPunctuationPattern = try! NSRegularExpression(pattern: "([,.;:!?]){2,}", options: [])
+    // Keep the leading space and both dots in relative paths such as ../src.
+    private static let prosePunctuation = #"((?!\.{1,2}/)[,.;:!?])"#
+    private static let spaceBeforePunctuationPattern = try! NSRegularExpression(pattern: #"\s+"# + prosePunctuation)
+    private static let repeatedPunctuationPattern = try! NSRegularExpression(pattern: prosePunctuation + "{2,}")
+    // A known extension also protects earlier dots in the same filename.
+    private static let missingSpaceAfterPunctuationPattern = try! NSRegularExpression(
+        pattern: #"(?<!\p{N})(?!\.(?:[\p{L}\p{N}_-]+\.)*(?:swift|md|json|csv|txt|pdf|py|js|ts|html|css|xml|yaml|yml|png|jpg|zip)\b)([,.;:!?])(?=[\p{L}\p{N}])"#
+    )
     private static let multiSpacePattern = try! NSRegularExpression(pattern: "[\\t ]{2,}", options: [])
     private static let spaceAroundNewlinePattern = try! NSRegularExpression(pattern: "[\\t ]*\\n[\\t ]*", options: [])
 
