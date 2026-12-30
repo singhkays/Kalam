@@ -540,7 +540,7 @@ final class PasteService {
         targetElement: AXUIElement?,
         destinationPID: pid_t?
     ) -> PrefetchedClipboardSnapshot? {
-        guard !clipboardInUse else { return nil }
+        guard !clipboardInUse, (try? validateSecureInput()) != nil else { return nil }
         let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
             AppQuirks.shouldForcePaste(bundleID: destinationPID.flatMap(strategies.bundleIDForPID))
         if targetElement != nil && !forcePaste {

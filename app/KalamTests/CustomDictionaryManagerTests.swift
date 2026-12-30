@@ -4,6 +4,21 @@ import XCTest
 
 @MainActor
 final class CustomDictionaryManagerTests: XCTestCase {
+    func testFailedImportReportsErrorAndIdenticalRetryPersists() throws {
+        let (_, store) = try makeIsolatedManager()
+        let dir = store.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.json")
+        let data = try JSONEncoder().encode([DictionaryEntry(trigger: "alpha", replacement: "Alpha")])
+        try data.write(to: source)
+        let manager = CustomDictionaryManager(storeURL: store.appendingPathComponent("nested.json"))
+        XCTAssertThrowsError(try manager.importJSON(from: source))
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: false)
+        try manager.importJSON(from: source)
+        XCTAssertEqual(try JSONDecoder().decode([DictionaryEntry].self,
+            from: Data(contentsOf: store.appendingPathComponent("nested.json"))), manager.entries)
+    }
+
     
     func testSmartCaseMimicry() {
         let entry = DictionaryEntry(
@@ -162,8 +177,9 @@ final class CustomDictionaryManagerTests: XCTestCase {
 
         XCTAssertTrue(manager.entries.isEmpty)
         XCTAssertNotNil(manager.loadFailureNotice)
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: store.deletingPathExtension().appendingPathExtension("json.bak").path))
+        let backups = try FileManager.default.contentsOfDirectory(at: store.deletingLastPathComponent(),
+            includingPropertiesForKeys: nil).filter { $0.pathExtension == "bak" }
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(backups.first)), Data("not json {{{".utf8))
     }
 
     func testHealthyStoreHasNoBackupOrNotice() throws {
@@ -235,7 +251,7 @@ final class CustomDictionaryManagerTests: XCTestCase {
             replaceBackup: { staged, destination in
                 attempted += 1
                 XCTAssertEqual(staged.deletingLastPathComponent(), directory)
-                XCTAssertEqual(destination, backup)
+                XCTAssertNotEqual(destination, backup)
                 XCTAssertEqual(try Data(contentsOf: staged), corrupt)
                 XCTAssertEqual(try Data(contentsOf: backup), prior)
                 throw CocoaError(.fileWriteNoPermission)
@@ -244,6 +260,11 @@ final class CustomDictionaryManagerTests: XCTestCase {
 
         manager.bootstrap()
         XCTAssertEqual(attempted, 1)
+        XCTAssertTrue(manager.flushPendingSave(), "A clean protected store allows relaunch")
+        let source = directory.appendingPathComponent("import.json")
+        try Data("[]".utf8).write(to: source)
+        XCTAssertThrowsError(try manager.importJSON(from: source))
+        try FileManager.default.removeItem(at: source)
         XCTAssertTrue(manager.loadFailureNotice?.contains("couldn’t back up") == true)
         manager.addEntry(DictionaryEntry(trigger: "uh", replacement: "ah"))
         XCTAssertFalse(manager.flushPendingSave())
@@ -252,7 +273,7 @@ final class CustomDictionaryManagerTests: XCTestCase {
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)), [store.lastPathComponent, backup.lastPathComponent])
     }
 
-    func testSuccessfulRecoveryReplacesPriorBackup() throws {
+    func testSuccessfulRecoveryPreservesPriorBackupAndClearsNotice() throws {
         let (manager, store) = try makeIsolatedManager()
         defer { try? FileManager.default.removeItem(at: store.deletingLastPathComponent()) }
         let backup = store.appendingPathExtension("bak")
@@ -260,11 +281,15 @@ final class CustomDictionaryManagerTests: XCTestCase {
         try corrupt.write(to: store)
         try Data("prior backup".utf8).write(to: backup)
         manager.bootstrap()
-        XCTAssertEqual(try Data(contentsOf: backup), corrupt)
+        XCTAssertEqual(try Data(contentsOf: backup), Data("prior backup".utf8))
+        let backups = try FileManager.default.contentsOfDirectory(at: store.deletingLastPathComponent(),
+            includingPropertiesForKeys: nil).filter { $0.pathExtension == "bak" && $0.lastPathComponent != backup.lastPathComponent }
+        XCTAssertEqual(backups.count, 1)
         XCTAssertTrue(manager.loadFailureNotice?.contains("A backup was saved") == true)
         manager.addEntry(DictionaryEntry(trigger: "cat", replacement: "lynx"))
         XCTAssertTrue(manager.flushPendingSave())
-        XCTAssertEqual(try Data(contentsOf: backup), corrupt)
+        XCTAssertNil(manager.loadFailureNotice)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(backups.first)), corrupt)
         XCTAssertEqual(try JSONDecoder().decode([DictionaryEntry].self, from: Data(contentsOf: store)).count, 1)
     }
 

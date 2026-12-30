@@ -472,6 +472,8 @@ recognizer cannot reach automatic paste or become a held transcript. If text was
 committed, Escape stops automatic delivery and presents the held transcript for the
 recorded destination. Escape always abandons a pending microphone start.
 
+**Session privacy.** Screen lock, system sleep, screen sleep and session resignation discard active and pending text, clear screen vocabulary and cancel retries. The security transition never preserves an insertion for later. The activation deadline includes the application activation request. When relaunching, a failed dictionary flush aborts launch and returns ownership of the shortcut to the current process.
+
 **Destination-safe delivery.** Recording start pins the destination PID and resolves
 the focused AX element. Successful resolution skips the separate AX wake read.
 If resolution fails, the best-effort wake uses the pinned PID and leaves the element

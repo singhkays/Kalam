@@ -9,6 +9,18 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testSecureInputRefusesClipboardPrefetch() {
+        let board = isolatedPasteboard()
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+        s.isSecureEventInputEnabled = { true }
+        XCTAssertNil(PasteService(strategies: s).prefetchClipboardSnapshotForNonAX(targetElement: nil, destinationPID: 42))
+        s.isSecureEventInputEnabled = { false }
+        s.secureInputOwnerPID = { 42 }
+        XCTAssertNil(PasteService(strategies: s).prefetchClipboardSnapshotForNonAX(targetElement: nil, destinationPID: 42))
+    }
+
     func testDescendantFallbackRevalidatesBeforeFirstPost() async throws {
         for change in ["none", "pid", "secure", "terminated"] {
             let element = AXUIElementCreateSystemWide()
