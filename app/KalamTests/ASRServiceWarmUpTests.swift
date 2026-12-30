@@ -1,10 +1,60 @@
 import Foundation
+import os
 @preconcurrency import FluidAudio
 import XCTest
 @testable import Kalam_test
 
 @MainActor
 final class ASRServiceWarmUpTests: XCTestCase {
+    func testInferenceOrdersWorkByPurposeThenFIFOAndSkipsCancelledWaiters() async throws {
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let order = OSAllocatedUnfairLock(initialState: [Int]())
+        let service = ASRService(testingSelection: .init(version: .v2, library: nil, ultraAlternateChunking: false)) { pcm, _ in
+            if pcm[0] == 0 {
+                entered.continuation.finish()
+                for await _ in release.stream { break }
+            } else {
+                order.withLock { $0.append(Int(pcm[0])) }
+            }
+            return ASRTranscript(text: "ok")
+        }
+        let owner = Task { try await service.transcribe(samples: [0]) }
+        defer { release.continuation.finish() }
+        for await _ in entered.stream { break }
+        var work: [Task<ASRTranscript, Error>] = []
+        let promoted = InferenceRequest(.speculative)
+        let timing = InferenceSession()
+        let priorities: [InferencePriority] = [.warmup, .preserved, .speculative, .chunk, .final, .final, .chunk, .final, .speculative]
+        for (index, priority) in priorities.enumerated() {
+            work.append(Task(priority: .userInitiated) {
+                let request = index == 8 ? promoted : InferenceRequest(priority, session: timing)
+                return try await service.transcribe(samples: [Float(index + 1)], request: request)
+            })
+            let deadline = ContinuousClock.now + .seconds(2)
+            while await service.queuedInferenceCountForTesting != work.count {
+                guard .now < deadline else { throw CocoaError(.userCancelled) }
+                await Task.yield()
+            }
+        }
+        promoted.promoteToChunk()
+        work[4].cancel()
+        let cancellationDeadline = ContinuousClock.now + .seconds(2)
+        while await service.queuedInferenceCountForTesting == work.count {
+            guard .now < cancellationDeadline else { throw CocoaError(.userCancelled) }
+            await Task.yield()
+        }
+        do {
+            _ = try await work[4].value
+            XCTFail("A cancelled waiter must leave the queue")
+        } catch is CancellationError {}
+        release.continuation.finish()
+        _ = try await owner.value
+        for (index, task) in work.enumerated() where index != 4 { _ = try await task.value }
+        XCTAssertEqual(order.withLock { $0 }, [6, 8, 4, 7, 9, 3, 2, 1])
+        XCTAssertGreaterThan(timing.timing.queue, .zero)
+    }
+
     func testCancellingOneWaiterLeavesSharedLoadAvailable() async throws {
         let library = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: library) }

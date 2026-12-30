@@ -954,6 +954,8 @@ final class SpeculativeASRSession {
         let padMs: Int
         let triggerSource: TriggerSource
         let task: DecodeTask
+        let request: InferenceRequest
+        let quietThresholdDb: Float
         var hasPostSnapshotBlip = false
     }
 
@@ -979,7 +981,11 @@ final class SpeculativeASRSession {
     private let generation: Int
     private let capture: any SpeculativeASRCapture
     private let isReady: @MainActor () async -> Bool
-    private let decode: Decode
+    private typealias ScheduledDecode = @MainActor (
+        consuming [Float], Int, Int, TranscriptPostProcessor?, InferenceRequest
+    ) async -> SpeculativeASRTaskResult
+    private let decode: ScheduledDecode
+    private let inferenceSession: InferenceSession
     private let runWindowReusePreview: WindowReusePreview?
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
@@ -1014,13 +1020,29 @@ final class SpeculativeASRSession {
     var parkedTailCountForTesting: Int { parkedTails.count }
     #endif
 
-    init(
+    convenience init(
         generation: Int,
         capture: any SpeculativeASRCapture,
         isReady: @escaping @MainActor () async -> Bool,
         runWindowReusePreview: WindowReusePreview? = nil,
         decode: @escaping Decode
     ) {
+        self.init(generation: generation, capture: capture, isReady: isReady,
+                  runWindowReusePreview: runWindowReusePreview, inferenceSession: InferenceSession()) {
+            samples, count, pad, processor, _ in
+            await decode(consume samples, count, pad, processor)
+        }
+    }
+
+    private init(
+        generation: Int,
+        capture: any SpeculativeASRCapture,
+        isReady: @escaping @MainActor () async -> Bool,
+        runWindowReusePreview: WindowReusePreview?,
+        inferenceSession: InferenceSession,
+        decode: @escaping ScheduledDecode
+    ) {
+        self.inferenceSession = inferenceSession
         self.generation = generation
         self.capture = capture
         self.isReady = isReady
@@ -1035,6 +1057,7 @@ final class SpeculativeASRSession {
         asr: ASRService,
         recordingModel: ASRService.RecordingModel? = nil,
         asrOptions: ASRTranscriptionOptions = .default,
+        inferenceSession: InferenceSession = InferenceSession(),
         vocabulary: @escaping @MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?) = { (true, nil) }
     ) {
         let allowsWindowReuse = recordingModel?.selection.version.supportsBatchWindowReuse ?? true
@@ -1042,9 +1065,9 @@ final class SpeculativeASRSession {
         if allowsWindowReuse {
             previewRunner = { samples, context in
                 if let recordingModel {
-                    await asr.primeWindowReuse(samples: samples, context: context, recordingModel: recordingModel)
+                    await asr.primeWindowReuse(samples: samples, context: context, recordingModel: recordingModel, session: inferenceSession)
                 } else {
-                    await asr.primeWindowReuse(samples: samples, context: context)
+                    await asr.primeWindowReuse(samples: samples, context: context, session: inferenceSession)
                 }
             }
         } else {
@@ -1058,10 +1081,11 @@ final class SpeculativeASRSession {
                 return await asr.isReady
             },
             runWindowReusePreview: previewRunner,
-            decode: { samples, totalSnapshotCount, padMs, postProcessor in
+            inferenceSession: inferenceSession,
+            decode: { samples, totalSnapshotCount, padMs, postProcessor, request in
                 await Self.decode(
                     samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
-                    postProcessor: postProcessor, preparation: preparation, asr: asr,
+                    postProcessor: postProcessor, preparation: preparation, asr: asr, request: request,
                     recordingModel: recordingModel, asrOptions: asrOptions, vocabulary: vocabulary
                 )
             }
@@ -1198,9 +1222,13 @@ final class SpeculativeASRSession {
                         ) else { return false }
                         defer { pcm.secureZero() }
                         guard pcm.count == gap.count else { return false }
+                        // A delayed poll can put every complete ring window
+                        // above the earlier noise floor. The gap must be quiet
+                        // against both its own floor and the original snapshot.
                         if case .quiet = SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
                             ringSamples: pcm, postSnapshotCount: pcm.count,
-                            floorMarginDb: snrConstants.floorMarginDb
+                            floorMarginDb: snrConstants.floorMarginDb,
+                            absoluteCapDb: tail.quietThresholdDb
                         ) { return true }
                         return false
                     }
@@ -1213,6 +1241,7 @@ final class SpeculativeASRSession {
                        verifiedGap(after: existing) {
                         self.pendingTail = nil
                         self.cancelParkedTails()
+                        existing.request.promoteToChunk()
                         sealedChunk = existing.task
                     } else if let chunkSamples = self.capture.snapshotCapturedSamples(
                         expectedGeneration: self.generation,
@@ -1227,6 +1256,7 @@ final class SpeculativeASRSession {
                             snapshotSampleCount: splitSample,
                             padMs: padMs,
                             triggerSource: .hold,
+                            priority: .chunk,
                             postProcessor: nil
                         ).task
                     } else {
@@ -1353,6 +1383,7 @@ final class SpeculativeASRSession {
                     snapshotSampleCount: count,
                     padMs: padMs,
                     triggerSource: .hold,
+                    quietThresholdDb: analysis.quietThresholdDb,
                     postProcessor: startOffset == 0 && committedOffset == 0 ? postProcessor : nil
                 )
                 if startOffset < committedOffset {
@@ -1827,6 +1858,7 @@ final class SpeculativeASRSession {
         ) else {
             return
         }
+        let request = InferenceRequest(.chunk, session: inferenceSession)
         let captured = CapturedPCM(consume seamSamples)
         let task = Task(priority: .utility) { [decode] in
             defer { captured.discard() }
@@ -1835,7 +1867,7 @@ final class SpeculativeASRSession {
             guard !Task.isCancelled else { return SpeculativeASRTaskResult.failedOrCancelled }
             var decodeInput: [Float] = []
             swap(&decodeInput, &input)
-            return await decode(consume decodeInput, span.upperBound, left.padMs, nil)
+            return await decode(consume decodeInput, span.upperBound, left.padMs, nil, request)
         }
         predecodedSeams[span] = PredecodedSeamEntry(
             sampleRange: span,
@@ -1911,8 +1943,11 @@ final class SpeculativeASRSession {
         snapshotSampleCount: Int,
         padMs: Int,
         triggerSource: TriggerSource,
+        priority: InferencePriority = .speculative,
+        quietThresholdDb: Float = -35,
         postProcessor: TranscriptPostProcessor?
     ) -> PendingTail {
+        let request = InferenceRequest(priority, session: inferenceSession)
         lastDiagnosticReason = .none
         lastDetailDb = -120
         lastTriggerSource = triggerSource
@@ -1924,14 +1959,16 @@ final class SpeculativeASRSession {
             guard !Task.isCancelled else { return SpeculativeASRTaskResult.failedOrCancelled }
             var decodeInput: [Float] = []
             swap(&decodeInput, &input)
-            return await decode(consume decodeInput, snapshotSampleCount, padMs, postProcessor)
+            return await decode(consume decodeInput, snapshotSampleCount, padMs, postProcessor, request)
         }
         return PendingTail(
             startSampleOffset: startSampleOffset,
             snapshotSampleCount: snapshotSampleCount,
             padMs: padMs,
             triggerSource: triggerSource,
-            task: task
+            task: task,
+            request: request,
+            quietThresholdDb: quietThresholdDb
         )
     }
 
@@ -1942,6 +1979,7 @@ final class SpeculativeASRSession {
         postProcessor: TranscriptPostProcessor?,
         preparation: AudioPreparation,
         asr: ASRService,
+        request: InferenceRequest,
         recordingModel: ASRService.RecordingModel? = nil,
         asrOptions: ASRTranscriptionOptions = .default,
         vocabulary: @MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?)
@@ -1968,10 +2006,10 @@ final class SpeculativeASRSession {
                 transcript = try await asr.transcribe(
                     samples: consume normalized,
                     recordingModel: recordingModel,
-                    options: asrOptions
+                    options: asrOptions, request: request
                 )
             } else {
-                transcript = try await asr.transcribe(samples: consume normalized)
+                transcript = try await asr.transcribe(samples: consume normalized, request: request)
             }
             guard !Task.isCancelled else { return .failedOrCancelled }
             let asrDurationMs = Int(asrStart.duration(to: .now).millisecondsDouble)

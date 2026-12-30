@@ -11,6 +11,54 @@ import XCTest
 /// Bluetooth, long holds, noise, slow editors, focus changes, and cancellation.
 @MainActor
 final class ReleaseReplayRegressionTests: XCTestCase {
+    func testCurrentFinalOvertakesAlreadyQueuedPreservation() async throws {
+        let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let release = AsyncStream<Void>.makeStream()
+        let entered = AsyncStream<Void>.makeStream()
+        let order = OSAllocatedUnfairLock(initialState: [Int]())
+        let asr = ASRService(testingSelection: selection) { pcm, _ in
+            if pcm.count == 1 {
+                entered.continuation.finish()
+                for await _ in release.stream { break }
+            } else {
+                order.withLock { $0.append(pcm.count) }
+            }
+            return ASRTranscript(text: "recognized")
+        }
+        let blocker = Task { try await asr.transcribe(samples: [0]) }
+        defer { release.continuation.finish() }
+        for await _ in entered.stream { break }
+        let pid: pid_t = 5212
+        let element = AXUIElementCreateSystemWide()
+        var strategies = makeAXStrategies(element: element, pid: pid, frontmostPID: { pid })
+        strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
+        strategies.postUnicodeText = { _ in true }
+        let runtime = DictationRuntime(asr: asr, selectedASRModel: { selection },
+            paster: PasteService(strategies: strategies), defaults: makeDefaults(speculative: false))
+        runtime.frontmostPIDOverrideForTesting = { pid }
+        let target = PasteService.Destination(pid: pid, name: "Editor", isAlive: { true })
+        func waitForQueue(_ count: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while await asr.queuedInferenceCountForTesting != count {
+                guard ContinuousClock.now < deadline else { throw CocoaError(.userCancelled) }
+                await Task.yield()
+            }
+        }
+        let (oldID, first) = runtime.releaseRecordingForTesting(buffer: makeSpeechBuffer(seconds: 0.75), destination: target)
+        try await waitForQueue(1)
+        let (newID, second) = runtime.releaseRecordingForTesting(buffer: makeSpeechBuffer(seconds: 2), destination: target)
+        try await waitForQueue(2)
+        release.continuation.finish()
+        _ = try await blocker.value
+        await second?.value
+        await first?.value
+        let sizes = order.withLock { $0 }
+        XCTAssertEqual(sizes.count, 2)
+        XCTAssertGreaterThan(try XCTUnwrap(sizes.first), try XCTUnwrap(sizes.last))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, oldID)
+        XCTAssertEqual(runtime.dictationStateForTesting, .done(session: newID, outcome: .pasted))
+    }
+
     private func makeSpeechBuffer(seconds: Double = 0.75, amplitude: Float = 0.35, sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let totalFrames = Int(sampleRate * seconds)

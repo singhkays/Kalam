@@ -862,18 +862,33 @@ actor ASRService {
 
     private var inference = ASRInferenceGate()
 
-    private func acquireInference(background: Bool = false) async throws {
+    private struct InferenceTurn {
+        let session: InferenceSession?
+        let wait: Duration
+        let started: ContinuousClock.Instant
+    }
+
+    private func acquireInference(_ request: InferenceRequest) async throws -> InferenceTurn {
         try Task.checkCancellation()
-        if inference.tryAcquire() { return }
+        if inference.tryAcquire() {
+            return InferenceTurn(session: request.session, wait: .zero, started: .now)
+        }
+        let queued = ContinuousClock.now
         let id = UUID()
-        let priority = background ? TaskPriority.background : Task.currentPriority
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                inference.enqueue(id, priority: priority, continuation: continuation)
+                inference.enqueue(id, request: request, continuation: continuation)
             }
         } onCancel: {
             Task { await self.cancelQueuedInference(id) }
         }
+        let started = ContinuousClock.now
+        return InferenceTurn(session: request.session, wait: queued.duration(to: started), started: started)
+    }
+
+    private func releaseInference(_ turn: InferenceTurn) {
+        turn.session?.record(queue: turn.wait, inference: turn.started.duration(to: .now))
+        inference.release()
     }
 
     private func cancelQueuedInference(_ id: UUID) {
@@ -890,8 +905,8 @@ actor ASRService {
     }
 
     private func runWarmUp(backend loadedBackend: any ASRBackend, generation: Int) async {
-        do { try await acquireInference(background: true) } catch { return }
-        defer { inference.release() }
+        guard let turn = try? await acquireInference(.init(.warmup)) else { return }
+        defer { releaseInference(turn) }
         guard !Task.isCancelled, registry.loadGeneration == generation else { return }
         if let hook = warmUpHook {
             await hook(loadedBackend)
@@ -948,7 +963,8 @@ actor ASRService {
     func transcribe(
         samples: consuming [Float],
         using configuration: ModelsConfiguration? = nil,
-        reuse: BatchWindowReuseContext? = nil
+        reuse: BatchWindowReuseContext? = nil,
+        request: InferenceRequest = .init(.final)
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
@@ -958,8 +974,8 @@ actor ASRService {
             let selection = configuration?.asrSelection ?? registry.currentSelection
             guard let selection, registry.currentSelection == selection else { throw ASRError.notInitialized }
             let options = configuration.map { ASRTranscriptionOptions(cleanupConfig: $0.textCleanup) } ?? .default
-            try await acquireInference()
-            defer { inference.release() }
+            let turn = try await acquireInference(request)
+            defer { releaseInference(turn) }
             try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
@@ -967,61 +983,66 @@ actor ASRService {
         try await initialize(using: config)
         guard registry.currentSelection == config.asrSelection, let backend = registry.backend else { throw ASRError.notInitialized }
         let options = ASRTranscriptionOptions(cleanupConfig: config.textCleanup)
-        return try await recognize(pcm, with: backend, reuse: reuse, options: options)
+        return try await recognize(pcm, with: backend, reuse: reuse, options: options, request: request)
     }
 
     func transcribe(
         samples: consuming [Float],
         recordingModel: RecordingModel,
         reuse: BatchWindowReuseContext? = nil,
-        options: ASRTranscriptionOptions = .default
+        options: ASRTranscriptionOptions = .default,
+        request: InferenceRequest = .init(.final)
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
         if let testTranscriber = recordingModel.testTranscriber {
             try Task.checkCancellation()
-            try await acquireInference()
-            defer { inference.release() }
+            let turn = try await acquireInference(request)
+            defer { releaseInference(turn) }
             try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
         guard let backend = await recordingModel.backend else { throw ASRError.notInitialized }
-        return try await recognize(pcm, with: backend, reuse: reuse, options: options)
+        return try await recognize(pcm, with: backend, reuse: reuse, options: options, request: request)
     }
 
     /// The preview preparation actor owns and wipes this PCM. Borrowing the
     /// array keeps the prepared prefix available after FluidAudio returns.
-    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext) async {
+    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, session: InferenceSession? = nil) async {
+        let request = InferenceRequest(.speculative, session: session)
         if let testTranscriber {
             guard !Task.isCancelled, registry.currentSelection?.version.supportsBatchWindowReuse != false else { return }
-            do { try await acquireInference(background: true) } catch { return }
-            defer { inference.release() }
+            guard let turn = try? await acquireInference(request) else { return }
+            defer { releaseInference(turn) }
             guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
         guard let backend = registry.backend, backend.supportsBatchWindowReuse else { return }
-        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming)
+        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming, request: request)
     }
 
-    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel) async {
+    func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel,
+                          session: InferenceSession? = nil) async {
+        let request = InferenceRequest(.speculative, session: session)
         if let testTranscriber = recordingModel.testTranscriber {
             guard !Task.isCancelled, recordingModel.selection.version.supportsBatchWindowReuse else { return }
-            do { try await acquireInference(background: true) } catch { return }
-            defer { inference.release() }
+            guard let turn = try? await acquireInference(request) else { return }
+            defer { releaseInference(turn) }
             guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
         guard let backend = await recordingModel.backend, backend.supportsBatchWindowReuse else { return }
-        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming)
+        _ = try? await recognize(samples, with: backend, reuse: context, options: .priming, request: request)
     }
 
     private func recognize(
         _ pcm: [Float],
         with backend: any ASRBackend,
         reuse: BatchWindowReuseContext?,
-        options: ASRTranscriptionOptions
+        options: ASRTranscriptionOptions,
+        request: InferenceRequest
     ) async throws -> ASRTranscript {
         try Task.checkCancellation()
         // An older recording must not cancel the replacement model's warmup.
@@ -1029,8 +1050,8 @@ actor ASRService {
             warmupTask?.task.cancel()
             warmupTask = nil
         }
-        try await acquireInference(background: options.isPriming)
-        defer { inference.release() }
+        let turn = try await acquireInference(request)
+        defer { releaseInference(turn) }
         try Task.checkCancellation()
         let transcript = try await backend.transcribe(pcm: pcm, reuse: reuse, options: options)
         lastActiveAt = .now

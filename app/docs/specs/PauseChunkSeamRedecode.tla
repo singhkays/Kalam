@@ -441,9 +441,14 @@ Next ==
     \/ DecodeTailOrMergedTail
     \/ RunFullClipFallback
     \/ CancelAtAnyNonTerminal
+    \* Completed and cancelled sessions have no further work.
+    \/ (phase \in TerminalPhases /\ UNCHANGED vars)
 
 Spec ==
     Init /\ [][Next]_vars
+    \* The chunked path assumes a first seal unless the session is cancelled.
+    \* Without it, the empty recording can stutter forever before handoff.
+    /\ WF_vars(SealChunk)
     /\ WF_vars(HandoffAndDrain)
     /\ WF_vars(AwaitSealed)
     /\ WF_vars(ResolveTailStatus)

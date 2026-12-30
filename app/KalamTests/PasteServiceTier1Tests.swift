@@ -9,6 +9,82 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testProfileModifierSettleAfterActivationWhenRequested() async throws {
+        guard ProcessInfo.processInfo.environment["KALAM_PROFILE_MODIFIERS"] == "1" else {
+            throw XCTSkip("Optional wall-clock modifier probe")
+        }
+        // Exercise real scheduler sleeps with simulated key states and dispatch.
+        for retry in [false, true] {
+            for release in [0, 37, 117, 240, 400] {
+                var elapsed: [Int] = []
+                var posts = 0
+                for _ in 0..<3 {
+                    var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+                    var activated = !retry
+                    var firstQuery: ContinuousClock.Instant?
+                    s.frontmostPID = { activated ? 42 : 41 }
+                    s.activeModifierFlags = {
+                        let start = firstQuery ?? .now
+                        firstQuery = start
+                        return start.duration(to: .now) < .milliseconds(release) ? .maskCommand : []
+                    }
+                    s.axSetSelectedText = { _, _ in .attributeUnsupported }
+                    s.postUnicodeText = { _ in
+                        if let start = firstQuery { XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(release)) }
+                        posts += 1
+                        return true
+                    }
+                    let service = PasteService(strategies: s)
+                    do {
+                        if retry {
+                            try await service.pasteAfterActivation("sample", destination: .init(pid: 42, name: "Editor", isAlive: { true }),
+                                bringToFront: { _ in activated = true; return true })
+                        } else {
+                            try await service.paste("sample", preferPid: 42, pidPostingEnabled: false,
+                                keyEventSettleDelayMs: 60, keyEventSettleElapsedMs: 700)
+                        }
+                    } catch PasteServiceError.modifiersHeld {}
+                    let start = try XCTUnwrap(firstQuery)
+                    elapsed.append(Int(start.duration(to: .now).millisecondsDouble))
+                }
+                print("Settle retry=\(retry) releaseMs=\(release) medianMs=\(elapsed.sorted()[1]) posts=\(posts)")
+            }
+        }
+    }
+
+    func testActivatedRetryWaitsForLastModifierAndHoldsLatchedKeys() async throws {
+        for release in [0, 37, 117, 240, 250, 251, Int.max] {
+            var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+            let start = ContinuousClock.now
+            var elapsed = 0
+            var activated = false
+            var posts = 0
+            s.frontmostPID = { activated ? 42 : 41 }
+            s.now = { start }
+            s.sleepMilliseconds = { elapsed += $0 }
+            s.activeModifierFlags = {
+                if elapsed < min(release, 30) { return [.maskCommand, .maskShift] }
+                return elapsed < release ? .maskShift : []
+            }
+            s.axSetSelectedText = { _, _ in .attributeUnsupported }
+            s.postUnicodeText = { _ in
+                XCTAssertTrue(activated)
+                XCTAssertGreaterThanOrEqual(elapsed, release)
+                posts += 1
+                return true
+            }
+            do {
+                try await PasteService(strategies: s).pasteAfterActivation(
+                    "sample", destination: .init(pid: 42, name: "Editor", isAlive: { true }),
+                    bringToFront: { _ in activated = true; return true }
+                )
+            } catch PasteServiceError.modifiersHeld { XCTAssertGreaterThan(release, 250) }
+            XCTAssertTrue(activated)
+            XCTAssertEqual(posts, release <= 250 ? 1 : 0)
+            XCTAssertEqual(elapsed, release > 250 ? 250 : ((release + 9) / 10) * 10)
+        }
+    }
+
     func testRefusedWriteTimeoutHoldsWithoutDispatchingAnyPaste() async throws {
         let board = isolatedPasteboard()
         let originalCount = board.changeCount

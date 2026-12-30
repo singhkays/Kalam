@@ -64,3 +64,54 @@ Use the [offline WER reporter](cleanup-wer/README.md) with separate denominators
 In the V4.2 review, all 18 changes in 422 eligible comparisons came from 50 targeted prompts. None came from the 200 human LibriSpeech cases. Reopen with an independently observed error class and held-out conversational punctuation labels.
 
 In 84 logged worker jobs, median final computation was 295 ms for S1-mini, 308 ms for Muesli Lite and 9.8 ms for Hex. These were post-paste measurements, not quality scores or measured insertion delays. Reopen synchronous delivery only with a materially different execution path or measured quality benefit and a paired end-to-end latency comparison.
+
+## December 29, 2026 · Inference scheduling and pause coverage
+
+Compared with `f41b135` (Wave 5B). The new evidence concerns which recording gets a busy backend next and which samples a sealed chunk actually covers. The release wait, trigger times, trimming policy and device settings stayed fixed.
+
+### Prioritize the active dictation
+
+With the backend occupied, the previous 12,000-sample recording ran before the current 32,000-sample recording, even though the older one was now being saved for later. The corrected replay ran the current final first, pasted it and retained the earlier transcript for its original destination. An already-running owner must still finish before another call enters the backend. The deterministic ordering test covers all five priorities, equal-priority arrival order, a queued promotion and cancellation. See `ReleaseReplayRegressionTests.testCurrentFinalOvertakesAlreadyQueuedPreservation` and `ASRServiceWarmUpTests.testInferenceOrdersWorkByPurposeThenFIFOAndSkipsCancelledWaiters`.
+
+### Require the ending to reach the decoder
+
+When a new background level fills all complete analysis windows, an intervening soft sound can look quiet relative to the newer floor. The delayed-poll fixture starts with 192,000 samples at 16 kHz. The next callback arrives 240 ms later. Sealing reserves 100 ms for the tail. The old session claimed coverage through sample 194,240 with only 192,000 samples decoded. The missing 2,240 samples cover 140 ms.
+
+Keep the snapshot's quiet threshold as an additional upper bound on the gap check. A changed background can cost a fresh decode. The ordinary quiet control still reuses the earlier result. The probe exercises the real ring analysis, session, handoff, drain and chunk finalizer with a controlled decoder that reports whether it received the inserted signal. It tests sample coverage and assembly. Natural-speech recognition quality remains unmeasured.
+
+### Keep the current verification and device settings
+
+- **Hex verification.** With a local pinned cleanup-v3 library and an isolated trust store, the initial full hash took 31.675 ms. The next 100 metadata checks used by cleanup took 0.660 ms at the median, 0.710 ms at p95 and 1.104 ms at the maximum. This Debug measurement covers verification alone. Keep the existing per-call file checks. Reconsider another cache only if paired end-to-end measurements justify it and file replacement, legacy metadata and symlink tests still pass.
+- **Input buffers.** Built-in and USB at 48 kHz reported 512 frames (10.67 ms). Another USB input at 16 kHz reported 512 frames (32 ms). The stopped units reported 512 maximum frames per slice. These nominal values do not measure callback cadence, capture gaps or the final word. Keep the existing HAL policy until matched live trials establish a benefit without more restarts or lost endings.
+- **Modifier settle.** Real scheduler sleeps with injected flags produced the timings below. The ordinary route simulated 700 ms since key release. The retry activated a different target first. Each row reports three trials per route. Both routes refused all three attempts when the modifier stayed down for 400 ms.
+
+| Simulated release (ms) | Ordinary median (ms) | Activated retry median (ms) | Posts per route |
+|---:|---:|---:|---:|
+| 0 | 0 | 0 | 3 |
+| 37 | 47 | 46 | 3 |
+| 117 | 119 | 126 | 3 |
+| 240 | 246 | 247 | 3 |
+| 400 | 252 | 251 | 0 |
+
+A deterministic clock also covered release at 250 ms, release at 251 ms and persistent Shift after Command released. Keep 250 ms provisional. These fixtures do not establish what macOS reports for real Sticky Keys, or how quickly users release a physical chord. The scheduler can wake after the nominal limit.
+
+### Reproduce the probes
+
+Run from the app directory. The input snapshot reads device properties and configures disposable input units without starting them or changing shared hardware settings. The Swift tests use fake paste dispatch. Set `MODEL_LIBRARY` to the parent directory of a verified cleanup-v3 folder. The optional spoken fixture uses 140 ms from the start of a synthetic, mono 16 kHz WAV. Voices and rendering vary by host. The generated signal cases run without this file.
+
+```sh
+xcrun swift docs/experiments/input-buffer-snapshot.swift
+scratch=$(mktemp -d)
+say -r 300 -o "$scratch/soft.aiff" "no"
+afconvert "$scratch/soft.aiff" "$scratch/soft.wav" -f WAVE -d LEI16@16000 -c 1
+TEST_RUNNER_KALAM_SOFT_SUFFIX_WAV="$scratch/soft.wav" \
+TEST_RUNNER_KALAM_HEX_PROFILE_LIBRARY="$MODEL_LIBRARY" \
+TEST_RUNNER_KALAM_PROFILE_MODIFIERS=1 \
+xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' \
+  CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO \
+  -only-testing:KalamTests/ASRServiceWarmUpTests \
+  -only-testing:KalamTests/ReleaseReplayRegressionTests/testCurrentFinalOvertakesAlreadyQueuedPreservation \
+  -only-testing:KalamTests/SpeculativeASRSessionTests/testDelayedPollSealsSoftVoicedGapUsingActualRingAndCapturePCM \
+  -only-testing:KalamTests/HexCleanupModelSupportTests/testProfileVerifiedHexWhenLocalLibraryProvided \
+  -only-testing:KalamTests/PasteServiceTier1Tests
+```

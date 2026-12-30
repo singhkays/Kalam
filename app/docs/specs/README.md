@@ -44,7 +44,9 @@ Models long-form chunk sealing, background speculative interior `?` seam pre-dec
 7. **`NoUnwipedBuffersAtTerminal`** — All temporary PCM buffers are `secureZero()`'d before reaching any terminal state.
 8. **`NoStaleTailReuseAcrossSeam`** — A plain pre-decoded `pendingTail` is never reused when a merged tail seam window absorbs the tail.
 
-Verified automatically by `PauseChunkSeamModelTests` (via `./scripts/test-engine.sh`), including 3 fault-injection pins (`NoSilentSpeechLoss`, `NoStaleTailReuseAcrossSeam`, and `NoDoubleCoverage`).
+TLC models a chunked recording that eventually seals a first chunk or is cancelled. Terminal states can stutter. This assumption excludes an indefinitely open, empty recording. The model checks span bookkeeping. `SpeculativeASRSessionTests` separately checks the PCM used when promoting a pending tail.
+
+The Swift mirror runs in `PauseChunkSeamModelTests` (via `./scripts/test-engine.sh`), including 3 fault-injection pins (`NoSilentSpeechLoss`, `NoStaleTailReuseAcrossSeam`, and `NoDoubleCoverage`).
 
 ## 3. Text Cleanup & Linguistic Polish (`TextCleanupPolish.tla`)
 
