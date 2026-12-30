@@ -9,7 +9,7 @@ final class HeldTranscriptVault {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private(set) var heldTranscript: PasteService.HeldTranscript?
     var heldDeliveryTask: Task<Void, Never>?
-    var heldDeliveryID: UUID?
+    private(set) var heldDeliveryID: UUID?
     var pendingHeldNotice = false
     private(set) var heldTranscriptGeneration: UInt64 = 0
     private var heldExpiryTask: Task<Void, Never>?
@@ -44,11 +44,28 @@ final class HeldTranscriptVault {
         if cancelDeliveryTask {
             heldDeliveryTask?.cancel()
             heldDeliveryTask = nil
+            heldDeliveryID = nil
         }
         pendingHeldNotice = false
     }
 
-    func retryFailed(_ error: Error) {
+    func beginDelivery() -> UUID? {
+        guard heldTranscript != nil, heldDeliveryID == nil else { return nil }
+        cancelHeldTranscriptExpiry()
+        let id = UUID()
+        heldDeliveryID = id
+        return id
+    }
+
+    func finishDelivery(_ id: UUID) {
+        guard heldDeliveryID == id else { return }
+        heldDeliveryTask = nil
+        heldDeliveryID = nil
+    }
+
+    func retryFailed(_ error: Error, attempt id: UUID) {
+        guard heldDeliveryID == id, heldTranscript != nil else { return }
+        finishDelivery(id)
         if heldTranscript?.holdReason != .deliveryUnconfirmed {
             heldTranscript?.holdReason = PasteService.HeldTranscript.HoldReason(error: error)
         }
@@ -58,9 +75,16 @@ final class HeldTranscriptVault {
 
     func park(_ held: PasteService.HeldTranscript, afterSecurityEpoch epoch: UInt64) -> Bool {
         guard securityEpoch == epoch else { return false }
+        if heldDeliveryID != nil, heldTranscript?.session == held.session {
+            // The original AX write may finish after a retry starts. Retain
+            // its warning for a failed retry without restarting inactivity.
+            if held.holdReason == .deliveryUnconfirmed { heldTranscript?.holdReason = .deliveryUnconfirmed }
+            return false
+        }
         if let existing = heldTranscript, existing.session != held.session {
             heldDeliveryTask?.cancel()
             heldDeliveryTask = nil
+            heldDeliveryID = nil
         }
         heldTranscriptGeneration &+= 1
         heldTranscript = held
@@ -86,7 +110,7 @@ final class HeldTranscriptVault {
         heldExpiryTask = task
     }
 
-    func cancelHeldTranscriptExpiry() {
+    private func cancelHeldTranscriptExpiry() {
         heldExpiryTask?.cancel()
         heldExpiryTask = nil
     }

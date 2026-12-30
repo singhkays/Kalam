@@ -2443,30 +2443,22 @@ final class DictationRuntime {
     }
 
     func pasteHeldTranscript() {
-        guard let held = vault.heldTranscript, vault.heldDeliveryTask == nil else { return }
-        vault.cancelHeldTranscriptExpiry()
-        let deliveryID = UUID()
-        vault.heldDeliveryID = deliveryID
+        guard let held = vault.heldTranscript, let deliveryID = vault.beginDelivery() else { return }
         vault.heldDeliveryTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.vault.heldDeliveryID == deliveryID {
-                    self.vault.heldDeliveryTask = nil
-                    self.vault.heldDeliveryID = nil
-                }
-            }
+            guard let self, self.vault.heldDeliveryID == deliveryID else { return }
+            defer { self.vault.finishDelivery(deliveryID) }
             do {
                 try await held.deliver(using: self.paster, bringToFront: self.bringDestinationToFront) {
-                    self.vault.heldTranscript?.session == held.session
+                    self.vault.heldDeliveryID == deliveryID
                 }
-                if self.vault.heldTranscript?.session == held.session {
+                if self.vault.heldDeliveryID == deliveryID {
                     self.clearHeldTranscript(reason: .delivered, clearPendingPreservation: false, cancelDeliveryTask: false)
                     if self.lifecycle.phase == nil { self.overlay.hide() }
                     self.scheduleAudioPreparation(after: held.session)
                 }
             } catch {
-                guard self.vault.heldTranscript?.session == held.session else { return }
-                self.vault.retryFailed(error)
+                guard self.vault.heldDeliveryID == deliveryID else { return }
+                self.vault.retryFailed(error, attempt: deliveryID)
                 if let current = self.vault.heldTranscript, self.lifecycle.phase == nil {
                     self.showHeldTranscript(current)
                 }

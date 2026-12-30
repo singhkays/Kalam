@@ -4,6 +4,31 @@ import XCTest
 
 @MainActor
 final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testLateSameSessionWarningDoesNotRestartExpiryDuringRetry() {
+        let vault = HeldTranscriptVault(distributed: NotificationCenter(), workspace: NotificationCenter())
+        var held = PasteService.HeldTranscript(session: UUID(), text: "held", destination: nil)
+        XCTAssertTrue(vault.park(held, afterSecurityEpoch: 0))
+        guard let old = vault.beginDelivery() else { return XCTFail() }
+        XCTAssertNil(vault.beginDelivery())
+        let generation = vault.heldTranscriptGeneration
+        held.holdReason = .deliveryUnconfirmed
+        XCTAssertFalse(vault.park(held, afterSecurityEpoch: 0))
+        XCTAssertEqual(vault.heldTranscriptGeneration, generation)
+        XCTAssertEqual(vault.heldTranscript?.holdReason, .deliveryUnconfirmed)
+        vault.clear()
+        XCTAssertNil(vault.heldDeliveryID)
+        XCTAssertTrue(vault.park(held, afterSecurityEpoch: 0))
+        guard let current = vault.beginDelivery() else { return XCTFail() }
+        let replacementGeneration = vault.heldTranscriptGeneration
+        vault.retryFailed(CancellationError(), attempt: old)
+        vault.finishDelivery(old)
+        XCTAssertEqual(vault.heldDeliveryID, current)
+        XCTAssertEqual(vault.heldTranscriptGeneration, replacementGeneration)
+        vault.retryFailed(CancellationError(), attempt: current)
+        XCTAssertNil(vault.heldDeliveryID)
+        XCTAssertEqual(vault.heldTranscript?.holdReason, .deliveryUnconfirmed)
+    }
+
     func testVaultRejectsLateParkingAfterSleepEvenAfterAnotherSessionStarts() {
         let center = NotificationCenter()
         let vault = HeldTranscriptVault(distributed: center, workspace: center)

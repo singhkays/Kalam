@@ -7,6 +7,15 @@ import KalamTextEngine
 /// stores without a second UserDefaults schema. Isolated defaults + temp dictionary files.
 @MainActor
 final class LiveSettingsBackingTests: XCTestCase {
+    func testIntegrityRefreshCannotSwallowConfigurationReload() {
+        var batch = ModelRefreshBatch()
+        batch.enqueue(.modelsConfigurationDidChange)
+        batch.enqueue(.modelIntegrityDidChange)
+        XCTAssertTrue(batch.takeReload())
+        batch.enqueue(.modelIntegrityDidChange)
+        XCTAssertFalse(batch.takeReload())
+    }
+
     func testCLIConfirmationMigratesOnceAndSharesOnboardingState() {
         suite.set(true, forKey: "engine.hfCLIConfirmed")
         let backing = makeBacking()
