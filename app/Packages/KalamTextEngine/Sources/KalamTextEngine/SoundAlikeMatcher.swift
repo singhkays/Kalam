@@ -285,10 +285,25 @@ public enum SoundAlikeMatcher {
         case ambiguous
     }
 
-    // Explicit spellings from the split-compound recall corpus. Only applicable
-    // when the user enabled Smart matching for the corresponding canonical term.
-    private static let spokenForms = ["cube cuttle": "kubectl", "cube cuddle": "kubectl",
-        "pie torch": "pytorch", "verse cell": "vercel", "ex code": "xcode"]
+    /// A phonetic code alone loses vowels and can turn ordinary phrases into
+    /// names. Require spelling evidence at the join for uncapitalized prose.
+    private static func supportedJoin(_ first: String, _ last: String, target: String) -> Bool {
+        if first == "ex", target == "x" + last { return true }
+        if first.hasSuffix("ie"), target == first.dropLast(2) + "y" + last { return true }
+
+        // A soft c can share the preceding s sound. Ignore duplicated letters
+        // only when the target actually changes the spelling at the join.
+        let tail = PhoneticEncoder.collapseDoubleLetters(last)
+        if last != tail && (last.hasPrefix("ce") || last.hasPrefix("ci")) {
+            let stem = first.hasSuffix("se") ? String(first.dropLast(2)) : first
+            if stem.count >= 3 && target == stem + tail { return true }
+        }
+        // Abbreviated consonant endings need a complete long phonetic match
+        // plus the same leading syllable and final consonant.
+        return target.count >= 6 && target.suffix(3).allSatisfy { !"aeiouy".contains($0) }
+            && first.count >= 4 && first.dropFirst() == target.dropFirst().prefix(first.count - 1)
+            && target.last == last.dropLast(last.last == "e" ? 1 : 0).last
+    }
 
     private static func evaluateSplitCompound(
         tokens: [WordToken],
@@ -335,20 +350,20 @@ public enum SoundAlikeMatcher {
             return SplitOutcome.none
         }
 
-        if length == 2, let key = spokenForms[first.folded + " " + last.folded],
-           let exact = index.compoundByFolded[key], let canonical = exact.first {
-            guard exact.count == 1 else { return .ambiguous }
-            return .unique(range: combinedNSRange, replacement: canonical)
-        }
-
         let phonetic = PhoneticEncoder.encode(joinedFolded)
         let codes = phonetic.allCodes.filter { $0.count >= 4 }
         guard !codes.isEmpty else { return SplitOutcome.none }
 
         var matchedCanonicals = Set<String>()
+        var hasSpellingEvidence = false
         for code in codes {
             guard let targets = index.compoundByPhonetic[code] else { continue }
             for target in targets {
+                if length == 2, supportedJoin(first.folded, last.folded, target: target.folded) {
+                    hasSpellingEvidence = true
+                    matchedCanonicals.insert(target.canonical)
+                    continue
+                }
                 let limit = min(joinedFolded.count, target.folded.count) >= 6 ? 2 : 1
                 guard PhoneticEncoder.firstVowelCompatible(joinedFolded, target.folded),
                       PhoneticEncoder.damerauLevenshtein(joinedFolded, target.folded, maxDistance: limit) <= limit
@@ -359,7 +374,9 @@ public enum SoundAlikeMatcher {
 
         if matchedCanonicals.count > 1 { return .ambiguous }
         if let canonical = matchedCanonicals.first {
-            if slice.allSatisfy({ $0.base == $0.base.lowercased() }) { return SplitOutcome.none }
+            guard hasSpellingEvidence || slice.contains(where: {
+                !$0.sentenceStart && $0.base.first?.isUppercase == true
+            }) else { return SplitOutcome.none }
             return .unique(range: combinedNSRange, replacement: canonical)
         }
         return SplitOutcome.none

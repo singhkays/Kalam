@@ -15,7 +15,7 @@ struct ScreenVocabularyMatcherTests {
             ])
             let text = "open \(trigger) with kalam"
             let matched = ScreenVocabularyMatcher.apply(snapshot, to: text, excluding: engine.triggerRanges(in: text))
-            let result = engine.apply(to: matched.text, initialLockedRanges: matched.editedRanges)
+            let result = engine.apply(to: matched.text, initialLockedRanges: matched.lockedRanges)
             #expect(result.0 == "open Custom.swift with Kalam")
             #expect(result.1 == 1)
         }

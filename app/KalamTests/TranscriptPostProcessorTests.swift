@@ -9,6 +9,16 @@ import KalamTextEngine
 /// inline pipeline; the off-main hop itself is exercised by
 /// `TranscriptPostProcessor.processOffMain` in production.
 final class TranscriptPostProcessorTests: XCTestCase {
+    func testSpokenPercentAndLiteralModuloCanShareALine() throws {
+        try requireNemoTextProcessing()
+        let processor = makeProcessor()
+        XCTAssertEqual(processor.process("Use 10 % 3 and target 12.75 percent.").text,
+                       "Use 10 % 3 and target 12.75%.")
+        XCTAssertEqual(processor.process("The gain is 12.75 percent and 10 % 3 stays.").text,
+                       "The gain is 12.75% and 10 % 3 stays.")
+        XCTAssertEqual(processor.process("Did you say period!").text, "Did you say period!")
+    }
+
     func testScreenNameSurvivesLaterSoundAlikeCorrection() {
         var config = TextCleanupConfiguration.defaults
         config.enabled = false
@@ -18,6 +28,10 @@ final class TranscriptPostProcessorTests: XCTestCase {
         ])
         let output = processor.process("call keiran", screenVocabulary: vocab)
         XCTAssertEqual(output.text, "call Keiran")
+        let exact = processor.process("call Keiran", screenVocabulary: vocab)
+        XCTAssertEqual(exact.text, "call Keiran")
+        XCTAssertEqual(exact.screenVocabMatches, 0)
+        XCTAssertEqual(exact.replacements, 0)
         XCTAssertEqual(output.screenVocabMatches, 1)
         XCTAssertEqual(output.replacements, 0)
     }

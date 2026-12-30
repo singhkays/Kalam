@@ -63,7 +63,8 @@ struct TranscriptPostProcessor: Sendable {
             self.hexCleaner = { text, terms in
                 await HexCleanupService.shared.clean(text, asr: resolvedHexAsrMode, protectedTerms: terms,
                     libraryURL: libraryURL, features: .init(removeFillers: cleanupConfig.removeFillers,
-                        backtrack: cleanupConfig.backtrack, punctuation: cleanupConfig.punctuation))
+                        backtrack: cleanupConfig.backtrack, punctuation: cleanupConfig.punctuation,
+                        listFormatting: cleanupConfig.listFormatting))
             }
         } else {
             self.hexCleaner = nil
@@ -207,7 +208,7 @@ struct TranscriptPostProcessor: Sendable {
                 if !effectiveVocab.isEmpty {
                     let matched = ScreenVocabularyMatcher.apply(effectiveVocab, to: itn.text,
                         excluding: dictionaryEngine.triggerRanges(in: itn.text))
-                    lockedRanges = matched.editedRanges
+                    lockedRanges = matched.lockedRanges
                     afterScreenVocab = matched.text
                     screenVocabMatches = matched.replacements
                 } else {
@@ -292,7 +293,7 @@ struct TranscriptPostProcessor: Sendable {
             }
             // ITN span protection: mask spoken-number spans ITN mis-normalizes (ranges,
             // idioms, digit sequences), normalize, then restore.
-            let masked = protector.protect(workingLine, preserveFinalPeriodWord: terminator == "?" || !closing.isEmpty)
+            let masked = protector.protect(workingLine, preserveFinalPeriodWord: terminator == "?" || terminator == "!" || !closing.isEmpty)
             spansMasked += masked.spans.count
             let normalized = NemoTextProcessing.normalizeSentence(masked.text, maxSpanTokens: itnSpanLimit)
             var restored = protector.restore(normalized, spans: masked.spans)

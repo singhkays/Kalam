@@ -221,3 +221,19 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
         #expect(error == .missingByte)
     }
 }
+
+@Test func listPreferenceControlsBulletEditsIndependentlyOfPunctuation() throws {
+    let atoms = CleanupV3Atoms("milk um eggs")
+    var config = makeMinimalRuntimeConfig()
+    var logits = Array(repeating: CleanupV3Logits(), count: 3)
+    for i in logits.indices { logits[i].action[i == 1 ? 3 : 0] = 30 }
+    func render(_ edit: Int, lists: Bool) throws -> String {
+        config.punctPair.bias = Array(repeating: 0, count: 9)
+        config.punctPair.bias[edit] = 30
+        return try CleanupV3Decoder.decode(atoms: atoms, logits: logits, config: config, asr: .parakeet,
+            protectedTerms: .init(), features: .init(listFormatting: lists)).rendered
+    }
+    #expect(try render(8, lists: true) == "milk\n- eggs")
+    #expect(try render(8, lists: false) == "milk eggs")
+    #expect(try render(7, lists: false) == "milk\neggs")
+}

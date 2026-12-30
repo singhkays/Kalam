@@ -57,8 +57,8 @@ public struct ITNSpanProtector: Sendable {
         for match in Self.literalPeriod.matches(in: text, range: nsRange) {
             tagged.append((match.range(at: 1), false))
         }
-        if preserveFinalPeriodWord, let range = text.range(of: #"(?i)\bperiod$"#, options: .regularExpression) {
-            tagged.append((NSRange(range, in: text), false))
+        if preserveFinalPeriodWord, let match = Self.finalPeriod.firstMatch(in: text, range: nsRange) {
+            tagged.append((match.range, false))
         }
         guard !tagged.isEmpty else { return (text, []) }
 
@@ -111,6 +111,23 @@ public struct ITNSpanProtector: Sendable {
             out = out.replacingOccurrences(of: span.token, with: span.rendered)
         }
         return out
+    }
+
+    private static let percentSource = try! NSRegularExpression(pattern: #"(?i)\bpercent\b|%"#)
+    private static let percentOutput = try! NSRegularExpression(pattern: #"(?:(?<=\d)\h+)?%"#)
+
+    /// Pair percent signs by occurrence. If NeMo changes their count, leave
+    /// spacing alone rather than guessing which literal operator it represents.
+    public static func attachSpokenPercent(in output: String, original: String) -> String {
+        guard output.contains("%"), original.localizedCaseInsensitiveContains("percent") else { return output }
+        let source = percentSource.matches(in: original, range: NSRange(original.startIndex..., in: original))
+        let signs = percentOutput.matches(in: output, range: NSRange(output.startIndex..., in: output))
+        guard source.count == signs.count else { return output }
+        let result = NSMutableString(string: output)
+        for (word, sign) in zip(source, signs).reversed() where word.range.length > 1 && sign.range.length > 1 {
+            result.replaceCharacters(in: sign.range, with: "%")
+        }
+        return result as String
     }
 
     // MARK: - Clock-time rendering (spoken-time ITN composition misfire)
@@ -183,10 +200,11 @@ public struct ITNSpanProtector: Sendable {
     /// ("02:53"), so the mask stops after tens/teens minutes and refuses
     /// when another number word follows — those stay with Nemo's correct
     /// time handler. Hour one-twelve keeps phone sequences and years out.
-    private static let clockPrefix = "(?i)\\b(?:at|until|by|around)\\s+" + simpleNumberWord + "[,\\s.]+"
+    private static let clockPrefix = #"(?i)\b(?:at|until|by|around)\h+"# + simpleNumberWord
+        + #"(?:[,\h]+|\h*\.\h*(?-i:(?=[a-z])))"#
     private static let clockMinuteWord = "(?:twenty|thirty|forty|fifty|" + teensWord + ")"
     private static let temporalPattern = try! NSRegularExpression(
-        pattern: clockPrefix + clockMinuteWord + "\\b(?![,\\s.]?" + numberWord + "\\b)"
+        pattern: clockPrefix + clockMinuteWord + #"\b(?![,\h.]+"# + numberWord + #"\b(?!\h+of\b))"#
     )
 
     /// A minute prefix inside a longer word is not a time. Keep the phrase
@@ -232,6 +250,7 @@ public struct ITNSpanProtector: Sendable {
 
     // Mask only the noun so NeMo can still normalize a preceding quantity
     // or convert a second "period" used as a punctuation command.
+    private static let finalPeriod = try! NSRegularExpression(pattern: #"(?i)\bperiod$"#)
     private static let literalPeriod = try! NSRegularExpression(
         pattern: #"(?i)\b(?:a|the|this|that|each|every|another|my|your|his|her|our|their|its|"#
             + #"trial|grace|pay|waiting|notice|probationary|billing|reporting|cooling-off|menstrual|"#

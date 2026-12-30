@@ -8,11 +8,13 @@ public struct CleanupV3FeatureMask: Sendable {
     public let removeFillers: Bool
     public let backtrack: Bool
     public let punctuation: Bool
+    public let listFormatting: Bool
 
-    public init(removeFillers: Bool = true, backtrack: Bool = true, punctuation: Bool = true) {
+    public init(removeFillers: Bool = true, backtrack: Bool = true, punctuation: Bool = true, listFormatting: Bool = true) {
         self.removeFillers = removeFillers
         self.backtrack = backtrack
         self.punctuation = punctuation
+        self.listFormatting = listFormatting
     }
 }
 
@@ -136,7 +138,7 @@ public enum CleanupV3Decoder {
             actions: actions,
             pair: config.punctPair,
             decode: settings,
-            asr: asr, punctuationEnabled: features.punctuation
+            asr: asr, punctuationEnabled: features.punctuation, listFormatting: features.listFormatting
         )
         return (rendered, states, restored)
     }
@@ -234,7 +236,8 @@ public enum CleanupV3Decoder {
         pair: CleanupV3PairReadout,
         decode: CleanupV3Decode,
         asr: CleanupV3Asr,
-        punctuationEnabled: Bool = true
+        punctuationEnabled: Bool = true,
+        listFormatting: Bool = true
     ) -> String {
         let kept = actions.enumerated().compactMap { index, action in
             action.isDelete ? nil : index
@@ -300,7 +303,7 @@ public enum CleanupV3Decoder {
                 } else {
                     allowed = seam || (!rawPunct && (2...4).contains(edit))
                 }
-                if !allowed || (next == nil && (edit == 7 || edit == 8)) {
+                if !allowed || (edit == 8 && !listFormatting) || (next == nil && (edit == 7 || edit == 8)) {
                     scores[edit] = -.infinity
                 }
             }
