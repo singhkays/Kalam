@@ -5,6 +5,17 @@ import XCTest
 
 @MainActor
 final class AccessibilityWorkerOffMainTests: XCTestCase {
+    func testRefusedInsertTimeoutStopsBeforeReadingAXValueOrSelection() async {
+        var backend = AccessibilityWorker.Backend()
+        backend.setMessagingTimeout = { _, _ in false }
+        backend.elementValue = { _ in XCTFail("Unbounded value lookup"); return nil }
+        backend.elementSelection = { _ in XCTFail("Unbounded selection lookup"); return nil }
+        let worker = AccessibilityWorker(backend: backend)
+        let baseline = await worker.prepareInsert(token: AXElementToken(AXUIElementCreateSystemWide()),
+                                                  timeoutOverrideSeconds: 0.1)
+        XCTAssertNil(baseline)
+    }
+
     func testNoLookupWhenAXRefusesMessageTimeout() async {
         var backend = AccessibilityWorker.Backend()
         backend.setMessagingTimeout = { _, _ in false }

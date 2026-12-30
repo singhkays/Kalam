@@ -231,10 +231,10 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0.05))
-        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript-\(UUID().uuidString)", snapshot: snapshot)
+        let inserted = try service.clipboard.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript-\(UUID().uuidString)", snapshot: snapshot)
         XCTAssertTrue(pasteboard.string(forType: .string)?.hasPrefix("transcript-") == true)
 
-        service.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV)
+        service.clipboard.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV)
 
         let deadline = Date().addingTimeInterval(1.0)
         while Date() < deadline {
@@ -252,14 +252,14 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0.05))
-        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript", snapshot: snapshot)
+        let inserted = try service.clipboard.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "transcript", snapshot: snapshot)
 
         // User copies something new before the scheduled restore fires.
         pasteboard.clearContents()
         let userCopy = "user-copied-\(UUID().uuidString)"
         pasteboard.setString(userCopy, forType: .string)
 
-        service.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV)
+        service.clipboard.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV)
 
         let deadline = Date().addingTimeInterval(1.0)
         while Date() < deadline {
@@ -494,7 +494,7 @@ final class PasteServiceTests: XCTestCase {
         DispatchQueue.main.async { sentinelRan = true }
 
         let started = Date()
-        let committed = await service.waitForPasteboardCommit(
+        let committed = await service.clipboard.waitForPasteboardCommit(
             pasteboard: pasteboard,
             targetChangeCount: unreachableTarget,
             timeoutSeconds: 0.1,
@@ -524,7 +524,7 @@ final class PasteServiceTests: XCTestCase {
         let target = pasteboard.changeCount + 1
 
         let resultBox = TestBox<Bool>()
-        let waitTask = Task { resultBox.value = await service.waitForPasteboardCommit(
+        let waitTask = Task { resultBox.value = await service.clipboard.waitForPasteboardCommit(
             pasteboard: pasteboard, targetChangeCount: target,
             timeoutSeconds: 1.0, pollIntervalSeconds: 0.005) }
 
@@ -552,7 +552,7 @@ final class PasteServiceTests: XCTestCase {
 
         // Unreachable target + a long timeout: only cancellation can end this.
         let unreachableTarget = pasteboard.changeCount + 999
-        let task = Task { await service.waitForPasteboardCommit(
+        let task = Task { await service.clipboard.waitForPasteboardCommit(
             pasteboard: pasteboard, targetChangeCount: unreachableTarget,
             timeoutSeconds: 5, pollIntervalSeconds: 0.005) }
         try await Task.sleep(for: .milliseconds(30))
@@ -1843,14 +1843,14 @@ final class PasteServiceTests: XCTestCase {
 
         let service = PasteService(strategies: PasteService.PasteStrategies(
             pasteboard: pasteboard, restoreDelay: 0))
-        let inserted = try service.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "same-text", snapshot: snapshot)
+        let inserted = try service.clipboard.writeAndTrackPasteboardState(pasteboard: pasteboard, text: "same-text", snapshot: snapshot)
 
         // Another app copies the exact same text, advancing changeCount.
         pasteboard.clearContents()
         pasteboard.setString("same-text", forType: .string)
 
         let completionRan = expectation(description: "restore completion ran")
-        service.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV) {
+        service.clipboard.restoreClipboardIfNeeded(snapshot, insertedState: inserted, outcome: .cmdV) {
             completionRan.fulfill()
         }
         wait(for: [completionRan], timeout: 1.0)
@@ -1868,13 +1868,13 @@ final class PasteServiceTests: XCTestCase {
             pasteboard: pasteboard, restoreDelay: 0))
         pasteboard.clearContents()
         pasteboard.setString("actual-clipboard-text", forType: .string)
-        let mismatchedExpected = PasteService.InsertedPasteboardState(
+        let mismatchedExpected = ClipboardTransaction.InsertedPasteboardState(
             text: "different-expected-text",
             changeCount: pasteboard.changeCount
         )
 
         let completionRan = expectation(description: "restore completion ran")
-        service.restoreClipboardIfNeeded(snapshot, insertedState: mismatchedExpected, outcome: .cmdV) {
+        service.clipboard.restoreClipboardIfNeeded(snapshot, insertedState: mismatchedExpected, outcome: .cmdV) {
             completionRan.fulfill()
         }
         wait(for: [completionRan], timeout: 1.0)
