@@ -1,8 +1,7 @@
 import Foundation
 
 /// A value snapshot taken before the recorder is released to the next attempt.
-/// Only the normal primary path runs stopWithEarlyExit. Other paths must never
-/// inherit the recorder's previous SNR or exit details.
+/// Only a recorder polled for this attempt may contribute SNR and exit details.
 struct SessionDiagnostics: Sendable, Equatable {
     enum Path: String { case primary, backup, interrupted }
     enum Mode: String { case live, fixture }
@@ -31,13 +30,15 @@ struct SessionDiagnostics: Sendable, Equatable {
 
     init(attempt: UUID, path: Path, mode: Mode, startedWhileLoading: Bool,
          speculationEnabled: Bool, policy: PostRollDecision.ExtensionPolicy,
-         recorderSNR: Float, recorderDiagnostics: PostRollDecision.Diagnostics) {
-        postRoll = path == .primary ? recorderDiagnostics : .empty
-        snr = path == .primary ? recorderSNR : 0
-        switch (path, policy) {
-        case (.primary, .snrAware(let constants)):
+         recorderSNR: Float, recorderDiagnostics: PostRollDecision.Diagnostics, backupPolled: Bool = false,
+         primaryPolled: Bool = true) {
+        let polled = (path == .primary && primaryPolled) || (path == .backup && backupPolled)
+        postRoll = polled ? recorderDiagnostics : .empty
+        snr = polled ? recorderSNR : 0
+        switch (polled, policy) {
+        case (true, .snrAware(let constants)):
             postRollMode = snr < constants.trustSnrDb ? "snrAware-low" : "snrAware-trusted"
-        case (.primary, .fixed):
+        case (true, .fixed):
             postRollMode = "fixed"
         default:
             postRollMode = "skipped"

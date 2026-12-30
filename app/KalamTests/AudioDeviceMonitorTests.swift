@@ -7,6 +7,35 @@ import XCTest
 // monitor is MainActor-isolated (dictionary data-loss edge cases pattern).
 @MainActor
 final class AudioDeviceMonitorTests: XCTestCase {
+    func testListenerFromStoppedGenerationCannotRefreshReplacement() async {
+        var listener: AudioObjectPropertyListenerBlock?
+        let monitor = AudioDeviceMonitor(debounceInterval: 0, properties: .init(
+            add: { _, address, block in
+                if address.mSelector == kAudioHardwarePropertyDefaultInputDevice { listener = block }
+                return noErr
+            }, remove: { _, _, _ in }, defaultInput: { 67 }, deviceTopology: { nil }
+        ))
+        monitor.start(onDeviceChange: {}, onWake: {})
+        let old = listener
+        var address = AudioObjectPropertyAddress()
+        old?(1, &address)
+        let fired = expectation(description: "Only the current listener may refresh")
+        fired.isInverted = true
+        monitor.start(onDeviceChange: { fired.fulfill() }, onWake: {})
+        await fulfillment(of: [fired], timeout: 0.1)
+    }
+
+    func testReleaseWithoutExplicitStopUnregistersListeners() {
+        var removed = 0
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, _, _ in noErr }, remove: { _, _, _ in removed += 1 },
+            defaultInput: { 67 }, deviceTopology: { nil })
+        var monitor: AudioDeviceMonitor? = AudioDeviceMonitor(properties: properties)
+        monitor?.start(onDeviceChange: {}, onWake: {})
+        monitor = nil
+        XCTAssertEqual(removed, 3)
+    }
+
     func testRegistersReadableSelectorsAndRemovesEveryRegistration() {
         var added: [(AudioObjectID, AudioObjectPropertyAddress)] = []
         var removed: [(AudioObjectID, AudioObjectPropertyAddress)] = []

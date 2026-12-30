@@ -64,13 +64,8 @@ struct SessionTimingSnapshot: Sendable, Equatable {
 /// One-time-per-session timing stamps shared between the main actor (session
 /// bookkeeping) and the audio tap thread (first captured input buffer).
 ///
-/// Concurrency posture: the tap thread pays one uncontended `os_unfair_lock`
-/// acquisition per buffer (~tens of ns — three orders of magnitude below the
-/// 1 ms resolution of every value reported from these stamps). `ContinuousClock.now`
-/// reads `CLOCK_MONOTONIC_RAW` / `mach_continuous_time()` directly via commpage
-/// (lock-free, allocation-free). Steady-state rendering stays non-blocking in
-/// effect; deliberate trade-off reviewed against the render-thread rule
-/// documented in DEVELOPER_GUIDE.md.
+/// After the first stamp the tap reads one atomic flag. A busy timing
+/// lock defers the stamp until the next callback without blocking audio.
 ///
 /// Semantics: `beginSession()` clears both timestamps (transport tag survives
 /// — it describes the bound graph, re-resolved only when the graph rebuilds).
@@ -79,6 +74,7 @@ struct SessionTimingSnapshot: Sendable, Equatable {
 final class SessionTimingMarks: @unchecked Sendable {
     private var mutex = os_unfair_lock()
     private var engineStartAt: ContinuousClock.Instant?
+    private let stamped = CaptureAtomic()
     private var firstBufferAt: ContinuousClock.Instant?
     private var transportTag: String
     private var voiceProcessingMode: VoiceProcessingTelemetryMode = .off
@@ -94,6 +90,7 @@ final class SessionTimingMarks: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&mutex) }
         engineStartAt = nil
         firstBufferAt = nil
+        stamped.value = 0
     }
 
     /// Records when the capture engine became usable for THIS session. Later
@@ -105,13 +102,13 @@ final class SessionTimingMarks: @unchecked Sendable {
         engineStartAt = time ?? .now
     }
 
-    /// Records the FIRST input buffer only. Subsequent calls (every remaining
-    /// tap callback of the session) observe a non-nil stamp and exit.
+    /// Records the first input buffer for which the timing lock is available.
     func markFirstBufferIfNeeded(at time: ContinuousClock.Instant? = nil) {
-        os_unfair_lock_lock(&mutex)
+        guard stamped.value == 0, os_unfair_lock_trylock(&mutex) else { return }
         defer { os_unfair_lock_unlock(&mutex) }
         guard firstBufferAt == nil else { return }
         firstBufferAt = time ?? .now
+        stamped.value = 1
     }
 
     func setTransportTag(_ tag: String) {

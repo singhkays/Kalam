@@ -72,7 +72,7 @@ Core files:
 - `Services/MicrophoneRoute.swift` and `Services/DeviceInput.swift`
   - Keep a selected raw USB or built-in microphone bound across output changes. Processed capture stays on Apple Voice Processing.
 - `Services/VoiceIsolationPolicy.swift`
-  - Pure state machine + `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, default ON kill-switch) mirroring `app/docs/specs/VoiceIsolation.tla`; skips Bluetooth transport, latches per-device raw fallback on failure or `>3` config changes in `30 s`
+  - Pure state machine + `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, off by default) mirroring `app/docs/specs/VoiceIsolation.tla`; skips Bluetooth transport, latches per-device raw fallback on failure or `>3` config changes in `30 s`
 - `Services/ObjCExceptionBridge.swift` / `Services/ObjCExceptionCatcher.{h,m}`
   - Minimal Obj-C `@try/@catch` shim converting `AVAudioEngine` / `AUVoiceIO` `NSException`s into recoverable Swift errors (never logs `NSException.reason`)
 - `Services/SilenceTrimmer.swift`
@@ -133,17 +133,17 @@ Core files:
    - Optional beep
    - Optional system ducking
    - Audio engine capture + conversion to 16 kHz mono Float32
-   - Settings → Being Heard → Backup microphone (`general.backupMicrophone`, off by default) preserves the primary’s Voice Processing policy, graph reuse and raw fallback. A built-in array reporting one channel uses raw HAL because VoiceIO can stop after binding. A primary missing at least 250 ms of capture retries on raw HAL while that device remains selected for paired capture. Digital silence alone does not set this latch. The backup uses an independent input-only HAL unit. The unit requests noninterleaved Float32 at the hardware rate. For arrays with more than two input channels, it uses a discrete layout and explicitly maps channel zero to mono. The recorder submits the primary first, then schedules the next distinct available input on its own worker while the primary opens. The primary first buffer presents the ready cue immediately. If it never arrives, the backup can present the cue after a 250 ms grace period. The cue, stall watchdog and disconnect handling only credit a backup with samples in the current generation, no reported drops and an opening lag of at most 220 ms. The lag uses the same primary onset as delivery. Speech quality and final tail coverage are assessed at release. If the primary start reaches its two-second deadline, the runtime can commit a bound backup that already published samples before the deadline and has less than 250 ms of missing audio since its first buffer. The abandoned primary worker cleans its own graph. The next press resolves the original priority list. A superseded press or a failed start without an eligible alternate discards the backup without waiting for hardware teardown. A pending backup is cancelled on release and a healthy primary discards backup audio off the main actor. A backup that opens more than 220 ms after the primary or ends more than 100 ms early is ineligible. Even an eligible backup may miss speech immediately after the cue. Speculative ASR runs on the primary under its usual eligibility rules. When the drain selects the backup, it cancels the primary session and clears its previews, sealed chunks and pending tail. Finalization reads the surviving session after the drain and decodes the backup from scratch.
+   - Settings → Being Heard → Backup microphone (`general.backupMicrophone`, off by default) preserves the primary’s Voice Processing policy, graph reuse and raw fallback. A built-in array reporting one channel uses raw HAL because VoiceIO can stop after binding. A primary missing at least 250 ms of capture retries on raw HAL. A healthy paired capture clears the retry flag. A disconnect does not set it, and an unavailable backup leaves it untouched. Digital silence alone does not set this latch. The backup uses an independent input-only HAL unit. The unit requests noninterleaved Float32 at the hardware rate. For arrays with more than two input channels, it uses a discrete layout and explicitly maps channel zero to mono. The recorder submits the primary first, then schedules the next distinct available input on its own worker while the primary opens. The primary first buffer presents the ready cue immediately. If it never arrives, the backup can present the cue after a 250 ms grace period. The cue, stall watchdog and disconnect handling only credit a backup with samples in the current generation, no reported drops and an opening lag of at most 220 ms. The lag uses the same primary onset as delivery. Speech quality and final tail coverage are assessed at release. If the primary start reaches its two-second deadline, the runtime can commit a bound backup that already published samples before the deadline and has less than 250 ms of missing audio since its first buffer. The abandoned primary worker cleans its own graph. The session records the alternate UID and backup path, and retains the primary’s retry flag. The next press resolves the original priority list. A superseded press or a failed start without an eligible alternate discards the backup without waiting for hardware teardown. A pending backup is cancelled on release and a healthy primary discards backup audio off the main actor. A backup that opens more than 220 ms after the primary or ends more than 100 ms early is ineligible. Even an eligible backup may miss speech immediately after the cue. Speculative ASR runs on the primary under its usual eligibility rules. When the drain selects the backup, it cancels the primary session and clears its previews, sealed chunks and pending tail. Finalization reads the surviving session after the drain and decodes the backup from scratch.
    - Mid-hold stall watchdog (`MicStallMonitor`, 2.5 s grace + warn after 2 s with no tap callbacks): replaces the pill with a mic error live so a dead Bluetooth stream wastes seconds, not the whole hold; warn-only, capture/paste unchanged
 4. Recording stops:
-   - Adaptive post-roll starts on a worker before the UI finishes the key-up handler. A quiet decision is rechecked against the callback count under the capture lock. New audio retries within the original time cap. The main actor still owns teardown.
+   - Adaptive post-roll starts on a worker before the UI finishes the key-up handler. If the primary has stalled or is digitally silent and an eligible backup is streaming, the primary closes immediately and the backup gets the post-roll window. Only a source polled during this attempt supplies drain diagnostics. A quiet stop requires an unchanged callback count, an empty deferred queue and no in-flight publisher. New audio retries within the original time cap. The main actor still owns teardown.
    - After post-roll, `BackupMicrophone.selectForDelivery` substitutes a whole backup for an empty primary, zero samples above the recorder’s 0.0001 magnitude threshold, near-silence rejected by the existing capture-health gate (at least 4 s held, at least 2 s captured and less than 2% above threshold), or a shortfall of at least 250 ms from the primary first callback to release. With no primary callback the engine start anchors coverage. Preparation time does not count against either mic. The unboosted backup must pass the speech-quality guard before the primary is discarded. This protects a stalled but usable prefix from steady noise. The guard cannot identify a speaker. The backup must have signal, report no drops, pass capture health and cover the later of primary audio end and release within 100 ms, accounting for the measured first-buffer offset. Selection preserves the chosen source’s timing and statistics. Normal health and speech checks still run. A stopped primary with a running backup keeps recording until release. The next press resolves the unchanged priority list.
    - Capture-health gate (`CaptureHealthGuard`: refuses to paste when the mic delivered far less audio than the hold implies, or near-total digital silence — Bluetooth-dropout hardening; mic-settings error instead of a wrong transcript)
    - If capture started during model initialization, wait for the same load and show “Preparing model…” until it is ready
    - Silence trimming + peak normalization
    - ASR transcription
-   - Text cleanup
-   - Dictionary replacements
+   - Text cleanup, validation, ITN and screen vocabulary restoration
+   - Dictionary replacements before committing the text, including when a new press causes the previous transcript to be held
    - Deliver to the recording’s destination or hold the transcript for explicit retry
    - Clipboard restore (if unchanged externally)
 
@@ -193,11 +193,12 @@ Current ordering in code:
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` mode for re-punctuation or unpunctuated ASR and `.qwen3` to preserve existing ASR punctuation, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
    - Deterministic numbered-list formatting, punctuation/spacing normalization, `EnglishSentencePolish.afterHex` question/fragment repair (run **before** capitalization so Hex's lowercase continuation cues are preserved), and leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands) run on the tagger output.
+   - Decoder masks honor filler, correction and punctuation settings. Multilingual non-English input retains fillers even when Hex is off. Post-Hex formatting applies the production spelling and casing protections.
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
-3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). If Hex output fails validation and a single enabled dictionary phrase rule exactly explains the compound join, Kalam retries deterministic cleanup once on the original filtered input. The retry uses the same validation rules. A final rejection returns the filtered input and skips ITN and dictionary processing.
+3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). Compound joins happen only after acceptance. A rejected result returns the filtered input and skips ITN, screen vocabulary and dictionary processing.
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), digit-by-digit sequences, and literal uses of “period” survive normalization (ITN span protection).
 5. `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
-6. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`, including §2.2 sound-alike/split-compound matching) apply last.
+6. Explicit dictionary triggers reserve their full ranges before screen matching, including spoken and attached filename extensions. The compiled dictionary applies literal replacements last, then sound-alike matching skips ranges already edited by screen vocabulary or literal rules.
 7. Deliver to the original destination. `AccessibilityWorker.classify` distinguishes native, web and uncertain targets. Web targets and explicit retries of unconfirmed writes skip initial AX insertion. Uncertain targets skip all AX writes and formatting reads. Held retries exclude screen vocabulary.
 
 ## Recording Start Latency
@@ -227,7 +228,7 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    (skipping when capture is active during load, under `.serious`/`.critical` thermal
    pressure, or in Low Power Mode), and key-down (`recordingAvailability`) plus any
    immediate `ASRService.transcribe` cancel an in-flight `warmupTask` so it cannot
-   contend with the user's real utterance.
+   contend with the user's real utterance. One priority-ordered inference gate covers warmup, previews and transcription. Cancelled work keeps its slot until the backend returns, including when a preview and a final decode share a window cache.
 2. `prepareAudioForRecording()` reads priority-ordered microphones from a topology-cached
    `MicrophoneCandidatesCache` (invalidated on `AudioDeviceMonitor` topology changes,
    system wake, `.microphonePriorityDidChange`, and bind fallback) with zero press-time
@@ -274,7 +275,7 @@ timings only), gated by `LatencyTuningOptions.startStageTimingKey` and now appen
 `pttDownToFirstBufferMs` / `engineStartToFirstBufferMs` fields on the paired
 `Recording timing` line (`SessionTimingMarks`). The engine stops after each session so the macOS mic indicator turns off (`kAudioDevicePropertyDeviceIsRunningSomewhere == 0`).
 Non-Bluetooth inputs use a rate-aware HAL buffer target (`AudioRecorder.targetRingBufferFrames`): `128` frames for ≤24 kHz inputs (e.g. C920 at 16 kHz, 8 ms slices) and `256` frames for >24 kHz inputs (e.g. built-in at 48 kHz, 5.3 ms slices); Bluetooth leaves the device default untouched.
-Eligible non-Bluetooth primary inputs enable Apple Voice Processing (`AUVoiceIO`) by default (`VoiceIsolationConfiguration.defaultEnabled = true`; kill-switch: `defaults write singhkays.Kalam internal.audio.voiceIsolationEnabled -bool NO`). This activates Apple's AEC, beamformer, dereverb, and keystroke suppressor and unlocks macOS Control Center's per-app Voice Isolation mode (the user selects Voice Isolation once in Control Center while recording; macOS does not allow apps to flip it programmatically). Bluetooth transports stay on raw capture (`VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`) because `AUVoiceIO` forces idle AirPods into mono HFP/SCO, triggers stream-wait timeouts/`configChangeLoop` storms, and duplicates hardware ECNR (`HwHasVP = 1`). Key `AUVoiceIO` hardenings: input device binding/read-back uses Element `1` (`AUHAL` uses Element `0`), the mono `AVAudioSinkNode` attaches before `engine.prepare()` so bus 0 does not lock to 9ch/4ch discrete layouts, `AudioDeviceMonitor` ignores virtual/aggregate-only `kAudioHardwarePropertyDevices` churn (`VPAUAggregateAudioDevice-*`), and any failure/Obj-C exception/device hijack/`configChangeLoop` latches per-device fallback to raw capture with `vp=` / `vpFallback=` telemetry.
+Apple Voice Processing (`AUVoiceIO`) is opt-in for eligible non-Bluetooth primary inputs. An explicit preference wins (`defaults write singhkays.Kalam internal.audio.voiceIsolationEnabled -bool YES`). This activates Apple's AEC, beamformer, dereverb, and keystroke suppressor and unlocks macOS Control Center's per-app Voice Isolation mode (the user selects Voice Isolation once in Control Center while recording; macOS does not allow apps to flip it programmatically). Bluetooth transports stay on raw capture (`VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`) because `AUVoiceIO` forces idle AirPods into mono HFP/SCO, triggers stream-wait timeouts/`configChangeLoop` storms, and duplicates hardware ECNR (`HwHasVP = 1`). Key `AUVoiceIO` hardenings: input device binding/read-back uses Element `1` (`AUHAL` uses Element `0`), the mono `AVAudioSinkNode` attaches before `engine.prepare()` so bus 0 does not lock to 9ch/4ch discrete layouts, `AudioDeviceMonitor` ignores virtual/aggregate-only `kAudioHardwarePropertyDevices` churn (`VPAUAggregateAudioDevice-*`), and any failure/Obj-C exception/device hijack/`configChangeLoop` latches per-device fallback to raw capture with `vp=` / `vpFallback=` telemetry.
 After a successful paste, including a successful retry of the latest held transcript,
 the runtime checks for pending or active capture on the main actor. The recorder
 reserves the stopped graph for its capture generation (skipping Bluetooth transports).
@@ -392,6 +393,7 @@ kill-switch OFF sets `postRollMode=fixed` + `roomSNR=0.0`. Per-key retune via
 requests a best-effort `256`-frame non-Bluetooth HAL ring buffer and attaches an `AVAudioSinkNode` to `engine.inputNode` (with `installTap` fallback) so
 audio callbacks arrive at the hardware HAL slice cadence rather than coalesced ~90 ms tap
 bursts, writing via reusable zeroed scratch buffers in `AudioCaptureExchange`.
+The engine worker also prepares 24 deferred slots. Unexpected formats or oversized slices may still allocate. A stop or format reset invalidates copies still in flight. The hard time cap closes admission and drains already queued PCM once. The next interval starts with a fresh drop count.
 The whole-buffer snapshot copies into independent storage while holding the exchange
 lock. The caller can retain and wipe its copy while the render callback appends.
 With `internal.latency.speculativeAsrEnabled` (default `true`) enabled,
@@ -406,8 +408,8 @@ next recording.
 1. During trusted non-Bluetooth recording, the watcher snapshots the buffer after
    ≥80 ms of quiet (`triggerTrailingQuietMs`, with 0.5–15 s of uncommitted audio)
    and starts preparation and ASR. A candidate that covers the recording from
-   sample zero also runs text processing. Finalization can reuse the result if
-   the audio after the snapshot stays quiet. The reuse check estimates
+   sample zero also runs text processing once screen vocabulary has settled.
+   Finalization reuses that output only for the same vocabulary generation and a quiet tail. The reuse check estimates
    the room floor using 4,096 samples of context before the snapshot boundary.
    During recording, a peak above the reuse ceiling in the post-snapshot ring
    invalidates the pending tail even when the callback ends quietly. A later
@@ -416,7 +418,9 @@ next recording.
    uncommitted audio and a ≥320 ms pause, tightening to ≥160 ms at ≥12 s. On
    Bluetooth/HFP it requires ≥6 s of uncommitted audio, a ≥600 ms pause, and
    ≥160 ms of trailing quiet. At ≥12 s the Bluetooth pause threshold drops to
-   ≥320 ms. Finalization uses `ChunkedSeamReDecoder` and `PauseSeamPlanner`
+   ≥320 ms. A pending decode can become a sealed chunk only if it ends at or
+   before the split, the ring covers the intervening audio and a separate
+   sample snapshot confirms that the gap is quiet. Finalization uses `ChunkedSeamReDecoder` and `PauseSeamPlanner`
    (modeled in `app/docs/specs/PauseChunkSeamRedecode.tla`) to keep contiguous
    `SealedChunkResult` sample spans, repair `?` boundaries across adjacent chunks
    (and across a trailing `?` chunk plus spoken tail), and fail closed to
@@ -609,7 +613,7 @@ offset-invariant, so normalization cannot change its verdict.
 
 `TextCleanupEngine` runs deterministic, local-only text transforms with feature flags;
 `ValidationGate` validates raw-vs-cleaned divergence inside `KalamTextEngine` (length
-0.18…1.65, containment ≥0.30, trigram ≥0.05; all 13 goldens accept). A rejected Hex compound join can trigger the single deterministic retry described above.
+0.18…1.65, containment ≥0.30, trigram ≥0.05; all 13 goldens accept). Hex protects dictionary terms during decoding and leaves compound joining to the stages after validation.
 A final rejection silently returns the filtered ASR text and skips ITN and dictionary processing. Rewrites driven
 by a fired backtrack cue bypass the gate: a self-correction cue is explicit user
 intent to discard, so heavy deletion there is the requested outcome, not divergence.

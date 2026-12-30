@@ -355,7 +355,7 @@ final class AudioStartPolicyTests: XCTestCase {
     }
 }
 
-private final class ControlledAudioStart: @unchecked Sendable {
+final class ControlledAudioStart: @unchecked Sendable {
     let entered = XCTestExpectation(description: "engine start entered")
     let cleaned = XCTestExpectation(description: "worker discarded")
     let release = DispatchSemaphore(value: 0)

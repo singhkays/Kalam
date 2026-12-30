@@ -5,6 +5,24 @@ import XCTest
 @testable import Kalam_test
 
 final class VoiceIsolationAudioRecorderTests: XCTestCase {
+    func testIdleBluetoothPrepareLeavesEngineUninitialized() throws {
+        let recorder = AudioRecorder(microphoneAuthorization: { .denied }, transportTag: { _ in "bluetooth" })
+        recorder.syncVoiceIsolationEnabled(true)
+        try recorder.prepare(preferredInputDeviceID: 89, idle: true)
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .off)
+    }
+
+    func testRawBluetoothNotificationsCannotLatchPreviousVoiceProcessingDevice() {
+        let recorder = AudioRecorder()
+        recorder.syncVoiceIsolationEnabled(true)
+        recorder.seedActiveVoiceIsolationDeviceForTesting("USB")
+        recorder.setTransportTagForTesting("bluetooth")
+        for t in 0..<4 { recorder.handleEngineConfigurationChange(at: Int64(t * 100)) }
+        XCTAssertNil(recorder.voiceIsolationPolicySnapshotForTesting.fallbackReason)
+        XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .off)
+    }
+
     private enum SyntheticStartError: Error, Equatable {
         case startFailed
         case rawFallbackFailed

@@ -18,9 +18,7 @@ import XCTest
 /// suite stays green on machines without models. Run via
 /// `./scripts/parakeet-smoke.sh`.
 ///
-/// Privacy note: the transcript printed below is the fixed test fixture's
-/// transcription (synthesized speech), not user dictation — the app's own
-/// logging conventions (never log transcript text) are unaffected.
+/// Report only counts and timings for the synthesized fixture.
 final class RealModelSmokeTests: XCTestCase {
 
     private static let envModelLibrary = ProcessInfo.processInfo.environment["KALAM_MODEL_LIBRARY"]
@@ -234,7 +232,7 @@ final class RealModelSmokeTests: XCTestCase {
             config.ultraAlternateChunking = alternate
             try await service.initialize(using: config)
             let shortDecode = try await service.transcribe(samples: samples, using: config)
-            XCTAssertEqual(shortDecode.text, short.text)
+            XCTAssertTrue(shortDecode.text == short.text)
 
             let started = ContinuousClock.now
             let transcript = try await service.transcribe(samples: long, using: config)
@@ -307,9 +305,7 @@ final class RealModelSmokeTests: XCTestCase {
         let wordCount = text.split(separator: " ").count
         let report = "[RealModelSmoke] \(version.rawValue): load=\(String(format: "%.1f", loadTime))s "
             + "transcribe=\(String(format: "%.1f", transcribeTime))s words=\(wordCount)"
-        let transcriptLine = "[RealModelSmoke] \(version.rawValue) transcript: \(text)"
         NSLog("%@", report)
-        NSLog("%@", transcriptLine)
         // App-hosted test stdout is not captured by xcodebuild and env vars do
         // not propagate through testmanagerd (Xcode 26), so evidence goes to a
         // deterministic path: /tmp/parakeet-smoke-report.txt (the runner cats
@@ -317,9 +313,7 @@ final class RealModelSmokeTests: XCTestCase {
         let outputPath = ProcessInfo.processInfo.environment["KALAM_SMOKE_OUTPUT"]
             ?? "/tmp/parakeet-smoke-report.txt"
         let outputURL = URL(fileURLWithPath: outputPath)
-        let header = "fixture: The quick brown fox jumps over the lazy dog. "
-            + "Please schedule a meeting for tomorrow at three o'clock.\n"
-        let line = "\(report)\n\(transcriptLine)\n"
+        let line = report + "\n"
         if FileManager.default.fileExists(atPath: outputURL.path) {
             if let handle = try? FileHandle(forWritingTo: outputURL) {
                 defer { try? handle.close() }
@@ -327,7 +321,7 @@ final class RealModelSmokeTests: XCTestCase {
                 handle.write(Data(line.utf8))
             }
         } else {
-            try? (header + line).write(to: outputURL, atomically: true, encoding: .utf8)
+            try? line.write(to: outputURL, atomically: true, encoding: .utf8)
         }
 
         XCTAssertFalse(text.isEmpty, "transcript must be non-empty")
@@ -336,7 +330,7 @@ final class RealModelSmokeTests: XCTestCase {
         let keywords = ["quick", "brown", "lazy", "meeting"]
         XCTAssertTrue(
             keywords.contains { lowered.contains($0) },
-            "transcript missing any expected keyword: \(text)"
+            "transcript missing any expected keyword"
         )
     }
 

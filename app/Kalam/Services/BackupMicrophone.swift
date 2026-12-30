@@ -7,7 +7,7 @@ final class BackupMicrophone {
     // Keep startup allowance separate from one coalesced tap of tail jitter.
     static let openingBudgetMs = 220
     static let tailToleranceMs = 100
-    static let stallMs = 250
+    nonisolated static let stallMs = 250
 
     // Some Mac arrays expose only one channel. VoiceIO can report a
     // successful start and then stop because it expects three or four.
@@ -18,11 +18,11 @@ final class BackupMicrophone {
         return nil
     }
 
-    static func stalled(_ stats: CaptureStats, expectedMs: Int) -> Bool {
+    nonisolated static func stalled(_ stats: CaptureStats, expectedMs: Int) -> Bool {
         expectedMs - stats.durationMs >= stallMs
     }
 
-    static func needsRecovery(_ stats: CaptureStats, expectedMs: Int) -> Bool {
+    nonisolated static func needsRecovery(_ stats: CaptureStats, expectedMs: Int) -> Bool {
         stats.nonZeroCount == 0 || stalled(stats, expectedMs: expectedMs)
             || CaptureHealthGuard.assess(stats: stats, holdMs: expectedMs).reason == .silence
     }
@@ -124,6 +124,18 @@ final class BackupMicrophone {
         guard let generation else { return nil }
         self.generation = nil
         return CapturedPCM(recorder.finishStop(expectedGeneration: generation, reuseInput: false))
+    }
+
+    func finish(config: PostRollDecision.Config?, segmentMs: Int, trace: CaptureDrainTrace?) async -> CapturedPCM? {
+        guard let config else { return finish() }
+        start?.cancel()
+        start = nil
+        guard let generation else { return nil }
+        self.generation = nil
+        return CapturedPCM(await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation, config: config, segmentEstimateMs: segmentMs,
+            trace: trace, reuseInput: false
+        ))
     }
 
     func discard() {

@@ -4,6 +4,17 @@ import XCTest
 
 @MainActor
 final class DictationSessionRecoveryTests: XCTestCase {
+    func testReplacingPendingPreservationCancelsOldWork() {
+        let runtime = DictationRuntime()
+        let a = runtime.beginDictationForTesting(phase: .transcribing)
+        let old = Task<Void, Never> {}
+        runtime.setDictationWorkForTesting(session: a, transcription: old)
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertFalse(old.isCancelled)
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(old.isCancelled)
+    }
+
     func testAudioPreparationFollowsDeliveryAndSkipsPendingPress() async throws {
         let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
         var events: [String] = []

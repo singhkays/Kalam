@@ -4,6 +4,28 @@ import KalamTextEngine
 
 @MainActor
 final class SpeculativeASRSessionTests: XCTestCase {
+    func testChunkSealRejectsOverlapMissedRingAndSpeechInGap() async throws {
+        for end in [193_280, 202_000, 194_560] {
+            let done = expectation(description: "seal")
+            let capture = Capture(generation: 1, callbacks: [(192_000, 100), (end, end == 202_000 ? 250 : 180)])
+            capture.onIdle = { done.fulfill() }
+            capture.makeSnapshot = { range in
+                range.map { (192_100..<192_850).contains($0) ? 0.4 : 0 }
+            }
+            let session = makeSession(capture)
+            defer { session.cancel() }
+            watchRecording(session)
+            await fulfillment(of: [done], timeout: 2)
+            session.handoff(expectedGeneration: 1)
+            var pcm = await session.finishCapture(after: Task { CapturedPCM(Array(repeating: 0, count: end)) }).take()
+            pcm.secureZero()
+            let chunks = await session.sealedChunkResults()
+            let first = try XCTUnwrap(chunks?.first)
+            XCTAssertEqual(first.sampleRange, 0..<(end - 1_600))
+            assertNoSpeech(first.result, sampleCount: first.sampleRange.count)
+        }
+    }
+
     func testResumedSpeechFollowedByQuietInOneCallbackReplacesTail() async {
         let capture = Capture(generation: 1, callbacks: [(12_000, 100)])
         let oldDecode = Gate()
@@ -59,7 +81,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         defer { samples.secureZero() }
 
         XCTAssertEqual(session.committedSampleOffset, 192_960)
-        XCTAssertEqual(capture.requestedRanges, [0..<192_000, 192_960..<202_000])
+        XCTAssertEqual(capture.requestedRanges, [0..<192_000, 192_000..<192_960, 192_960..<202_000])
         let sealed = await session.sealedResults()
         XCTAssertEqual(sealed?.count, 1)
         assertNoSpeech(sealed?.first, sampleCount: 192_000)
@@ -179,9 +201,10 @@ final class SpeculativeASRSessionTests: XCTestCase {
         let committed = 192_960
         let capture = Capture(generation: 1, callbacks: [(192_000, 100), (194_560, 180), (committed + 256_003, 0)])
         capture.makeSnapshot = { range in
+            if range == 192_000..<committed { return Array(repeating: 0, count: range.count) }
             // 160 ms high / 40 ms low. The shared endpointer keeps the full
             // segment and the quality guard sees a sustained run above floor.
-            range.map { $0 % 3200 < 2560 ? 0.2 : 0.01 }
+            return range.map { $0 % 3200 < 2560 ? 0.2 : 0.01 }
         }
         let session = SpeculativeASRSession(
             generation: 1,
@@ -226,7 +249,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
         XCTAssertEqual(previewCounts, [256_003, 464_010])
         XCTAssertEqual(session.committedSampleOffset, committed)
         XCTAssertEqual(capture.requestedRanges, [
-            0..<192_000, committed..<(committed + 256_003), (committed + 256_000)..<(committed + 464_010)
+            0..<192_000, 192_000..<committed, committed..<(committed + 256_003), (committed + 256_000)..<(committed + 464_010)
         ])
         XCTAssertNotNil(session.windowReuseContext(for: 300, startSampleOffset: committed))
         XCTAssertNil(session.windowReuseContext(for: 1000, startSampleOffset: committed))
@@ -558,7 +581,7 @@ final class SpeculativeASRSessionTests: XCTestCase {
             let quietSamples = frame.quietMs * 16
             let ring = Array(repeating: Float(0.25), count: 4_000 - quietSamples)
                 + Array(repeating: Float(0), count: quietSamples)
-            return .init(samples: ring, callbackCount: callbackCount, capturedSampleCount: frame.count)
+            return .init(samples: ring, callbackCount: callbackCount, capturedSampleCount: frame.count, sessionPeakDb: -12)
         }
 
         func snapshotCapturedSamples(expectedGeneration: Int, range: Range<Int>) -> [Float]? {

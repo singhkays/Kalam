@@ -6,6 +6,61 @@ import os
 
 final class BackupMicrophoneTests: XCTestCase {
     @MainActor
+    func testStartupTimeoutTransfersActualUIDAndRetryWithoutChangingPriority() async throws {
+        let devices = ["preferred", "alternate"].enumerated().map { i, uid in
+            MicrophoneDeviceDescriptor(uid: uid, name: uid, deviceID: UInt32(i + 1), isAvailable: true, channelCount: 2)
+        }
+        let runtime = DictationRuntime()
+        _ = runtime.beginSyntheticRecordingForTesting()
+        let alternate = AudioRecorder()
+        alternate.beginCollectingForTesting()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
+        buffer.frameLength = 800
+        buffer.floatChannelData![0].update(repeating: 0.25, count: 800)
+        XCTAssertTrue(alternate.process(buffer: buffer))
+        let blocked = ControlledAudioStart()
+        let capture = Task { @MainActor in
+            await BackupMicrophone.startCapture(primary: AudioRecorder(), device: 1, alternate: 2,
+                deadline: .now + .seconds(10), primaryOperations: blocked.operations,
+                makeBackup: { BackupMicrophone(synthetic: alternate) }) { source in
+                let result = runtime.adoptBackupForTesting(source, devices: devices)
+                XCTAssertEqual(result.actual, "alternate")
+                XCTAssertEqual(result.stalled, "preferred")
+                XCTAssertEqual(result.next, "preferred")
+                return true
+            }
+        }
+        await fulfillment(of: [blocked.entered], timeout: 2)
+        blocked.fireDeadline()
+        let result = await capture.value
+        blocked.release.signal()
+        await fulfillment(of: [blocked.cleaned], timeout: 2)
+        XCTAssertEqual(result.0, .started)
+        await runtime.stopSyntheticRecordingForTesting()?.value
+    }
+
+    @MainActor
+    func testLiveBackupReceivesPostRollWhenPrimaryHasNoCallbacksOrIsSilent() async throws {
+        for silent in [false, true] {
+            let runtime = DictationRuntime()
+            let backup = AudioRecorder()
+            backup.beginCollectingForTesting()
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000))
+            buffer.frameLength = 8000
+            buffer.floatChannelData![0].update(repeating: 0.15, count: 8000)
+            XCTAssertTrue(backup.process(buffer: buffer))
+            buffer.floatChannelData![0].update(repeating: 0, count: 8000)
+            _ = runtime.beginSyntheticRecordingForTesting(backup: backup)
+            if silent { runtime.feedSyntheticBufferForTesting(buffer) }
+            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(elapsedMs: 500))
+            await work.value
+            XCTAssertNotEqual(backup.lastPostRollDiagnostics, .empty)
+        }
+    }
+
+    @MainActor
     func testDeviceInputStopIsIdempotentAndClearsState() throws {
         let input = try DeviceInput(exchange: AudioCaptureExchange(), timing: SessionTimingMarks())
         input.stop()
@@ -239,8 +294,10 @@ extension BackupMicrophoneTests {
         XCTAssertNil(recorder.stalledPrimaryUID)
         recorder.recordHybridCoverage(uid: "A", expectedMs: 1000)
         XCTAssertEqual(recorder.stalledPrimaryUID, "A")
-        recorder.recordHybridCoverage(uid: "A", expectedMs: 500)
+        recorder.recordHybridCoverage(uid: nil, expectedMs: 500)
         XCTAssertEqual(recorder.stalledPrimaryUID, "A")
+        recorder.recordHybridCoverage(uid: "A", expectedMs: 500)
+        XCTAssertNil(recorder.stalledPrimaryUID)
         recorder.recordHybridCoverage(uid: "B", expectedMs: 500)
         XCTAssertNil(recorder.stalledPrimaryUID)
     }

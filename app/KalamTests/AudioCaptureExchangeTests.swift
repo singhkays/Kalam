@@ -4,6 +4,49 @@ import AVFoundation
 
 /// Capture integrity, render-thread contention, and stop-path timing evidence.
 final class AudioCaptureExchangeTests: XCTestCase {
+    func testPrebuiltFormatReusesDeferredSlotsAcrossBursts() {
+        let exchange = AudioCaptureExchange()
+        let packet = makeSyntheticBuffer(sampleRate: 48_000, frames: 1024)
+        XCTAssertTrue(exchange.prebuildConverter(inputFormat: packet.format))
+        let allocations = CaptureAtomic()
+        exchange.onDeferredAllocationForTesting = { allocations.value += 1 }
+        for _ in 0..<2 {
+            exchange.resetForNewSession()
+            withCaptureLockHeld(exchange) {
+                for _ in 0..<24 { XCTAssertTrue(exchange.publish(packet)) }
+            }
+            XCTAssertTrue(exchange.publish(packet))
+            var audio = exchange.stopCapture()
+            XCTAssertFalse(audio.isEmpty)
+            audio.secureZero()
+        }
+        XCTAssertEqual(allocations.value, 0)
+    }
+
+    func testDeferredPublicationInvalidatesQuietStopAndHardCloseFencesLateFrames() {
+        for sink in [false, true] {
+            let exchange = AudioCaptureExchange()
+            let buffer = makeSyntheticBuffer(sampleRate: 16_000, frames: 960)
+            func send() {
+                if sink {
+                    _ = exchange.publish(audioBufferList: buffer.audioBufferList, frameCount: buffer.frameLength, format: buffer.format)
+                } else { _ = exchange.publish(buffer) }
+            }
+            exchange.resetForNewSession()
+            let generation = exchange.currentGeneration()
+            withCaptureLockHeld(exchange) { send() }
+            XCTAssertNil(exchange.stopCapture(expectedGeneration: generation, ifCallbacksEqual: 0))
+            let hard = exchange.stopCapture(expectedGeneration: generation)
+            XCTAssertEqual(hard.count + exchange.drainDeferredChunks(expectedGeneration: generation).count, 960)
+            withCaptureLockHeld(exchange) { send() }
+            XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: generation).isEmpty)
+            exchange.resetForNewSession()
+            withCaptureLockHeld(exchange) { for _ in 0..<25 { send() } }
+            XCTAssertEqual(exchange.stats().dropped, 1)
+            exchange.resetForNewSession()
+            XCTAssertEqual(exchange.stats().dropped, 0)
+        }
+    }
 
     func testTotalChannelCountSumsMultiBufferAudioBufferList() {
         let list = AudioBufferList.allocate(maximumBuffers: 3)

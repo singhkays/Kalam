@@ -2,6 +2,43 @@ import XCTest
 @testable import Kalam_test
 
 final class SessionDiagnosticsTests: XCTestCase {
+    @MainActor
+    func testStartupTakeoverReportsTheAlternateAndItsDrain() async throws {
+        let runtime = DictationRuntime()
+        _ = runtime.beginSyntheticRecordingForTesting()
+        let alternate = AudioRecorder()
+        alternate.beginCollectingForTesting()
+        let devices = ["first", "second"].enumerated().map { index, uid in
+            MicrophoneDeviceDescriptor(uid: uid, name: uid, deviceID: UInt32(index + 1), isAvailable: true, channelCount: 2)
+        }
+        let result = runtime.adoptBackupForTesting(alternate, devices: devices)
+        XCTAssertEqual(result.actual, "second")
+        let captured = await runtime.stopAndReadDiagnosticsForTesting()
+        let diagnostics = try XCTUnwrap(captured)
+        XCTAssertEqual(fields(diagnostics.context)["path"], "backup")
+        XCTAssertNotEqual(diagnostics.postRollMode, "skipped")
+        XCTAssertFalse(diagnostics.context.contains("second"))
+    }
+
+    func testRejectedBackupCannotCreditStalePrimaryDrain() {
+        let diagnostics = SessionDiagnostics(attempt: UUID(), path: .primary, mode: .fixture,
+            startedWhileLoading: false, speculationEnabled: false, policy: .fixed, recorderSNR: 35,
+            recorderDiagnostics: .init(exitReason: .quietSettled), primaryPolled: false)
+        XCTAssertEqual(diagnostics.postRollMode, "skipped")
+        XCTAssertEqual(diagnostics.postRoll, .empty)
+        XCTAssertEqual(diagnostics.snr, 0)
+    }
+
+    func testPolledBackupRetainsItsOwnDrainDiagnostics() {
+        let diagnostics = PostRollDecision.Diagnostics(exitReason: .quietSettled, quietResetCount: 2)
+        let captured = SessionDiagnostics(attempt: UUID(), path: .backup, mode: .fixture, startedWhileLoading: false,
+            speculationEnabled: false, policy: .fixed, recorderSNR: 13, recorderDiagnostics: diagnostics, backupPolled: true)
+        XCTAssertEqual(captured.postRoll, diagnostics)
+        XCTAssertEqual(captured.snr, 13)
+        XCTAssertEqual(captured.postRollMode, "fixed")
+        XCTAssertTrue(captured.context.contains("path=backup"))
+    }
+
     private func snapshot(
         id: UUID = UUID(), path: SessionDiagnostics.Path = .primary,
         policy: PostRollDecision.ExtensionPolicy = .snrAware(.init()),

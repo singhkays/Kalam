@@ -456,11 +456,25 @@ final class AudioRecorder: @unchecked Sendable {
 
     @MainActor
     func recordHybridCoverage(uid: String?, expectedMs: Int) {
-        if uid != stalledPrimaryUID { stalledPrimaryUID = nil }
-        if let uid, BackupMicrophone.stalled(lastCaptureStats, expectedMs: expectedMs) {
-            stalledPrimaryUID = uid
-        }
+        guard let uid else { return }
+        stalledPrimaryUID = BackupMicrophone.stalled(lastCaptureStats, expectedMs: expectedMs) ? uid : nil
     }
+
+    @MainActor
+    func inheritStalledPrimary(from previous: AudioRecorder) {
+        stalledPrimaryUID = previous.stalledPrimaryUID
+    }
+
+    private func needsBackupPostRoll(generation: Int, expectedMs: Int) -> Bool {
+        let snapshot: CaptureStats = exchange.withExclusiveAccess { state in
+            guard state.sessionGeneration == generation, state.collecting else { return .empty }
+            let count = state.sampleBuffer.count
+            return CaptureStats(sampleCount: count, durationMs: count / 16, callbacks: state.callbackCount,
+                                dropped: 0, nonZeroCount: Self.countNonZeroSamples(state.sampleBuffer))
+        }
+        return BackupMicrophone.needsRecovery(snapshot, expectedMs: expectedMs)
+    }
+
     private var isPrepared = false
     private var tapInstalled = false
     private var sinkNode: AVAudioSinkNode?
@@ -473,7 +487,12 @@ final class AudioRecorder: @unchecked Sendable {
     private let configChangeObserverLock = NSLock()
     private var configChangeObserver: NSObjectProtocol?
     private var configChangeObserverGeneration: Int = 0
-    private var preparedVoiceProcessing = false
+    // Configuration notifications can arrive on arbitrary CoreAudio threads.
+    private let graphIdentity = OSAllocatedUnfairLock(initialState: (vp: false, key: String?.none))
+    private var preparedVoiceProcessing: Bool {
+        get { graphIdentity.withLock { $0.vp } }
+        set { graphIdentity.withLock { $0.vp = newValue } }
+    }
     private var pinned: (any LocalMicrophone)?
     // Only the engine worker touches the stopped unit between prepare and start.
     private var idleInput: (any LocalMicrophone)?
@@ -511,7 +530,10 @@ final class AudioRecorder: @unchecked Sendable {
             Task { @MainActor [weak self] in self?.closingInput = false }
         }
     }
-    private var preparedDeviceKey: String?
+    private var preparedDeviceKey: String? {
+        get { graphIdentity.withLock { $0.key } }
+        set { graphIdentity.withLock { $0.key = newValue } }
+    }
     private let makeInput: @Sendable (AudioCaptureExchange, SessionTimingMarks) throws -> any LocalMicrophone
     private let microphoneAuthorization: @Sendable () -> AVAuthorizationStatus
     private let transportTag: @Sendable (AudioDeviceID?) -> String
@@ -545,13 +567,23 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func syncVoiceIsolationTimingMarks() {
+        guard Self.supportsVoiceProcessing(transportTag: timingMarks.snapshot().transportTag) else {
+            timingMarks.setVoiceProcessingTelemetry(mode: .off, fallbackReason: nil)
+            return
+        }
         let snapshot = voiceIsolationPolicy.withLock { ($0.telemetryMode, $0.fallbackReason) }
         timingMarks.setVoiceProcessingTelemetry(mode: snapshot.0, fallbackReason: snapshot.1)
     }
 
     private func withReconfigureGuard<T>(_ body: () throws -> T) rethrows -> T {
         isReconfiguringGraph.withLock { $0 += 1 }
-        defer { isReconfiguringGraph.withLock { $0 -= 1 } }
+        // CoreAudio posts configuration changes asynchronously. Keep the
+        // guard through the next main-queue turn, including nested rebuilds.
+        defer {
+            DispatchQueue.main.async { [weak self] in
+                self?.isReconfiguringGraph.withLock { $0 -= 1 }
+            }
+        }
         return try body()
     }
 
@@ -570,7 +602,10 @@ final class AudioRecorder: @unchecked Sendable {
             object: targetEngine,
             queue: nil
         ) { [weak self] _ in
-            self?.handleEngineConfigurationChange()
+            guard let self, self.configChangeObserverLock.withLock({
+                self.configChangeObserverGeneration == generation
+            }) else { return }
+            self.handleEngineConfigurationChange()
         }
         let shouldRemove = configChangeObserverLock.withLock { () -> Bool in
             guard configChangeObserverGeneration == generation else { return true }
@@ -590,9 +625,16 @@ final class AudioRecorder: @unchecked Sendable {
     func handleEngineConfigurationChange(at nowMs: Int64? = nil) {
         guard isReconfiguringGraph.withLock({ $0 == 0 }) else { return }
         invalidatePreparedState()
+        let graph = graphIdentity.withLock { $0 }
+        guard graph.vp, let key = graph.key,
+              Self.supportsVoiceProcessing(transportTag: timingMarks.snapshot().transportTag) else {
+            syncVoiceIsolationTimingMarks()
+            return
+        }
         let timestampMs = nowMs ?? Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
         let outcome = voiceIsolationPolicy.withLock { policy -> VoiceIsolationConfigChangeOutcome in
-            policy.recordConfigurationChange(at: timestampMs, for: policy.activeDeviceKey)
+            guard policy.activeDeviceKey == key else { return .ignored }
+            return policy.recordConfigurationChange(at: timestampMs, for: key)
         }
         if outcome == .latchedFallback {
             syncVoiceIsolationTimingMarks()
@@ -747,7 +789,7 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     /// - Parameter preferredUID: pre-resolved device UID from the caller (K-61).
-    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil) throws {
+    func prepare(preferredInputDeviceID: AudioDeviceID?, preferredUID: String? = nil, idle: Bool = false) throws {
         // Track 2A: steady-state same-device presses reuse the already-prepared
         // graph (preserving attached AVAudioSinkNode + prebuilt AVAudioConverter)
         // without scheduling a background CoreAudio rebuild on every session.
@@ -760,6 +802,11 @@ final class AudioRecorder: @unchecked Sendable {
             return (status == noErr && def != kAudioObjectUnknown) ? def : nil
         }()
         let targetTransportTag = transportTag(targetTransportDeviceID)
+        if idle && !Self.shouldPrepareAfterDelivery(transportTag: targetTransportTag) {
+            timingMarks.setTransportTag(targetTransportTag)
+            syncVoiceIsolationTimingMarks()
+            return
+        }
         let vpSupportedForTransport = Self.supportsVoiceProcessing(transportTag: targetTransportTag)
         let desiredPath = voiceIsolationPolicy.withLock {
             $0.resolveDesiredPath(for: deviceKey, transportTag: targetTransportTag)
@@ -969,7 +1016,7 @@ final class AudioRecorder: @unchecked Sendable {
                 tearDownCurrentEngineAndConverter(replaceEngine: false)
                 legacyEngine = nil
                 preparedVoiceProcessing = false
-                try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: preferredUID)
+                try prepare(preferredInputDeviceID: preferredInputDeviceID, preferredUID: preferredUID, idle: idle)
                 return
             }
         }
@@ -1444,7 +1491,7 @@ final class AudioRecorder: @unchecked Sendable {
             return device
         }
         _ = attachSinkNodeIfPossible()
-        try engine.start()
+        try ObjCExceptionBridge.catching { try engine.start() }
         return currentInputDeviceID()
     }
 
@@ -1487,6 +1534,7 @@ final class AudioRecorder: @unchecked Sendable {
                             throw AudioRecorderError.invalidInputFormat
                         }
                     }
+                    // AudioVoiceProcessingStartRunner wraps this entire closure.
                     try engine.start()
                     if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started with voice processing") }
                     return currentInputDeviceID()
@@ -1514,7 +1562,7 @@ final class AudioRecorder: @unchecked Sendable {
                         }
                     }
                     do {
-                        try engine.start()
+                        try ObjCExceptionBridge.catching { try engine.start() }
                         if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started for recording") }
                         let liveOutputFormat = engine.inputNode.outputFormat(forBus: 0)
                         let liveInputBusFormat = engine.inputNode.inputFormat(forBus: 0)
@@ -1582,9 +1630,9 @@ final class AudioRecorder: @unchecked Sendable {
                 if !attachSinkNodeIfPossible() {
                     installFallbackTapIfNeeded()
                 }
-                engine.prepare()
+                try ObjCExceptionBridge.catching { engine.prepare() }
                 do {
-                    try engine.start()
+                    try ObjCExceptionBridge.catching { try engine.start() }
                 } catch {
                     throw AudioRecorderError.engineStartFailed(error)
                 }
@@ -1978,22 +2026,26 @@ final class AudioRecorder: @unchecked Sendable {
     /// Create it outside MainActor so UI work cannot delay the first ring read.
     nonisolated func startDrain(
         generation: Int, config: PostRollDecision.Config?, segmentEstimateMs: Int,
-        trace: CaptureDrainTrace?,
-        complete: @escaping @MainActor @Sendable (CapturedPCM) -> CapturedPCM
+        trace: CaptureDrainTrace?, backupCoverageMs: Int? = nil,
+        complete: @escaping @MainActor @Sendable (CapturedPCM, Bool) async -> CapturedPCM
     ) -> Task<CapturedPCM, Never> {
         trace?.mark { $0.submitted = .now }
         return Task(priority: .userInitiated) { [self] in
+            // Scan long captures on the drain worker, never in the hotkey handler.
+            let pollBackup = backupCoverageMs.map {
+                needsBackupPostRoll(generation: generation, expectedMs: $0)
+            } ?? false
             let samples: [Float]
-            if let config {
+            if let config, !pollBackup {
                 samples = await stopWithEarlyExit(
                     pinnedGeneration: generation, config: config,
                     segmentEstimateMs: segmentEstimateMs, trace: trace
                 )
             } else {
                 trace?.mark { $0.entered = .now }
-                samples = await finishStop(expectedGeneration: generation, trace: trace)
+                samples = await finishStop(expectedGeneration: generation, trace: pollBackup ? nil : trace)
             }
-            return await complete(CapturedPCM(samples))
+            return await complete(CapturedPCM(samples), pollBackup)
         }
     }
 
@@ -2075,7 +2127,10 @@ final class AudioRecorder: @unchecked Sendable {
                 }
             }
             return true
-        }, prepare: { [self] in engine.prepare() })
+        }, prepare: { [self] in
+            do { try ObjCExceptionBridge.catching { engine.prepare() } }
+            catch { invalidatePreparedState() }
+        })
     }
 
     /// Once AVAudioEngine.prepare() begins it cannot be interrupted. Keep
@@ -2166,8 +2221,6 @@ final class AudioRecorder: @unchecked Sendable {
         trace?.mark { [count = deferred.count] in $0.deferredFrames = count }
         if !deferred.isEmpty {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Recovered deferred buffers samples=\(deferred.count, privacy: .public) durationMs=\(Int(Double(deferred.count) / 16_000.0 * 1000), privacy: .public)") }
-            out.append(contentsOf: deferred)
-            deferred.secureZero()
         }
 
         // Drain any residual frames from the converter (resampler tail) and reset it
@@ -2178,6 +2231,9 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("Drained converter tail samples=\(drainedTail.count, privacy: .public) durationMs=\(Int(Double(drainedTail.count) / 16_000.0 * 1000), privacy: .public)") }
         }
 
+        AudioCaptureExchange.ensureSecureCapacity(out.count + deferred.count + drainedTail.count, for: &out)
+        out.append(contentsOf: deferred)
+        deferred.secureZero()
         out.append(contentsOf: drainedTail)
         drainedTail.secureZero()
 
@@ -2254,7 +2310,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// `segmentEstimateMs` is required for the relative cap; when nil the
     /// policy falls back to the fixed path (backward compat for tests).
     func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil,
-                           trace: CaptureDrainTrace? = nil) async -> [Float] {
+                           trace: CaptureDrainTrace? = nil, reuseInput: Bool = true) async -> [Float] {
         trace?.mark { $0.entered = .now }
         setLastPostRollDiagnostics(.empty)
         struct SNRPollingContext {
@@ -2374,7 +2430,7 @@ final class AudioRecorder: @unchecked Sendable {
                 if !exitedByMax && (snrContext != nil || config.requiredSilentPolls > 0) {
                     quietCapture = await finishStop(
                         expectedGeneration: pinnedGeneration, deferEngineStop: true,
-                        trace: trace, ifCallbacksEqual: lastAnalyzedCallbacks
+                        trace: trace, ifCallbacksEqual: lastAnalyzedCallbacks, reuseInput: reuseInput
                     )
                     if quietCapture == nil {
                         trace?.mark { $0.quietRetries += 1 }
@@ -2415,7 +2471,7 @@ final class AudioRecorder: @unchecked Sendable {
             quietResetCount: quietResetCount
         ))
         if let quietCapture { return quietCapture }
-        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true, trace: trace)
+        return await finishStop(expectedGeneration: pinnedGeneration, deferEngineStop: true, trace: trace, reuseInput: reuseInput)
 
         func evaluateTail(_ tail: [Float], now: ContinuousClock.Instant, elapsedMs: Int) -> Bool {
             if var snr = snrContext {
@@ -2506,7 +2562,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// Internal for testability (KalamTests drives it with synthetic buffers).
     @discardableResult
     func process(buffer: AVAudioPCMBuffer) -> Bool {
-        // Task 0: one-time stamp; steady-state callbacks exit on the nil-check.
+        // Subsequent callbacks only read the atomic first-buffer flag.
         timingMarks.markFirstBufferIfNeeded()
         return exchange.publish(buffer)
     }
@@ -2586,6 +2642,7 @@ extension AudioRecorder {
     func seedActiveVoiceIsolationDeviceForTesting(_ deviceKey: String?) {
         voiceIsolationPolicy.withLock { _ = $0.resolveDesiredPath(for: deviceKey) }
         preparedDeviceKey = deviceKey
+        preparedVoiceProcessing = true
         syncVoiceIsolationTimingMarks()
     }
 

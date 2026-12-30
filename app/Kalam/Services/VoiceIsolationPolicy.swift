@@ -1,14 +1,10 @@
 import Foundation
 
-/// Persisted kill-switch for Apple Voice Processing (`AUVoiceIO`) on non-Bluetooth
-/// inputs. Defaults ON for built-in and USB mics; Bluetooth headsets stay on raw
-/// capture (see `VoiceIsolationPolicy.supportsVoiceProcessing(transportTag:)`).
-///
-/// Override locally with:
-/// `defaults write singhkays.Kalam internal.audio.voiceIsolationEnabled -bool NO`
+/// Opt-in Apple Voice Processing for eligible non-Bluetooth microphones.
+/// An explicit stored preference takes precedence over the default.
 enum VoiceIsolationConfiguration {
     static let enabledKey = "internal.audio.voiceIsolationEnabled"
-    static let defaultEnabled = true
+    static let defaultEnabled = false
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: enabledKey) != nil else {

@@ -82,7 +82,9 @@ final class DeviceInput: LocalMicrophone, @unchecked Sendable {
             guard !disposed,
                   valueUnlocked(kAudioOutputUnitProperty_CurrentDevice) == device,
                   valueUnlocked(kAudioOutputUnitProperty_IsRunning) != 1,
-                  let format = scratch?.format else { return false }
+                  let scratch, let maximum = valueUnlocked(kAudioUnitProperty_MaximumFramesPerSlice),
+                  maximum > 0, maximum <= scratch.frameCapacity else { return false }
+            let format = scratch.format
             var live = AudioStreamBasicDescription()
             var size = UInt32(MemoryLayout.size(ofValue: live))
             return AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
@@ -109,7 +111,7 @@ final class DeviceInput: LocalMicrophone, @unchecked Sendable {
                                            kAudioUnitScope_Global, 0, &capacity, &size))
             guard capacity > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
             else { throw AudioRecorderError.invalidInputFormat }
-            _ = exchange.prebuildConverter(inputFormat: format, replaceIfIdle: true)
+            _ = exchange.prebuildConverter(inputFormat: format, replaceIfIdle: true, maximumFrames: capacity)
             scratch = buffer
             let callback = AURenderCallbackStruct(inputProc: { context, flags, time, _, frames, _ in
                 let input = Unmanaged<DeviceInput>.fromOpaque(context).takeUnretainedValue()

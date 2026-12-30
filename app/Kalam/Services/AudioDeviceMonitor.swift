@@ -58,9 +58,18 @@ final class AudioDeviceMonitor {
         }
         var defaultInput: @MainActor () -> AudioDeviceID = AudioDeviceMonitor.defaultInputDeviceID
         var isAlive: @MainActor (AudioDeviceID) -> Bool? = AudioDeviceMonitor.deviceIsAlive
-        var deviceTopology: @MainActor () -> Set<AudioDeviceDebug.PhysicalDeviceSignature>? = AudioDeviceDebug.physicalDeviceTopologySignature
+        var deviceTopology: (@MainActor () -> Set<AudioDeviceDebug.PhysicalDeviceSignature>?)?
     }
 
+    private actor TopologyReader {
+        func read() -> Set<AudioDeviceDebug.PhysicalDeviceSignature>? {
+            AudioDeviceDebug.physicalDeviceTopologySignature()
+        }
+    }
+
+    private let reader = TopologyReader()
+    private var generation = 0
+    private var refreshID = 0
     private let properties: PropertyIO
     private var recordingDevice: AudioDeviceID?
     private var lastDeviceTopology: Set<AudioDeviceDebug.PhysicalDeviceSignature>?
@@ -85,13 +94,24 @@ final class AudioDeviceMonitor {
         self.onDeviceChange = onDeviceChange
         self.onWake = onWake
         pendingForceRefresh = false
-        lastDeviceTopology = properties.deviceTopology()
+        if let topology = properties.deviceTopology {
+            lastDeviceTopology = topology()
+        } else {
+            Task { [weak self, reader, generation, refreshID] in
+                let topology = await reader.read()
+                guard let self, self.generation == generation, self.refreshID == refreshID else { return }
+                self.lastDeviceTopology = topology
+            }
+        }
         registerHardwareListeners()
         registerWakeObserver()
         updateAliveListener()
     }
 
+    isolated deinit { stop() }
+
     func stop() {
+        generation &+= 1
         onDeviceChange = nil
         onWake = nil
         recordingDevice = nil
@@ -131,19 +151,26 @@ final class AudioDeviceMonitor {
             pendingForceRefresh = true
         }
         debounceWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
+        refreshID &+= 1
+        let workItem = DispatchWorkItem { [weak self, generation, refreshID] in
             Task { @MainActor [weak self] in
-                self?.handleDeviceChange()
+                guard let self, self.generation == generation, self.refreshID == refreshID else { return }
+                await self.handleDeviceChange()
             }
         }
         debounceWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
     }
 
-    private func handleDeviceChange() {
+    private func handleDeviceChange() async {
+        let owner = generation
+        let request = refreshID
+        let currentTopology: Set<AudioDeviceDebug.PhysicalDeviceSignature>?
+        if let topology = properties.deviceTopology { currentTopology = topology() }
+        else { currentTopology = await reader.read() }
+        guard generation == owner, refreshID == request else { return }
         let forceRefresh = pendingForceRefresh
         pendingForceRefresh = false
-        let currentTopology = properties.deviceTopology()
         if !forceRefresh,
            let previousTopology = lastDeviceTopology,
            let currentTopology,
@@ -173,8 +200,9 @@ final class AudioDeviceMonitor {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            let block: AudioObjectPropertyListenerBlock = { [weak self, generation] _, _ in
                 Task { @MainActor [weak self] in
+                    guard self?.generation == generation else { return }
                     self?.scheduleRefresh(force: force)
                 }
             }
@@ -192,8 +220,9 @@ final class AudioDeviceMonitor {
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, generation] _ in
             Task { @MainActor [weak self] in
+                guard self?.generation == generation else { return }
                 self?.handleWake()
             }
         }
@@ -217,8 +246,9 @@ final class AudioDeviceMonitor {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let block: AudioObjectPropertyListenerBlock = { [weak self, generation] _, _ in
             Task { @MainActor [weak self] in
+                guard self?.generation == generation else { return }
                 self?.scheduleRefresh(force: true)
             }
         }

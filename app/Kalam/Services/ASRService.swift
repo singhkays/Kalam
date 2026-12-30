@@ -287,6 +287,9 @@ actor ASRService {
     private let warmUpHook: WarmUpHook?
     private let warmUpEnvironment: WarmUpEnvironment
     private let testTranscriber: OptionedTranscriber?
+    #if DEBUG
+    var queuedInferenceCountForTesting: Int { inference.queue.count }
+    #endif
     private let integrityVerifier: ModelIntegrityVerifier
 
     init(
@@ -868,12 +871,52 @@ actor ASRService {
         return Array(Set(parsed)).sorted()
     }
 
+    // The service actor is reentrant while FluidAudio owns the model and reuse context.
+    // Cancellation requests preemption but never releases ownership before return.
+    private struct ASRInferenceGate {
+        var busy = false
+        var queue: [(id: UUID, priority: TaskPriority, continuation: CheckedContinuation<Void, Error>)] = []
+    }
+
+    private var inference = ASRInferenceGate()
+
+    private func acquireInference(background: Bool = false) async throws {
+        try Task.checkCancellation()
+        if !inference.busy {
+            inference.busy = true
+            return
+        }
+        let id = UUID()
+        let priority = background ? TaskPriority.background : Task.currentPriority
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let index = inference.queue.firstIndex { $0.priority < priority } ?? inference.queue.count
+                inference.queue.insert((id, priority, continuation), at: index)
+            }
+        } onCancel: {
+            Task { await self.cancelQueuedInference(id) }
+        }
+    }
+
+    private func cancelQueuedInference(_ id: UUID) {
+        guard let index = inference.queue.firstIndex(where: { $0.id == id }) else { return }
+        inference.queue.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseInference() {
+        if inference.queue.isEmpty { inference.busy = false }
+        else { inference.queue.removeFirst().continuation.resume() }
+    }
+
     private func runWarmUp(backend loadedBackend: any ASRBackend, generation: Int) async {
         defer {
             if loadGeneration == generation {
                 warmupTask = nil
             }
         }
+        do { try await acquireInference(background: true) } catch { return }
+        defer { releaseInference() }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
         if let hook = warmUpHook {
             await hook(loadedBackend)
             if !Task.isCancelled, loadGeneration == generation {
@@ -884,7 +927,7 @@ actor ASRService {
         }
     }
 
-    func reWarmIfIdle(afterIdleSeconds: TimeInterval? = nil) {
+    func reWarmIfIdle(afterIdleSeconds: TimeInterval? = nil, hasActiveRecording: Bool = false) {
         guard let loadedBackend = backend,
               pendingLoad == nil,
               warmupTask == nil else {
@@ -899,7 +942,7 @@ actor ASRService {
         let decision = ASRWarmUpPolicy.decide(ASRWarmUpConditions(
             thermalState: env.thermalState,
             isLowPowerModeEnabled: env.isLowPowerModeEnabled,
-            hasActiveRecording: false
+            hasActiveRecording: hasActiveRecording
         ))
         guard case .run = decision else { return }
         let generation = loadGeneration
@@ -942,6 +985,9 @@ actor ASRService {
             let selection = configuration?.asrSelection ?? currentSelection
             guard let selection, currentSelection == selection else { throw ASRError.notInitialized }
             let options = configuration.map { ASRTranscriptionOptions(cleanupConfig: $0.textCleanup) } ?? .default
+            try await acquireInference()
+            defer { releaseInference() }
+            try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
         let config = configuration ?? ModelsConfiguration.load()
@@ -959,7 +1005,10 @@ actor ASRService {
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
-        if let testTranscriber = await recordingModel.testTranscriber {
+        if let testTranscriber = recordingModel.testTranscriber {
+            try Task.checkCancellation()
+            try await acquireInference()
+            defer { releaseInference() }
             try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
@@ -972,6 +1021,9 @@ actor ASRService {
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext) async {
         if let testTranscriber {
             guard !Task.isCancelled, currentSelection?.version.supportsBatchWindowReuse != false else { return }
+            do { try await acquireInference(background: true) } catch { return }
+            defer { releaseInference() }
+            guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
@@ -980,8 +1032,11 @@ actor ASRService {
     }
 
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel) async {
-        if let testTranscriber = await recordingModel.testTranscriber {
+        if let testTranscriber = recordingModel.testTranscriber {
             guard !Task.isCancelled, recordingModel.selection.version.supportsBatchWindowReuse else { return }
+            do { try await acquireInference(background: true) } catch { return }
+            defer { releaseInference() }
+            guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
@@ -1001,6 +1056,9 @@ actor ASRService {
             warmupTask?.cancel()
             warmupTask = nil
         }
+        try await acquireInference(background: options.isPriming)
+        defer { releaseInference() }
+        try Task.checkCancellation()
         let transcript = try await backend.transcribe(pcm: pcm, reuse: reuse, options: options)
         lastActiveAt = .now
         return transcript
