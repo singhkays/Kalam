@@ -279,12 +279,17 @@ final class DictationOverlayController {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = fadeDuration
             w.animator().alphaValue = 0.0
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.visibilityGeneration == hideGeneration else { return }
-                w.orderOut(nil)
-                self.presentationState.resetToIdle()
-            }
+        }
+        // AppKit can defer animation completions when the display is asleep.
+        // Use the same deadline for cleanup even when no frames are presented.
+        let deadline = ContinuousClock.now + .secondsInterval(fadeDuration)
+        stateTask = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) }
+            catch { return }
+            guard let self, self.visibilityGeneration == hideGeneration else { return }
+            self.window?.orderOut(nil)
+            self.presentationState.resetToIdle()
+            self.stateTask = nil
         }
     }
 
