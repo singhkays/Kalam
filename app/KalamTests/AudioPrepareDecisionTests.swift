@@ -329,7 +329,7 @@ final class AudioPrepareDecisionTests: XCTestCase {
                 voiceProcessing: false
             )
             let recorder = AudioRecorder()
-            try recorder.prepare(preferredInputDeviceID: device.id)
+            try recorder.prepareForTesting(preferredInputDeviceID: device.id)
             if case .inputOnly(let expectedID) = route {
                 XCTAssertFalse(recorder.hasLegacyEngineForTesting, "Input-only route must not construct AVAudioEngine for \(device.name)")
                 XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, expectedID, "Recorder bound device mismatch for \(device.name)")
@@ -357,7 +357,7 @@ final class AudioPrepareDecisionTests: XCTestCase {
                     transport: AudioTransportTag.label(forDeviceID: device.id),
                     voiceProcessing: false
                 )
-                try switchingRecorder.prepare(preferredInputDeviceID: device.id)
+                try switchingRecorder.prepareForTesting(preferredInputDeviceID: device.id)
                 if case .inputOnly(let expectedID) = route {
                     XCTAssertFalse(switchingRecorder.hasLegacyEngineForTesting, "Input-only switch must not leave AVAudioEngine allocated for \(device.name)")
                     XCTAssertEqual(switchingRecorder.preparedBoundDeviceIDForTesting, expectedID, "Switched bound device mismatch for \(device.name)")
