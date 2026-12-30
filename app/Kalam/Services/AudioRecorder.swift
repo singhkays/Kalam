@@ -799,13 +799,17 @@ final class AudioRecorder: @unchecked Sendable {
                 tearDownCurrentEngineAndConverter(replaceEngine: false)
                 legacyEngine = nil
             }
-            if idleInput?.matches(device) != true {
-                dropIdleInput()
-                idleInput = try? configureInput(device)
-            }
-            isPrepared = true
+            isPrepared = false
             hasBoundInputNode = false
             preparedVoiceProcessing = false
+            preparedInputDeviceID = nil
+            preparedBoundDeviceID = nil
+            preparedDeviceKey = nil
+            if idleInput?.matches(device) != true {
+                dropIdleInput()
+                idleInput = try configureInput(device)
+            }
+            isPrepared = true
             preparedInputDeviceID = device
             preparedBoundDeviceID = device
             preparedDeviceKey = deviceKey
@@ -1365,6 +1369,22 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func probeLiveCaptureFormat() -> LiveFormatProbeSnapshot {
+        if let pinned {
+            return LiveFormatProbeSnapshot(
+                attachedFormat: nil,
+                liveInputBusFormat: AudioFormatSignature(
+                    sampleRate: 16_000,
+                    channelCount: 1,
+                    commonFormat: .pcmFormatFloat32,
+                    isInterleaved: false
+                ),
+                liveOutputBusFormat: nil,
+                hardwareNominalSampleRate: nil,
+                converterFormat: nil,
+                expectedDeviceID: preparedInputDeviceID,
+                liveBoundDeviceID: pinned.currentDevice
+            )
+        }
         let liveBoundID = currentInputDeviceID()
         let liveOutput = AudioFormatSignature(engine.inputNode.outputFormat(forBus: 0))
         let liveInput = preparedVoiceProcessing ? liveOutput : AudioFormatSignature(engine.inputNode.inputFormat(forBus: 0))
@@ -1380,7 +1400,59 @@ final class AudioRecorder: @unchecked Sendable {
         )
     }
 
-    private func startCollecting(maxSamples: Int?) throws {
+    private func startPinnedInput(
+        device: AudioDeviceID,
+        maxSamples: Int?,
+        cancelled: () -> Bool
+    ) throws {
+        let input: any LocalMicrophone
+        if let ready = idleInput, !preparedStateInvalidated, ready.matches(device) {
+            idleInput = nil
+            input = ready
+        } else {
+            dropIdleInput()
+            input = try configureInput(device)
+        }
+        pinned = input
+        stoppedGeneration = nil
+        boundCaptureDeviceID = nil
+        exchange.resetForNewSession(maxSamples: maxSamples)
+        timingMarks.beginSession()
+        do {
+            try input.start(cancelled: cancelled)
+            guard input.currentDevice == device, input.running else {
+                throw AudioRecorderError.invalidInputFormat
+            }
+        } catch {
+            input.stop()
+            pinned = nil
+            boundCaptureDeviceID = nil
+            exchange.discardCapture(expectedGeneration: captureGeneration)
+            throw error
+        }
+        boundCaptureDeviceID = device
+        timingMarks.markEngineStart()
+    }
+
+    private func startPreparedRawBackend(
+        maxSamples: Int?,
+        cancelled: () -> Bool
+    ) throws -> AudioDeviceID? {
+        try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
+        if let device = preparedInputDeviceID, idleInput != nil, legacyEngine == nil {
+            try startPinnedInput(device: device, maxSamples: maxSamples, cancelled: cancelled)
+            return device
+        }
+        _ = attachSinkNodeIfPossible()
+        try engine.start()
+        return currentInputDeviceID()
+    }
+
+    private func startCollecting(
+        maxSamples: Int?,
+        cancelled: @escaping () -> Bool = { false },
+        startVoiceProcessing: (() throws -> AudioDeviceID?)? = nil
+    ) throws {
         // microphone recovery after sleep or device change: reset capture state BEFORE touching the engine — the old
         // order (reset at the end) left stale state when engine.start()
         // failed, and the failure was silently swallowed.
@@ -1396,7 +1468,7 @@ final class AudioRecorder: @unchecked Sendable {
             }
         }
 
-        if !engine.isRunning {
+        if legacyEngine?.isRunning != true {
             let expectedDeviceID: AudioDeviceID? = {
                 if let preparedInputDeviceID { return preparedInputDeviceID }
                 let (def, status) = AudioDeviceDebug.defaultInputDeviceID()
@@ -1407,6 +1479,9 @@ final class AudioRecorder: @unchecked Sendable {
                 wantedVoiceProcessing: wasStartingVP,
                 expectedDeviceID: expectedDeviceID,
                 startVP: { [self] in
+                    if let startVoiceProcessing {
+                        return try startVoiceProcessing()
+                    }
                     if !tapInstalled {
                         guard try attachSinkNodeOrThrow() else {
                             throw AudioRecorderError.invalidInputFormat
@@ -1418,10 +1493,10 @@ final class AudioRecorder: @unchecked Sendable {
                 },
                 tearDownVPForFallback: { [self] in
                     withReconfigureGuard {
-                        if engine.isRunning { engine.stop() }
+                        if legacyEngine?.isRunning == true { legacyEngine?.stop() }
                         detachCaptureTapOrSink()
                         invalidatePreparedState()
-                        replaceEngineInstance(AVAudioEngine())
+                        legacyEngine = nil
                         preparedVoiceProcessing = false
                     }
                 },
@@ -1433,10 +1508,7 @@ final class AudioRecorder: @unchecked Sendable {
                 startRaw: { [self] in
                     if wasStartingVP {
                         do {
-                            try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
-                            _ = attachSinkNodeIfPossible()
-                            try engine.start()
-                            return currentInputDeviceID()
+                            return try startPreparedRawBackend(maxSamples: maxSamples, cancelled: cancelled)
                         } catch {
                             throw AudioRecorderError.engineStartFailed(error)
                         }
@@ -1456,11 +1528,11 @@ final class AudioRecorder: @unchecked Sendable {
                         detachCaptureTapOrSink()
                         invalidatePreparedState()
                         do {
-                            try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
-                            _ = attachSinkNodeIfPossible()
-                            try engine.start()
-                            if KalamDiagnosticFlags.verboseAudio { logger.debug("Audio engine started after re-prepare") }
-                            return currentInputDeviceID()
+                            let deviceID = try startPreparedRawBackend(maxSamples: maxSamples, cancelled: cancelled)
+                            if pinned == nil, KalamDiagnosticFlags.verboseAudio {
+                                logger.debug("Audio engine started after re-prepare")
+                            }
+                            return deviceID
                         } catch {
                             throw AudioRecorderError.engineStartFailed(error)
                         }
@@ -1469,6 +1541,10 @@ final class AudioRecorder: @unchecked Sendable {
             )
             if case .fellBackToRaw = startOutcome {
                 syncVoiceIsolationTimingMarks()
+            }
+            if pinned != nil {
+                if KalamDiagnosticFlags.verboseAudio { logger.debug("Started collecting audio samples via input-only fallback") }
+                return
             }
         }
 
@@ -1498,6 +1574,10 @@ final class AudioRecorder: @unchecked Sendable {
                 ) {
                     invalidatePreparedState()
                     try prepare(preferredInputDeviceID: preparedInputDeviceID, preferredUID: preparedDeviceKey)
+                    if let device = preparedInputDeviceID, idleInput != nil, legacyEngine == nil {
+                        try startPinnedInput(device: device, maxSamples: maxSamples, cancelled: cancelled)
+                        return
+                    }
                 }
                 if !attachSinkNodeIfPossible() {
                     installFallbackTapIfNeeded()
@@ -1510,14 +1590,21 @@ final class AudioRecorder: @unchecked Sendable {
                 }
             },
             abortOnPersistentMismatch: { [self] in
-                if engine.isRunning {
-                    engine.stop()
+                if let input = pinned {
+                    input.stop()
+                    pinned = nil
+                    boundCaptureDeviceID = nil
+                }
+                if legacyEngine?.isRunning == true {
+                    legacyEngine?.stop()
                 }
                 detachCaptureTapOrSink()
                 exchange.discardCapture(expectedGeneration: captureGeneration)
                 invalidatePreparedState()
             }
         ))
+
+        if pinned != nil { return }
 
         // Single success point covers primary start, recovery re-start and an
         // already-running engine alike; latest-wins semantics in the marks box.
@@ -1830,29 +1917,13 @@ final class AudioRecorder: @unchecked Sendable {
                                            transport: timingMarks.snapshot().transportTag,
                                            voiceProcessing: preparedVoiceProcessing)
                 if case .inputOnly(let device) = route {
-                    let input: any LocalMicrophone
-                    if let ready = idleInput, !preparedStateInvalidated, ready.matches(device) {
-                        idleInput = nil
-                        input = ready
-                    } else {
-                        dropIdleInput()
-                        input = try configureInput(device)
-                    }
-                    pinned = input
-                    stoppedGeneration = nil
-                    boundCaptureDeviceID = nil
-                    exchange.resetForNewSession(maxSamples: maxSamples)
-                    timingMarks.beginSession()
-                    try input.start(cancelled: { attempt.isResolved })
-                    guard input.currentDevice == device, input.running else { throw AudioRecorderError.invalidInputFormat }
-                    boundCaptureDeviceID = device
-                    timingMarks.markEngineStart()
+                    try startPinnedInput(device: device, maxSamples: maxSamples, cancelled: { attempt.isResolved })
                     return
                 }
                 guard Self.defaultInputDeviceLooksAlive() else {
                     throw AudioRecorderError.invalidInputFormat
                 }
-                try startCollecting(maxSamples: maxSamples)
+                try startCollecting(maxSamples: maxSamples, cancelled: { attempt.isResolved })
             },
             discard: { [self] in discardUncommittedStart() },
             scheduleDeadline: { fire in
@@ -2524,6 +2595,28 @@ extension AudioRecorder {
 
     func performWithReconfigureGuardForTesting(_ body: () -> Void) {
         withReconfigureGuard(body)
+    }
+
+    func seedPreparedVoiceProcessingForTesting(deviceID: AudioDeviceID, deviceKey: String, transport: String) {
+        voiceIsolationPolicy.withLock {
+            $0.setEnabled(true)
+            _ = $0.resolveDesiredPath(for: deviceKey, transportTag: transport)
+        }
+        preparedInputDeviceID = deviceID
+        preparedBoundDeviceID = deviceID
+        preparedDeviceKey = deviceKey
+        preparedVoiceProcessing = true
+        isPrepared = true
+        preparedStateInvalidated = false
+        timingMarks.setTransportTag(transport)
+        syncVoiceIsolationTimingMarks()
+    }
+
+    func startCollectingWithVoiceProcessingStartForTesting(
+        maxSamples: Int? = nil,
+        startVoiceProcessing: @escaping () throws -> AudioDeviceID?
+    ) throws {
+        try startCollecting(maxSamples: maxSamples, startVoiceProcessing: startVoiceProcessing)
     }
 }
 #endif

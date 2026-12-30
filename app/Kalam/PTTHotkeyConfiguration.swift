@@ -417,16 +417,14 @@ struct PTTHotkeyConfiguration: Equatable {
         
         // Load legacy key
         let keyRaw = defaults.string(forKey: userDefaultsKeyKey)
-        let key = keyRaw.flatMap(PTTHotkeyKey.init(rawValue:)) ?? Self.defaults.key
+        let parsedLegacyKey = keyRaw.flatMap(PTTHotkeyKey.init(rawValue:))
+        let key = parsedLegacyKey ?? Self.defaults.key
         
         // Load legacy modifiers
-        let mask: UInt
-        if let storedMask = defaults.object(forKey: userDefaultsModifiersKey) as? NSNumber {
-            mask = storedMask.uintValue
-        } else {
-            mask = Self.defaults.modifierFlags.rawValue
+        let storedLegacyModifiers = (defaults.object(forKey: userDefaultsModifiersKey) as? NSNumber).map {
+            NSEvent.ModifierFlags(rawValue: $0.uintValue)
         }
-        let flags = NSEvent.ModifierFlags(rawValue: mask)
+        let flags = storedLegacyModifiers ?? Self.defaults.modifierFlags
         
         let inferredCombo = keyCombo ?? KeyCombination.from(
             key: key,
@@ -456,8 +454,9 @@ struct PTTHotkeyConfiguration: Equatable {
         if customChord == nil,
            keyComboRaw == nil,
            inferredCombo == .notSpecified,
-           keyRaw != nil || defaults.object(forKey: userDefaultsModifiersKey) != nil {
-            customChord = KeyChordFormatter.chord(key: key, modifiers: flags)
+           let legacyKey = parsedLegacyKey,
+           let legacyModifiers = storedLegacyModifiers {
+            customChord = KeyChordFormatter.chord(key: legacyKey, modifiers: legacyModifiers)
         }
 
         let loaded = PTTHotkeyConfiguration(

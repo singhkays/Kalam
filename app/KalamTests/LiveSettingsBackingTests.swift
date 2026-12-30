@@ -282,6 +282,48 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertNil(reloadRegistration.registrationError)
     }
 
+    func testIncompleteOrInvalidLegacyShortcutDefaultsDoNotInventChord() {
+        // Empty defaults still fall back to the app default preset.
+        suite.removeObject(forKey: "pttHotkey.keyCombination")
+        suite.removeObject(forKey: "pttHotkey.key")
+        suite.removeObject(forKey: "pttHotkey.modifiers")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightOption)
+
+        let cases: [(name: String, key: String?, modifiers: UInt?)] = [
+            ("missing key + command", nil, NSEvent.ModifierFlags.command.rawValue),
+            ("k + missing modifiers", "k", nil),
+            ("invalid key + command", "bogus", NSEvent.ModifierFlags.command.rawValue),
+        ]
+
+        for testCase in cases {
+            suite.removeObject(forKey: "pttHotkey.keyCombination")
+            if let key = testCase.key {
+                suite.set(key, forKey: "pttHotkey.key")
+            } else {
+                suite.removeObject(forKey: "pttHotkey.key")
+            }
+            if let modifiers = testCase.modifiers {
+                suite.set(modifiers, forKey: "pttHotkey.modifiers")
+            } else {
+                suite.removeObject(forKey: "pttHotkey.modifiers")
+            }
+
+            let loaded = PTTHotkeyConfiguration.load(from: suite)
+            XCTAssertNil(loaded.customChord, testCase.name)
+            XCTAssertTrue(loaded.isUnset, testCase.name)
+            XCTAssertEqual(loaded.displayString, "Not specified", testCase.name)
+
+            let registrar = SyntheticHotkeyRegistrar()
+            let registration = HotkeyRegistrationController(
+                defaults: suite,
+                listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+            )
+            registration.start()
+            XCTAssertTrue(registrar.attempts.isEmpty, "\(testCase.name): \(registrar.attempts)")
+            XCTAssertNil(registration.activeConfiguration, testCase.name)
+        }
+    }
+
     func testCustomChordPersistsAndWins() {
         let chord = KeyChord(
             keyCode: 1,
