@@ -62,7 +62,8 @@ public enum HexRepunctuationPreparer {
         }
 
         let lines = text.components(separatedBy: "\n")
-        return lines.map { prepareLine($0, protectedWords: protectedWords) }.joined(separator: "\n")
+        var tagger: NLTagger?
+        return lines.map { prepareLine($0, protectedWords: protectedWords, tagger: &tagger) }.joined(separator: "\n")
     }
 
     /// Restores a terminal `.` or `!` when the raw input ended with sentence-ending
@@ -109,7 +110,7 @@ public enum HexRepunctuationPreparer {
 
     // MARK: - Line preparation
 
-    private static func prepareLine(_ line: String, protectedWords: Set<String>) -> String {
+    private static func prepareLine(_ line: String, protectedWords: Set<String>, tagger: inout NLTagger?) -> String {
         guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
         let rawTokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !rawTokens.isEmpty else { return line }
@@ -122,7 +123,7 @@ public enum HexRepunctuationPreparer {
             var token = rawTokens[index]
 
             if previousStrippedSentenceStop {
-                token = lowercasingSentenceStartIfSafe(token, protectedWords: protectedWords)
+                token = lowercasingSentenceStartIfSafe(token, protectedWords: protectedWords, tagger: &tagger)
             }
 
             var strippedSentenceStop = false
@@ -171,7 +172,7 @@ public enum HexRepunctuationPreparer {
             if stem.count == 1, let ch = stem.first, ch.isLetter {
                 return false
             }
-            if index == 0, stem.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            if !stem.isEmpty, stem.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 return false
             }
         }
@@ -199,7 +200,7 @@ public enum HexRepunctuationPreparer {
 
     private static func lowercasingSentenceStartIfSafe(
         _ token: String,
-        protectedWords: Set<String>
+        protectedWords: Set<String>, tagger: inout NLTagger?
     ) -> String {
         guard let firstIndex = token.firstIndex(where: { $0.isLetter }) else {
             return token
@@ -229,7 +230,7 @@ public enum HexRepunctuationPreparer {
         }
 
         let lowerBare = normalizedBare.lowercased()
-        if protectedWords.contains(lowerBare) || daysAndMonths.contains(lowerBare) {
+        if protectedWords.contains(lowerBare) || daysAndMonths.contains(lowerBare) || SmartSpacing.builtInProtectedBrands.contains(lowerBare) {
             return token
         }
 
@@ -240,7 +241,7 @@ public enum HexRepunctuationPreparer {
         } else {
             probeTarget = bare
         }
-        if !probeTarget.isEmpty && isNamedEntity(probeTarget) {
+        if !probeTarget.isEmpty && isNamedEntity(probeTarget, shared: &tagger) {
             return token
         }
 
@@ -251,9 +252,10 @@ public enum HexRepunctuationPreparer {
         return updated
     }
 
-    private static func isNamedEntity(_ word: String) -> Bool {
+    private static func isNamedEntity(_ word: String, shared: inout NLTagger?) -> Bool {
         let probe = "See \(word) today."
-        let tagger = NLTagger(tagSchemes: [.nameType])
+        let tagger = shared ?? NLTagger(tagSchemes: [.nameType])
+        shared = tagger
         tagger.string = probe
         guard let wordRange = probe.range(of: word) else { return false }
         let (tag, _) = tagger.tag(at: wordRange.lowerBound, unit: .word, scheme: .nameType)

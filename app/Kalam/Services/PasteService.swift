@@ -9,6 +9,8 @@ enum PasteServiceError: LocalizedError {
     case pasteExecutionFailed(reason: String)
     case clipboardSnapshotUnsafe(PasteService.ClipboardSnapshotFailure)
     case secureField
+    case uncertainContent
+    case modifiersHeld
     case secureInputActive
     case pidMismatch
     case frontmostChanged
@@ -28,6 +30,10 @@ enum PasteServiceError: LocalizedError {
             case .unreadablePasteboardItems, .emptyItemTypes, .promisedRepresentation, .missingRepresentationData:
                 return "Clipboard content could not be safely backed up."
             }
+        case .modifiersHeld:
+            return "Release the modifier keys and retry."
+        case .uncertainContent:
+            return "The editor did not respond to the accessibility check."
         case .secureField:
             return "Refused to paste into secure field."
         case .secureInputActive:
@@ -52,6 +58,8 @@ final class PasteService {
     static let hotkeyModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
     static let minCleanModifierSettleMs = 12
     static let modifierSettlePollSliceMs = 10
+    // Provisional ceiling for multi-key releases. Clean routes incur no extra sleep.
+    static let modifierReleaseBudgetMs = 250
 
     /// Injectable behavior for paste strategies. Production defaults are the real
     /// CGEvent/AX implementations; tests inject fakes so no real keystrokes or
@@ -70,6 +78,7 @@ final class PasteService {
         var postCmdVToPid: (pid_t, CGKeyCode) -> Bool = { PasteService.postCmdV(keyCode: $1, toPid: $0) }
         var pasteboard: NSPasteboard = .general
         var maxClipboardSnapshotBytes: Int = PasteService.defaultMaxSnapshotBytes
+        var writeString: (NSPasteboard, String) -> Bool = { $0.setString($1, forType: .string) }
         var writePasteboardObjects: (NSPasteboard, [NSPasteboardItem]) -> Bool = { $0.writeObjects($1) }
         /// Grace delay before restoring the user's clipboard after a Cmd+V
         /// paste, giving the target app time to read the pasteboard. Only the
@@ -100,7 +109,8 @@ final class PasteService {
         var resolveFocusedElement: ((NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError>)? = nil
         var resolveFocusedElementWithoutDescendantSearch: ((NSRunningApplication?) -> Result<AccessibilityFocusedElementResolution, AccessibilityFocusResolutionError>)? = nil
         var isElementFocused: ((AXUIElement) -> Bool)? = nil
-        var isWebContentElement: ((AXUIElement) -> Bool)? = nil
+        var contentKind: ((AXUIElement) -> AccessibilityWorker.ContentKind)?
+        var forcePaste: (String?) -> Bool = AppQuirks.shouldForcePaste(bundleID:)
         var sleepMilliseconds: (Int) async throws -> Void = {
             try await Task.sleep(for: .milliseconds($0))
         }
@@ -116,13 +126,13 @@ final class PasteService {
     private let strategies: PasteStrategies
     private var pasteInFlight = false
     private var pasteWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
-    private var clipboardInUse = false
-    private var clipboardWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    let clipboard: ClipboardTransaction
 
     var accessibilityWorker: AccessibilityWorker { strategies.accessibilityWorker }
 
     init(strategies: PasteStrategies = PasteStrategies()) {
         self.strategies = strategies
+        clipboard = ClipboardTransaction(strategies: strategies)
     }
 
     enum ClipboardSnapshotFailure: Error, Equatable {
@@ -297,9 +307,12 @@ final class PasteService {
             case deliveryUnconfirmed
             case clipboardIncomplete
             case clipboardTooLarge
+            case modifiersHeld
 
             init?(error: Error) {
                 switch error {
+                case PasteServiceError.modifiersHeld:
+                    self = .modifiersHeld
                 case PasteServiceError.deliveryUnconfirmed:
                     self = .deliveryUnconfirmed
                 case PasteServiceError.clipboardSnapshotUnsafe(let failure):
@@ -320,6 +333,8 @@ final class PasteService {
                     return "deliveryUnconfirmed"
                 case .clipboardIncomplete:
                     return "clipboardIncomplete"
+                case .modifiersHeld:
+                    return "modifiersHeld"
                 case .clipboardTooLarge:
                     return "clipboardTooLarge"
                 }
@@ -476,6 +491,7 @@ final class PasteService {
         bringToFront: (Destination) async -> Bool,
         protectedLeadingWords: Set<String> = [],
         skipInitialAX: Bool = false,
+        uncertainContent: Bool = false,
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         try await acquirePasteTurn()
@@ -497,6 +513,7 @@ final class PasteService {
                                targetIsAlive: destination.isAlive, expectedElement: expectedElement,
                                protectedLeadingWords: protectedLeadingWords,
                                skipInitialAX: skipInitialAX,
+                               uncertainContent: uncertainContent,
                                metrics: metrics)
         if activated, let metrics, metrics.recovery == .none {
             metrics.recovery = .activatedApp
@@ -540,9 +557,9 @@ final class PasteService {
         targetElement: AXUIElement?,
         destinationPID: pid_t?
     ) -> PrefetchedClipboardSnapshot? {
-        guard !clipboardInUse else { return nil }
-        let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
-            AppQuirks.shouldForcePaste(bundleID: destinationPID.flatMap(strategies.bundleIDForPID))
+        guard !clipboard.clipboardInUse, (try? clipboard.validateSecureInput()) != nil else { return nil }
+        let forcePaste = strategies.forcePaste(strategies.frontmostBundleID()) ||
+            strategies.forcePaste(destinationPID.flatMap(strategies.bundleIDForPID))
         if targetElement != nil && !forcePaste {
             return nil
         }
@@ -613,18 +630,21 @@ final class PasteService {
         keyEventSettleElapsedMs: Int = 0,
         protectedLeadingWords: Set<String> = [],
         skipInitialAX: Bool = false,
+        uncertainContent: Bool = false,
         metrics: PasteMetricsCollector? = nil
     ) async throws {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         let expectedPID = preferPid ?? strategies.frontmostPID()
 
         func validateFrontmost() throws {
-            try validateSecureInput()
+            try clipboard.validateSecureInput()
             guard targetIsAlive() else { throw PasteServiceError.destinationUnavailable }
             guard strategies.frontmostPID() == expectedPID else { throw PasteServiceError.frontmostChanged }
         }
 
         var focusedSubrole: String?
+        var focusedRole: String?
+        var requireKnownField = uncertainContent
         var pinnedElement = expectedElement
         var pinnedResolutionStrategy: String?
 
@@ -632,9 +652,11 @@ final class PasteService {
             _ resolution: AccessibilityFocusedElementResolution?,
             allowUnresolvedFallback: Bool
         ) async throws -> AXUIElement? {
-            let element = resolution?.element
+            var element = resolution?.element
             if let element {
-                focusedSubrole = try await validateElement(element, expectedPID: expectedPID).subrole
+                let metadata = try await validateElement(element, expectedPID: expectedPID)
+                focusedRole = metadata.role
+                focusedSubrole = metadata.subrole
                 try Task.checkCancellation()
             }
             if let pinnedElement {
@@ -645,15 +667,18 @@ final class PasteService {
                 } else if pinnedResolutionStrategy == "focused window descendant search",
                           await isElementFocused(pinnedElement) {
                     try Task.checkCancellation()
-                    focusedSubrole = try await validateElement(pinnedElement, expectedPID: expectedPID).subrole
+                    let metadata = try await validateElement(pinnedElement, expectedPID: expectedPID)
+                    focusedRole = metadata.role
+                    focusedSubrole = metadata.subrole
                     try Task.checkCancellation()
-                    return pinnedElement
+                    element = pinnedElement
                 } else {
                     throw PasteServiceError.frontmostChanged
                 }
             } else if !allowUnresolvedFallback, element != nil {
                 throw PasteServiceError.frontmostChanged
             }
+            if requireKnownField && (element == nil || focusedRole == nil) { throw PasteServiceError.frontmostChanged }
             try validateFrontmost()
             return element
         }
@@ -708,16 +733,19 @@ final class PasteService {
         var currentElement = element
         var focusResolvedAfterWrite = false
         var deliveryText = text
-        let forcePaste = AppQuirks.shouldForcePaste(bundleID: strategies.frontmostBundleID()) ||
-            AppQuirks.shouldForcePaste(bundleID: preferPid.flatMap(strategies.bundleIDForPID))
-        let webContent: Bool
-        if let element, !forcePaste, !skipInitialAX {
-            webContent = await isWebContentElement(element)
+        let forcePaste = strategies.forcePaste(strategies.frontmostBundleID()) ||
+            strategies.forcePaste(preferPid.flatMap(strategies.bundleIDForPID))
+        let kind: AccessibilityWorker.ContentKind
+        if uncertainContent {
+            kind = .uncertain
+        } else if let element, !forcePaste, !skipInitialAX {
+            kind = await contentKind(element)
             try Task.checkCancellation()
         } else {
-            webContent = false
+            kind = .native
         }
-        let skipAXWrite = forcePaste || skipInitialAX || webContent
+        requireKnownField = kind == .uncertain
+        let skipAXWrite = forcePaste || skipInitialAX || kind != .native
         let attemptedInitialAX = element != nil && !skipAXWrite
         if let element, !skipAXWrite {
             switch try await insertAndVerify(
@@ -735,11 +763,16 @@ final class PasteService {
             case .declined(let adjustedText):
                 deliveryText = adjustedText
             }
-        } else if let element, webContent {
+        } else if let element, kind != .uncertain {
             let start = metrics?.mark() ?? 0
-            let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: nil)
+            let selection: NSRange?
+            if let read = strategies.getSelection {
+                selection = read(element)
+            } else {
+                selection = await strategies.accessibilityWorker.elementSelection(AXElementToken(element))
+            }
             deliveryText = await adjustTextWithSmartSpacing(
-                for: element, baseline: baseline, subrole: focusedSubrole,
+                for: element, baseline: .init(value: nil, selection: selection), subrole: focusedSubrole,
                 text: text, protectedLeadingWords: protectedLeadingWords
             )
             metrics?.addVerifiedInsert(since: start)
@@ -758,6 +791,7 @@ final class PasteService {
         if let postUnicodeText = strategies.postUnicodeText {
             currentElement = try await recheckFocusForDelivery()
             let start = metrics?.mark() ?? 0
+            try requireReleasedModifiers()
             unicodePosted = postUnicodeText(deliveryText)
             metrics?.addDispatch(since: start)
         } else {
@@ -779,6 +813,7 @@ final class PasteService {
                             allowNewlyResolvedElement: chunkIndex == 0,
                             forUnicodeBurst: true
                         )
+                        try requireReleasedModifiers()
                     },
                     sleepMilliseconds: strategies.sleepMilliseconds,
                     postChunk: strategies.postUnicodeChunk,
@@ -794,16 +829,16 @@ final class PasteService {
         }
 
         let clipboardAcquireStart = metrics?.mark() ?? 0
-        let clipboardWaited = try await acquireClipboard()
+        let clipboardWaited = try await clipboard.acquireClipboard()
         if let metrics { metrics.addPasteSettle(since: clipboardAcquireStart) }
-        var restoration: (snapshot: PasteboardSnapshot, inserted: InsertedPasteboardState)?
+        var restoration: (snapshot: PasteboardSnapshot, inserted: ClipboardTransaction.InsertedPasteboardState)?
         var outcome = PasteOutcome.failed
         defer {
             if let restoration {
-                restoreClipboardIfNeeded(restoration.snapshot, insertedState: restoration.inserted,
-                                         outcome: outcome, completion: releaseClipboard)
+                clipboard.restoreClipboardIfNeeded(restoration.snapshot, insertedState: restoration.inserted,
+                                         outcome: outcome, completion: clipboard.releaseClipboard)
             } else {
-                releaseClipboard()
+                clipboard.releaseClipboard()
             }
         }
 
@@ -833,7 +868,9 @@ final class PasteService {
         }
         try Task.checkCancellation()
         let writeStart = metrics?.mark() ?? 0
-        let inserted = writeAndTrackPasteboardState(pasteboard: pasteboard, text: deliveryText)
+        try requireReleasedModifiers()
+        try validateFrontmost()
+        let inserted = try clipboard.writeAndTrackPasteboardState(pasteboard: pasteboard, text: deliveryText, snapshot: snapshot)
         if let metrics { metrics.addDispatch(since: writeStart) }
         restoration = (snapshot, inserted)
         let afterWriteRan: Bool
@@ -844,19 +881,20 @@ final class PasteService {
             afterWriteRan = false
         }
         let commitWaitStart = metrics?.mark() ?? 0
-        let commitStatus = await waitForPasteboardCommitStatus(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
+        let commitStatus = await clipboard.waitForPasteboardCommitStatus(pasteboard: pasteboard, targetChangeCount: inserted.changeCount)
         if let metrics { metrics.addPasteSettle(since: commitWaitStart) }
         currentElement = try await recheckFocusForDelivery()
         if afterWriteRan || commitStatus.didSuspend || currentElement != nil {
             focusResolvedAfterWrite = true
         }
-        guard commitStatus.committed, pasteboardMatches(inserted) else {
+        guard commitStatus.committed, clipboard.pasteboardMatches(inserted) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
         }
         try Task.checkCancellation()
         let pasteKeyCode = strategies.pasteKeyCode()
         if pidPostingEnabled, let preferPid {
             let pidPostStart = metrics?.mark() ?? 0
+            try requireReleasedModifiers()
             let pidPosted = strategies.postCmdVToPid(preferPid, pasteKeyCode)
             if let metrics { metrics.addDispatch(since: pidPostStart) }
             if pidPosted {
@@ -867,12 +905,13 @@ final class PasteService {
                 return
             }
             currentElement = try await recheckFocusForDelivery()
-            guard pasteboardMatches(inserted) else {
+            guard clipboard.pasteboardMatches(inserted) else {
                 throw PasteServiceError.pasteExecutionFailed(reason: "The clipboard changed before posting.")
             }
             try Task.checkCancellation()
         }
         let cmdVStart = metrics?.mark() ?? 0
+        try requireReleasedModifiers()
         let cmdVPosted = strategies.postCmdV(pasteKeyCode)
         if let metrics { metrics.addDispatch(since: cmdVStart) }
         if cmdVPosted {
@@ -891,10 +930,10 @@ final class PasteService {
         if !focusResolvedAfterWrite {
             currentElement = try await resolveAndValidateFocus()
         }
-        if !skipInitialAX,
+        if !skipInitialAX, kind != .uncertain,
            let currentElement,
            forcePaste || element.map({ CFEqual($0, currentElement) }) != true,
-           !(await isWebContentElement(currentElement)) {
+           await contentKind(currentElement) == .native {
             if case .inserted(let count) = try await insertAndVerify(
                 into: currentElement,
                 text: text,
@@ -925,7 +964,7 @@ final class PasteService {
         guard strategies.isProcessTrusted() else { throw PasteServiceError.accessibilityNotTrusted }
         @discardableResult
         func validate() async throws -> AccessibilityElementMetadata {
-            try validateSecureInput()
+            try clipboard.validateSecureInput()
             if let destination, !destination.isAlive() { throw PasteServiceError.destinationUnavailable }
             return try await validateElement(element, expectedPID: destination?.pid)
         }
@@ -933,9 +972,13 @@ final class PasteService {
         let initialMetadata = try await validate()
         if let metrics { metrics.addAxResolve(since: validateStart) }
         let pid = destination?.pid ?? initialMetadata.pid
-        guard !AppQuirks.shouldForcePaste(bundleID: pid.flatMap(strategies.bundleIDForPID)),
-              !(await isWebContentElement(element)) else {
+        guard !strategies.forcePaste(pid.flatMap(strategies.bundleIDForPID)) else {
             throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
+        }
+        switch await contentKind(element) {
+        case .native: break
+        case .uncertain: throw PasteServiceError.uncertainContent
+        case .web: throw PasteServiceError.pasteExecutionFailed(reason: "The captured field declined insertion.")
         }
         switch try await insertAndVerify(
             into: element,
@@ -976,21 +1019,15 @@ final class PasteService {
         return await strategies.accessibilityWorker.elementIsFocused(AXElementToken(element))
     }
 
-    private func isWebContentElement(_ element: AXUIElement) async -> Bool {
-        if let custom = strategies.isWebContentElement {
-            return custom(element)
-        }
-        // Keep existing headless tests isolated from live AX IPC when they inject custom AX hooks
-        // without setting isWebContentElement.
-        if strategies.axSetSelectedText != nil || strategies.getElementRole != nil {
-            return false
-        }
-        return await strategies.accessibilityWorker.elementIsWebContent(AXElementToken(element))
+    private func contentKind(_ element: AXUIElement) async -> AccessibilityWorker.ContentKind {
+        if let classify = strategies.contentKind { return classify(element) }
+        if strategies.axSetSelectedText != nil || strategies.getElementRole != nil { return .native }
+        return await strategies.accessibilityWorker.classify(AXElementToken(element))
     }
 
     @discardableResult
     private func validateElement(_ element: AXUIElement, expectedPID: pid_t?) async throws -> AccessibilityElementMetadata {
-        let metadata = await readElementMetadata(element)
+        let metadata = try await readElementMetadata(element)
         try Task.checkCancellation()
         if let expectedPID, metadata.pid != expectedPID {
             throw PasteServiceError.pidMismatch
@@ -1002,12 +1039,12 @@ final class PasteService {
         return metadata
     }
 
-    private func readElementMetadata(_ element: AXUIElement) async -> AccessibilityElementMetadata {
+    private func readElementMetadata(_ element: AXUIElement) async throws -> AccessibilityElementMetadata {
         let hasCustomHook = strategies.axGetPid != nil
             || strategies.getElementRole != nil
             || strategies.getElementSubrole != nil
         if !hasCustomHook {
-            return await strategies.accessibilityWorker.elementMetadata(AXElementToken(element))
+            return try await strategies.accessibilityWorker.elementMetadata(AXElementToken(element))
         }
         let token = AXElementToken(element)
         let pid: pid_t?
@@ -1026,17 +1063,9 @@ final class PasteService {
         if let customSubrole = strategies.getElementSubrole {
             subrole = customSubrole(element)
         } else {
-            subrole = await strategies.accessibilityWorker.elementSubrole(token)
+            subrole = try await strategies.accessibilityWorker.elementSubrole(token)
         }
         return AccessibilityElementMetadata(pid: pid, role: role, subrole: subrole)
-    }
-
-    private func validateSecureInput() throws {
-        try Task.checkCancellation()
-        if strategies.isSecureEventInputEnabled() || (strategies.secureInputOwnerPID() ?? 0) != 0 {
-            throw PasteServiceError.secureInputActive
-        }
-        try Task.checkCancellation()
     }
 
     private func logLeg(_ leg: String, count: Int) {
@@ -1090,7 +1119,10 @@ final class PasteService {
         guard requiresFrontmostSettle(target) else { return 0 }
         let clampedConfigured = max(0, configuredDelayMs)
         let targetDelayMs: Int
-        if let activeModifierFlags, activeModifierFlags.intersection(hotkeyModifierMask).isEmpty {
+        if let activeModifierFlags {
+            if !activeModifierFlags.intersection(hotkeyModifierMask).isEmpty {
+                return max(clampedConfigured, modifierReleaseBudgetMs)
+            }
             targetDelayMs = min(clampedConfigured, minCleanModifierSettleMs)
         } else {
             targetDelayMs = clampedConfigured
@@ -1103,31 +1135,32 @@ final class PasteService {
         elapsedSinceKeyUpMs: Int,
         metrics: PasteMetricsCollector?
     ) async throws {
-        guard maxDelayMs > 0 else { return }
-
-        func remainingHotkeyModifiers() -> CGEventFlags {
-            let start = metrics?.mark() ?? 0
-            let flags = strategies.activeModifierFlags()
-            metrics?.addUnicodePhase(.modifierQuery, since: start)
-            return flags.intersection(Self.hotkeyModifierMask)
-        }
-
-        var remaining = maxDelayMs
+        let started = strategies.now()
         var slept = 0
-        while remaining > 0 {
-            if remainingHotkeyModifiers().isEmpty,
-               elapsedSinceKeyUpMs + slept >= Self.minCleanModifierSettleMs {
+        while true {
+            try Task.checkCancellation()
+            let start = metrics?.mark() ?? 0
+            let held = !strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask).isEmpty
+            metrics?.addUnicodePhase(.modifierQuery, since: start)
+            // Account for scheduler stalls as well as the requested poll slices.
+            let elapsed = max(slept, Int(started.duration(to: strategies.now()).millisecondsDouble))
+            let cleanWait = min(maxDelayMs, Self.minCleanModifierSettleMs - elapsedSinceKeyUpMs)
+            let limit = held ? max(maxDelayMs, Self.modifierReleaseBudgetMs) : cleanWait
+            if elapsed >= limit {
+                if held { throw PasteServiceError.modifiersHeld }
                 return
             }
-            let step = min(remaining, Self.modifierSettlePollSliceMs)
+            let step = min(limit - elapsed, Self.modifierSettlePollSliceMs)
             try await strategies.sleepMilliseconds(step)
-            try Task.checkCancellation()
             slept += step
-            remaining -= step
         }
-        let remainingModifiers = remainingHotkeyModifiers()
-        if !remainingModifiers.isEmpty {
-            Self.logger.warning("Modifier flags remained active after key-event settle mask=\(remainingModifiers.rawValue, privacy: .public)")
+    }
+
+    // A new modifier can arrive during focus resolution, a burst gap or a
+    // clipboard wait. Do not extend an in-progress delivery to wait again.
+    private func requireReleasedModifiers() throws {
+        guard strategies.activeModifierFlags().intersection(Self.hotkeyModifierMask).isEmpty else {
+            throw PasteServiceError.modifiersHeld
         }
     }
 
@@ -1164,144 +1197,6 @@ final class PasteService {
     }
 
     // Hold ownership until restoration finishes, even though Cmd+V returns at posting.
-    // Returns true when the caller suspended waiting for an earlier clipboard restore.
-    private func acquireClipboard() async throws -> Bool {
-        try Task.checkCancellation()
-        guard clipboardInUse else {
-            clipboardInUse = true
-            return false
-        }
-
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            try await withCheckedThrowingContinuation { continuation in
-                clipboardWaiters.append((id, continuation))
-            }
-        } onCancel: {
-            Task { @MainActor in
-                if let index = self.clipboardWaiters.firstIndex(where: { $0.id == id }) {
-                    self.clipboardWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
-                }
-            }
-        }
-        return true
-    }
-
-    private func releaseClipboard() {
-        if clipboardWaiters.isEmpty {
-            clipboardInUse = false
-        } else {
-            clipboardWaiters.removeFirst().continuation.resume()
-        }
-    }
-
-    struct InsertedPasteboardState {
-        let text: String
-        let changeCount: Int
-    }
-
-    func restoreClipboardIfNeeded(
-        _ snapshot: PasteboardSnapshot,
-        insertedState: InsertedPasteboardState,
-        outcome: PasteOutcome,
-        completion: @escaping @MainActor () -> Void = {}
-    ) {
-        // pasteboard exposure minimization: only the Cmd+V path hands the pasteboard to the target app, so
-        // only it keeps a (short) grace delay for the app to read it. The AX
-        // path and failures restore immediately — the transcript never needs to
-        // linger. The changeCount + string-equality guard is unchanged.
-        //
-        // NSPasteboard commits writes asynchronously, so a restore that runs
-        // before the commit lands (immediate path, or a canceled wait) retries
-        // briefly until the guard matches. A user copy that replaced the
-        // transcript never matches the guard and is left alone — retrying only
-        // restores when the pasteboard still holds exactly what Kalam wrote.
-        let delay: TimeInterval = outcome == .cmdV ? strategies.restoreDelay : 0
-        let retryInterval: TimeInterval = 0.02
-        let maxAttempts = 10   // ~200 ms retry budget for a slow commit
-
-        func attemptRestore(attempt: Int) {
-            let pasteboard = self.strategies.pasteboard
-            guard self.pasteboardMatches(insertedState) else {
-                guard pasteboard.changeCount <= insertedState.changeCount, attempt < maxAttempts else {
-                    if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restore skipped: pasteboard no longer matches Kalam's write") }
-                    completion()
-                    return
-                }
-                strategies.scheduleClipboardRestore(retryInterval) {
-                    attemptRestore(attempt: attempt + 1)
-                }
-                return
-            }
-            let restored = snapshot.restore(to: pasteboard, writeObjects: strategies.writePasteboardObjects)
-            if restored {
-                if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Clipboard restored after paste") }
-            } else {
-                Self.logger.warning("Clipboard restore did not complete cleanly")
-            }
-            completion()
-        }
-
-        if delay > 0 {
-            strategies.scheduleClipboardRestore(delay) {
-                attemptRestore(attempt: 0)
-            }
-        } else {
-            attemptRestore(attempt: 0)
-        }
-    }
-
-    private func pasteboardMatches(_ inserted: InsertedPasteboardState) -> Bool {
-        strategies.pasteboard.changeCount == inserted.changeCount &&
-            strategies.pasteboard.string(forType: .string) == inserted.text
-    }
-
-    func writeAndTrackPasteboardState(pasteboard: NSPasteboard, text: String) -> InsertedPasteboardState {
-        let changeCount = pasteboard.prepareForNewContents(with: .currentHostOnly)
-        pasteboard.setString(text, forType: .string)
-        return InsertedPasteboardState(text: text, changeCount: changeCount)
-    }
-
-    func waitForPasteboardCommit(
-        pasteboard: NSPasteboard,
-        targetChangeCount: Int,
-        timeoutSeconds: TimeInterval = 0.15,
-        pollIntervalSeconds: TimeInterval = 0.005
-    ) async -> Bool {
-        await waitForPasteboardCommitStatus(
-            pasteboard: pasteboard,
-            targetChangeCount: targetChangeCount,
-            timeoutSeconds: timeoutSeconds,
-            pollIntervalSeconds: pollIntervalSeconds
-        ).committed
-    }
-
-    private func waitForPasteboardCommitStatus(
-        pasteboard: NSPasteboard,
-        targetChangeCount: Int,
-        timeoutSeconds: TimeInterval = 0.15,
-        pollIntervalSeconds: TimeInterval = 0.005
-    ) async -> (committed: Bool, didSuspend: Bool) {
-        if targetChangeCount <= pasteboard.changeCount {
-            return (true, false)
-        }
-        let timeout = Duration.secondsInterval(timeoutSeconds)
-        let pollInterval = Duration.secondsInterval(pollIntervalSeconds)
-        let deadline = strategies.now().advanced(by: timeout)
-        while strategies.now() < deadline {
-            // cooperative pasteboard polling: cooperative sleep — yields the MainActor between polls so
-            // the UI and overlay animations never stall. Cancellation aborts
-            // promptly; the caller decides what that means.
-            try? await strategies.sleepDuration(pollInterval)
-            if Task.isCancelled { return (false, true) }
-            if pasteboard.changeCount >= targetChangeCount {
-                return (true, true)
-            }
-        }
-        return (false, true)
-    }
-
     private enum AXInsertOutcome {
         case inserted(count: Int)
         case declined(adjustedText: String)
@@ -1310,7 +1205,7 @@ final class PasteService {
     private func readInsertBaseline(
         for element: AXUIElement,
         timeoutOverrideSeconds: Float?
-    ) async -> AccessibilityInsertBaseline {
+    ) async -> AccessibilityInsertBaseline? {
         let token = AXElementToken(element)
         if strategies.setMessagingTimeout == nil
             && strategies.getElementValue == nil
@@ -1324,7 +1219,7 @@ final class PasteService {
             if let customSetTimeout = strategies.setMessagingTimeout {
                 customSetTimeout(element, timeoutOverrideSeconds)
             } else {
-                await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeoutOverrideSeconds)
+                guard await strategies.accessibilityWorker.setMessagingTimeout(token, seconds: timeoutOverrideSeconds) else { return nil }
             }
         }
         let beforeValue: String?
@@ -1339,11 +1234,7 @@ final class PasteService {
         } else {
             selectedRange = await strategies.accessibilityWorker.elementSelection(token)
         }
-        if var contiguousBefore = beforeValue {
-            if selectedRange != nil { Self.makeAXValueContiguous(&contiguousBefore) }
-            return AccessibilityInsertBaseline(value: contiguousBefore, selection: selectedRange)
-        }
-        return AccessibilityInsertBaseline(value: nil, selection: selectedRange)
+        return AXBoundary.baseline(beforeValue, selectedRange)
     }
 
     private func adjustTextWithSmartSpacing(
@@ -1384,7 +1275,9 @@ final class PasteService {
         let timeoutOverrideSeconds: Float? = overrideMs > 0 ? Float(overrideMs) / 1000 : nil
         let token = AXElementToken(element)
 
-        let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: timeoutOverrideSeconds)
+        guard let baseline = await readInsertBaseline(for: element, timeoutOverrideSeconds: timeoutOverrideSeconds) else {
+            throw PasteServiceError.uncertainContent
+        }
 
         try Task.checkCancellation()
         let effectiveText = await adjustTextWithSmartSpacing(
@@ -1419,8 +1312,6 @@ final class PasteService {
         // Without a baseline, even an exact match cannot prove this write changed the field.
         guard !Task.isCancelled, let before = baseline.value else { throw PasteServiceError.deliveryUnconfirmed }
         let selected = baseline.selection
-        let range = selected.flatMap { Range($0, in: before) }
-        var expected: String?
         for delayMs in Self.verifyBackoffDelaysMs {
             if delayMs > 0 {
                 do {
@@ -1432,36 +1323,17 @@ final class PasteService {
             if Task.isCancelled {
                 throw PasteServiceError.deliveryUnconfirmed
             }
-            if let customGetValue = strategies.getElementValue {
-                if var after = customGetValue(element) {
-                    if range != nil { Self.makeAXValueContiguous(&after) }
-                    guard after != before else { continue }
-                    if let range {
-                        if Self.matchesEditBytes(before: before, range: range, text: effectiveText, after: after) {
-                            return .inserted(count: effectiveText.count)
-                        }
-                        // Swift equality also accepts canonically equivalent Unicode. Compare
-                        // the complete expected String for a non-byte-identical readback.
-                        if expected == nil { expected = before.replacingCharacters(in: range, with: effectiveText) }
-                        if after == expected { return .inserted(count: effectiveText.count) }
-                    } else if after == effectiveText {
-                        return .inserted(count: effectiveText.count)
-                    }
-                }
+            let verified: Bool
+            if let read = strategies.getElementValue {
+                verified = AXBoundary.verify(before: before, selection: selected, text: effectiveText,
+                                             after: read(element)) { strategies.getSelection?(element) }
             } else {
-                let verified = await strategies.accessibilityWorker.readAndVerifyEdit(
-                    token: token,
-                    before: before,
-                    selection: selected,
-                    text: effectiveText
+                verified = await strategies.accessibilityWorker.readAndVerifyEdit(
+                    token: token, before: before, selection: selected, text: effectiveText
                 )
-                if Task.isCancelled {
-                    throw PasteServiceError.deliveryUnconfirmed
-                }
-                if verified {
-                    return .inserted(count: effectiveText.count)
-                }
             }
+            guard !Task.isCancelled else { throw PasteServiceError.deliveryUnconfirmed }
+            if verified { return .inserted(count: effectiveText.count) }
         }
         throw PasteServiceError.deliveryUnconfirmed
     }

@@ -2,14 +2,14 @@ import XCTest
 @testable import Kalam_test
 
 final class VoiceIsolationPolicyTests: XCTestCase {
-    func testConfigurationDefaultsTrueAndHonorsExplicitKillSwitch() throws {
+    func testConfigurationDefaultsOffAndHonorsExplicitChoice() throws {
         let suite = "VoiceIsolationPolicyTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         XCTAssertEqual(VoiceIsolationConfiguration.enabledKey, "internal.audio.voiceIsolationEnabled")
-        XCTAssertTrue(VoiceIsolationConfiguration.defaultEnabled)
-        XCTAssertTrue(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
+        XCTAssertFalse(VoiceIsolationConfiguration.defaultEnabled)
+        XCTAssertFalse(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
 
         defaults.set(false, forKey: VoiceIsolationConfiguration.enabledKey)
         XCTAssertFalse(VoiceIsolationConfiguration.isEnabled(defaults: defaults))
@@ -154,16 +154,4 @@ final class VoiceIsolationPolicyTests: XCTestCase {
         XCTAssertFalse(policy.isFallbackLatched)
     }
 
-    func testResetForDeviceChangeClearsFallbackAndWindow() {
-        var policy = VoiceIsolationPolicy(enabled: true)
-        _ = policy.resolveDesiredPath(for: "usb")
-        policy.recordFailure(.enableThrew, for: "usb")
-        XCTAssertTrue(policy.isFallbackLatched)
-
-        policy.resetForDeviceChange()
-        XCTAssertFalse(policy.isFallbackLatched)
-        XCTAssertNil(policy.activeDeviceKey)
-        XCTAssertNil(policy.fallbackReason)
-        XCTAssertEqual(policy.telemetryMode, .active)
-    }
 }

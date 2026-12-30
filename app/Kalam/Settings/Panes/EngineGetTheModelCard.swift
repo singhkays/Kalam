@@ -57,7 +57,7 @@ struct EngineGetTheModelCard: View {
                 if step1State == .active {
                     step1Body
                 } else {
-                    Text(step1Summary)
+                    Text(displayPath)
                         .font(SettingsType.styleRowDetail)
                         .foregroundStyle(Color.kInk2)
                         .lineLimit(1)
@@ -84,11 +84,6 @@ struct EngineGetTheModelCard: View {
             stepRow(number: 3, title: "Download model", state: step3State, trailingChange: false) {
                 if step3State == .active {
                     step3Body
-                } else if step3State == .complete {
-                    Text(step3Summary)
-                        .font(SettingsType.styleRowDetail)
-                        .foregroundStyle(Color.kInk2)
-                        .lineLimit(1)
                 } else {
                     Text(step3LockedSub)
                         .font(SettingsType.styleRowDetail)
@@ -141,7 +136,6 @@ struct EngineGetTheModelCard: View {
 
     private var step3State: WizardStepState {
         if model.setupStep.activeStep == .download { return .active }
-        if model.setupStep.activeStep == .done { return .complete }
         return .locked
     }
 
@@ -198,22 +192,13 @@ struct EngineGetTheModelCard: View {
         // Fixed badge box: numeral-vs-check glyph metrics must never alter
         // the badge frame (Bug A — Step-3 title row stays pinned).
         .frame(width: 28, height: 28)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
     }
 
     // MARK: - Step 1: Model folder
 
     private var displayPath: String {
         EngineCardSupport.displayPath(for: model.modelFolder)
-    }
-
-    /// Collapsed Step-1 summary: the folder path; verified-multi appends the
-    /// model count (D-Verified-multi: `~/Models — 2 models`).
-    private var step1Summary: String {
-        if case .verified = model.engine, model.activeInstalledVersions.count >= 2 {
-            return "\(displayPath) — \(model.activeInstalledVersions.count) models"
-        }
-        return displayPath
     }
 
     private var step1ActiveSub: String {
@@ -280,12 +265,7 @@ struct EngineGetTheModelCard: View {
 
     // MARK: - Step 2: Install the download tool
 
-    /// Collapsed Step-2 summary (D-Step 3 key state vs D-Verified).
-    private var step2Summary: String {
-        model.setupStep.activeStep == .done
-            ? "Confirmed"
-            : "Confirmed — ready for the download step."
-    }
+    private let step2Summary = "Confirmed — ready for the download step."
 
     private var step2Body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -328,16 +308,6 @@ struct EngineGetTheModelCard: View {
         !model.setupStep.isToolLocked
             ? "Install the tool first."
             : "Pick how you dictate — the command follows."
-    }
-
-    /// Collapsed Step-3 summary (verified only): multi names the switch
-    /// below; single names the model on disk.
-    private var step3Summary: String {
-        let count = model.activeInstalledVersions.count
-        if count >= 2 {
-            return "\(count) models on disk — switch below."
-        }
-        return "\(model.selectedDownloadVersion.shortTitle) — on disk."
     }
 
     @ViewBuilder
@@ -482,7 +452,7 @@ struct EngineGetTheModelCard: View {
         let total = incompleteManifest.count
         let present = incompleteManifest.filter(\.isPresent).count
         guard total > 0 else { return "Folder found, files incomplete" }
-        return "Folder found, \(present) of \(total) files short"
+        return "Folder found, \(total - present) of \(total) files missing"
     }
 
     private var incompleteBody: some View {

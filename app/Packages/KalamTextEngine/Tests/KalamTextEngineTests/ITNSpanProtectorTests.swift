@@ -15,6 +15,14 @@ private func restored(_ text: String) -> String {
     return protector.restore(result.text, spans: result.spans)
 }
 
+@Test func wave3TemporalBoundaries() {
+    #expect(masked("twenty-one of us") == "twenty-one of us")
+    #expect(restored("at ten, thirty") == "at 10:30")
+    #expect(restored("at ten thirty and five") == "at 10:30 and five")
+    #expect(masked("at one eighty") == "at one eighty")
+    #expect(masked("5 million in january").contains("XXKALAMSPAN0XX"))
+}
+
 @Test func rangeTwoToThreeIsMasked() {
     #expect(masked("I'm writing a two to three pager").contains("XXKALAMSPAN0XX"))
 }
@@ -228,9 +236,9 @@ private func restored(_ text: String) -> String {
     #expect(restored("UNTIL twelve fifteen") == "UNTIL 12:15")
 }
 
-@Test func invalidMinutesStaySpoken() {
+@Test func invalidMinutesAreLeftForITN() {
     let spans = ITNSpanProtector().protect("at ten sixty").spans
-    #expect(spans.map(\.original) == ["at ten sixty"])
+    #expect(spans.isEmpty)
     #expect(restored("at ten sixty") == "at ten sixty")
 }
 

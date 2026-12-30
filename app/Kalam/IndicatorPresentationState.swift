@@ -45,6 +45,7 @@ final class IndicatorPresentationState: ObservableObject {
     let waveform = IndicatorWaveformState()
 
     func publish(presentation: Presentation, session: Session) {
+        if presentation.isStarting { elapsed = "00:00" }
         self.presentation = presentation
         self.session = session
         self.isVisible = true

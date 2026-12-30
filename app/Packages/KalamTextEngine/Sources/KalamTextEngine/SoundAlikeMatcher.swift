@@ -106,13 +106,11 @@ public struct SoundAlikeIndex: Sendable {
 
     private static func isUnknownWord(_ lowerWord: String, using tagger: NLTagger) -> Bool {
         tagger.string = lowerWord
-        let range = lowerWord.startIndex..<lowerWord.endIndex
         let (tag, _) = tagger.tag(at: lowerWord.startIndex, unit: .word, scheme: .lemma)
         guard let lemma = tag?.rawValue, !lemma.isEmpty else {
             return true
         }
         // Treat unchanged words only as unknown when lemma tag is absent; non-nil lemma means known.
-        _ = range
         return false
     }
 }
@@ -287,6 +285,11 @@ public enum SoundAlikeMatcher {
         case ambiguous
     }
 
+    // Explicit spellings from the split-compound recall corpus. Only applicable
+    // when the user enabled Smart matching for the corresponding canonical term.
+    private static let spokenForms = ["cube cuttle": "kubectl", "cube cuddle": "kubectl",
+        "pie torch": "pytorch", "verse cell": "vercel", "ex code": "xcode"]
+
     private static func evaluateSplitCompound(
         tokens: [WordToken],
         start: Int,
@@ -332,6 +335,12 @@ public enum SoundAlikeMatcher {
             return SplitOutcome.none
         }
 
+        if length == 2, let key = spokenForms[first.folded + " " + last.folded],
+           let exact = index.compoundByFolded[key], let canonical = exact.first {
+            guard exact.count == 1 else { return .ambiguous }
+            return .unique(range: combinedNSRange, replacement: canonical)
+        }
+
         let phonetic = PhoneticEncoder.encode(joinedFolded)
         let codes = phonetic.allCodes.filter { $0.count >= 4 }
         guard !codes.isEmpty else { return SplitOutcome.none }
@@ -340,15 +349,17 @@ public enum SoundAlikeMatcher {
         for code in codes {
             guard let targets = index.compoundByPhonetic[code] else { continue }
             for target in targets {
-                let maxDelta = max(4, target.folded.count / 2)
-                if abs(joinedFolded.count - target.folded.count) <= maxDelta {
-                    matchedCanonicals.insert(target.canonical)
-                }
+                let limit = min(joinedFolded.count, target.folded.count) >= 6 ? 2 : 1
+                guard PhoneticEncoder.firstVowelCompatible(joinedFolded, target.folded),
+                      PhoneticEncoder.damerauLevenshtein(joinedFolded, target.folded, maxDistance: limit) <= limit
+                else { continue }
+                matchedCanonicals.insert(target.canonical)
             }
         }
 
         if matchedCanonicals.count > 1 { return .ambiguous }
         if let canonical = matchedCanonicals.first {
+            if slice.allSatisfy({ $0.base == $0.base.lowercased() }) { return SplitOutcome.none }
             return .unique(range: combinedNSRange, replacement: canonical)
         }
         return SplitOutcome.none

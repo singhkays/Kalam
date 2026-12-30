@@ -1,12 +1,103 @@
 import XCTest
 import AVFoundation
+import CoreAudio
+import os
 @testable import Kalam_test
 
 final class BackupMicrophoneTests: XCTestCase {
     @MainActor
-    func testControlRuntimeDoesNotOwnASparePool() {
+    func testStartupTimeoutTransfersActualUIDAndRetryWithoutChangingPriority() async throws {
+        let devices = ["preferred", "alternate"].enumerated().map { i, uid in
+            MicrophoneDeviceDescriptor(uid: uid, name: uid, deviceID: UInt32(i + 1), isAvailable: true, channelCount: 2)
+        }
         let runtime = DictationRuntime()
-        XCTAssertFalse(Mirror(reflecting: runtime).children.contains { $0.value is WarmEnginePool })
+        _ = runtime.beginSyntheticRecordingForTesting()
+        let alternate = AudioRecorder()
+        alternate.beginCollectingForTesting()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800))
+        buffer.frameLength = 800
+        buffer.floatChannelData![0].update(repeating: 0.25, count: 800)
+        XCTAssertTrue(alternate.process(buffer: buffer))
+        let blocked = ControlledAudioStart()
+        let capture = Task { @MainActor in
+            await BackupMicrophone.startCapture(primary: AudioRecorder(), device: 1, alternate: 2,
+                deadline: .now + .seconds(10), primaryOperations: blocked.operations,
+                makeBackup: { BackupMicrophone(synthetic: alternate) }) { source in
+                let result = runtime.adoptBackupForTesting(source, devices: devices)
+                XCTAssertEqual(result.actual, "alternate")
+                XCTAssertEqual(result.stalled, "preferred")
+                XCTAssertEqual(result.next, "preferred")
+                return true
+            }
+        }
+        await fulfillment(of: [blocked.entered], timeout: 2)
+        blocked.fireDeadline()
+        let result = await capture.value
+        blocked.release.signal()
+        await fulfillment(of: [blocked.cleaned], timeout: 2)
+        XCTAssertEqual(result.0, .started)
+        await runtime.stopSyntheticRecordingForTesting()?.value
+    }
+
+    @MainActor
+    func testLiveBackupReceivesPostRollWhenPrimaryHasNoCallbacksOrIsSilent() async throws {
+        for silent in [false, true] {
+            let runtime = DictationRuntime()
+            let backup = AudioRecorder()
+            backup.beginCollectingForTesting()
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000))
+            buffer.frameLength = 8000
+            buffer.floatChannelData![0].update(repeating: 0.15, count: 8000)
+            XCTAssertTrue(backup.process(buffer: buffer))
+            buffer.floatChannelData![0].update(repeating: 0, count: 8000)
+            _ = runtime.beginSyntheticRecordingForTesting(backup: backup)
+            if silent { runtime.feedSyntheticBufferForTesting(buffer) }
+            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(elapsedMs: 500))
+            await work.value
+            XCTAssertNotEqual(backup.lastPostRollDiagnostics, .empty)
+        }
+    }
+
+    @MainActor
+    func testDeviceInputStopIsIdempotentAndClearsState() throws {
+        let input = try DeviceInput(exchange: AudioCaptureExchange(), timing: SessionTimingMarks())
+        input.stop()
+        input.stop()
+        XCTAssertFalse(input.running)
+        XCTAssertNil(input.currentDevice)
+        XCTAssertFalse(input.suspend())
+    }
+
+    @MainActor
+    func testBackupMicrophoneFinishAndDiscardStopFakeInputOffMainActor() async throws {
+        for useFinish in [false, true] {
+            let stopExpectation = expectation(description: "stop called for useFinish=\(useFinish)")
+            let fake = FakeLocalMicrophone(device: 42, onStop: { stopExpectation.fulfill() })
+            let recorder = AudioRecorder(
+                makeInput: { _, _ in fake },
+                microphoneAuthorization: { .authorized },
+                transportTag: { _ in "builtin" }
+            )
+            let outcome = await recorder.startCollectingBounded(
+                deadline: .now + .seconds(2),
+                isolatedDevice: 42,
+                commit: { true }
+            )
+            XCTAssertEqual(outcome, .started)
+            let backup = BackupMicrophone(synthetic: recorder)
+            if useFinish {
+                _ = backup.finish()
+            } else {
+                backup.discard()
+            }
+            await fulfillment(of: [stopExpectation], timeout: 2.0)
+            let snapshot = fake.snapshot()
+            XCTAssertEqual(snapshot.stopCount, 1)
+            XCTAssertEqual(snapshot.suspendCount, 0)
+            XCTAssertEqual(snapshot.stopWasOnMainThread, [false])
+        }
     }
 
     @MainActor
@@ -203,8 +294,10 @@ extension BackupMicrophoneTests {
         XCTAssertNil(recorder.stalledPrimaryUID)
         recorder.recordHybridCoverage(uid: "A", expectedMs: 1000)
         XCTAssertEqual(recorder.stalledPrimaryUID, "A")
-        recorder.recordHybridCoverage(uid: "A", expectedMs: 500)
+        recorder.recordHybridCoverage(uid: nil, expectedMs: 500)
         XCTAssertEqual(recorder.stalledPrimaryUID, "A")
+        recorder.recordHybridCoverage(uid: "A", expectedMs: 500)
+        XCTAssertNil(recorder.stalledPrimaryUID)
         recorder.recordHybridCoverage(uid: "B", expectedMs: 500)
         XCTAssertNil(recorder.stalledPrimaryUID)
     }
@@ -336,5 +429,59 @@ extension BackupMicrophoneTests {
             }
         }
         XCTAssertEqual(visited.count, 239)
+    }
+}
+
+private final class FakeLocalMicrophone: LocalMicrophone, @unchecked Sendable {
+    struct Snapshot: Equatable {
+        var stopCount: Int
+        var suspendCount: Int
+        var stopWasOnMainThread: [Bool]
+    }
+
+    private let device: AudioDeviceID
+    private let onStop: @Sendable () -> Void
+    private let lock = OSAllocatedUnfairLock(initialState: (running: false, stopCount: 0, suspendCount: 0, stopWasOnMainThread: [Bool]()))
+
+    init(device: AudioDeviceID, onStop: @escaping @Sendable () -> Void = {}) {
+        self.device = device
+        self.onStop = onStop
+    }
+
+    var currentDevice: AudioDeviceID? { device }
+    var running: Bool { lock.withLock { $0.running } }
+
+    func prepare(device: AudioDeviceID) throws {}
+    func matches(_ device: AudioDeviceID) -> Bool { self.device == device }
+    func start(cancelled: () -> Bool) throws {
+        guard !cancelled() else { throw CancellationError() }
+        lock.withLock { $0.running = true }
+    }
+    func suspend() -> Bool {
+        lock.withLock {
+            $0.suspendCount += 1
+            $0.running = false
+        }
+        return true
+    }
+    func stop() {
+        let isMain = Thread.isMainThread
+        let shouldFulfill = lock.withLock { state -> Bool in
+            state.stopCount += 1
+            state.stopWasOnMainThread.append(isMain)
+            state.running = false
+            return state.stopCount == 1
+        }
+        if shouldFulfill { onStop() }
+    }
+
+    func snapshot() -> Snapshot {
+        lock.withLock {
+            Snapshot(
+                stopCount: $0.stopCount,
+                suspendCount: $0.suspendCount,
+                stopWasOnMainThread: $0.stopWasOnMainThread
+            )
+        }
     }
 }

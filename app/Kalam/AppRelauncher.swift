@@ -24,7 +24,7 @@ enum AppRelauncher {
         var launchNewInstance: @Sendable (URL, @escaping @Sendable (NSError?) -> Void) -> Void
         /// Orderly termination of the current instance.
         var terminate: @Sendable () -> Void
-        var prepareForLaunch: @MainActor @Sendable () -> Void = {}
+        var prepareForLaunch: @MainActor @Sendable () -> Bool = { true }
     }
 
     private static let logger = Logger(subsystem: "singhkays.Kalam", category: "AppRelauncher")
@@ -55,7 +55,11 @@ enum AppRelauncher {
         strategy: Strategy = AppRelauncher.live,
         onLaunchFailure: @escaping @MainActor () -> Void = {}
     ) {
-        strategy.prepareForLaunch()
+        guard strategy.prepareForLaunch() else {
+            logger.error("Relaunch cancelled because dictionary changes could not be saved")
+            onLaunchFailure()
+            return
+        }
         let bundleURL = Bundle.main.bundleURL
         strategy.launchNewInstance(bundleURL) { error in
             // NSWorkspace does not document the completion thread; hop to

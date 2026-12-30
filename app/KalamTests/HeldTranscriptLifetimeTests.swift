@@ -4,6 +4,149 @@ import XCTest
 
 @MainActor
 final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testVaultRejectsLateParkingAfterSleepEvenAfterAnotherSessionStarts() {
+        let center = NotificationCenter()
+        let vault = HeldTranscriptVault(distributed: center, workspace: center)
+        let before = vault.securityEpoch
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        let current = PasteService.HeldTranscript(session: UUID(), text: "new", destination: nil)
+        XCTAssertTrue(vault.park(current, afterSecurityEpoch: vault.securityEpoch))
+        XCTAssertFalse(vault.park(.init(session: UUID(), text: "late", destination: nil), afterSecurityEpoch: before))
+        XCTAssertEqual(vault.heldTranscript?.session, current.session)
+    }
+
+    func testRevokedSessionCannotDeliverFromUncancelledCallback() async {
+        let center = NotificationCenter()
+        var posts = 0
+        let runtime = DictationRuntime(paster: makeRecordingPaster { _ in posts += 1 },
+            distributedNotificationCenter: center, workspaceNotificationCenter: center,
+            defaults: makeDefaults(escapeCancels: true))
+        let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        let revoked = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: revoked, destination: dest))
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        await runtime.deliverTranscriptForTesting("fixture", session: revoked, destination: dest)
+        XCTAssertEqual(posts, 0)
+        let next = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("next", session: next, destination: dest))
+        await runtime.deliverTranscriptForTesting("next", session: next, destination: dest)
+        XCTAssertEqual(posts, 1)
+        XCTAssertFalse(runtime.hasHeldTranscript)
+    }
+
+
+    func testLockDuringClipboardCommitCancelsPostAndRespectsNewClipboardOwner() async throws {
+        for replaced in [true, false] {
+            let board = NSPasteboard(name: .init("LockTests.\(UUID().uuidString)"))
+            defer { board.releaseGlobally() }
+            board.clearContents()
+            board.setString("prior", forType: .string)
+            var resume: CheckedContinuation<Void, Never>?
+            var s = PasteService.PasteStrategies()
+            s.pasteboard = board
+            s.frontmostPID = { 42 }
+            s.isProcessTrusted = { true }
+            s.isSecureEventInputEnabled = { false }
+            s.secureInputOwnerPID = { nil }
+            s.activeModifierFlags = { [] }
+            s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "partial AX")) }
+            s.postUnicodeText = { _ in false }
+            s.postCmdV = { _ in XCTFail("Posted after lock"); return true }
+            s.afterClipboardWrite = { await withCheckedContinuation { resume = $0 } }
+            let center = NotificationCenter()
+            let runtime = DictationRuntime(paster: PasteService(strategies: s), distributedNotificationCenter: center,
+                workspaceNotificationCenter: center, defaults: makeDefaults(escapeCancels: true))
+            let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+            let id = runtime.beginDictationForTesting(phase: .transcribing)
+            XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: id, destination: dest))
+            let task = Task { @MainActor in
+                await runtime.deliverTranscriptForTesting("fixture", session: id, destination: dest)
+            }
+            runtime.setDictationWorkForTesting(session: id, transcription: task)
+            try await waitUntil { resume != nil }
+            XCTAssertEqual(board.string(forType: .string), "fixture")
+            center.post(name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName, object: nil)
+            if replaced {
+                board.clearContents()
+                board.setString("new", forType: .string)
+            }
+            try XCTUnwrap(resume).resume()
+            await task.value
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertNil(runtime.dictationStateForTesting.phase)
+            XCTAssertFalse(runtime.hasHeldTranscript)
+            XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+            XCTAssertEqual(board.string(forType: .string), replaced ? "new" : "prior")
+        }
+    }
+
+
+    func testSecurityBoundaryDiscardsInsertingAndLateResults() async throws {
+        for name in [SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
+                     NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            for success in [true, false] {
+                let center = NotificationCenter()
+                let runtime = DictationRuntime(paster: makeFailingPaster(), distributedNotificationCenter: center,
+                    workspaceNotificationCenter: center, defaults: makeDefaults(escapeCancels: true))
+                let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+                let id = runtime.beginDictationForTesting(phase: .transcribing)
+                XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: id, destination: dest))
+                var resume: CheckedContinuation<Void, Never>?
+                let work = Task { @MainActor in
+                    await withCheckedContinuation { resume = $0 }
+                    if success {
+                        _ = runtime.acceptTranscribedText("late", session: id, destination: dest)
+                    } else {
+                        await runtime.deliverTranscriptForTesting("fixture", session: id, destination: dest)
+                    }
+                }
+                runtime.setDictationWorkForTesting(session: id, transcription: work)
+                try await waitUntil { resume != nil }
+                let gate = try XCTUnwrap(resume)
+                center.post(name: name, object: nil)
+                XCTAssertTrue(work.isCancelled, name.rawValue)
+                XCTAssertNil(runtime.dictationStateForTesting.phase)
+                gate.resume()
+                await work.value
+                let next = runtime.beginDictationForTesting(phase: .transcribing)
+                XCTAssertTrue(runtime.acceptTranscribedText("next", session: next, destination: dest))
+                XCTAssertFalse(runtime.hasHeldTranscript)
+                XCTAssertFalse(runtime.hasPendingPreservationForTesting)
+                XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+            }
+        }
+    }
+
+    func testCompletedOldRetryCannotClearNewRetry() async throws {
+        var gates: [CheckedContinuation<Bool, Never>] = []
+        let waiter = AppActivationWaiter(environment: .init(frontmostPID: { 999 },
+            activateApplication: { _ in await withCheckedContinuation { gates.append($0) } },
+            observeDidActivate: { _ in .init(raw: NSObject()) }, removeObserver: { _ in }, timeout: .seconds(30)))
+        let runtime = DictationRuntime(paster: makeFailingPaster(), activationWaiter: waiter)
+        let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        func start() throws -> Task<Void, Never> {
+            runtime.recordHeldTranscriptForTesting(.init(session: UUID(), text: "sample", destination: dest))
+            runtime.pasteHeldTranscript()
+            return try XCTUnwrap(runtime.heldDeliveryForTesting)
+        }
+        let a = try start()
+        try await waitUntil { gates.count == 1 }
+        let first = try XCTUnwrap(gates.first)
+        let b = try start()
+        first.resume(returning: false)
+        await a.value
+        try await waitUntil { gates.count == 2 }
+        XCTAssertEqual(runtime.heldDeliveryForTesting, b)
+        runtime.pasteHeldTranscript()
+        XCTAssertEqual(runtime.heldDeliveryForTesting, b)
+        runtime.discardHeldTranscript()
+        XCTAssertTrue(b.isCancelled)
+        for gate in gates.dropFirst() { gate.resume(returning: false) }
+        await b.value
+        XCTAssertEqual(gates.count, 2)
+    }
+
     func testInactivityTimeoutExpiryClearsHeldTextAndRecoveryState() async throws {
         let distributedCenter = NotificationCenter()
         let workspaceCenter = NotificationCenter()

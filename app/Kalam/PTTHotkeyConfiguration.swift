@@ -363,6 +363,10 @@ struct PTTHotkeyConfiguration: Equatable {
         }
     }
 
+    var isUnset: Bool {
+        customChord == nil && keyCombination == .notSpecified
+    }
+
     var resolvedChord: KeyChord? {
         if let custom = customChord { return custom }
         guard keyCombination != .notSpecified,
@@ -386,6 +390,9 @@ struct PTTHotkeyConfiguration: Equatable {
         if let custom = c.customChord {
             return custom.displayVerbose
         }
+        if c.isUnset {
+            return KeyCombination.notSpecified.displayName
+        }
         if c.keyCombination != .notSpecified {
             return c.keyCombination.displayName
         }
@@ -399,35 +406,24 @@ struct PTTHotkeyConfiguration: Equatable {
         return parts.joined(separator: " ")
     }
 
+    private static func legacyModifiers(from value: Any?) -> NSEvent.ModifierFlags? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let raw = UInt(exactly: number) else { return nil }
+        let flags = NSEvent.ModifierFlags(rawValue: raw)
+        return flags.isSubset(of: [.command, .shift, .option, .control]) ? flags : nil
+    }
+
     static func load(from defaults: UserDefaults = .standard) -> PTTHotkeyConfiguration {
         // Load activation mode
         let activationModeRaw = defaults.string(forKey: userDefaultsActivationModeKey)
         let activationMode = activationModeRaw.flatMap(PTTActivationMode.init(rawValue:)) ?? Self.defaults.activationMode
         
-        // Load key combination
-        let keyComboRaw = defaults.string(forKey: userDefaultsKeyCombinationKey)
-        let keyCombo = keyComboRaw.flatMap(KeyCombination.init(rawValue:))
-        
-        // Load legacy key
-        let keyRaw = defaults.string(forKey: userDefaultsKeyKey)
-        let key = keyRaw.flatMap(PTTHotkeyKey.init(rawValue:)) ?? Self.defaults.key
-        
-        // Load legacy modifiers
-        let mask: UInt
-        if let storedMask = defaults.object(forKey: userDefaultsModifiersKey) as? NSNumber {
-            mask = storedMask.uintValue
-        } else {
-            mask = Self.defaults.modifierFlags.rawValue
-        }
-        let flags = NSEvent.ModifierFlags(rawValue: mask)
-        
-        let inferredCombo = keyCombo ?? KeyCombination.from(
-            key: key,
-            command: flags.contains(.command),
-            shift: flags.contains(.shift),
-            option: flags.contains(.option),
-            control: flags.contains(.control)
-        )
+        let storedCombo = defaults.object(forKey: userDefaultsKeyCombinationKey)
+        let storedKey = defaults.object(forKey: userDefaultsKeyKey)
+        let storedModifiers = defaults.object(forKey: userDefaultsModifiersKey)
+        let legacyKey = (storedKey as? String).flatMap(PTTHotkeyKey.init(rawValue:))
+        let legacyFlags = legacyModifiers(from: storedModifiers)
 
         // settings redesign: custom captured chord (additive keys — absent = preset-only).
         var customChord: KeyChord?
@@ -446,10 +442,31 @@ struct PTTHotkeyConfiguration: Equatable {
             )
         }
 
+        // Only infer a shortcut from a complete legacy pair. Missing fields must
+        // never borrow Space or Option from the fresh-install default.
+        let combination: KeyCombination
+        if let storedCombo {
+            combination = (storedCombo as? String).flatMap(KeyCombination.init(rawValue:)) ?? .notSpecified
+        } else if let legacyKey, let legacyFlags {
+            combination = KeyCombination.from(
+                key: legacyKey,
+                command: legacyFlags.contains(.command),
+                shift: legacyFlags.contains(.shift),
+                option: legacyFlags.contains(.option),
+                control: legacyFlags.contains(.control)
+            )
+            if combination == .notSpecified, customChord == nil {
+                customChord = KeyChordFormatter.chord(key: legacyKey, modifiers: legacyFlags)
+            }
+        } else {
+            combination = storedKey == nil && storedModifiers == nil ? Self.defaults.keyCombination : .notSpecified
+        }
+
+        let flags = legacyFlags ?? Self.defaults.modifierFlags
         let loaded = PTTHotkeyConfiguration(
             activationMode: activationMode,
-            keyCombination: inferredCombo,
-            key: key,
+            keyCombination: combination,
+            key: legacyKey ?? Self.defaults.key,
             command: flags.contains(.command),
             shift: flags.contains(.shift),
             option: flags.contains(.option),

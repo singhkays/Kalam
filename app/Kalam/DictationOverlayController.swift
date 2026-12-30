@@ -83,7 +83,6 @@ final class DictationOverlayController {
     private let fadeDuration: TimeInterval = 0.18
     /// Near-instant appearance for recording states; the general fade stays for
     /// transcribing/success/info/error transitions.
-    private let recordingFadeDuration: TimeInterval = 0.06
     private let compactWindowSize = NSSize(width: Metrics.overlayWidth, height: Metrics.compactHeight)
     private let recordingWindowSize = NSSize(width: Metrics.overlayWidth, height: Metrics.recordingHeight)
     private var currentWindowSize = NSSize(width: Metrics.overlayWidth, height: Metrics.compactHeight)
@@ -116,6 +115,7 @@ final class DictationOverlayController {
     }
 
     var presentationStateForTesting: IndicatorPresentationState { presentationState }
+    var windowAlphaForTesting: CGFloat? { window?.alphaValue }
     var isWindowVisibleForTesting: Bool { window?.isVisible ?? false }
     var isShowingHeldTranscriptForTesting: Bool { isPresentingHeldTranscript }
     var placementScreenForTesting: PlacementScreen? { placementScreen }
@@ -267,10 +267,8 @@ final class DictationOverlayController {
         // during the fade, then reset presentationState to `.idle` when the
         // window orders out so retained NSHostingView surfaces cannot leak
         // CVDisplayLink / repeatForever CPU work at idle.
-        // placementScreen is deliberately PERSISTED across sessions: nil-ing it
-        // here forced every session start to re-walk AX for placement before the
-        // capsule could show. refinePlacementIfMoved corrects it if the user
-        // moved to another screen mid-session.
+        // Next show uses a local fallback and refines placement asynchronously.
+        placementScreen = nil
         presentationState.pauseAnimations()
         guard let w = window, w.isVisible else {
             window?.alphaValue = 0.0
@@ -281,12 +279,17 @@ final class DictationOverlayController {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = fadeDuration
             w.animator().alphaValue = 0.0
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.visibilityGeneration == hideGeneration else { return }
-                w.orderOut(nil)
-                self.presentationState.resetToIdle()
-            }
+        }
+        // AppKit can defer animation completions when the display is asleep.
+        // Use the same deadline for cleanup even when no frames are presented.
+        let deadline = ContinuousClock.now + .secondsInterval(fadeDuration)
+        stateTask = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) }
+            catch { return }
+            guard let self, self.visibilityGeneration == hideGeneration else { return }
+            self.window?.orderOut(nil)
+            self.presentationState.resetToIdle()
+            self.stateTask = nil
         }
     }
 
@@ -368,12 +371,9 @@ final class DictationOverlayController {
         // Log geometry at INFO for local troubleshooting of a stuck overlay.
         let f = w.frame
         indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
-        let presentDuration = showsWaveform ? recordingFadeDuration : fadeDuration
-        if !instant {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = presentDuration
-                w.animator().alphaValue = 1.0
-            }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = instant ? 0 : fadeDuration
+            w.animator().alphaValue = 1.0
         }
         if let autoHideAfter {
             stateTask = Task { [weak self] in
@@ -618,8 +618,10 @@ final class DictationOverlayController {
 
     // MARK: Focus helpers
 
-    private func flipAXRect(_ rect: CGRect) -> CGRect {
-        let primaryScreenHeight = mainScreenProvider()?.frame.height ?? screensProvider().first?.frame.height ?? 0
+    func flipAXRect(_ rect: CGRect) -> CGRect {
+        let screens = screensProvider()
+        let primaryScreenHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? screens.first?.frame.height ?? mainScreenProvider()?.frame.height ?? 0
         return CGRect(
             x: rect.minX,
             y: primaryScreenHeight - rect.maxY,

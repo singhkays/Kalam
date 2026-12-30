@@ -171,8 +171,14 @@ enum MicrophoneDeviceService {
     static func mergedPriorityList(
         config: MicrophonePriorityConfiguration,
         liveTransportTagsByUID: [String: String]? = nil,
-        available: [MicrophoneDeviceDescriptor] = availableInputDevices()
+        available: [MicrophoneDeviceDescriptor] = availableInputDevices(),
+        defaultInput: () -> UInt32 = { AudioDeviceDebug.defaultInputDeviceID().0 }
     ) -> [MicrophoneDeviceDescriptor] {
+        if config.priorityUIDs.isEmpty {
+            let id = defaultInput()
+            guard let first = available.first(where: { $0.deviceID == id }) else { return available }
+            return [first] + available.filter { $0.uid != first.uid }
+        }
         let availableByUID = Dictionary(uniqueKeysWithValues: available.map { ($0.uid, $0) })
 
         // Presence sweep runs ONLY when some priority UID fell out of the live
@@ -237,15 +243,24 @@ enum MicrophoneDeviceService {
         return result
     }
 
-    static func normalize(config: MicrophonePriorityConfiguration) -> MicrophonePriorityConfiguration {
-        let merged = mergedPriorityList(config: config)
+    static func setupInputUID(
+        config: MicrophonePriorityConfiguration = .load(),
+        available: [MicrophoneDeviceDescriptor] = availableInputDevices(),
+        defaultInput: () -> UInt32 = { AudioDeviceDebug.defaultInputDeviceID().0 }
+    ) -> String? {
+        mergedPriorityList(config: config, available: available, defaultInput: defaultInput)
+            .first(where: \.isAvailable)?.uid
+    }
+
+    static func normalize(config: MicrophonePriorityConfiguration, available: [MicrophoneDeviceDescriptor] = availableInputDevices()) -> MicrophonePriorityConfiguration {
+        let merged = mergedPriorityList(config: config, available: available)
         let allowedUIDs = Set(merged.map(\.uid))
         var names = config.knownDeviceNames.filter { allowedUIDs.contains($0.key) }
         for device in merged where device.isAvailable {
             names[device.uid] = device.name
         }
         return MicrophonePriorityConfiguration(
-            priorityUIDs: merged.map(\.uid),
+            priorityUIDs: config.priorityUIDs.isEmpty ? [] : merged.map(\.uid),
             knownDeviceNames: names
         )
     }
@@ -637,7 +652,9 @@ enum AudioDeviceDebug {
     private static let enumerationLogLock = NSLock()
 
     static func isLikelyVirtualOrAggregate(uid: String, name: String?, transportType: UInt32?) -> Bool {
-        if transportType == kAudioDeviceTransportTypeAggregate || transportType == kAudioDeviceTransportTypeVirtual {
+        if transportType == kAudioDeviceTransportTypeAggregate ||
+            transportType == kAudioDeviceTransportTypeAutoAggregate ||
+            transportType == kAudioDeviceTransportTypeVirtual {
             return true
         }
 
@@ -687,13 +704,10 @@ enum AudioDeviceDebug {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var size: UInt32 = 0
-        var status = AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size)
-        guard status == noErr else { throw error(status) }
-        let value = UnsafeMutablePointer<CFString?>.allocate(capacity: 1)
-        defer { value.deallocate() }
-        status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, value)
-        guard status == noErr, let cf = value.pointee else { throw error(status) }
+        var raw: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &raw)
+        guard status == noErr, let cf = raw?.takeRetainedValue() else { throw error(status) }
         return cf as String
     }
     
@@ -718,6 +732,26 @@ enum AudioDeviceDebug {
         (try? getChannelCount(deviceID, scope: kAudioDevicePropertyScopeOutput)) ?? 0
     }
 
+    static func totalChannelCount(in bufferListPointer: UnsafeMutablePointer<AudioBufferList>, byteCount: Int) -> UInt32 {
+        guard byteCount >= MemoryLayout<UInt32>.size,
+              let buffersOffset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else {
+            return 0
+        }
+        let declaredBuffers = Int(bufferListPointer.pointee.mNumberBuffers)
+        guard declaredBuffers > 0 else { return 0 }
+        let (bufferBytes, mulOverflow) = declaredBuffers.multipliedReportingOverflow(by: MemoryLayout<AudioBuffer>.stride)
+        let (requiredBytes, addOverflow) = buffersOffset.addingReportingOverflow(bufferBytes)
+        guard !mulOverflow, !addOverflow, byteCount >= requiredBytes else {
+            return 0
+        }
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferListPointer)
+        var count: UInt32 = 0
+        for buffer in buffers {
+            count += buffer.mNumberChannels
+        }
+        return count
+    }
+
     private static func getChannelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) throws -> UInt32 {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
@@ -727,8 +761,10 @@ enum AudioDeviceDebug {
         var size: UInt32 = 0
         var status = AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size)
         guard status == noErr else { throw error(status) }
+        guard Int(size) >= MemoryLayout<UInt32>.size else { return 0 }
 
-        let ablPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        let allocationBytes = max(Int(size), MemoryLayout<AudioBufferList>.size)
+        let ablPtr = UnsafeMutableRawPointer.allocate(byteCount: allocationBytes, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { ablPtr.deallocate() }
 
         status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, ablPtr)
@@ -742,17 +778,7 @@ enum AudioDeviceDebug {
             throw error(status)
         }
 
-        let abl = ablPtr.bindMemory(to: AudioBufferList.self, capacity: 1).pointee
-        var count: UInt32 = 0
-
-        withUnsafePointer(to: abl) { ptr in
-            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: ptr))
-            for i in 0 ..< buffers.count {
-                count += buffers[i].mNumberChannels
-            }
-        }
-
-        return count
+        return totalChannelCount(in: ablPtr.bindMemory(to: AudioBufferList.self, capacity: 1), byteCount: Int(size))
     }
 
     private static func getInputStreamTerminalTypes(_ deviceID: AudioDeviceID) -> [UInt32] {

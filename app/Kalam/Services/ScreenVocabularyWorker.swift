@@ -82,7 +82,7 @@ actor ScreenVocabularyWorker {
         }
         var systemFocusedElement: @Sendable (pid_t) -> AXElementToken? = { expectedPID in
             let systemWide = AXUIElementCreateSystemWide()
-            _ = AXUIElementSetMessagingTimeout(systemWide, ScreenVocabularyWorker.perMessageTimeoutSeconds)
+            _ = AXBoundary.applyTimeout(to: systemWide, seconds: ScreenVocabularyWorker.perMessageTimeoutSeconds)
             guard let element = ScreenVocabularyWorker.elementAttribute(kAXFocusedUIElementAttribute, of: systemWide) else {
                 return nil
             }
@@ -108,15 +108,17 @@ actor ScreenVocabularyWorker {
             ScreenVocabularyWorker.elementsAttribute(kAXWindowsAttribute, of: appToken.element)
                 .map(AXElementToken.init)
         }
-        var elementParent: @Sendable (AXElementToken) -> AXElementToken? = { token in
-            ScreenVocabularyWorker.elementAttribute(kAXParentAttribute, of: token.element)
-                .map(AXElementToken.init)
+        var elementParent: @Sendable (AXElementToken) throws -> AXElementToken? = { token in
+            guard let value = try AccessibilityWorker.optionalAttribute(kAXParentAttribute, of: token.element)
+            else { return nil }
+            guard CFGetTypeID(value) == AXUIElementGetTypeID() else { throw CocoaError(.coderInvalidValue) }
+            return AXElementToken(value as! AXUIElement)
         }
         var elementRole: @Sendable (AXElementToken) -> String? = { token in
             AccessibilityWorker.stringAttribute(kAXRoleAttribute, of: token.element)
         }
-        var elementSubrole: @Sendable (AXElementToken) -> String? = { token in
-            AccessibilityWorker.stringAttribute(kAXSubroleAttribute, of: token.element)
+        var elementSubrole: @Sendable (AXElementToken) throws -> String? = { token in
+            try AccessibilityWorker.optionalSubrole(of: token.element)
         }
         var elementStringAttribute: @Sendable (AXElementToken, String) -> String? = { token, attribute in
             ScreenVocabularyWorker.stringOrURLAttribute(attribute, of: token.element)
@@ -125,7 +127,7 @@ actor ScreenVocabularyWorker {
             ScreenVocabularyWorker.childrenAttribute(of: token.element).map(AXElementToken.init)
         }
         var setMessagingTimeout: @Sendable (AXElementToken, Float) -> Void = { token, seconds in
-            _ = AXUIElementSetMessagingTimeout(token.element, seconds)
+            _ = AXBoundary.applyTimeout(to: token.element, seconds: seconds)
         }
 
         init() {}
@@ -237,12 +239,35 @@ actor ScreenVocabularyWorker {
         if focused == nil && hasBudget() {
             focused = backend.systemFocusedElement(appSnapshot.pid)
         }
+        func safeRole(_ token: AXElementToken) -> String? {
+            guard hasBudget() else { return nil }
+            backend.setMessagingTimeout(token, Self.perMessageTimeoutSeconds)
+            guard let role = backend.elementRole(token), hasBudget() else { return nil }
+            do {
+                let subrole = try backend.elementSubrole(token)
+                return Self.isSecure(role: role, subrole: subrole) ? nil : role
+            } catch { return nil }
+        }
+
+        // Validate the chain before touching window metadata, values or siblings.
+        var ancestors: [AXElementToken] = []
         if let focused {
-            backend.setMessagingTimeout(focused, Self.perMessageTimeoutSeconds)
-            let focusedRole = backend.elementRole(focused)
-            let focusedSubrole = backend.elementSubrole(focused)
-            if Self.isSecure(role: focusedRole, subrole: focusedSubrole) {
-                return finish(nil, status: .secureFocused, focusedCount: 1)
+            var current = focused
+            while true {
+                guard let role = safeRole(current), hasBudget() else {
+                    return finish(nil, status: .secureFocused, focusedCount: 1)
+                }
+                if role == kAXWindowRole || role == kAXApplicationRole { break }
+                do {
+                    guard let parent = try backend.elementParent(current) else { break }
+                    guard ancestors.count < Self.maxVisitedNodes, parent != focused, !ancestors.contains(parent) else {
+                        return finish(nil, status: .secureFocused, focusedCount: 1)
+                    }
+                    ancestors.append(parent)
+                    current = parent
+                } catch {
+                    return finish(nil, status: .secureFocused, focusedCount: 1)
+                }
             }
         }
         let focusedCount = focused == nil ? 0 : 1
@@ -286,7 +311,9 @@ actor ScreenVocabularyWorker {
         let windowCount = window == nil ? 0 : 1
 
         if let window {
-            backend.setMessagingTimeout(window, Self.perMessageTimeoutSeconds)
+            guard safeRole(window) != nil else {
+                return finish(nil, status: .secureFocused, focusedCount: focusedCount)
+            }
             // Read title first — most universally populated in Chrome/Electron/native apps.
             if hasBudget() {
                 windowTitle = backend.elementStringAttribute(window, kAXTitleAttribute as String)
@@ -312,21 +339,11 @@ actor ScreenVocabularyWorker {
 
             if let focused {
                 seenTokens.append(focused)
-                var currentAncestor: AXElementToken? = focused
-                for _ in 0..<Self.maxFocusedAncestorLevels {
-                    guard hasBudget(), let current = currentAncestor else { break }
-                    guard let parent = backend.elementParent(current) else { break }
-                    backend.setMessagingTimeout(parent, Self.perMessageTimeoutSeconds)
-                    let pRole = backend.elementRole(parent)
-                    let pSubrole = backend.elementSubrole(parent)
-                    if Self.isSecure(role: pRole, subrole: pSubrole) {
-                        break
-                    }
+                for parent in ancestors.prefix(Self.maxFocusedAncestorLevels) {
                     guard hasBudget() else { break }
                     for sibling in backend.elementChildren(parent).prefix(Self.maxVisitedNodes) {
                         Self.enqueueIfUnseen(sibling, depth: 1, queue: &queue, seenTokens: &seenTokens)
                     }
-                    currentAncestor = parent
                 }
             }
 
@@ -345,15 +362,7 @@ actor ScreenVocabularyWorker {
                 head += 1
                 visitedCount += 1
 
-                backend.setMessagingTimeout(node.token, Self.perMessageTimeoutSeconds)
-                let role = backend.elementRole(node.token)
-                let subrole = backend.elementSubrole(node.token)
-
-                // Prune secure subtrees completely — never read value, title, or children.
-                if Self.isSecure(role: role, subrole: subrole) {
-                    continue
-                }
-
+                guard let role = safeRole(node.token) else { continue }
                 guard hasBudget() else { break }
 
                 if Self.isTextBearingRole(role) {
@@ -431,7 +440,7 @@ actor ScreenVocabularyWorker {
     }
 
     private static func isTextBearingRole(_ role: String?) -> Bool {
-        guard let role else { return true }
+        guard let role else { return false }
         switch role {
         case kAXStaticTextRole as String,
              kAXTextFieldRole as String,

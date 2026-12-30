@@ -313,7 +313,7 @@ final class AudioPrepareDecisionTests: XCTestCase {
     }
 
     @MainActor
-    func testSinkAttachAndWarmPoolMatchHardwareInputFormatAcrossLiveDevices() throws {
+    func testSinkAttachAndInputOnlyRouteAcrossLiveDevices() throws {
         let devices = (try? AudioDeviceDebug.allInputDeviceInfos())?.filter { !$0.isVirtualLike && !$0.isHiddenLike } ?? []
         try XCTSkipIf(devices.isEmpty, "No live CoreAudio input devices available")
         try XCTSkipUnless(
@@ -321,37 +321,57 @@ final class AudioPrepareDecisionTests: XCTestCase {
             "Microphone permission not authorized in test host"
         )
 
-        // Test A: fresh warm graph + fresh recorder per device.
+        // Test A: fresh recorder per device.
         for device in devices {
-            let graph = try WarmEnginePool.defaultPreparedGraphFactory(for: device.uid)
-            let hwFormat = graph.engine.inputNode.inputFormat(forBus: 0)
-            XCTAssertEqual(graph.boundDeviceID, device.id, "Warm pool bound device mismatch for \(device.name)")
-            XCTAssertEqual(graph.converterInputSampleRate, hwFormat.sampleRate, "Warm pool converter rate mismatch for \(device.name)")
-            XCTAssertEqual(graph.converterInputChannelCount, hwFormat.channelCount, "Warm pool converter channel mismatch for \(device.name)")
-            XCTAssertEqual(graph.inputFormat?.sampleRate, hwFormat.sampleRate, "Warm pool recorded format mismatch for \(device.name)")
-
+            let route = MicrophoneRoute.select(
+                device: device.id,
+                transport: AudioTransportTag.label(forDeviceID: device.id),
+                voiceProcessing: false
+            )
             let recorder = AudioRecorder()
-            try recorder.prepare(preferredInputDeviceID: device.id)
-            XCTAssertTrue(recorder.attachSinkNodeForTesting(), "Expected sink attach to succeed for \(device.name)")
-            XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, device.id, "Recorder bound device mismatch for \(device.name)")
-            XCTAssertEqual(recorder.attachedSinkFormatForTesting?.sampleRate, hwFormat.sampleRate, "Recorder sink rate mismatch for \(device.name)")
-            XCTAssertEqual(recorder.attachedSinkFormatForTesting?.channelCount, hwFormat.channelCount, "Recorder sink channel mismatch for \(device.name)")
+            try recorder.prepareForTesting(preferredInputDeviceID: device.id)
+            if case .inputOnly(let expectedID) = route {
+                XCTAssertFalse(recorder.hasLegacyEngineForTesting, "Input-only route must not construct AVAudioEngine for \(device.name)")
+                XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, expectedID, "Recorder bound device mismatch for \(device.name)")
+            } else {
+                XCTAssertTrue(recorder.attachSinkNodeForTesting(), "Expected sink attach to succeed for \(device.name)")
+                XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, device.id, "Recorder bound device mismatch for \(device.name)")
+                let nominalRate = AudioDeviceDebug.nominalSampleRate(for: device.id)
+                if let nominalRate {
+                    XCTAssertEqual(
+                        recorder.attachedSinkFormatForTesting?.sampleRate ?? 0,
+                        nominalRate,
+                        accuracy: 1.0,
+                        "Recorder sink rate mismatch for \(device.name)"
+                    )
+                }
+            }
         }
 
         // Test B: switching across all available devices on a single AudioRecorder.
         if devices.count >= 2 {
             let switchingRecorder = AudioRecorder()
             for device in devices {
-                try switchingRecorder.prepare(preferredInputDeviceID: device.id)
-                XCTAssertTrue(switchingRecorder.attachSinkNodeForTesting(), "Expected sink attach to succeed after switching to \(device.name)")
-                let nominalRate = AudioDeviceDebug.nominalSampleRate(for: device.id)
-                if let nominalRate {
-                    XCTAssertEqual(
-                        switchingRecorder.attachedSinkFormatForTesting?.sampleRate ?? 0,
-                        nominalRate,
-                        accuracy: 1.0,
-                        "Switched sink rate must match hardware nominal rate for \(device.name)"
-                    )
+                let route = MicrophoneRoute.select(
+                    device: device.id,
+                    transport: AudioTransportTag.label(forDeviceID: device.id),
+                    voiceProcessing: false
+                )
+                try switchingRecorder.prepareForTesting(preferredInputDeviceID: device.id)
+                if case .inputOnly(let expectedID) = route {
+                    XCTAssertFalse(switchingRecorder.hasLegacyEngineForTesting, "Input-only switch must not leave AVAudioEngine allocated for \(device.name)")
+                    XCTAssertEqual(switchingRecorder.preparedBoundDeviceIDForTesting, expectedID, "Switched bound device mismatch for \(device.name)")
+                } else {
+                    XCTAssertTrue(switchingRecorder.attachSinkNodeForTesting(), "Expected sink attach to succeed after switching to \(device.name)")
+                    let nominalRate = AudioDeviceDebug.nominalSampleRate(for: device.id)
+                    if let nominalRate {
+                        XCTAssertEqual(
+                            switchingRecorder.attachedSinkFormatForTesting?.sampleRate ?? 0,
+                            nominalRate,
+                            accuracy: 1.0,
+                            "Switched sink rate must match hardware nominal rate for \(device.name)"
+                        )
+                    }
                 }
             }
         }

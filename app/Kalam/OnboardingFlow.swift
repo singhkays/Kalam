@@ -31,7 +31,11 @@ struct OnboardingConfiguration: Equatable {
     private static let hasConfirmedModelLocationKey = "internal.hasConfirmedModelLocation"
 
     static func load(from defaults: UserDefaults = .standard) -> OnboardingConfiguration {
-        OnboardingConfiguration(
+        if defaults.bool(forKey: "engine.hfCLIConfirmed") {
+            defaults.set(true, forKey: hasConfirmedHFCLIInstallKey)
+            defaults.removeObject(forKey: "engine.hfCLIConfirmed")
+        }
+        return OnboardingConfiguration(
             hasCompletedRequiredSetup: bool(
                 forKey: hasCompletedRequiredSetupKey,
                 defaults: defaults,
@@ -73,6 +77,7 @@ struct OnboardingConfiguration: Equatable {
         defaults.removeObject(forKey: hasAttemptedAccessibilitySetupKey)
         defaults.removeObject(forKey: hasPickedHotkeyKey)
         defaults.removeObject(forKey: hasConfirmedHFCLIInstallKey)
+        defaults.removeObject(forKey: "engine.hfCLIConfirmed")
         defaults.removeObject(forKey: hasConfirmedModelLocationKey)
     }
 
@@ -608,7 +613,7 @@ final class OnboardingFlowController: ObservableObject {
 
     @discardableResult
     func confirmHotkey() -> Bool {
-        guard snapshot.hasRegisteredHotkey else { return false }
+        guard snapshot.hasRegisteredHotkey, saveHotkeyConfiguration(loadHotkeyConfiguration()) else { return false }
         var config = loadOnboardingConfiguration()
         config.hasPickedHotkey = true
         saveOnboardingConfiguration(config)
@@ -680,7 +685,7 @@ final class OnboardingFlowController: ObservableObject {
         let bundleID = Bundle.main.bundleIdentifier ?? "singhkays.Kalam"
         logger.info("To fully reset system permissions, run tccutil reset Microphone \(bundleID, privacy: .public) and tccutil reset Accessibility \(bundleID, privacy: .public)")
 
-        refreshAction()
+        NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
     }
     #endif
 
@@ -696,10 +701,7 @@ final class OnboardingFlowController: ObservableObject {
         do {
             let config = try ModelSetupSupport.applyingModelLibraryFolder(folderURL, to: ModelsConfiguration.load())
             config.save()
-            // Single trigger: refreshAction runs refresh → prepare → refresh.
-            // Posting modelsConfigurationDidChange here too would double-fire
-            // the same path (the observer also calls prepareRuntimeIfPossible).
-            refreshAction()
+            NotificationCenter.default.post(name: .modelsConfigurationDidChange, object: nil)
         } catch {
             let alert = NSAlert(error: error)
             alert.messageText = "Unable to Use Folder"

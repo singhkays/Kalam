@@ -114,6 +114,18 @@ final class AppRelauncherTests: XCTestCase {
         XCTAssertEqual(registrar.active.count, 1)
         XCTAssertEqual(registration.activeConfiguration, saved.normalized())
         XCTAssertEqual(registration.configuration, saved.normalized())
+
+        XCTAssertTrue(registration.prepareForRelaunch())
+        let blocked = CustomDictionaryManager(storeURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathComponent("dictionary.json"),
+                                              scheduleSave: { _ in })
+        blocked.addEntry(DictionaryEntry(trigger: "t", replacement: "test"))
+        AppRelauncher.relaunch(strategy: .init(
+            launchNewInstance: { _, _ in XCTFail("Must abort before launch") },
+            terminate: { XCTFail("Must remain running") },
+            prepareForLaunch: { blocked.flushPendingSave() }
+        )) { registration.restoreAfterFailedRelaunch() }
+        XCTAssertEqual(registrar.active.count, 1)
     }
 
     func testPrivacySafeErrorSummaryOmitsPrivatePath() {

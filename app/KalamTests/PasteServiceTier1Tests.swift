@@ -9,6 +9,237 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testIdenticalSelectionConfirmedOnlyAfterCaretCollapses() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
+        var selection = NSRange(location: 0, length: 5)
+        s.getElementValue = { _ in "hello" }
+        s.getSelection = { _ in selection }
+        s.axSetSelectedText = { _, _ in
+            selection = NSRange(location: 5, length: 0)
+            return .success
+        }
+        try await PasteService(strategies: s).paste("hello", preferPid: 42, pidPostingEnabled: false)
+    }
+
+    func testCapturedTimeoutSurvivesActivationAndClipboardFallback() async throws {
+        let element = AXUIElementCreateSystemWide()
+        let board = isolatedPasteboard()
+        board.clearContents()
+        board.setString("prior", forType: .string)
+        let destination = PasteService.Destination(pid: 42, name: "App", isAlive: { true })
+        var s = axStrategies(element: element, pasteboard: board)
+        var pid: pid_t = 81
+        var probes = 0
+        var posts = 0
+        s.frontmostPID = { pid }
+        s.contentKind = { _ in probes += 1; return probes == 1 ? .uncertain : .native }
+        s.getSelection = { _ in XCTFail("Unexpected selection read"); return nil }
+        s.getElementValue = { _ in XCTFail("Unexpected value read"); return nil }
+        s.axSetSelectedText = { _, _ in XCTFail("Unexpected AX write"); return .failure }
+        s.postUnicodeText = { _ in false }
+        s.postCmdV = { _ in posts += 1; return false }
+        let service = PasteService(strategies: s)
+        do {
+            try await service.paste(into: element, text: "fixture", destination: destination)
+            XCTFail("Expected uncertain classification")
+        } catch PasteServiceError.uncertainContent {}
+        do {
+            try await service.pasteAfterActivation("fixture", destination: destination, expectedElement: element,
+                bringToFront: { _ in pid = 42; return true }, uncertainContent: true)
+            XCTFail("Expected all methods to decline")
+        } catch PasteServiceError.pasteExecutionFailed {}
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(board.string(forType: .string), "prior")
+    }
+
+
+    func testMultiKeyReleaseTimingAndCleanFloor() async throws {
+        // Last key up, time since PTT release, configured delay, expected sleep, posts.
+        for (release, age, configured, expected, posts) in [
+            (0, 700, 60, 0, 1), (0, 0, 60, 12, 1), (10, 0, 60, 12, 1),
+            (117, 700, 60, 120, 1), (240, 700, 60, 240, 1), (250, 700, 60, 250, 1),
+            (251, 700, 60, 250, 0), (299, 700, 320, 300, 1)
+        ] {
+            var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+            let start = ContinuousClock.now
+            var elapsed = 0
+            var count = 0
+            s.now = { start }
+            s.sleepMilliseconds = { elapsed += $0 }
+            s.activeModifierFlags = {
+                if elapsed < release / 2 { return [.maskControl, .maskCommand] }
+                return elapsed < release ? .maskControl : []
+            }
+            s.axSetSelectedText = { _, _ in .attributeUnsupported }
+            s.postUnicodeText = { _ in count += 1; return true }
+            let delay = PasteService.frontmostSettleDelayMs(target: .frontmost, configuredDelayMs: configured,
+                elapsedSinceKeyUpMs: age, activeModifierFlags: s.activeModifierFlags())
+            do {
+                try await PasteService(strategies: s).paste("sample", preferPid: 42, pidPostingEnabled: false,
+                    keyEventSettleDelayMs: delay, keyEventSettleElapsedMs: age)
+            } catch PasteServiceError.modifiersHeld { XCTAssertEqual(posts, 0) }
+            XCTAssertEqual(elapsed, expected, "Last release at \(release) ms")
+            XCTAssertEqual(count, posts)
+        }
+    }
+
+    func testModifierDuringClipboardWaitSuppressesBothPostsAndRestoresBoard() async throws {
+        let board = isolatedPasteboard()
+        board.clearContents()
+        board.setString("prior", forType: .string)
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+        var held = false
+        s.axSetSelectedText = { _, _ in .attributeUnsupported }
+        s.postUnicodeText = { _ in false }
+        s.postCmdVToPid = { _, _ in XCTFail("Unexpected PID post"); return false }
+        s.afterClipboardWrite = { held = true }
+        s.activeModifierFlags = { held ? .maskAlternate : [] }
+        do {
+            try await PasteService(strategies: s).paste("fixture", preferPid: 42, pidPostingEnabled: true)
+            XCTFail("Expected a hold")
+        } catch PasteServiceError.modifiersHeld {}
+        XCTAssertTrue(held)
+        XCTAssertEqual(board.string(forType: .string), "prior")
+    }
+
+
+    func testUncertainClassificationSkipsReadsAndRevalidatesField() async throws {
+        for safe in [true, false] {
+            let element = AXUIElementCreateSystemWide()
+            var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var classified = false
+            var posts = 0
+            s.activeModifierFlags = { [] }
+            s.contentKind = { _ in classified = true; return .uncertain }
+            s.getElementRole = { _ in classified && !safe ? nil : "AXTextArea" }
+            s.getElementValue = { _ in XCTFail("Read after timeout"); return nil }
+            s.getSelection = { _ in XCTFail("Selection after timeout"); return nil }
+            s.axSetSelectedText = { _, _ in XCTFail("Unexpected AX write"); return .failure }
+            s.postUnicodeText = { text in posts += 1; XCTAssertEqual(text, "Original."); return true }
+            do {
+                try await PasteService(strategies: s).paste("Original.")
+                XCTAssertTrue(safe)
+            } catch PasteServiceError.frontmostChanged { XCTAssertFalse(safe) }
+            XCTAssertEqual(posts, safe ? 1 : 0)
+        }
+    }
+
+    func testForcedPasteUsesSearchFormattingWithoutReadingFullValue() async throws {
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        s.forcePaste = { _ in true }
+        s.activeModifierFlags = { [] }
+        s.getElementSubrole = { _ in kAXSearchFieldSubrole }
+        s.getElementValue = { _ in XCTFail("Document read"); return nil }
+        s.axSetSelectedText = { _, _ in XCTFail("AX write"); return .failure }
+        s.postUnicodeText = { XCTAssertEqual($0, "Query"); return true }
+        try await PasteService(strategies: s).paste("Query.")
+    }
+
+    func testModifierHeldAcrossLongASRAndManualRetryBlocksPosts() async throws {
+        let delay = PasteService.frontmostSettleDelayMs(target: .frontmost, configuredDelayMs: 60,
+            elapsedSinceKeyUpMs: 700, activeModifierFlags: .maskCommand)
+        XCTAssertGreaterThanOrEqual(delay, 250)
+        for retry in [true, false] {
+            var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+            var posts = 0
+            var slept = 0
+            let start = ContinuousClock.now
+            s.now = { start }
+            s.activeModifierFlags = { .maskCommand }
+            s.sleepMilliseconds = { slept += $0 }
+            s.axSetSelectedText = { _, _ in .attributeUnsupported }
+            s.postUnicodeText = { _ in posts += 1; return true }
+            let service = PasteService(strategies: s)
+            do {
+                if retry {
+                    try await service.pasteAfterActivation("sample", destination: .init(pid: 42, name: "App", isAlive: { true }),
+                        bringToFront: { _ in true })
+                } else {
+                    try await service.paste("sample", preferPid: 42, pidPostingEnabled: false,
+                                            keyEventSettleDelayMs: delay, keyEventSettleElapsedMs: 700)
+                }
+                XCTFail("Must hold until release")
+            } catch PasteServiceError.modifiersHeld {}
+            XCTAssertEqual(posts, 0)
+            XCTAssertEqual(slept, 250)
+        }
+    }
+
+    func testNewModifierBetweenUnicodeBurstsPreventsReplay() async throws {
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        var posts = 0
+        s.activeModifierFlags = { posts > 0 ? .maskShift : [] }
+        s.sleepMilliseconds = { _ in }
+        s.axSetSelectedText = { _, _ in .attributeUnsupported }
+        s.postUnicodeText = nil
+        s.postUnicodeChunk = { _ in posts += 1; return true }
+        do {
+            try await PasteService(strategies: s).paste(String(repeating: "a", count: 70))
+            XCTFail("Expected interrupted delivery")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(posts, 1)
+    }
+
+    func testUnconfirmedSearchRetryUsesPrefixWithoutReadingDocument() async throws {
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
+        s.getElementSubrole = { _ in kAXSearchFieldSubrole }
+        s.getElementValue = { _ in XCTFail("Unexpected full document"); return nil }
+        s.getSelection = { _ in NSRange(location: 9, length: 0) }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, _ in "We should" }
+        s.accessibilityWorker = AccessibilityWorker(backend: backend)
+        s.activeModifierFlags = { [] }
+        s.axSetSelectedText = { _, _ in XCTFail("Unexpected retry write"); return .failure }
+        var posted: [String] = []
+        s.postUnicodeText = { posted.append($0); return true }
+        let held = PasteService.HeldTranscript(session: UUID(), text: "Ship it.",
+            destination: .init(pid: 42, name: "App", isAlive: { true }), holdReason: .deliveryUnconfirmed)
+        try await held.deliver(using: PasteService(strategies: s), bringToFront: { _ in true })
+        XCTAssertEqual(posted, [" ship it"])
+    }
+
+    func testSecureInputRefusesClipboardPrefetch() {
+        let board = isolatedPasteboard()
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        var s = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+        s.isSecureEventInputEnabled = { true }
+        XCTAssertNil(PasteService(strategies: s).prefetchClipboardSnapshotForNonAX(targetElement: nil, destinationPID: 42))
+        s.isSecureEventInputEnabled = { false }
+        s.secureInputOwnerPID = { 42 }
+        XCTAssertNil(PasteService(strategies: s).prefetchClipboardSnapshotForNonAX(targetElement: nil, destinationPID: 42))
+    }
+
+    func testDescendantFallbackRevalidatesBeforeFirstPost() async throws {
+        for change in ["none", "pid", "secure", "terminated"] {
+            let element = AXUIElementCreateSystemWide()
+            var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var changed = false
+            var posts = 0
+            s.activeModifierFlags = { [] }
+            s.frontmostPID = { changed && change == "pid" ? 43 : 42 }
+            s.isSecureEventInputEnabled = { changed && change == "secure" }
+            s.resolveFocusedElement = { _ in
+                .success(.init(element: element, appName: "Editor", strategy: "focused window descendant search"))
+            }
+            s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "no direct focus")) }
+            s.isElementFocused = { _ in changed = true; return true }
+            s.axSetSelectedText = { _, _ in .attributeUnsupported }
+            s.postUnicodeText = { _ in posts += 1; return true }
+            do {
+                try await PasteService(strategies: s).paste("hello", preferPid: 42, pidPostingEnabled: false,
+                    targetIsAlive: { !(changed && change == "terminated") }, expectedElement: element)
+                XCTAssertEqual(change, "none")
+            } catch PasteServiceError.frontmostChanged { XCTAssertEqual(change, "pid") }
+              catch PasteServiceError.secureInputActive { XCTAssertEqual(change, "secure") }
+              catch PasteServiceError.destinationUnavailable { XCTAssertEqual(change, "terminated") }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(posts, change == "none" ? 1 : 0, change)
+        }
+    }
+
     private func isolatedPasteboard() -> NSPasteboard {
         NSPasteboard(name: NSPasteboard.Name("Tier1Tests.\(UUID().uuidString)"))
     }
@@ -77,7 +308,7 @@ final class PasteServiceTier1Tests: XCTestCase {
 
     func testWebEditorWithEmptyValueAndZeroOffsetPreservesTranscription() async throws {
         var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
-        strategies.isWebContentElement = { _ in true }
+        strategies.contentKind = { _ in .web }
         strategies.getElementValue = { _ in "" }
         strategies.getSelection = { _ in NSRange(location: 0, length: 0) }
         var backend = AccessibilityWorker.Backend()
@@ -93,7 +324,7 @@ final class PasteServiceTier1Tests: XCTestCase {
 
     func testWebSearchUsesRangeWhenValueUnavailable() async throws {
         var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: isolatedPasteboard())
-        strategies.isWebContentElement = { _ in true }
+        strategies.contentKind = { _ in .web }
         strategies.getElementSubrole = { _ in kAXSearchFieldSubrole }
         strategies.getElementValue = { _ in nil }
         strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
@@ -330,7 +561,7 @@ final class PasteServiceTier1Tests: XCTestCase {
     }
 
     private func axStrategies(element: AXUIElement, pasteboard: NSPasteboard) -> PasteService.PasteStrategies {
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -361,7 +592,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         let startChange = pasteboard.changeCount
 
         let fakeElement = AXUIElementCreateSystemWide()
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("unicode must not be attempted on secure field"); return false }
         strategies.postCmdV = { _ in XCTFail("CmdV must not be posted on secure field"); return false }
@@ -395,7 +626,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         pasteboard.setString("user", forType: .string)
         let start = pasteboard.changeCount
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { true }
         strategies.secureInputOwnerPID = { nil }
@@ -418,7 +649,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         let start = pasteboard.changeCount
 
         let fakeElement = AXUIElementCreateSystemWide()
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("must not post unicode on PID mismatch"); return false }
         strategies.postCmdV = { _ in XCTFail("must not CmdV on PID mismatch"); return false }
@@ -450,7 +681,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         let start = pasteboard.changeCount
 
         let fakeElement = AXUIElementCreateSystemWide()
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in XCTFail("must not unicode after frontmost changed"); return false }
         strategies.postCmdV = { _ in XCTFail("must not CmdV after frontmost changed"); return false }
@@ -487,7 +718,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         var axSetCalls = 0
         var cmdVCalls = 0
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.postCmdV = { _ in cmdVCalls += 1; return true }
@@ -538,7 +769,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         let fakeElement = AXUIElementCreateSystemWide()
         var axSetCalls = 0
         var cmdVCalls = 0
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.postCmdV = { _ in cmdVCalls += 1; return true }
@@ -563,7 +794,7 @@ final class PasteServiceTier1Tests: XCTestCase {
     // Captured-element secure refusal
     func testCapturedElementSecureFieldThrows() async {
         let fakeElement = AXUIElementCreateSystemWide()
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.getElementRole = { _ in "AXTextField" }
         strategies.getElementSubrole = { _ in "AXSecureTextField" }
@@ -581,7 +812,7 @@ final class PasteServiceTier1Tests: XCTestCase {
     func testCapturedElementVerifiedSuccess() async throws {
         let fakeElement = AXUIElementCreateSystemWide()
         var setCalls = 0
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.getElementRole = { _ in "AXTextField" }
         strategies.isSecureEventInputEnabled = { false }
@@ -697,23 +928,23 @@ final class PasteServiceTier1Tests: XCTestCase {
             XCTAssertTrue(recordedSleeps.isEmpty)
         }
 
-        // 2. AX declines with modifier still held → sleeps full keyEventSettleDelayMs across slices
+        // 2. A permanently held key gets the release budget, then a retry.
         do {
             let element = AXUIElementCreateSystemWide()
             var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
             var recordedSleeps: [Int] = []
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
-            strategies.postUnicodeText = { _ in true }
+            let start = ContinuousClock.now
+            strategies.now = { start }
             strategies.activeModifierFlags = { .maskCommand }
             strategies.sleepMilliseconds = { ms in recordedSleeps.append(ms) }
-
-            try await PasteService(strategies: strategies).paste(
-                "hello",
-                preferPid: 42,
-                pidPostingEnabled: false,
-                keyEventSettleDelayMs: 60
-            )
-            XCTAssertEqual(recordedSleeps.reduce(0, +), 60)
+            do {
+                try await PasteService(strategies: strategies).paste(
+                    "hello", preferPid: 42, pidPostingEnabled: false, keyEventSettleDelayMs: 60
+                )
+                XCTFail("Unexpected delivery")
+            } catch PasteServiceError.modifiersHeld {}
+            XCTAssertEqual(recordedSleeps.reduce(0, +), 250)
         }
 
         // 3. Clean HID modifiers + >= 12 ms elapsed since key-up → zero settle wait
@@ -1056,8 +1287,11 @@ final class PasteServiceTier1Tests: XCTestCase {
         var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
         var axSetCalls = 0
         var postedUnicode: String?
-        strategies.isWebContentElement = { _ in true }
-        strategies.getElementValue = { _ in "We should" }
+        strategies.contentKind = { _ in .web }
+        strategies.getElementValue = { _ in XCTFail("Web spacing must not read the document"); return "We should" }
+        var backend = AccessibilityWorker.Backend()
+        backend.stringForRange = { _, _ in "We should" }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
         strategies.getSelection = { _ in NSRange(location: 9, length: 0) }
         strategies.axSetSelectedText = { _, _ in
             axSetCalls += 1
@@ -1082,7 +1316,7 @@ final class PasteServiceTier1Tests: XCTestCase {
         let element = AXUIElementCreateSystemWide()
         var strategies = axStrategies(element: element, pasteboard: isolatedPasteboard())
         var axSetCalls = 0
-        strategies.isWebContentElement = { _ in true }
+        strategies.contentKind = { _ in .web }
         strategies.axSetSelectedText = { _, _ in
             axSetCalls += 1
             XCTFail("Web/Electron captured element must skip Tier-1 AX write")
@@ -1132,26 +1366,26 @@ final class PasteServiceTier1Tests: XCTestCase {
     }
 
     func testIsWebContentElementDetectionRules() {
-        XCTAssertTrue(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: ["AXRole", "AXDOMClassList"],
                 roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
-            )
+            ), .web
         )
-        XCTAssertTrue(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: ["AXDOMIdentifier"],
                 roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
-            )
+            ), .web
         )
-        XCTAssertTrue(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: ["ChromeAXNodeId"],
                 roleAtDepth: { _ in XCTFail("Should return early on DOM attribute"); return nil }
-            )
+            ), .web
         )
-        XCTAssertTrue(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: nil,
                 roleAtDepth: { depth in
                     switch depth {
@@ -1161,10 +1395,10 @@ final class PasteServiceTier1Tests: XCTestCase {
                     default: return nil
                     }
                 }
-            )
+            ), .web
         )
-        XCTAssertFalse(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: nil,
                 roleAtDepth: { depth in
                     switch depth {
@@ -1175,14 +1409,14 @@ final class PasteServiceTier1Tests: XCTestCase {
                     default: return nil
                     }
                 }
-            )
+            ), .native
         )
-        XCTAssertFalse(
-            AccessibilityWorker.isWebContentElement(
+        XCTAssertEqual(
+            AccessibilityWorker.classify(
                 attributeNames: nil,
                 roleAtDepth: { _ in "AXGroup" },
                 maxAncestorDepth: 3
-            )
+            ), .uncertain
         )
     }
 }

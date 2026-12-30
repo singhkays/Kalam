@@ -39,7 +39,6 @@ protocol SettingsBacking: AnyObject {
     var hexCleanupEnabled: Bool { get set }
     var hexCleanupModelStatus: HexCleanupModelSupport.HexCleanupModelStatus { get }
     var hexCleanupInstallCommand: String { get }
-    func rescanHexCleanupModel()
     func verifyHexCleanupModel() async
     var removeFillers: Bool { get set }
     var handleBacktracks: Bool { get set }
@@ -48,6 +47,7 @@ protocol SettingsBacking: AnyObject {
 
     // Dictionary — same store the recognizer reads
     var rules: [ReplacementRule] { get }
+    var enabledRuleCount: Int { get }
     func addRule(_ rule: ReplacementRule)
     func updateRule(_ rule: ReplacementRule)
     func removeRule(id: UUID)
@@ -65,7 +65,6 @@ protocol SettingsBacking: AnyObject {
     func downloadCommand(for version: ASRModelVersion) -> String
     var selectedDownloadVersion: ASRModelVersion { get set }
     var availableModelVersions: [ASRModelVersion] { get }
-    func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool
     var installedModelVersions: [ASRModelVersion] { get }
     var activeModelVersion: ASRModelVersion { get set }
     var ultraLanguages: Set<String> { get set }
@@ -304,7 +303,12 @@ enum HotkeyPreset: String, CaseIterable, Identifiable, Sendable {
     /// The preset whose stored chord equals `chord` (used by the adapter to route
     /// preset-equivalent chords back into the preset storage path).
     static func preset(matching chord: KeyChord) -> HotkeyPreset? {
-        allCases.first { $0 != .none && $0 != .record && $0.makeChord() == chord }
+        allCases.first {
+            guard $0 != .none, $0 != .record, let preset = $0.makeChord() else { return false }
+            return preset == chord || (preset.side == .right && chord.side == .right
+                && preset.modifiersRaw == chord.modifiersRaw
+                && KeyChordFormatter.bareModifierFlag(for: chord.keyCode)?.rawValue == chord.modifiersRaw)
+        }
     }
 }
 

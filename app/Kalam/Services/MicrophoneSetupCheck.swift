@@ -113,17 +113,8 @@ private actor MicrophoneCaptureMeter: MicrophoneLevelCapture {
 
     func start(selectedUID: String?) throws {
         try Task.checkCancellation()
-        let uid: String
-        if let selectedUID {
-            uid = selectedUID
-        } else {
-            let (deviceID, status) = AudioDeviceDebug.defaultInputDeviceID()
-            guard status == noErr, let defaultUID = AudioDeviceDebug.deviceUID(for: deviceID) else {
-                throw MicrophoneCheckError.inputUnavailable
-            }
-            uid = defaultUID
-        }
-        guard let device = AVCaptureDevice(uniqueID: uid), device.hasMediaType(.audio) else {
+        guard let uid = selectedUID ?? MicrophoneDeviceService.setupInputUID(),
+              let device = AVCaptureDevice(uniqueID: uid), device.hasMediaType(.audio) else {
             throw MicrophoneCheckError.inputUnavailable
         }
 

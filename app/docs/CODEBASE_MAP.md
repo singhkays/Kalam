@@ -3,13 +3,12 @@
 Agent-facing map of what lives where and why. `DEVELOPER_GUIDE.md` is the
 runtime/architecture source of truth; this file is the navigation layer over it.
 
-Line counts are approximate as of 2026-10-11. Re-grep before trusting any line
-number; symbols are verified against the working tree.
+Use symbol names to navigate. File lengths change as services are extracted.
 
 ## The one-sentence version
 
-Global hotkey → record 16 kHz mono audio → on-device Parakeet ASR (FluidAudio)
-→ deterministic cleanup → optional ITN → custom dictionary → paste into the
+Global hotkey → record 16 kHz mono audio → on-device Parakeet or Cohere Nano ASR
+→ optional cleanup and ITN → screen vocabulary → custom dictionary → paste into the
 frontmost app. Everything local; the sandbox has no network-client entitlement.
 
 ## Repo top level
@@ -35,7 +34,7 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                                             │
                               bounded start / independent capture drain
                                             │
-        AudioRecorder (AVAudioEngine tap)   │
+        AudioRecorder (engine or HAL)   │
           └► AudioCaptureExchange  ◄────────┘   render thread never blocks (render-thread audio lock fix)
             publish() try-lock, drop+count on contention
                                             │
@@ -47,14 +46,15 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                                             │
                      TranscriptPostProcessor.process     [Sendable, off-main] (off-main post-processing)
                        ├─ LanguageAllowlist.filter       [Ultra, before either cleanup path]
-                       ├─ TextCleanupEngine.clean        [KalamTextEngine]
+                       ├─ Verified Hex or deterministic cleanup, then ValidationGate
                        ├─ ITN via NemoTextProcessing + ITNSpanProtector (ITN span protection)
                        │    ITN answers to cleanup master switch (cleanup master toggle gating ITN);
                        │    dictionary stays independent of it
+                       ├─ ScreenVocabularyMatcher (explicit triggers protected)
                        └─ ReplacementCompiler.compile(entries).apply
                                             │
                      PasteService.paste / paste(into:)   [@MainActor]
-                       CGEvent unicode → Cmd+V (guarded clipboard restore) → AX insert
+                       Eligible AX insert → CGEvent Unicode → Cmd+V (guarded restore)
                        PasteRouting.target decides frontmost vs captured element (record-time paste target capture)
                                             │
                      DictationOverlayController (status, held-transcript actions)
@@ -64,8 +64,7 @@ Supporting cast:
 
 - `AudioDeviceMonitor` — CoreAudio topology + wake listeners; re-prepares the
   engine graph after sleep/dock events (microphone recovery after sleep or device change).
-- `SystemAudioDucker` — manual CoreAudio volume ducking while recording,
-  runtime-verified under sandbox.
+- `SystemAudioDucker` — speaker-only muting with guarded volume restoration.
 - `DictationRuntime` — keeps start, capture, recognition, and delivery bound to
   the same session even when an older drain or recognizer is still finishing.
 
@@ -73,72 +72,82 @@ Supporting cast:
 
 ### Orchestration core
 
-| File | ~LOC | Responsibility |
-|---|---|---|
-| `KalamApp.swift` | 695 | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
-| `Services/DictationRuntime.swift` | 2150 | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, held-transcript recovery, and held-text lifetime/disposal observers. |
-| `Services/HeldTranscriptMenuSection.swift` | 58 | `@MainActor`. Status-bar menu items (`Paste Held Transcript` / `Discard Held Transcript`) shown only while a held transcript is active. |
-| `Services/SessionRecoveryPolicy.swift` | 64 | Pure recovery rules (`OverlayWatchdog`, `HeldTranscriptLifetime` constants and clear reasons). |
-| `DictationOverlayController.swift` | 620 | Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction` (incl. `pasteHeldTranscript` support for record-time paste target capture). Rendering lives in the `Indicator*` files below — the AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |
-| `IndicatorSurfaces.swift` | 353 | SwiftUI indicator surfaces: `IndicatorStadium` chrome, `IndicatorRing` (green conic ring + glow), `ShimmerDots`/`BreathingDot`, `IndicatorLevelGlyph`, `IndicatorAppIcon`, `IndicatorDeckSurface`/`IndicatorPillSurface`, and the `IndicatorCapsuleRootView` window root. |
-| `IndicatorTokens.swift` | 82 | Every indicator dimension/alpha/font constant. Single source for surfaces so the deck and pill cannot drift. |
-| `IndicatorWaveformView.swift` | 36 | SwiftUI view wrapping the published waveform history into deck bars. |
-| `IndicatorStateModel.swift` | 101 | Pure model: the 5 canonical states (listening/pausing/transcribing/held/blocked) + the fallback law (held/blocked always render machined) + the compact-surface rule. |
-| `IndicatorStyle.swift` | 34 | Persisted style enum (`machined`/`whisper`) + `migrating(fromStored:)` (unknown/absent → machined). The at-the-caret chip was rejected and removed 2026-09-12. |
-| `IndicatorWaveformMath.swift` | 200 | Framework-free metering: window RMS → dBFS, absolute floor + slow-adaptive ceiling (`adaptedCeiling`), deck envelope, 3-bar glyph levels. Headless-testable; do not retune constants without updating `IndicatorWaveformMathTests`. |
-| `IndicatorPresentationState.swift` | 73 | The single published state pushed once per transition (revision-bumped, timer ticks excluded) — the indicator's only state source. |
+| File | Responsibility |
+|---|---|
+| `KalamApp.swift` | App entry point and AppDelegate. Registers system events and hosts the menu bar, Settings, and onboarding. |
+| `Services/AudioCaptureCoordinator.swift` | Main-actor capture ownership, deferred refresh and device candidate cache. |
+| `Services/DictationHandoffs.swift` | Immutable active capture, drained audio diagnostics and processed transcript with its original destination. |
+| `Services/DictationRuntime.swift` | Main-actor dictation orchestration. Owns session payloads, start and release, finalization, held-transcript recovery, and held-text lifetime/disposal observers. |
+| `Services/HeldTranscriptVault.swift` | Main-actor transcript retention, retry identity, expiry and lock/sleep revocation. |
+| `Services/HeldTranscriptMenuSection.swift` | `@MainActor`. Status-bar menu items (`Paste Held Transcript` / `Discard Held Transcript`) shown only while a held transcript is active. |
+| `Services/SessionRecoveryPolicy.swift` | Pure recovery rules (`OverlayWatchdog`, `HeldTranscriptLifetime` constants and clear reasons). |
+| `DictationOverlayController.swift` | Overlay **orchestration** (AppKit window ownership, placement, fades, auto-hide, AX focus hints, telemetry) + `OverlayAction` (incl. `pasteHeldTranscript` support for record-time paste target capture). Rendering lives in the `Indicator*` files below — the AppKit content layer was deleted at the SwiftUI cutover (`556d70a`). |
+| `IndicatorSurfaces.swift` | SwiftUI indicator surfaces: `IndicatorStadium` chrome, `IndicatorRing` (green conic ring + glow), `ShimmerDots`/`BreathingDot`, `IndicatorLevelGlyph`, `IndicatorAppIcon`, `IndicatorDeckSurface`/`IndicatorPillSurface`, and the `IndicatorCapsuleRootView` window root. |
+| `IndicatorTokens.swift` | Every indicator dimension/alpha/font constant. Single source for surfaces so the deck and pill cannot drift. |
+| `IndicatorWaveformView.swift` | SwiftUI view wrapping the published waveform history into deck bars. |
+| `IndicatorStateModel.swift` | Pure model: the 5 canonical states (listening/pausing/transcribing/held/blocked) + the fallback law (held/blocked always render machined) + the compact-surface rule. |
+| `IndicatorStyle.swift` | Persisted style enum (`machined`/`whisper`) + `migrating(fromStored:)` (unknown/absent → machined). The at-the-caret chip was rejected and removed 2026-09-12. |
+| `IndicatorWaveformMath.swift` | Framework-free metering: window RMS → dBFS, absolute floor + slow-adaptive ceiling (`adaptedCeiling`), deck envelope, 3-bar glyph levels. Headless-testable; do not retune constants without updating `IndicatorWaveformMathTests`. |
+| `IndicatorPresentationState.swift` | The single published state pushed once per transition (revision-bumped, timer ticks excluded) — the indicator's only state source. |
 
 ### Services (`app/Kalam/Services/`)
 
-| File | ~LOC | Responsibility |
-|---|---|---|
-| `PTTStateMachine.swift` | 246 | Pure hold/toggle/doubleTap/holdOrToggle decision logic. Emits `.start(TriggerMode)` / `.stop` / `.suppressNextKeyUp`; `State` mutators are compile-checked outcome syncs. A start is latched **pending** at the `.start` event (`beginPending`/`commitPending`/`rollbackPending`) so the bounded ~170-450 ms engine start can't be mistaken for an idle machine (`f97e025`). 23 unit pins in KalamTests. |
-| `DictationStateMachine.swift` | 438 | Pure dictation-lifecycle decision layer (`idle → warming → recording → finalizing → transcribing → inserting` + terminal rests). Owns decision state only, emits effects `DictationRuntime` applies; stale/superseded sessions drop by policy, Esc legal in every active state. Headless-testable. |
-| `HotkeyListener.swift` | 286 | HotKey package global hotkey + modifier-only side-key monitoring → PTT callbacks. |
-| `AudioRecorder.swift` | 2130 | AVAudioEngine capture (Apple Voice Processing / `AUVoiceIO` default ON for non-Bluetooth, mono sink attached before `prepare()`, Element `1` input binding), tap/sink callback, 16 kHz mono resample, `secureZero()` buffers, `AudioRecorderError`. Houses `MicStallMonitor` (mid-hold stall watchdog), `AudioVoiceProcessingStartRunner`, and `AudioPrepareDecision` (launch-prepared graph early-return). |
-| `VoiceIsolationPolicy.swift` | 175 | Pure VP state machine mirroring `app/docs/specs/VoiceIsolation.tla`, `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, default ON kill-switch), and Bluetooth exclusion rule (`supportsVoiceProcessing(transportTag:)`). |
-| `ObjCExceptionBridge.swift`, `ObjCExceptionCatcher.{h,m}` | 45 | Minimal Obj-C `@try/@catch` bridge turning `AVAudioEngine` / `AUVoiceIO` `NSException`s into recoverable Swift errors (never logs `NSException.reason`). |
-| `AudioCaptureExchange.swift` | 340 | render-thread audio lock fix seam between render thread and consumers. `publish()` uses a try-lock; contention drops counted (`dropped=`), render thread never blocks. Session-generation guards stop stale teardown. |
-| `SilenceTrimmer.swift` | 309 | Energy-based endpointer (hysteresis, hangover, duration fallback) + peak normalization. Also exports `windowedEnergiesDb` / `percentile` used by SpeechQualityGuard. |
-| `PostRollDecision.swift` | 202 | Pure stop-timing policy: energy-polled early exit over a post-roll floor (+150 ms ceiling), SNR-aware extension (K-54). Headless-testable. |
-| `SpeechQualityGuard.swift` | 156 | Rejects noise/near-silence clips pre-ASR (Parakeet hallucinates "yeah" on boosted room tone). Requires sustained windows ≥ noise floor + 6 dB. Houses `CaptureHealthGuard` (capture-health paste gate). |
-| `ChunkedSeamReDecoder.swift` | 390 | `@MainActor`. Coordinates pause-chunk finalization, `?` seam planning (`PauseSeamPlanner`), background pre-decoded interior/`extendedPendingTail` seam reuse, and fail-closed whole-clip fallback matching `app/docs/specs/PauseChunkSeamRedecode.tla`. |
-| `UltraGapRecovery.swift` | 97 | Checks uncovered audio and retries up to two slices with fresh decoder state. |
-| `UltraGreekReview.swift` | 68 | Rechecks low-confidence Greek spans when no gap retry is planned. |
-| `GreekSibilant.swift` | 30 | Detects acoustic evidence for a missing final sigma. |
-| `ASRService.swift` | 1030 | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
-| `ModelIntegrityVerifier.swift` | 410 | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
-| `WarmEnginePool.swift` | 381 | Idle-prepared spare AVAudioEngine graph keyed by input-device UID; consumed by `prepare()`, rebuilt on device/wake events. Never `start()`s while idle (mic-indicator invariant). |
-| `RecordingProcessingConfiguration.swift` | 28 | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
-| `TranscriptPostProcessor.swift` | 226 | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
-| `PasteService.swift` | 990 | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
-| `AppActivationWaiter.swift` | 310 | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
-| `AudioDeviceMonitor.swift` | 177 | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
-| `SystemAudioDucker.swift` | 142 | CoreAudio virtual-main ducking with fade; `Float.clamped(to:)`. Runtime-verified because sandboxed CoreAudio varies. |
-| `DiagnosticsSnapshot.swift` | 69 | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
-| `AccessibilityWaker.swift` | 42 | Prefetches AX access for the dictation target PID while the user is still speaking (executed off-main via `AccessibilityWorker`). |
-| `AccessibilityWorker.swift` | 185 | Dedicated off-main `actor` backed by a `DispatchSerialQueue` executor owning all cross-process AX IPC calls (focus resolution, wake prefetch, frame queries, element metadata, Tier-1 read/set/verify) in FIFO order. |
-| `AppQuirks.swift` | 34 | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
-| `SecureInput.swift` | 98 | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
-| `InteractionStageMetrics.swift` | 226 | Privacy-safe end-to-end stop-to-delivery stage summary + `MainThreadStallTracker` (`CFRunLoopObserver`). |
+| File | Responsibility |
+|---|---|
+| `PTTStateMachine.swift` | Pure hold/toggle/doubleTap/holdOrToggle decision logic. Emits `.start(TriggerMode)` / `.stop` / `.suppressNextKeyUp`; `State` mutators are compile-checked outcome syncs. A start is latched **pending** at the `.start` event (`beginPending`/`commitPending`/`rollbackPending`) so the bounded ~170-450 ms engine start can't be mistaken for an idle machine (`f97e025`). 23 unit pins in KalamTests. |
+| `DictationStateMachine.swift` | Pure dictation-lifecycle decision layer (`idle → warming → recording → finalizing → transcribing → inserting` + terminal rests). Owns decision state only, emits effects `DictationRuntime` applies; stale/superseded sessions drop by policy, Esc legal in every active state. Headless-testable. |
+| `HotkeyListener.swift` | Carbon global hotkey + modifier-only side-key monitoring → PTT callbacks. |
+| `CaptureBackend.swift`, `AudioCapturePolicy.swift`, `CapturedPCM.swift` | Exclusive recorder state, format and startup decisions, and single-use sample storage. |
+| `AudioRecorder.swift` | AVAudioEngine capture (Apple Voice Processing / `AUVoiceIO` opt-in for non-Bluetooth, mono sink attached before `prepare()`, Element `1` input binding), tap/sink callback, 16 kHz mono resample, `secureZero()` buffers, `AudioRecorderError`. Uses `AudioCapturePolicy.swift` for stall detection, Voice Processing startup and graph reuse. |
+| `VoiceIsolationPolicy.swift` | Pure VP state machine mirroring `app/docs/specs/VoiceIsolation.tla`, `VoiceIsolationConfiguration` (`internal.audio.voiceIsolationEnabled`, default off), and Bluetooth exclusion rule (`supportsVoiceProcessing(transportTag:)`). |
+| `ObjCExceptionBridge.swift`, `ObjCExceptionCatcher.{h,m}` | Minimal Obj-C `@try/@catch` bridge turning `AVAudioEngine` / `AUVoiceIO` `NSException`s into recoverable Swift errors (never logs `NSException.reason`). |
+| `AudioCaptureExchange.swift` | render-thread audio lock fix seam between render thread and consumers. `publish()` uses a try-lock; contention drops counted (`dropped=`), render thread never blocks. Session-generation guards stop stale teardown. |
+| `SilenceTrimmer.swift` | Energy-based endpointer (hysteresis, hangover, duration fallback) + peak normalization. Also exports `windowedEnergiesDb` / `percentile` used by SpeechQualityGuard. |
+| `PostRollDecision.swift` | Pure stop-timing policy: energy-polled early exit over a post-roll floor (+150 ms ceiling), SNR-aware extension (K-54). Headless-testable. |
+| `SpeechQualityGuard.swift` | Rejects noise/near-silence clips pre-ASR (Parakeet hallucinates "yeah" on boosted room tone). Requires sustained windows ≥ noise floor + 6 dB. Houses `CaptureHealthGuard` (capture-health paste gate). |
+| `ChunkedSeamReDecoder.swift` | `@MainActor`. Coordinates pause-chunk finalization, `?` seam planning (`PauseSeamPlanner`), background pre-decoded interior/`extendedPendingTail` seam reuse, and fail-closed whole-clip fallback matching `app/docs/specs/PauseChunkSeamRedecode.tla`. |
+| `UltraGapRecovery.swift` | Checks uncovered audio and retries up to two slices with fresh decoder state. |
+| `UltraGreekReview.swift` | Rechecks low-confidence Greek spans when no gap retry is planned. |
+| `GreekSibilant.swift` | Detects acoustic evidence for a missing final sigma. |
+| `ASRModelRegistry.swift`, `ASRInferenceGate.swift` | ASRService owns load generations, encoder metadata, and one priority-ordered inference slot. |
+| `ASRService.swift` | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
+| `ModelIntegrityVerifier.swift` | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
+| `RecordingProcessingConfiguration.swift` | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
+| `TranscriptPostProcessor.swift` | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
+| `ClipboardTransaction.swift`, `AXBoundary.swift` | Clipboard ownership through restoration, AX timeout configuration and shared Unicode edit verification. |
+| `PasteService.swift` | `@MainActor`. Three strategies: CGEvent unicode → Cmd+V clipboard → AX insert (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
+| `AppActivationWaiter.swift` | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
+| `AudioDeviceMonitor.swift` | `@MainActor`. Debounced CoreAudio device-change + NSWorkspace wake notifications (microphone recovery after sleep or device change). |
+| `SystemAudioDucker.swift` | Mutes supported speakers. Restores unchanged volume when the same speaker returns. |
+| `BackupMicrophone.swift`, `MicrophoneRoute.swift`, `DeviceInput.swift` | Optional second capture, input routing and input-only HAL capture. |
+| `CarbonHotkeyRegistrar.swift`, `HotkeyRegistrationController.swift` | Register and persist working shortcuts. |
+| `MicrophoneSetupCheck`, `OnboardingSnapshotCache` | Input meter and cached setup readiness. |
+| `HexCleanupService`, `HexCleanupModelSupport`, `ValidationGate` | Verified optional Hex cleanup and transcript validation after Parakeet or Cohere Nano recognition. |
+| `ScreenVocabularyWorker`, `ScreenVocabularyMatcher` | Capture eligible terms and match within one session. |
+| `DiagnosticsSnapshot.swift` | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
+| `AccessibilityWaker.swift` | Prefetches AX access for the dictation target PID while the user is still speaking (executed off-main via `AccessibilityWorker`). |
+| `AccessibilityWorker.swift` | Dedicated off-main `actor` backed by a `DispatchSerialQueue` executor owning all cross-process AX IPC calls (focus resolution, wake prefetch, frame queries, element metadata, Tier-1 read/set/verify) in FIFO order. |
+| `AppQuirks.swift` | Bundle-ID table forcing Cmd+V fallback where Tier-1 AX misbehaves. |
+| `SecureInput.swift` | Secure-input probe (CGEvent flag + IORegistry owner PID) gating paste into password fields. |
+| `InteractionStageMetrics.swift` | Privacy-safe end-to-end stop-to-delivery stage summary + `MainThreadStallTracker` (`CFRunLoopObserver`). |
 
 ### Settings UI — `app/Kalam/Settings/`
 
 Map/dive information architecture in a borderless 980×660 `NSWindow`. There is
 no tabbed settings UI anymore; `SettingsUI.swift` was deleted in the settings redesign.
 
-| File | ~LOC | Role |
-|---|---|---|
-| `SettingsWindow.swift` | 112 | `SettingsRoot` (NavigationStack, path depth 0=map / 1=dive) + borderless window hosting from AppDelegate. |
-| `LiveSettingsBacking.swift` | 610 | **The only live-store access.** Adapts `GeneralSettingsConfiguration` / `MicrophonePriorityConfiguration` / `PTTHotkeyConfiguration` / textCleanup / dictionary manager behind `SettingsBacking`; `onChange` stream drives revision counting. |
-| `InMemorySettingsStore.swift` | 327 | Test/fake store implementing the same protocol. |
-| `SettingsBacking.swift` | 369 | Protocol + `IndicatorPlacement` (:59). the settings UI owns no UserDefaults keys — rule stated at top of file. |
-| `SettingsModel.swift` | 553 | `@Observable` façade: attention priority (engine > mic > key > empty dictionary), hero strings, status tones. |
-| `Destination.swift` | 103 | Six destinations (beingHeard/trigger/cleanup/dictionary/engine/updates); journey vs maintenance split. |
-| `MapView.swift` 172 / `DiveView.swift` 86 / `ContentsNav.swift` 94 / `SettingsScrollView.swift` 91 | | Navigation chrome. |
-| `Panes/` | | One dive pane per destination: `TriggerPane` 148, `BeingHeardPane` 477 (behavior + indicator rows + mic priority), `CleanupPane` 208, `DictionaryPane` 495 (editor phase machine + Covers preview), `EnginePane` + `EngineLanguagesDisclosure` + `EngineModelFolderCard` (verified steady-state layout switch + shared helpers) + `EngineGetTheModelCard` (first-run Setup wizard) + `EngineActiveCard` (unified `Models` peer card with in-place install drawer when verified, or empty/incomplete status during setup), `UpdatesPane` 231 (release + diagnostics export). |
-| `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard` 118, `PaperSegment` 70, `PaperToggle` 38, `PrivacyPill` 20, `SettingsChrome`) | | Shared controls, chord capture, and Settings chrome/model display helpers. |
-| `SettingsTokens.swift` | 545 | Typography (`SettingsFont`: Instrument Serif display-only, New York book with opsz pinned to point size, SF Pro/SF Mono body) + color/radius tokens + `nsWeight` anchor-piecewise CSS→AppKit mapping. Fonts lazy-registered once per process. |
+| File | Role |
+|---|---|
+| `SettingsWindow.swift` | `SettingsRoot` (NavigationStack, path depth 0=map / 1=dive) + borderless window hosting from AppDelegate. |
+| `LiveSettingsBacking.swift` | **The only live-store access.** Adapts `GeneralSettingsConfiguration` / `MicrophonePriorityConfiguration` / `PTTHotkeyConfiguration` / textCleanup / dictionary manager behind `SettingsBacking`; `onChange` stream drives revision counting. |
+| `InMemorySettingsStore.swift` | Test/fake store implementing the same protocol. |
+| `SettingsBacking.swift` | Protocol + `IndicatorPlacement` (:59). the settings UI owns no UserDefaults keys — rule stated at top of file. |
+| `SettingsModel.swift` | `@Observable` façade: attention priority (engine > mic > key > empty dictionary), hero strings, status tones. |
+| `Destination.swift` | Six destinations (beingHeard/trigger/cleanup/dictionary/engine/updates); journey vs maintenance split. |
+| `MapView.swift` / `DiveView.swift` / `ContentsNav.swift` / `SettingsScrollView.swift` | Navigation chrome. |
+| `Panes/` | Settings destinations. `EnginePane.swift` defines `EngineModelFolderCard` and `EngineLanguagesDisclosure`. `EngineGetTheModelCard` handles first setup. `EngineActiveCard` handles installed models and additional downloads. |
+| `Controls/` (`HotkeyControl`, `KeyChordFormatter`, `MapCard`, `PaperSegment`, `PaperToggle`, `PrivacyPill`, `SettingsChrome`) | Shared controls, chord capture, and Settings chrome/model display helpers. |
+| `SettingsTokens.swift` | Typography (`SettingsFont`: Instrument Serif display-only, New York book with opsz pinned to point size, SF Pro/SF Mono body) + color/radius tokens + `nsWeight` anchor-piecewise CSS→AppKit mapping. Fonts lazy-registered once per process. |
 
 The authoritative visual values live in `SettingsTokens.swift` (typography,
 weights, chrome colors); treat it, not any external mockup, as the source of
@@ -146,29 +155,29 @@ truth for settings styling.
 
 ### Onboarding
 
-| File | ~LOC | Role |
-|---|---|---|
-| `OnboardingFlow.swift` | 713 | Live state: `OnboardingFlowController`, `OnboardingStatusSnapshot.evaluate(...)` (the status seam), `OnboardingMode` (:105). Cards never mark requirements complete themselves; refresh → prepareRuntimeIfPossible → refresh. `RecordingStartLatency.swift` 171 (`SessionTimingMarks`, `AudioTransportTag`, start-stage timing) supports the keydown-to-indicator path. |
+| File | Role |
+|---|---|
+| `OnboardingFlow.swift` | Live state: `OnboardingFlowController`, `OnboardingStatusSnapshot.evaluate(...)` (the status seam), `OnboardingMode` (:105). Cards never mark requirements complete themselves; refresh → prepareRuntimeIfPossible → refresh. `RecordingStartLatency.swift` (`SessionTimingMarks`, `AudioTransportTag`, start-stage timing) supports the keydown-to-indicator path. |
 | `OnboardingDeckView/Cards/Components/Model/Tokens.swift` | ~2100 | Presentation-only card deck (paper-card visual language, progress rail, Escape close, reduced motion). No second persistence schema. Tokens resolve light/dark; light values follow the landing-page language, dark from the v3.2 Tokens table. |
 | `ModelSetupSupport.swift` `ModelAcquisitionPanel.swift` `ModelSetupPresentationState.swift` | ~650 | Model folder picker + copy-paste-only `hf download` command (POSIX shell-quoted, subfolder-aware for Cohere `q8/`; the app never executes shell commands). `ModelSetupPresentationState` models partial-download recovery. |
-| `OnboardingActionStyles.swift` | 76 | Deck action-button styles. |
+| `OnboardingActionStyles.swift` | Deck action-button styles. |
 
 ### Config, persistence, misc
 
-| File | ~LOC | Role |
-|---|---|---|
-| `SettingsConfiguration.swift` | 661 | `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration` (+ change notification), `MicrophoneDeviceDescriptor`, `MicrophoneDeviceService` (:98), AudioDeviceDebug. Note: mic config/service live HERE, not in separate files (older docs point elsewhere). |
-| `PTTHotkeyConfiguration.swift` | 567 | Activation modes, key combinations, settings redesign custom captured chords (`pttHotkey.custom*`), persistence/normalization. |
-| `ModelsConfiguration.swift` | 323 | `ASREngineFamily`, `ASRModelVersion` (v2/ultra/tdtCtc110m/cohere2Nano), security-scoped bookmark (`models.modelLibraryBookmark`), availability checks over required `.mlmodelc` dirs and Cohere files. |
-| `CustomDictionaryManager.swift` | 186 | `@MainActor` singleton. `~/Library/Application Support/Kalam/user_dictionary.json`, debounced save, corrupt-file `.bak` preservation, compiles via ReplacementCompiler. |
-| `AccessibilityFocusResolver.swift` | 248 | AX focused-element resolution for paste targeting + overlay placement (descendant search depth 12, 0.75 s messaging timeout). |
-| `AccessibilityHelper.swift` | 29 | AX trust check/prompt + explainer. |
-| `AppRelauncher.swift` | 63 | Relaunch via `NSWorkspace.openApplication` + orderly terminate gated on launch success (relaunch lifecycle rework). |
-| `AppMetadata.swift` | 48 | Release URL + version display. |
-| `RuntimeCapabilities.swift` | 42 | Entitlement introspection (`isNetworkConstrained`). |
-| `NemoTextProcessing.swift` | 182 | Swift wrapper over `CNemoTextProcessing` (xcframework). Compile-time gated; unavailable ⇒ ITN skipped. |
-| `CommandCopyRow.swift` `SetupDropdownField.swift` `OnboardingActionStyles.swift` | | Shared UI components/styles. |
-| `PrivacyInfo.xcprivacy`, `Assets.xcassets`, `Resources/Fonts/` | | Bundle resources. Only Instrument Serif ships (the settings v1.2 visual alignment trimmed the Plex/Jakarta families). |
+| File | Role |
+|---|---|
+| `SettingsConfiguration.swift` | `GeneralSettingsConfiguration`, `MicrophonePriorityConfiguration` (+ change notification), `MicrophoneDeviceDescriptor`, `MicrophoneDeviceService` (:98), AudioDeviceDebug. Note: mic config/service live HERE, not in separate files (older docs point elsewhere). |
+| `PTTHotkeyConfiguration.swift` | Activation modes, key combinations, settings redesign custom captured chords (`pttHotkey.custom*`), persistence/normalization. |
+| `ModelsConfiguration.swift` | `ASREngineFamily`, `ASRModelVersion` (v2/ultra/tdtCtc110m/cohere2Nano), security-scoped bookmark (`models.modelLibraryBookmark`), availability checks over required `.mlmodelc` dirs and Cohere files. |
+| `CustomDictionaryManager.swift` | `@MainActor` singleton. `~/Library/Application Support/Kalam/user_dictionary.json`, debounced save, corrupt-file `.bak` preservation, compiles via ReplacementCompiler. |
+| `AccessibilityFocusResolver.swift` | AX focused-element resolution for paste targeting + overlay placement (descendant search depth 12, 0.75 s messaging timeout). |
+| `AccessibilityHelper.swift` | AX trust check/prompt + explainer. |
+| `AppRelauncher.swift` | Relaunch via `NSWorkspace.openApplication` + orderly terminate gated on launch success (relaunch lifecycle rework). |
+| `AppMetadata.swift` | Release URL + version display. |
+| `RuntimeCapabilities.swift` | Entitlement introspection (`outgoingNetworkClient`). |
+| `NemoTextProcessing.swift` | Swift wrapper over `CNemoTextProcessing` (xcframework). Compile-time gated; unavailable ⇒ ITN skipped. |
+| `CommandCopyRow.swift` `SetupDropdownField.swift` `OnboardingActionStyles.swift` | Shared UI components/styles. |
+| `PrivacyInfo.xcprivacy`, `Assets.xcassets`, `Resources/Fonts/` | Bundle resources. Only Instrument Serif ships (the settings v1.2 visual alignment trimmed the Plex/Jakarta families). |
 
 ## KalamTextEngine package (`app/Packages/KalamTextEngine/`)
 

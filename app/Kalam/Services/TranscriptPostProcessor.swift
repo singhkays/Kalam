@@ -8,6 +8,7 @@ import KalamTextEngine
 /// transcript text (privacy invariant) — callers log counts/timings only.
 struct TranscriptPostProcessor: Sendable {
     struct Output: Sendable {
+        var screenVocabularyGeneration: UInt64? = nil
         let text: String
         let replacements: Int
         let screenVocabMatches: Int
@@ -52,19 +53,17 @@ struct TranscriptPostProcessor: Sendable {
         self.dictionaryEngine = dictionaryEngine
         self.itnSpanLimit = Self.itnSpanTokens(from: defaults)
         self.isEnglishOnlyModel = isEnglishOnlyModel
-        self.protectedTerms = dictionaryEngine.rules
-            .filter(\.entry.isEnabled)
-            // Place canonical replacement before trigger so CompoundVocabulary's first-write-wins
-            // table preserves the user's preferred form (not the spoken trigger).
-            .flatMap { [$0.entry.replacement, $0.entry.trigger] }
-        self.protectedLeadingWords = SmartSpacing.protectedLeadingWords(from: dictionaryEngine)
-        self.protectedLowercaseTerms = ProperNounRestorer.caseSensitiveTriggerWords(from: dictionaryEngine)
+        self.protectedTerms = dictionaryEngine.protectedTerms
+        self.protectedLeadingWords = dictionaryEngine.protectedLeadingWords
+        self.protectedLowercaseTerms = dictionaryEngine.protectedLowercaseTerms
         let resolvedHexAsrMode = hexAsrMode ?? (cleanupConfig.punctuation ? .parakeet : .qwen3)
         if let hexCleaner {
             self.hexCleaner = hexCleaner
         } else if cleanupConfig.hexCleanupEnabled {
             self.hexCleaner = { text, terms in
-                await HexCleanupService.shared.clean(text, asr: resolvedHexAsrMode, protectedTerms: terms, libraryURL: libraryURL)
+                await HexCleanupService.shared.clean(text, asr: resolvedHexAsrMode, protectedTerms: terms,
+                    libraryURL: libraryURL, features: .init(removeFillers: cleanupConfig.removeFillers,
+                        backtrack: cleanupConfig.backtrack, punctuation: cleanupConfig.punctuation))
             }
         } else {
             self.hexCleaner = nil
@@ -105,7 +104,7 @@ struct TranscriptPostProcessor: Sendable {
         _ transcript: TranscriptInput,
         screenVocabulary: ScreenVocabularySnapshot? = nil
     ) async -> Output {
-        let (transcript, rawInput) = permittedInput(transcript, raw: transcript.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let (transcript, rawInput) = permittedInput(transcript, raw: transcript.text)
         guard let hexCleaner else {
             return process(transcript, rawInput: rawInput, screenVocabulary: screenVocabulary)
         }
@@ -117,15 +116,7 @@ struct TranscriptPostProcessor: Sendable {
             engine: cleanupEngine(screenVocabulary: screenVocabulary),
             runHex: hexCleaner
         )
-        let output = finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
-        // Joining a dictionary name can remove every shared trigram in a short
-        // command. Retry from the original transcript through the ordinary
-        // gated path, so ITN and dictionary rules still run in their usual order.
-        if output.gateRawFallback, cleanupResult.stats.hexCleanupApplied,
-           dictionaryEngine.matchesCompoundJoin(raw: rawInput, cleaned: cleanupResult.text) {
-            return process(transcript, rawInput: rawInput, screenVocabulary: screenVocabulary)
-        }
-        return output
+        return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
     }
 
     func process(
@@ -138,7 +129,7 @@ struct TranscriptPostProcessor: Sendable {
     }
 
     private func permittedInput(_ input: TranscriptInput, raw: String) -> (TranscriptInput, String) {
-        let filtered = languageAllowlist.filter(raw)
+        let filtered = languageAllowlist.filter(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         // Edits invalidate recognizer offsets. Keep chunk timing on untouched input.
         return (filtered == raw ? input : TranscriptInput(text: filtered), filtered)
     }
@@ -148,7 +139,11 @@ struct TranscriptPostProcessor: Sendable {
         rawInput: String,
         screenVocabulary: ScreenVocabularySnapshot?
     ) -> Output {
-        let cleanupResult = cleanupEngine(screenVocabulary: screenVocabulary).clean(input, configuration: cleanupConfig)
+        var config = cleanupConfig
+        if config.removeFillers, !isEnglishOnlyModel, !HexLanguageGate.isEligible(rawInput, isEnglishOnlyModel: false) {
+            config.removeFillers = false
+        }
+        let cleanupResult = cleanupEngine(screenVocabulary: screenVocabulary).clean(input, configuration: config)
         return finalize(cleanupResult: cleanupResult, rawInput: rawInput, screenVocabulary: screenVocabulary)
     }
 
@@ -205,11 +200,14 @@ struct TranscriptPostProcessor: Sendable {
             // Normal path: ITN (gated by cleanup master) → screen vocabulary → dictionary
             let itn = applyITN(to: cleanupResult.text)
             itnResult = itn
+            var lockedRanges: [NSRange] = []
             let afterScreenVocab: String
             if let screenVocabulary, !screenVocabulary.isEmpty {
                 let effectiveVocab = Self.excludingDictionaryConflicts(screenVocabulary, rules: dictionaryEngine.rules)
                 if !effectiveVocab.isEmpty {
-                    let matched = ScreenVocabularyMatcher.apply(effectiveVocab, to: itn.text)
+                    let matched = ScreenVocabularyMatcher.apply(effectiveVocab, to: itn.text,
+                        excluding: dictionaryEngine.triggerRanges(in: itn.text))
+                    lockedRanges = matched.editedRanges
                     afterScreenVocab = matched.text
                     screenVocabMatches = matched.replacements
                 } else {
@@ -220,11 +218,12 @@ struct TranscriptPostProcessor: Sendable {
                 afterScreenVocab = itn.text
                 screenVocabMatches = 0
             }
-            let (postProcessed, replaceCount) = dictionaryEngine.apply(to: afterScreenVocab)
+            let (postProcessed, replaceCount) = dictionaryEngine.apply(to: afterScreenVocab, initialLockedRanges: lockedRanges)
             replacements = replaceCount
             finalText = postProcessed
         }
         return Output(
+            screenVocabularyGeneration: screenVocabulary?.generation,
             text: finalText,
             replacements: replacements,
             screenVocabMatches: screenVocabMatches,
@@ -245,28 +244,12 @@ struct TranscriptPostProcessor: Sendable {
         rules: [CompiledRule]
     ) -> ScreenVocabularySnapshot {
         guard !rules.isEmpty, !snapshot.isEmpty else { return snapshot }
-        var dictionaryKeys: Set<String> = []
-        dictionaryKeys.reserveCapacity(rules.count * 2)
-        for rule in rules {
-            let trigger = rule.entry.trigger
-                .lowercased()
-                .split(whereSeparator: { $0.isWhitespace })
-                .joined(separator: " ")
-            if !trigger.isEmpty {
-                dictionaryKeys.insert(trigger)
-            }
-            let replacement = rule.entry.replacement
-                .lowercased()
-                .split(whereSeparator: { $0.isWhitespace })
-                .joined(separator: " ")
-            if !replacement.isEmpty {
-                dictionaryKeys.insert(replacement)
-            }
+        func key(_ value: String) -> String {
+            value.lowercased().split { $0.isWhitespace || $0 == "-" || $0 == "_" }.joined(separator: " ")
         }
+        let keys = Set(rules.filter(\.entry.isEnabled).flatMap { [key($0.entry.trigger), key($0.entry.replacement)] })
         let filtered = snapshot.terms.filter { term in
-            let textKey = term.text.lowercased()
-            let splitKey = term.splitWords.joined(separator: " ")
-            return !dictionaryKeys.contains(textKey) && !dictionaryKeys.contains(splitKey)
+            !ScreenVocabularyMatcher.aliases(for: term).contains { keys.contains(key($0)) }
         }
         guard filtered.count != snapshot.terms.count else { return snapshot }
         return ScreenVocabularySnapshot(generation: snapshot.generation, terms: filtered)
@@ -299,13 +282,17 @@ struct TranscriptPostProcessor: Sendable {
             guard !trimmed.isEmpty else { return line }
             var terminator: String?
             var workingLine = trimmed
+            var closing = ""
+            while let last = workingLine.last, "\"”’".contains(last) {
+                closing.insert(workingLine.removeLast(), at: closing.startIndex)
+            }
             if let last = workingLine.last, ".!?".contains(last) {
                 terminator = String(last)
                 workingLine = String(workingLine.dropLast())
             }
             // ITN span protection: mask spoken-number spans ITN mis-normalizes (ranges,
             // idioms, digit sequences), normalize, then restore.
-            let masked = protector.protect(workingLine)
+            let masked = protector.protect(workingLine, preserveFinalPeriodWord: terminator == "?" || !closing.isEmpty)
             spansMasked += masked.spans.count
             let normalized = NemoTextProcessing.normalizeSentence(masked.text, maxSpanTokens: itnSpanLimit)
             var restored = protector.restore(normalized, spans: masked.spans)
@@ -315,12 +302,12 @@ struct TranscriptPostProcessor: Sendable {
                 restored.removeLast()
                 while restored.last?.isWhitespace == true { restored.removeLast() }
                 restored.append(".")
-                if terminator == "." { return restored }
+                if terminator == "." { return restored + closing }
             }
             if let terminator {
                 restored += terminator
             }
-            return restored
+            return restored + closing
         }
 
         let normalized = normalizedLines.joined(separator: "\n")

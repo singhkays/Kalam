@@ -8,6 +8,35 @@ import KalamTextEngine
 
 @MainActor
 final class ASRModelSelectionTests: XCTestCase {
+    func testSupersededASRHoldsProcessedDictionaryReplacement() async throws {
+        let suite = "Preserve.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "internal.latency.speculativeAsrEnabled")
+        let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let asr = ASRService(testingSelection: selection) { _, _ in
+            entered.continuation.yield()
+            for await _ in release.stream { break }
+            return ASRTranscript(text: "call sam")
+        }
+        guard case .ready(let model) = await asr.recordingAvailability(for: selection) else { return XCTFail() }
+        let runtime = DictationRuntime(asr: asr, selectedASRModel: { selection }, defaults: defaults,
+            dictionaryEngine: { ReplacementCompiler.compile(entries: [
+                DictionaryEntry(trigger: "sam", replacement: "Alex", preserveCase: false)
+            ]) })
+        let first = runtime.beginSyntheticRecordingForTesting(recordingModel: model, transportTag: "builtin")
+        runtime.feedSyntheticBufferForTesting(try makeSpeechBuffer())
+        let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        for await _ in entered.stream { break }
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        release.continuation.yield()
+        await work.value
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.session, first)
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "call Alex")
+    }
+
     func testEachRecordingCapturesItsOwnCleanupAndCompiledDictionary() async throws {
         let library = try makeEmptyLibrary()
         defer { try? FileManager.default.removeItem(at: library) }

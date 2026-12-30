@@ -152,11 +152,25 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
         let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
 
-        let feeder = streamPostKeyUp(recorder: recorder, segments: [
-            (0.14, 0.0),
-            (0.24, 0.4),
-            (0.24, 0.0),
-        ])
+        // Start the fixture after the key-up snapshot. Seven relative sleeps
+        // can stretch a 140 ms pause beyond the 220 ms gate on a busy runner.
+        let ready = AsyncStream<Void>.makeStream()
+        recorder.syntheticPostRoll.withLock { hook in
+            hook = { ready.continuation.yield(); ready.continuation.finish() }
+        }
+        let feeder = Task { @MainActor in
+            for await _ in ready.stream {
+                let resumeAt = ContinuousClock.now + .milliseconds(140)
+                recorder.process(buffer: buffer(seconds: 0.14, amplitude: 0))
+                do { try await ContinuousClock().sleep(until: resumeAt) }
+                catch { return }
+                recorder.process(buffer: buffer(seconds: 0.24, amplitude: 0.4))
+                while !Task.isCancelled {
+                    recorder.process(buffer: buffer(seconds: 0.02, amplitude: 0))
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+            }
+        }
         var completeCapture = await recorder.stopWithEarlyExit(
             pinnedGeneration: generation,
             config: relaxedConfig,

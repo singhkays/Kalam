@@ -6,6 +6,77 @@ import XCTest
 /// value, outcome classification precedence, and the self-clean contract.
 /// Pure types — no AVFoundation, no engine, fully headless.
 final class AudioStartPolicyTests: XCTestCase {
+    // PrimaryReadiness.tla. Two USB primaries, one outstanding cleanup bit.
+    @MainActor
+    func testPrimaryReadinessReachability() {
+        enum Phase { case idle, starting, recording, rescued }
+        enum Backup { case off, starting, running, stalled, late, dropped, failed }
+        struct State: Hashable {
+            var phase = Phase.idle
+            var backup = Backup.off
+            var stale = false
+            var device: String?
+            var latched: String?
+            var hal = false
+        }
+        var queue = [State()]
+        var seen = Set(queue)
+        var index = 0
+        while index < queue.count {
+            let s = queue[index]
+            index += 1
+            func visit(_ move: (inout State) -> Void) {
+                var next = s
+                move(&next)
+                if seen.insert(next).inserted { queue.append(next) }
+            }
+            let requested = s.backup != .off
+            if s.stale { visit { $0.stale = false } }
+            if s.phase == .idle {
+                XCTAssertFalse(requested)
+                for uid in ["A", "B"] {
+                    let mic = MicrophoneDeviceDescriptor(uid: uid, name: uid, deviceID: 7,
+                        isAvailable: true, channelCount: 2, transportTag: "usb")
+                    for request in [false, true] {
+                        visit {
+                            $0.device = uid
+                            $0.phase = .starting
+                            $0.backup = request ? .starting : .off
+                            $0.hal = request && BackupMicrophone.rawPrimary(mic, stalledUID: s.latched) != nil
+                        }
+                    }
+                }
+                continue
+            }
+            XCTAssertEqual(s.hal, requested && s.device == s.latched)
+            if s.phase == .rescued { XCTAssertEqual(s.backup, .running) }
+            if s.backup == .starting {
+                for outcome in [Backup.running, .failed, .late, .dropped] { visit { $0.backup = outcome } }
+            }
+            if s.phase == .starting {
+                visit { $0.phase = .recording }
+                let callbacks = BackupMicrophone.eligibleCallbacks(
+                    openingLagMs: s.backup == .late ? 221 : 220,
+                    usable: [.late, .running].contains(s.backup) ? 1 : 0
+                )
+                XCTAssertEqual(callbacks > 0, s.backup == .running)
+                if callbacks > 0 {
+                    visit { $0.backup = .stalled }
+                    visit { $0.phase = .rescued }
+                    visit { $0.phase = .rescued; $0.stale = true }
+                }
+            }
+            for shortfall in [false, true] {
+                visit {
+                    $0 = State()
+                    $0.latched = requested && (shortfall || s.latched == s.device) ? s.device : nil
+                    $0.stale = s.stale || (requested && s.backup != .failed)
+                }
+            }
+        }
+        XCTAssertEqual(seen.count, 186)
+    }
+
 
     // MARK: - Classification
 
@@ -355,7 +426,7 @@ final class AudioStartPolicyTests: XCTestCase {
     }
 }
 
-private final class ControlledAudioStart: @unchecked Sendable {
+final class ControlledAudioStart: @unchecked Sendable {
     let entered = XCTestExpectation(description: "engine start entered")
     let cleaned = XCTestExpectation(description: "worker discarded")
     let release = DispatchSemaphore(value: 0)

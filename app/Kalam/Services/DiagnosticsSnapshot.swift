@@ -9,7 +9,7 @@ enum DiagnosticsSnapshot {
 
     @MainActor
     static func makeBundle(
-        model: SettingsModel, dictionaryEntries: [DictionaryEntry], defaults: UserDefaults = .standard
+        model: SettingsModel, dictionaryEntries: [DictionaryEntry]? = nil, defaults: UserDefaults = .standard
     ) -> String {
         let selection = model.activeSelection
         let manifest = model.modelFileManifest(for: selection)
@@ -41,13 +41,15 @@ enum DiagnosticsSnapshot {
             "stageTiming=\(defaults.bool(forKey: "internal.latency.enableStageTiming"))",
             "startStageTiming=\(defaults.bool(forKey: "internal.latency.startStageTiming"))",
             "voiceIsolationFlag=\(VoiceIsolationConfiguration.isEnabled(defaults: defaults))",
-            "duckEnabled=\(defaults.bool(forKey: "duckEnabled"))",
+            "backupMicrophone=\(model.backupMicrophone)",
+            "ultraLanguagesCount=\(model.ultraLanguages.count)",
+            "ultraAlternateChunking=\(model.ultraAlternateChunking)",
             "muteOtherAudio=\(model.muteOtherAudio)",
             "cleanupEnabled=\(model.cleanupEnabled)",
             "hexCleanupEnabled=\(model.hexCleanupEnabled)",
             "hexCleanupModel=\(model.hexCleanupModelStatus.diagnosticsLabel)",
-            "dictionaryTotal=\(dictionaryEntries.count)",
-            "dictionaryEnabled=\(dictionaryEntries.filter(\.isEnabled).count)",
+            "dictionaryTotal=\(dictionaryEntries?.count ?? model.rules.count)",
+            "dictionaryEnabled=\(dictionaryEntries?.filter(\.isEnabled).count ?? model.enabledRuleCount)",
             "micPermission=\(micPermission)",
             "usableInputs=\(model.microphones.filter(\.isConnected).count)",
             "connectedTransport=\(transport?.rawValue ?? "none")",

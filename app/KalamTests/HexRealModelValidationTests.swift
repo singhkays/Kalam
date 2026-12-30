@@ -19,7 +19,7 @@ final class HexRealModelValidationTests: XCTestCase {
         guard let zipURL = locateRealArchive() else {
             throw XCTSkip("Local HexCleanupTagger-3-macos.zip archive not present.")
         }
-        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing unavailable")
+        try requireNemoTextProcessing()
 
         let fm = FileManager.default
         let libraryDir = fm.temporaryDirectory.appendingPathComponent("hex-real-lib-\(UUID().uuidString)", isDirectory: true)

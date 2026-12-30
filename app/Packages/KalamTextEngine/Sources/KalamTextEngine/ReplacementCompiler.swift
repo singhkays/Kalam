@@ -7,7 +7,10 @@ public struct CompiledRule: @unchecked Sendable {
 }
 
 public struct CompiledReplacementEngine: @unchecked Sendable {
-    public var rules: [CompiledRule] = []
+    public let rules: [CompiledRule]
+    public let protectedTerms: [String]
+    public let protectedLeadingWords: Set<String>
+    public let protectedLowercaseTerms: Set<String>
     public let soundAlikeIndex: SoundAlikeIndex
     private let rulesByAnchorToken: [String: [Int]]
     private let alwaysCheckRuleIndices: [Int]
@@ -16,6 +19,9 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
 
     public init(rules: [CompiledRule] = [], soundAlikeIndex: SoundAlikeIndex? = nil) {
         self.rules = rules
+        protectedTerms = rules.filter(\.entry.isEnabled).flatMap { [$0.entry.replacement, $0.entry.trigger] }
+        protectedLeadingWords = SmartSpacing.protectedLeadingWords(rules: rules)
+        protectedLowercaseTerms = ProperNounRestorer.caseSensitiveTriggerWords(rules: rules)
         self.soundAlikeIndex = soundAlikeIndex ?? (
             rules.isEmpty ? .empty : SoundAlikeIndex.compile(entries: rules.map(\.entry))
         )
@@ -33,27 +39,21 @@ public struct CompiledReplacementEngine: @unchecked Sendable {
         self.alwaysCheckRuleIndices = alwaysCheck
     }
 
-    /// Only a literal dictionary join may explain the entire rejected edit.
-    /// Never use phonetic matches or unrelated substitutions as evidence.
-    public func matchesCompoundJoin(raw: String, cleaned: String) -> Bool {
-        guard !rules.isEmpty, raw != cleaned else { return false }
-        let input = MatchInput(raw)
-        for index in candidateRuleIndices(for: input.normalized, minIndex: 0) {
-            let rule = rules[index]
-            guard !rule.isWordRule, rule.entry.isEnabled else { continue }
-            let joined = rule.entry.trigger.filter { !$0.isWhitespace }
-            guard joined.caseInsensitiveCompare(rule.entry.replacement) == .orderedSame,
-                  let (result, _, _) = Self.apply(rule: rule, to: input) else { continue }
-            if result == cleaned { return true }
+    /// Protect literal matches before a shorter screen alias consumes their prefix.
+    public func triggerRanges(in text: String) -> [NSRange] {
+        guard !rules.isEmpty else { return [] }
+        let input = MatchInput(text)
+        return candidateRuleIndices(for: input.normalized, minIndex: 0).flatMap { index in
+            rules[index].regex.matches(in: input.normalized, range: input.searchRange)
+                .compactMap { input.originalRange($0.range) }
         }
-        return false
     }
 
-    public func apply(to text: String) -> (String, Int) {
+    public func apply(to text: String, initialLockedRanges: [NSRange] = []) -> (String, Int) {
         guard !text.isEmpty, (!rules.isEmpty || !soundAlikeIndex.isEmpty) else { return (text, 0) }
         var total = 0
         var out = text
-        var lockedRanges: [NSRange] = []
+        var lockedRanges = initialLockedRanges
 
         if !rules.isEmpty {
             var input = MatchInput(out)

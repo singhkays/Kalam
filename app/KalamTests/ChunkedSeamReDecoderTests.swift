@@ -665,7 +665,7 @@ final class ChunkedSeamReDecoderTests: XCTestCase {
         defaults.set(true, forKey: "internal.latency.enableStageTiming")
         defaults.set(true, forKey: "internal.latency.speculativeAsrEnabled")
         defaults.set(true, forKey: "internal.latency.snrAwareEnabled")
-        defaults.set(false, forKey: "duckEnabled")
+        defaults.set(false, forKey: GeneralSettingsKeys.muteWhileRecording)
         defaults.set(true, forKey: "textCleanup.enabled")
         defaults.set(false, forKey: "internal.itn.enabled")
 

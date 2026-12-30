@@ -255,23 +255,28 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
     #expect(missCount == 0)
 }
 
-@Test func rejectedCompoundMustBeExplainedByOneExactPhraseRule() {
+@Test func lockedScreenRangeShiftsAfterLiteralEdit() {
     let engine = ReplacementCompiler.compile(entries: [
-        DictionaryEntry(trigger: "amber gate", replacement: "AmberGate", preserveCase: false),
-        DictionaryEntry(trigger: "silver pine", replacement: "SilverPine", isEnabled: false),
-        DictionaryEntry(trigger: "other name", replacement: "Alias"),
-        DictionaryEntry(trigger: "Blue Jay", replacement: "BlueJay", caseInsensitive: false, preserveCase: false)
+        DictionaryEntry(trigger: "hi", replacement: "hello there", preserveCase: false),
+        DictionaryEntry(trigger: "kieran", replacement: "Kieran", caseInsensitive: true, preserveCase: true)
     ])
-    let raw = "Do not send Amber Gate 42 to Mia."
-    #expect(engine.matchesCompoundJoin(raw: raw, cleaned: "Do not send AmberGate 42 to Mia."))
-    for change in ["Do send AmberGate 42 to Mia.", "Do not send AmberGate 43 to Mia.",
-                   "Do not send AmberGate 42 to Maya.", "Do not send AmberGate 42 to Mia?",
-                   "Do not send Ambergate 42 to Mia."] {
-        #expect(!engine.matchesCompoundJoin(raw: raw, cleaned: change))
+    let output = engine.apply(to: "hi Keiran", initialLockedRanges: [NSRange(location: 3, length: 6)])
+    #expect(output.0 == "hello there Keiran")
+    #expect(output.1 == 1)
+}
+
+@Test func punctuationAtTriggerEdges() {
+    for token in ["c++", "c#", ".net", "use c++"] {
+        let engine = ReplacementCompiler.compile(entries: [
+            DictionaryEntry(trigger: token, replacement: "custom", caseInsensitive: false, preserveCase: false)
+        ])
+        let output = engine.apply(to: "try \(token), not x\(token)y")
+        #expect(output.0 == "try custom, not x\(token)y")
+        #expect(output.1 == 1)
     }
-    #expect(!engine.matchesCompoundJoin(raw: "silver pine", cleaned: "SilverPine"))
-    #expect(!engine.matchesCompoundJoin(raw: "other name", cleaned: "Alias"))
-    #expect(!engine.matchesCompoundJoin(raw: "blue jay", cleaned: "BlueJay"))
-    #expect(!engine.matchesCompoundJoin(raw: "amber gait", cleaned: "AmberGate"))
-    #expect(!engine.matchesCompoundJoin(raw: "amber gateway", cleaned: "AmberGateway"))
+}
+
+@Test func keepQuestionAndAnswerSeparate() {
+    let input = "Where did you go? To the store."
+    #expect(EnglishSentencePolish.afterHex(input, input: TranscriptInput(text: input)) == input)
 }

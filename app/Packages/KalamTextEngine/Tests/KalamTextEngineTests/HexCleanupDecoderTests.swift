@@ -28,6 +28,22 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
     )
 }
 
+@Test func wave3HexRespectsFeatures() throws {
+    var config = makeMinimalRuntimeConfig()
+    config.punctPair.bias[3] = 20
+    let atoms = CleanupV3Atoms("um send it")
+    for state in [3, 7] {
+        var logits = Array(repeating: CleanupV3Logits(), count: 3)
+        logits[0].action[state] = 30
+        logits[1].action[0] = 30
+        logits[2].action[0] = 30
+        let result = try CleanupV3Decoder.decode(atoms: atoms, logits: logits, config: config, asr: .parakeet,
+            protectedTerms: .init(), features: .init(removeFillers: state != 3, backtrack: state != 7, punctuation: false))
+        #expect(result.rendered == "um send it")
+        #expect(result.states == [0,0,0])
+    }
+}
+
 @Test func atomsKeepOpaqueURLsAndEmailsWhole() {
     let atoms = CleanupV3Atoms("  Visit https://example.com/a or mail jane@example.com --flag")
     #expect(atoms.leading == "  ")
@@ -89,7 +105,7 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
     #expect(decoded.rendered == "That costs five dollars and fifty cents.")
 }
 
-@Test func cleanTextPreservesBlankLinesAndAppliesCompoundVocabulary() throws {
+@Test func cleanTextPreservesBlankLinesAndDefersCompoundVocabulary() throws {
     let config = makeMinimalRuntimeConfig(useItn: false)
     let out = try CleanupV3Pipeline.cleanText(
         "We use swift ui.\n\nSecond line.",
@@ -105,7 +121,7 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
         }
         return (logits, config)
     }
-    #expect(out == "We use SwiftUI.\n\nSecond line.")
+    #expect(out == "We use swift ui.\n\nSecond line.")
 }
 
 @Test func englishSentencePolishRepairsDetachedQuestionTail() {

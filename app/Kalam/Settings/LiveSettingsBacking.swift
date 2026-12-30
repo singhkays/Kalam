@@ -51,18 +51,21 @@ final class LiveSettingsBacking: SettingsBacking {
             Notification.Name.generalSettingsConfigurationDidChange,
             Notification.Name.modelsConfigurationDidChange,
             Notification.Name.microphonePriorityDidChange,
+            Notification.Name.modelIntegrityDidCheck,
             Notification.Name.modelIntegrityDidChange,
         ] {
             notificationObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.clearDerivedCaches()
-                    self?.ping()
+                    MainActor.assumeIsolated {
+                        self?.clearDerivedCaches()
+                        self?.ping()
+                    }
                 }
             )
         }
         notificationObservers.append(
             center.addObserver(forName: .pttHotkeyConfigurationDidChange, object: hotkeyRegistration, queue: .main) { [weak self] _ in
-                self?.ping()
+                MainActor.assumeIsolated { self?.ping() }
             }
         )
         // Audio topology changes must RE-ENUMERATE, not just ping: `microphones`
@@ -73,14 +76,15 @@ final class LiveSettingsBacking: SettingsBacking {
             center.addObserver(forName: Notification.Name.audioDevicesDidChange, object: nil, queue: .main) { [weak self] _ in
                 // Topology storms (diagnostic log showed ~10 rapid re-enumeration
                 // events per device swap): coalesce into one trailing refresh.
-                self?.scheduleAudioRefresh()
+                MainActor.assumeIsolated { self?.scheduleAudioRefresh() }
             }
         )
     }
 
-    // No deinit: observers and the $entries sink capture `self` weakly, so a released
-    // backing is harmless (pings no-op). A deinit cannot touch these MainActor-isolated,
-    // non-Sendable properties under Swift 6.
+    isolated deinit {
+        audioRefreshTask?.cancel()
+        for token in notificationObservers { NotificationCenter.default.removeObserver(token) }
+    }
 
     // MARK: - onChange
 
@@ -302,11 +306,6 @@ final class LiveSettingsBacking: SettingsBacking {
         HexCleanupModelSupport.installCommand(libraryURL: loadedConfig().modelLibraryURL)
     }
 
-    func rescanHexCleanupModel() {
-        hexStatusCache = nil
-        ping()
-    }
-
     func verifyHexCleanupModel() async {
         let libraryURL = loadedConfig().modelLibraryURL
         let verifier = integrityVerifier
@@ -347,6 +346,7 @@ final class LiveSettingsBacking: SettingsBacking {
 
     // MARK: - Dictionary
 
+    var enabledRuleCount: Int { manager.entries.filter(\.isEnabled).count }
     var rules: [ReplacementRule] {
         manager.entries.map { entry in
             ReplacementRule(
@@ -537,13 +537,6 @@ final class LiveSettingsBacking: SettingsBacking {
         ASRModelVersion.allCases
     }
 
-    /// Whether a given version is installed (live state from folder scan).
-    /// Same predicate as `installedVersions` (`availability.isInstalled`), so
-    /// it reads the memoized set instead of rescanning per call.
-    func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool {
-        installedModelVersions.contains(version)
-    }
-
     var installedModelVersions: [ASRModelVersion] {
         let config = loadedConfig()
         let path = config.modelLibraryURL?.path
@@ -626,6 +619,8 @@ final class LiveSettingsBacking: SettingsBacking {
                 version: version
             )
         }.value
+        // Invalidate all observers before retaining the full verification result locally.
+        NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
         integrityCache = (libraryURL.path, version, status)
         ping()
     }
@@ -671,9 +666,11 @@ final class LiveSettingsBacking: SettingsBacking {
     /// other Engine-wizard keys. Machine-wide on purpose: `chooseModelFolder`
     /// never touches this key, so Change-folder re-activates Step 3 directly.
     var hasConfirmedHFCLIInstall: Bool {
-        get { defaults.bool(forKey: "engine.hfCLIConfirmed") }
+        get { OnboardingConfiguration.load(from: defaults).hasConfirmedHFCLIInstall }
         set {
-            defaults.set(newValue, forKey: "engine.hfCLIConfirmed")
+            var config = OnboardingConfiguration.load(from: defaults)
+            config.hasConfirmedHFCLIInstall = newValue
+            config.save(to: defaults)
             ping()
         }
     }

@@ -225,7 +225,13 @@ struct ScreenVocabularyModelTests {
 
         // 7. CommitFinalization
         if s.sessionPhase == .finalizing {
-            let hasValidVocab = s.storedTermsPresent && s.storedVocabGen == s.activeGen
+            let term = ScreenVocabularyTerm(text: "BuildTool", kind: .identifier,
+                                            splitWords: ["build", "tool"], isUncommonSingleWord: false)
+            let snapshot = ScreenVocabularySnapshot(generation: UInt64(s.storedVocabGen),
+                                                     terms: s.storedTermsPresent ? [term] : [])
+            let hasValidVocab = snapshot.matching(generation: UInt64(s.activeGen)) != nil
+            #expect(hasValidVocab == (s.storedTermsPresent && s.storedVocabGen == s.activeGen))
+            #expect(snapshot.matching(generation: UInt64(s.activeGen + 1)) == nil)
             var n = s
             n.sessionPhase = .committed
             if fault != .retainStoredVocabOnAbortOrCommit {

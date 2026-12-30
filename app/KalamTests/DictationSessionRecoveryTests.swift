@@ -4,6 +4,29 @@ import XCTest
 
 @MainActor
 final class DictationSessionRecoveryTests: XCTestCase {
+    func testRejectedSecondResultCannotRedirectCommittedRecovery() {
+        let runtime = DictationRuntime()
+        let session = runtime.beginDictationForTesting(phase: .transcribing)
+        let original = PasteService.Destination(pid: 42, name: "Original", isAlive: { true })
+        let other = PasteService.Destination(pid: 43, name: "Other", isAlive: { true })
+        XCTAssertTrue(runtime.acceptTranscribedText("first", session: session, destination: original))
+        XCTAssertFalse(runtime.acceptTranscribedText("late", session: session, destination: other))
+        _ = runtime.beginDictationForTesting(phase: .recording(locked: false))
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.text, "first")
+        XCTAssertEqual(runtime.heldTranscriptForTesting?.destination?.pid, original.pid)
+    }
+
+    func testReplacingPendingPreservationCancelsOldWork() {
+        let runtime = DictationRuntime()
+        let a = runtime.beginDictationForTesting(phase: .transcribing)
+        let old = Task<Void, Never> {}
+        runtime.setDictationWorkForTesting(session: a, transcription: old)
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertFalse(old.isCancelled)
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(old.isCancelled)
+    }
+
     func testAudioPreparationFollowsDeliveryAndSkipsPendingPress() async throws {
         let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
         var events: [String] = []
@@ -133,7 +156,7 @@ final class DictationSessionRecoveryTests: XCTestCase {
         var currentField = fieldA
         var sentChunks: [[UInt16]] = []
         var cmdVPosts = 0
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }

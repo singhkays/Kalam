@@ -20,7 +20,7 @@ final class TranscriptPostProcessorHexTests: XCTestCase {
     }
 
     func testSingleITNPreventsValidationGateRejectOnCurrency() async throws {
-        try XCTSkipUnless(NemoTextProcessing.isAvailable, "NemoTextProcessing unavailable")
+        try requireNemoTextProcessing()
 
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true

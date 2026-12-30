@@ -1,8 +1,19 @@
 import Darwin
 import Foundation
 import os
-import OSLog
 @preconcurrency import AVFoundation
+
+/// Stable storage avoids overlapping Swift inout accesses across callbacks.
+final class CaptureAtomic: @unchecked Sendable {
+    private let word = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+    init() { word.initialize(to: 0) }
+    deinit { word.deinitialize(count: 1); word.deallocate() }
+    var value: UInt64 {
+        get { KalamAtomicLoad(word) }
+        set { KalamAtomicStore(word, newValue) }
+    }
+    func replace(_ old: UInt64, with new: UInt64) -> Bool { KalamAtomicCAS(word, old, new) }
+}
 
 /// Thread-safe exchange between the audio render thread (producer) and Kalam's
 /// consumer threads (main thread, transcription task).
@@ -65,18 +76,65 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
     }
 
-    private let logger = Logger(subsystem: "singhkays.Kalam", category: "AudioCaptureExchange")
     private let lock = OSAllocatedUnfairLock(initialState: State())
-    /// Drop counter for buffers lost to lock contention (only when the deferral
-    /// ring itself overflows). Guarded by its own lock because the drop path is
-    /// where `lock` is unavailable.
-    private let dropCounter = OSAllocatedUnfairLock(initialState: 0)
+    // High half identifies one collection interval (including format resets).
+    // Low bit admits input, remaining low bits count callbacks still publishing.
+    private static let epochMask: UInt64 = 0xffff_ffff_0000_0000
+    private let admission = CaptureAtomic()
+    private let pending = CaptureAtomic()
+    private let drops = CaptureAtomic()
+
+    private func beginPublication() -> UInt64? {
+        let epoch = admission.value & Self.epochMask
+        while true {
+            let current = admission.value
+            guard current & Self.epochMask == epoch, current & 1 != 0 else { return nil }
+            if admission.replace(current, with: current + 2) { return epoch }
+        }
+    }
+
+    private func finishPublication(_ epoch: UInt64) {
+        while true {
+            let current = admission.value
+            guard current & Self.epochMask == epoch, current & 1 != 0 else { return }
+            if admission.replace(current, with: current - 2) { return }
+        }
+    }
+
+    private func recordDrop(_ epoch: UInt64) {
+        while true {
+            let current = drops.value
+            guard current & Self.epochMask == epoch else { return }
+            if drops.replace(current, with: current &+ 1) { return }
+        }
+    }
+
     /// Deferred buffers awaiting conversion. Its own lock: the render thread
     /// must never queue behind the capture lock it just failed to acquire.
     private let deferred = OSAllocatedUnfairLock(initialState: [DeferredChunk]())
-    /// Bounded so a wedged consumer cannot grow memory without limit. At 1024
-    /// frames per tap this holds ~1.5 s of 48 kHz audio, far more than any
-    /// legitimate consumer hold (the poll is microseconds).
+    private let spares = OSAllocatedUnfairLock(initialState: [DeferredChunk]())
+
+    // Called by the engine worker before the render callback starts. Size for
+    // one waveform window or the HAL's advertised maximum slice, whichever is larger.
+    private func prepareStorage(format: AVAudioFormat, frames: AVAudioFrameCount, state: inout State) {
+        let capacity = max(AVAudioFrameCount(Self.waveformCapacity), frames)
+        deferred.withLock { $0.reserveCapacity(Self.deferredCapacity) }
+        spares.withLock { pool in
+            if let slot = pool.last, slot.buffer.format != format || slot.buffer.frameCapacity < capacity {
+                pool.removeAll(keepingCapacity: true)
+            }
+            pool.reserveCapacity(Self.deferredCapacity)
+            while pool.count < Self.deferredCapacity,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) {
+                pool.append(DeferredChunk(buffer))
+            }
+        }
+        _ = reusableInputBuffer(for: format, frameCapacity: capacity, state: &state)
+        let converted = ceil(Double(capacity) * targetFormat.sampleRate / format.sampleRate)
+        _ = reusableOutputBuffer(frameCapacity: AVAudioFrameCount(converted) + 256, state: &state)
+    }
+
+    /// At 1,024 frames per packet the pool holds 512 ms of 48 kHz audio.
     private static let deferredCapacity = 24
     /// Last waveform successfully read, served to the meter when the capture
     /// lock is busy. A display refresh may be one poll stale; that is invisible,
@@ -148,6 +206,11 @@ final class AudioCaptureExchange: @unchecked Sendable {
     private let arrivalSignal: DispatchSourceUserDataAdd
     private let arrivalWaiters = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: OneShotArrivalWaiter]())
 
+    #if DEBUG
+    var onDeferredAllocationForTesting: (@Sendable () -> Void)?
+    var afterDeferredCopyForTesting: (@Sendable () -> Void)?
+    #endif
+
     init() {
         let signal = DispatchSource.makeUserDataAddSource(queue: arrivalQueue)
         self.arrivalSignal = signal
@@ -187,24 +250,21 @@ final class AudioCaptureExchange: @unchecked Sendable {
     ///   `collecting == false` are skipped but return `true` (not a drop).
     @discardableResult
     func publish(_ buffer: AVAudioPCMBuffer) -> Bool {
-        if let publishedLive = lock.withLockIfAvailable({ state -> Bool in
-            guard state.collecting else { return false }
+        guard let epoch = beginPublication() else { return true }
+        defer { finishPublication(epoch) }
+        if let live = lock.withLockIfAvailable({ state -> Bool in
+            guard state.collecting, admission.value & Self.epochMask == epoch else { return false }
             state.callbackCount += 1
-            // Drain deferred chunks BEFORE the live buffer to preserve order.
-            processDeferred(into: &state)
+            processDeferred(into: &state, rendering: true)
             processLocked(buffer, into: &state)
             return true
         }) {
-            if publishedLive {
-                arrivalSignal.add(data: 1)
-            }
+            if live { arrivalSignal.add(data: 1) }
             return true
         }
-
-        // Contention: copy the samples out (the buffer is recycled on return)
-        // and convert them later, in order. Never blocks on the capture lock.
-        guard deferAudioBufferList(buffer.audioBufferList, frameCount: buffer.frameLength, format: buffer.format) else {
-            dropCounter.withLockIfAvailable { $0 += 1 }
+        guard deferAudioBufferList(buffer.audioBufferList, frameCount: buffer.frameLength,
+                                   format: buffer.format, epoch: epoch) else {
+            recordDrop(epoch)
             return false
         }
         return true
@@ -224,19 +284,21 @@ final class AudioCaptureExchange: @unchecked Sendable {
         format: AVAudioFormat
     ) -> Bool {
         guard frameCount > 0, format.sampleRate > 0, format.channelCount > 0 else { return true }
+        guard let epoch = beginPublication() else { return true }
+        defer { finishPublication(epoch) }
         let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
         let expectedPlanes = format.isInterleaved ? 1 : Int(format.channelCount)
         let expectedPlaneChannels: UInt32 = format.isInterleaved ? format.channelCount : 1
         let bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
         guard srcList.count == expectedPlanes, bytesPerFrame > 0 else {
-            dropCounter.withLockIfAvailable { $0 += 1 }
+            recordDrop(epoch)
             return false
         }
         var availableFrames = frameCount
         for plane in srcList {
             guard plane.mData != nil else { return true }
             if plane.mNumberChannels != 0 && plane.mNumberChannels != expectedPlaneChannels {
-                dropCounter.withLockIfAvailable { $0 += 1 }
+                recordDrop(epoch)
                 return false
             }
             availableFrames = min(availableFrames, plane.mDataByteSize / bytesPerFrame)
@@ -246,9 +308,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
         let wrappedList = UncheckedAudioBufferList(pointer: audioBufferList)
         if let publishedLive = lock.withLockIfAvailable({ state -> Bool in
-            guard state.collecting else { return false }
+            guard state.collecting, admission.value & Self.epochMask == epoch else { return false }
             state.callbackCount += 1
-            processDeferred(into: &state)
+            processDeferred(into: &state, rendering: true)
             if Self.isDirectTargetFormat(format) {
                 if let existing = state.converter, existing.inputFormat != format {
                     drain(existing, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
@@ -283,8 +345,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
             return true
         }
 
-        guard deferAudioBufferList(audioBufferList, frameCount: clampedFrames, format: format) else {
-            dropCounter.withLockIfAvailable { $0 += 1 }
+        guard deferAudioBufferList(audioBufferList, frameCount: clampedFrames, format: format, epoch: epoch) else {
+            recordDrop(epoch)
             return false
         }
         return true
@@ -295,7 +357,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     private func deferAudioBufferList(
         _ audioBufferList: UnsafePointer<AudioBufferList>,
         frameCount: AVAudioFrameCount,
-        format: AVAudioFormat
+        format: AVAudioFormat, epoch: UInt64
     ) -> Bool {
         guard frameCount > 0, format.sampleRate > 0, format.channelCount > 0 else { return false }
         let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
@@ -307,14 +369,36 @@ final class AudioCaptureExchange: @unchecked Sendable {
             guard plane.mData != nil else { return false }
             availableFrames = min(availableFrames, plane.mDataByteSize / bytesPerFrame)
         }
-        guard availableFrames > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: availableFrames) else { return false }
-        buffer.frameLength = availableFrames
-        let chunk = DeferredChunk(buffer)
+        guard availableFrames > 0 else { return false }
+        let frames = availableFrames
+        let slot = spares.withLockIfAvailable { pool -> DeferredChunk? in
+            guard let last = pool.last, last.buffer.format == format, last.buffer.frameCapacity >= frames
+            else { return nil }
+            return pool.popLast()
+        } ?? nil
+        let chunk: DeferredChunk
+        if let slot {
+            chunk = slot
+        } else {
+            // Unexpected format or slice growth. Preserve the audio even if
+            // the graph has not yet been rebuilt for the new format.
+            #if DEBUG
+            onDeferredAllocationForTesting?()
+            #endif
+            guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return false }
+            chunk = DeferredChunk(copy)
+        }
+        let buffer = chunk.buffer
+        buffer.frameLength = frames
         copyAudioBufferList(audioBufferList, into: buffer)
+        #if DEBUG
+        afterDeferredCopyForTesting?()
+        #endif
         return deferred.withLockIfAvailable { queue -> Bool in
+            guard admission.value & Self.epochMask == epoch else { return true }
             guard queue.count < Self.deferredCapacity else { return false }
             queue.append(chunk)
+            pending.value = UInt64(queue.count)
             return true
         } ?? false
     }
@@ -333,18 +417,37 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
     }
 
-    private func takeDeferred() -> [DeferredChunk] {
-        deferred.withLock { queue in
-            let pending = queue
-            queue = []
-            return pending
+    private func recycle(_ queue: inout [DeferredChunk]) {
+        for chunk in queue { Self.zeroPCMBuffer(chunk.buffer) }
+        spares.withLockIfAvailableUnchecked { pool in
+            for chunk in queue where pool.count < Self.deferredCapacity {
+                if let sample = pool.last?.buffer,
+                   sample.format != chunk.buffer.format || sample.frameCapacity != chunk.buffer.frameCapacity {
+                    continue
+                }
+                pool.append(chunk)
+            }
         }
+        queue.removeAll(keepingCapacity: true)
+        pending.value = 0
     }
 
-    /// Replay the original PCM formats in order while holding the capture lock.
-    private func processDeferred(into state: inout State) {
-        for chunk in takeDeferred() {
-            processLocked(chunk.buffer, into: &state)
+    private func clearDeferred() {
+        deferred.withLock { recycle(&$0) }
+    }
+
+    /// The capture lock protects conversion. Stop and reset may wait for
+    /// the producer's final enqueue. Neither render path can wait here.
+    private func processDeferred(into state: inout State, rendering: Bool = false) {
+        guard pending.value != 0 else { return }
+        func consumeQueue(_ queue: inout [DeferredChunk]) {
+            for chunk in queue { processLocked(chunk.buffer, into: &state) }
+            recycle(&queue)
+        }
+        if rendering {
+            deferred.withLockIfAvailableUnchecked(consumeQueue)
+        } else {
+            deferred.withLockUnchecked(consumeQueue)
         }
     }
 
@@ -357,8 +460,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
             processDeferred(into: &state)
             guard state.sampleBuffer.count > baseCount else { return [] }
             let out = Array(state.sampleBuffer[baseCount...])
-            for index in baseCount..<state.sampleBuffer.count {
-                state.sampleBuffer[index] = 0
+            state.sampleBuffer.withUnsafeMutableBufferPointer { buffer in
+                let bytes = (buffer.count - baseCount) * MemoryLayout<Float>.stride
+                _ = memset_s(buffer.baseAddress! + baseCount, bytes, 0, bytes)
             }
             state.sampleBuffer.removeSubrange(baseCount...)
             return out
@@ -375,7 +479,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// the previous one's queued audio.
     func resetForNewSession(maxSamples: Int? = nil) {
         withCaptureBoundary { state in
-            _ = takeDeferred()
+            clearDeferred()
             state.sessionGeneration += 1
             state.collecting = true
             state.callbackCount = 0
@@ -436,7 +540,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// format-mismatch rebuild, keeping the current capture generation active.
     func resetForFormatRebuild(maxSamples: Int? = nil) {
         withCaptureBoundary { state in
-            _ = takeDeferred()
+            clearDeferred()
             state.collecting = true
             state.callbackCount = 0
             state.sampleBuffer.secureZero()
@@ -488,20 +592,35 @@ final class AudioCaptureExchange: @unchecked Sendable {
         return prebuildConverter(inputFormat: format, replaceIfIdle: replaceIfIdle)
     }
 
+    private func makeConverter(from inputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            return nil
+        }
+        // Discrete microphone arrays have no implicit speaker-to-mono mix.
+        // Without a channel map the converter can emit entirely silent PCM.
+        if inputFormat.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | inputFormat.channelCount) {
+            converter.channelMap = [0]
+        }
+        return converter
+    }
+
     /// Prebuilds a converter directly from a live `AVAudioFormat` (preserving
     /// channel layouts required when `channels > 2`, e.g. 4-channel `AUVoiceIO`).
     @discardableResult
     func prebuildConverter(
         inputFormat: AVAudioFormat,
-        replaceIfIdle: Bool = false
+        replaceIfIdle: Bool = false,
+        maximumFrames: AVAudioFrameCount = 0
     ) -> Bool {
         let inputSampleRate = inputFormat.sampleRate
         let inputChannelCount = inputFormat.channelCount
         return lock.withLock { state in
             if let converter = state.converter {
-                let matches = converter.inputFormat.sampleRate == inputSampleRate &&
-                    converter.inputFormat.channelCount == inputChannelCount
+                let matches = converter.inputFormat == inputFormat
                 if matches {
+                    if !state.collecting || state.callbackCount == 0 {
+                        prepareStorage(format: inputFormat, frames: maximumFrames, state: &state)
+                    }
                     return true
                 }
                 guard replaceIfIdle && (!state.collecting || state.callbackCount == 0) else {
@@ -509,27 +628,10 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     return false
                 }
             }
-            guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            guard let converter = makeConverter(from: inputFormat) else {
                 return false
             }
-            state.converter = converter
-            state.converterInputSampleRate = inputSampleRate
-            state.converterInputChannelCount = inputChannelCount
-            return true
-        }
-    }
-
-    /// Installs a converter prebuilt in `WarmEnginePool.PreparedGraph` (Track 2D)
-    /// when no active stream converter exists.
-    @discardableResult
-    func installPrebuiltConverter(
-        _ converter: AVAudioConverter,
-        inputSampleRate: Double,
-        inputChannelCount: AVAudioChannelCount
-    ) -> Bool {
-        guard inputSampleRate > 0, inputChannelCount > 0 else { return false }
-        return lock.withLock { state in
-            guard state.converter == nil else { return false }
+            prepareStorage(format: inputFormat, frames: maximumFrames, state: &state)
             state.converter = converter
             state.converterInputSampleRate = inputSampleRate
             state.converterInputChannelCount = inputChannelCount
@@ -658,8 +760,33 @@ final class AudioCaptureExchange: @unchecked Sendable {
                 guard expectedCallbacks == nil || state.callbackCount == expectedCallbacks else {
                     return (nil, state.callbackCount - (expectedCallbacks ?? state.callbackCount))
                 }
+                // Serialize enqueue with close. A quiet decision must still be
+                // current, including copies that have yet to reach the queue.
+                let nextEpoch = (admission.value & Self.epochMask) &+ (1 << 32)
+                let closed = deferred.withLock { queue in
+                    if expectedCallbacks != nil {
+                        let idle = (admission.value & Self.epochMask) | 1
+                        return queue.isEmpty && admission.replace(idle, with: nextEpoch)
+                    }
+                    admission.value = nextEpoch
+                    return true
+                }
+                guard closed else {
+                    let count = pending.value
+                    if count > 0 {
+                        state.callbackCount += Int(count)
+                        processDeferred(into: &state)
+                        arrivalSignal.add(data: 1)
+                    }
+                    return (nil, max(1, Int(count)))
+                }
                 self.clearWaveform(&state)
-                return (update(&state), expectedCallbacks == nil ? -1 : 0)
+                let result = update(&state)
+                if state.collecting {
+                    drops.value = nextEpoch
+                    admission.value = nextEpoch | 1
+                }
+                return (result, expectedCallbacks == nil ? -1 : 0)
             }
             if pair.0 != nil {
                 cache.secureZero()
@@ -683,9 +810,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
     /// Deferred buffers are session-scoped: a new session must not inherit the
     /// previous one's queued audio.
     func stats() -> (callbacks: Int, dropped: Int) {
-        let callbacks = lock.withLock { $0.callbackCount }
-        let dropped = dropCounter.withLock { $0 }
-        return (callbacks, dropped)
+        lock.withLock { ($0.callbackCount, Int(drops.value & ~Self.epochMask)) }
     }
 
     /// Suspends until a new audio buffer increments `callbackCount` past
@@ -768,8 +893,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     func discardCapture(expectedGeneration: Int) {
         withCaptureBoundary(expectedGeneration: expectedGeneration) { state in
-            _ = takeDeferred()
+            clearDeferred()
             state.collecting = false
+            drops.value = admission.value & Self.epochMask
             state.sampleBuffer.secureZero()
             state.sampleBuffer.removeAll(keepingCapacity: true)
             Self.zeroPCMBuffer(state.scratchInputBuffer)
@@ -838,6 +964,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
     private static func appendCapture(
         _ samples: UnsafeBufferPointer<Float>, to buffer: inout [Float], remaining: inout Int?
     ) {
+        let needed = buffer.count + min(remaining ?? samples.count, samples.count)
+        ensureSecureCapacity(needed, for: &buffer)
         if let available = remaining {
             let count = min(samples.count, available)
             buffer.append(contentsOf: samples.prefix(count))
@@ -845,6 +973,15 @@ final class AudioCaptureExchange: @unchecked Sendable {
         } else {
             buffer.append(contentsOf: samples)
         }
+    }
+
+    static func ensureSecureCapacity(_ count: Int, for buffer: inout [Float]) {
+        guard count > buffer.capacity else { return }
+        var expanded = [Float]()
+        expanded.reserveCapacity(max(count, buffer.capacity * 2))
+        expanded.append(contentsOf: buffer)
+        buffer.secureZero()
+        swap(&expanded, &buffer)
     }
 
     private static func isDirectTargetFormat(_ format: AVAudioFormat) -> Bool {
@@ -867,8 +1004,8 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
         let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
         for i in 0..<list.count {
-            if let data = list[i].mData, list[i].mDataByteSize > 0 {
-                let byteCount = Int(list[i].mDataByteSize)
+            let byteCount = Int(buffer.frameCapacity) * Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
+            if let data = list[i].mData, byteCount > 0 {
                 _ = memset_s(data, byteCount, 0, byteCount)
             }
         }
@@ -920,12 +1057,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
         if state.converter?.inputFormat != inputFormat {
             drain(state.converter, into: &state.sampleBuffer, remaining: &state.remainingCaptureSamples)
-            state.converter = AVAudioConverter(from: inputFormat, to: targetFormat)
-            // Discrete microphone arrays have no implicit speaker-to-mono mix.
-            // Without a channel map the converter can emit entirely silent PCM.
-            if inputFormat.channelLayout?.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | inputFormat.channelCount) {
-                state.converter?.channelMap = [0]
-            }
+            state.converter = makeConverter(from: inputFormat)
             state.converterInputSampleRate = inputFormat.sampleRate
             state.converterInputChannelCount = inputFormat.channelCount
         }
@@ -960,7 +1092,6 @@ final class AudioCaptureExchange: @unchecked Sendable {
                 _ = memset_s(channel, byteCount, 0, byteCount)
             }
             if status == .error {
-                logger.warning("Audio conversion failed")
                 converter.reset()
                 if !supplied { appendPCMBufferFallback(buffer, into: &state) }
                 break
@@ -1116,7 +1247,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         for waiter in waiters.values {
             waiter.resolve()
         }
-        _ = takeDeferred()
+        clearDeferred()
         withCaptureBoundary { state in
             state.sampleBuffer.secureZero()
             Self.zeroPCMBuffer(state.scratchInputBuffer)

@@ -474,6 +474,15 @@ struct TextCleanupPolishModelTests {
             }
 
             if state.phase.isTerminal {
+                var config = TextCleanupConfiguration.defaults
+                config.enabled = state.cleanupEnabled
+                config.punctuation = state.punctuationEnabled
+                config.removeFillers = true
+                let sample = "um please visit https://example.org/path"
+                let result = TextCleanupEngine().clean(sample, configuration: config)
+                #expect(result.text.contains("https://example.org/path"))
+                #expect(result.stats.fillerRemovals == (state.cleanupEnabled ? 1 : 0))
+                if !state.cleanupEnabled { #expect(result.text == sample) }
                 terminalCount += 1
                 continue
             }

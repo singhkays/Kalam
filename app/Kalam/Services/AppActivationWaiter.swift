@@ -244,45 +244,46 @@ final class AppActivationWaiter {
                 return .activated
             }
 
-            guard await env.activateApplication(destination) else {
-                waiter.resolve(with: .cancelled)
-                return .cancelled
-            }
-
-            if Task.isCancelled || !destination.isAlive() {
-                waiter.resolve(with: .cancelled)
-                return .cancelled
-            }
-            if env.frontmostPID() == destination.pid {
-                waiter.resolve(with: .activated)
-                return .activated
-            }
-            if let alreadyResolved = waiter.currentOutcome {
-                waiter.cleanupResources()
-                return alreadyResolved
-            }
-            if env.timeout <= .zero {
+            guard env.timeout > .zero else {
                 waiter.resolve(with: .timedOut)
                 return .timedOut
             }
 
-            return await withCheckedContinuation { continuation in
-                let stillFrontmost = env.frontmostPID() == destination.pid
-                guard waiter.arm(continuation, alreadyFrontmost: stillFrontmost) else {
+            // Activation can suspend inside NSWorkspace even after cancellation.
+            // Only the waiter owns the paste turn, never the activation request.
+            let deadline = startedAt.advanced(by: env.timeout)
+            let request = Task { @MainActor in
+                guard !Task.isCancelled, waiter.currentOutcome == nil else { return }
+                guard env.now() < deadline else {
+                    waiter.resolve(with: .timedOut)
                     return
                 }
-                let timeout = env.timeout
-                let sleep = env.sleep
-                let timeoutTask = Task {
+                guard destination.isAlive(), await env.activateApplication(destination),
+                      !Task.isCancelled, destination.isAlive() else {
+                    waiter.resolve(with: .cancelled)
+                    return
+                }
+                if env.now() >= deadline {
+                    waiter.resolve(with: .timedOut)
+                } else if env.frontmostPID() == destination.pid {
+                    waiter.resolve(with: .activated)
+                }
+            }
+            defer { request.cancel() }
+            return await withCheckedContinuation { continuation in
+                guard waiter.arm(continuation, alreadyFrontmost: env.frontmostPID() == destination.pid) else { return }
+                let timer = Task {
+                    guard !Task.isCancelled, waiter.currentOutcome == nil else { return }
+                    let remaining = env.now().duration(to: deadline)
                     do {
-                        try await sleep(timeout)
+                        if remaining > .zero { try await env.sleep(remaining) }
                         guard !Task.isCancelled else { return }
                         waiter.resolve(with: .timedOut)
                     } catch {
-                        return
+                        waiter.resolve(with: .cancelled)
                     }
                 }
-                waiter.attachTimeout(timeoutTask)
+                waiter.attachTimeout(timer)
             }
         } onCancel: {
             waiter.resolve(with: .cancelled)

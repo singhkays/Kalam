@@ -39,7 +39,7 @@ public enum SmartSpacing {
 
     /// Everyday-word brand, product, and language names whose `NLTagger` lemma
     /// is lowercase (or whose capitalization should always survive mid-sentence).
-    private static let builtInProtectedBrands: Set<String> = [
+    static let builtInProtectedBrands: Set<String> = [
         "slack", "linear", "chrome", "rust", "docker", "notion", "swift",
         "apple", "safari", "python", "metal", "claude", "gemini", "cursor",
         "xcode", "postgres", "redis", "stripe", "zoom", "figma", "teams",
@@ -195,8 +195,12 @@ public enum SmartSpacing {
     /// Extracts lowercased leading word tokens (and apostrophe-stripped bases) from
     /// enabled dictionary entries whose replacement begins with an uppercase letter.
     public static func protectedLeadingWords(from engine: CompiledReplacementEngine) -> Set<String> {
+        engine.protectedLeadingWords
+    }
+
+    static func protectedLeadingWords(rules: [CompiledRule]) -> Set<String> {
         var protected = Set<String>()
-        for rule in engine.rules where rule.entry.isEnabled {
+        for rule in rules where rule.entry.isEnabled {
             let trimmed = rule.entry.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let first = trimmed.first, first.isLetter, first.isUppercase else { continue }
             let token = leadingWordToken(in: trimmed)
@@ -506,12 +510,6 @@ public enum SmartSpacing {
             return String(lowerToken[..<apostrophe])
         }
         return lowerToken
-    }
-
-    private static func lowercaseFirst(_ text: String) -> String {
-        guard let first = text.first else { return text }
-        let afterFirst = text.index(after: text.startIndex)
-        return String(first).lowercased() + text[afterFirst...]
     }
 
     private static func isASCIIAlphanumeric(_ ch: Character) -> Bool {

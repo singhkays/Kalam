@@ -176,19 +176,19 @@ RunBacktrack ==
     /\ phase = "backtrack"
     /\ IF \E i \in 1..Len(tokens) : tokens[i].kind = "cue"
        THEN LET cueIdx == CHOOSE k \in 1..Len(tokens) : tokens[k].kind = "cue"
-            IN IF cueIdx > 1
-               THEN LET ts1 == DeleteAt(tokens, cueIdx)
+            IN /\ IF cueIdx > 1
+                  THEN LET ts1 == DeleteAt(tokens, cueIdx)
                         sp1 == ShiftSpansOnDelete(trackedSpans, cueIdx)
                         rp1 == UpdateRepairsOnDelete(pendingRepairs, cueIdx)
                     IN /\ tokens' = DeleteAt(ts1, cueIdx - 1)
                        /\ trackedSpans' = ShiftSpansOnDelete(sp1, cueIdx - 1)
                        /\ pendingRepairs' = UpdateRepairsOnDelete(rp1, cueIdx - 1)
                        /\ editCount' = editCount + 1
-               ELSE /\ tokens' = DeleteAt(tokens, cueIdx)
+                  ELSE /\ tokens' = DeleteAt(tokens, cueIdx)
                     /\ trackedSpans' = ShiftSpansOnDelete(trackedSpans, cueIdx)
                     /\ pendingRepairs' = UpdateRepairsOnDelete(pendingRepairs, cueIdx)
                     /\ editCount' = editCount + 1
-            /\ UNCHANGED <<phase, appliedRepairIndices, snapshotTokens,
+               /\ UNCHANGED <<phase, appliedRepairIndices, snapshotTokens,
                            cleanupEnabled, punctuationEnabled, polishEnabled,
                            recheckEditCount, hardProtectedMutated,
                            properNounBlockedHit, illegalBoundaryApplied,

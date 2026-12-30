@@ -39,11 +39,13 @@ public struct ScreenVocabularySnapshot: Equatable, Sendable {
 
     public let generation: UInt64
     public let terms: [ScreenVocabularyTerm]
-    /// Lowercased single tokens and stems shielded from `NSSpellChecker`.
-    public let protectedTerms: Set<String>
     /// Lowercased leading words shielded from mid-sentence lowercasing in
     /// `SmartSpacing` and `ChunkTranscriptJoiner`.
     public let protectedLeadingWords: Set<String>
+
+    public func matching(generation expected: UInt64) -> Self? {
+        generation == expected && !isEmpty ? self : nil
+    }
 
     public var isEmpty: Bool {
         terms.isEmpty
@@ -53,34 +55,21 @@ public struct ScreenVocabularySnapshot: Equatable, Sendable {
         self.generation = generation
         self.terms = terms
 
-        var protected: Set<String> = []
         var leading: Set<String> = []
-        protected.reserveCapacity(terms.count * 2)
         leading.reserveCapacity(terms.count)
 
         for term in terms {
             let lower = term.text.lowercased()
-            protected.insert(lower)
 
             if term.kind == .filename {
                 let stem = Self.filenameStem(term.text)
                 if !stem.isEmpty {
-                    let stemLower = stem.lowercased()
-                    protected.insert(stemLower)
-                    let compacted = term.splitWords.joined()
-                    if !compacted.isEmpty {
-                        protected.insert(compacted)
-                    }
                     if let first = stem.split(whereSeparator: { $0.isWhitespace || $0 == "_" || $0 == "-" }).first,
                        let ch = first.first, ch.isUppercase {
                         leading.insert(first.lowercased())
                     }
                 }
             } else {
-                let compacted = term.splitWords.joined()
-                if compacted.count >= 2 {
-                    protected.insert(compacted)
-                }
                 if let firstChar = term.text.first, firstChar.isUppercase {
                     if let firstPart = term.splitWords.first, !firstPart.isEmpty {
                         leading.insert(firstPart)
@@ -90,7 +79,6 @@ public struct ScreenVocabularySnapshot: Equatable, Sendable {
             }
         }
 
-        self.protectedTerms = protected
         self.protectedLeadingWords = leading
     }
 

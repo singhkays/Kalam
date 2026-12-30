@@ -31,6 +31,23 @@ enum KeyChordFormatter {
         return key
     }
 
+    static func chord(key: PTTHotkeyKey, modifiers: NSEvent.ModifierFlags) -> KeyChord? {
+        let mods = modifiers.intersection(chordModifiers)
+        guard registrableKey(for: key.keyCode, modifiers: mods) != nil else { return nil }
+        let keyName = key.displayName
+        let symbolPrefix = modifierParts(mods, symbols: true).joined(separator: " + ")
+        let wordPrefix = modifierParts(mods, symbols: false).joined(separator: " + ")
+        let compact = symbolPrefix.isEmpty ? keyName : "\(symbolPrefix) \(keyName)"
+        let verbose = wordPrefix.isEmpty ? keyName : "\(wordPrefix) + \(keyName)"
+        return KeyChord(
+            keyCode: key.keyCode,
+            modifiersRaw: mods.rawValue,
+            side: .either,
+            displayVerbose: verbose,
+            displayCompact: compact
+        )
+    }
+
     static func chord(from event: NSEvent) -> KeyChord? {
         let code = event.keyCode
         guard code != 53 else { return nil } // Escape — caller cancels capture

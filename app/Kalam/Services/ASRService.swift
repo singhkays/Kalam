@@ -17,7 +17,7 @@ enum ASRError: LocalizedError, Sendable {
         case .notInitialized:
             return "ASR not initialized yet."
         case .modelLibraryNotConfigured:
-            return "No model library folder selected. Open Settings > Models and choose your model library folder."
+            return "No model library folder selected. Open Settings → The engine and choose your model library folder."
         case .modelFolderMissing(let version, let expectedPath):
             return "Missing \(version.displayName) model folder at \(expectedPath)."
         case .invalidModelFiles(let version, let expectedPath):
@@ -252,45 +252,32 @@ actor ASRService {
         ModelHub.offlineMode = true
     }
 
-    // The loader can publish its result to a recording even after Settings
-    // requests a different model. Only a recording keeps this handle alive.
-    private final class LoadLifetime {
-        weak var recordingModel: RecordingModel?
-    }
-
-    private struct PendingLoad {
-        let selection: ASRModelSelection
-        let task: Task<Void, Error>
-        let lifetime: LoadLifetime
-    }
-
-    private var backend: (any ASRBackend)?
-    private var currentSelection: ASRModelSelection?
-    private var pendingLoad: PendingLoad?
-    private var loadGeneration = 0
-    var currentModelVersion: ASRModelVersion? { currentSelection?.version }
+    private var registry = ASRModelRegistry()
+    var currentModelVersion: ASRModelVersion? { registry.currentSelection?.version }
     private(set) var lastInitializationErrorDescription: String?
     private(set) var isSetupIssue = false
     private var lastASRError: ASRError?
     private var lastASRErrorSelection: ASRModelSelection?
     private var lastActiveAt: ContinuousClock.Instant?
     private var warmupTask: Task<Void, Never>?
-    private var encoderLadderSeconds: [Double] = []
-    var encoderLadderBucketSeconds: [Double] { encoderLadderSeconds }
+    var encoderLadderBucketSeconds: [Double] { registry.encoderLadderSeconds }
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion, ASRConfig) async throws -> any ASRBackend
     typealias WarmUpHook = @Sendable (any ASRBackend) async -> Void
     typealias WarmUpEnvironment = @Sendable () -> (thermalState: ProcessInfo.ThermalState, isLowPowerModeEnabled: Bool)
     typealias Transcriber = @Sendable ([Float], BatchWindowReuseContext?) async throws -> ASRTranscript
     typealias OptionedTranscriber = @Sendable ([Float], BatchWindowReuseContext?, ASRTranscriptionOptions) async throws -> ASRTranscript
-    private let loadModel: ModelLoader
+    private let loadModel: ModelLoader?
     private let warmUpHook: WarmUpHook?
     private let warmUpEnvironment: WarmUpEnvironment
     private let testTranscriber: OptionedTranscriber?
+    #if DEBUG
+    var queuedInferenceCountForTesting: Int { inference.waitingCount }
+    #endif
     private let integrityVerifier: ModelIntegrityVerifier
 
     init(
-        loadModel: @escaping ModelLoader = ASRService.loadFromDisk,
+        loadModel: ModelLoader? = nil,
         warmUpHook: WarmUpHook? = nil,
         warmUpEnvironment: @escaping WarmUpEnvironment = {
             (ProcessInfo.processInfo.thermalState, ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -308,26 +295,26 @@ actor ASRService {
         testingSelection: ASRModelSelection,
         transcribe: @escaping Transcriber
     ) {
-        self.loadModel = ASRService.loadFromDisk
+        self.loadModel = nil
         self.warmUpHook = nil
         self.warmUpEnvironment = { (.nominal, false) }
         self.testTranscriber = { samples, reuse, _ in
             try await transcribe(samples, reuse)
         }
         self.integrityVerifier = .shared
-        self.currentSelection = testingSelection
+        registry.currentSelection = testingSelection
     }
 
     init(
         testingSelection: ASRModelSelection,
         transcribeWithOptions: @escaping OptionedTranscriber
     ) {
-        self.loadModel = ASRService.loadFromDisk
+        self.loadModel = nil
         self.warmUpHook = nil
         self.warmUpEnvironment = { (.nominal, false) }
         self.testTranscriber = transcribeWithOptions
         self.integrityVerifier = .shared
-        self.currentSelection = testingSelection
+        registry.currentSelection = testingSelection
     }
 
     actor RecordingModel {
@@ -431,8 +418,8 @@ actor ASRService {
     }
 
     func recordingAvailability(for selection: ASRModelSelection) -> RecordingAvailability {
-        if currentSelection == selection {
-            if let backend {
+        if registry.currentSelection == selection {
+            if let backend = registry.backend {
                 preemptWarmUpForCapture()
                 return .ready(RecordingModel(selection: selection, backend: backend))
             }
@@ -441,7 +428,7 @@ actor ASRService {
                 return .ready(RecordingModel(selection: selection, testTranscriber: testTranscriber))
             }
         }
-        guard let pendingLoad, pendingLoad.selection == selection else { return .blocked }
+        guard let pendingLoad = registry.pendingLoad, pendingLoad.selection == selection else { return .blocked }
         if let model = pendingLoad.lifetime.recordingModel { return .loading(model) }
         let model = RecordingModel(selection: selection)
         pendingLoad.lifetime.recordingModel = model
@@ -474,7 +461,7 @@ actor ASRService {
 
     // Public read-only property for readiness check
     var isReady: Bool {
-        backend != nil || testTranscriber != nil
+        registry.backend != nil || testTranscriber != nil
     }
 
     var status: ASRServiceStatus {
@@ -501,53 +488,46 @@ actor ASRService {
 
     func initialize(using config: ModelsConfiguration) async throws {
         let selection = config.asrSelection
-        if currentSelection == selection, isReady { return }
+        if registry.currentSelection == selection, isReady { return }
 
-        if let pendingLoad, pendingLoad.selection == selection {
-            try await waitForLoad(pendingLoad.task, generation: loadGeneration)
+        if let pendingLoad = registry.pendingLoad, pendingLoad.selection == selection {
+            try await waitForLoad(pendingLoad.task, generation: registry.loadGeneration)
             return
         }
 
         let load = startLoad(using: config, selection: selection)
-        try await waitForLoad(load.task, generation: loadGeneration)
+        try await waitForLoad(load.task, generation: registry.loadGeneration)
     }
 
-    private func startLoad(using config: ModelsConfiguration, selection: ASRModelSelection) -> PendingLoad {
-        if let pendingLoad, pendingLoad.lifetime.recordingModel == nil {
-            pendingLoad.task.cancel()
-        }
+    private func startLoad(using config: ModelsConfiguration, selection: ASRModelSelection) -> ASRModelRegistry.PendingLoad {
         warmupTask?.cancel()
         warmupTask = nil
-        encoderLadderSeconds = []
-        backend = nil
-        currentSelection = nil
         lastInitializationErrorDescription = nil
         isSetupIssue = false
         lastASRError = nil
         lastASRErrorSelection = nil
-        loadGeneration += 1
-        let generation = loadGeneration
-        let lifetime = LoadLifetime()
+        let generation = registry.beginLoad()
+        let lifetime = ASRModelRegistry.LoadLifetime()
         let task = Task {
             try await self.loadAndActivate(using: config, selection: selection, generation: generation, lifetime: lifetime)
         }
-        let load = PendingLoad(selection: selection, task: task, lifetime: lifetime)
-        pendingLoad = load
+        let load = ASRModelRegistry.PendingLoad(selection: selection, task: task, lifetime: lifetime)
+        registry.pendingLoad = load
         return load
     }
 
     private func waitForLoad(_ task: Task<Void, Error>, generation: Int) async throws {
         let result = await task.result
         try Task.checkCancellation()
-        guard generation == loadGeneration else { throw CancellationError() }
+        guard generation == registry.loadGeneration else { throw CancellationError() }
         try result.get()
     }
 
     private func loadAndActivate(
-        using config: ModelsConfiguration, selection: ASRModelSelection, generation: Int, lifetime: LoadLifetime
+        using config: ModelsConfiguration, selection: ASRModelSelection, generation: Int, lifetime: ASRModelRegistry.LoadLifetime
     ) async throws {
         defer {
-            if generation == loadGeneration { pendingLoad = nil }
+            if generation == registry.loadGeneration { registry.pendingLoad = nil }
         }
         do {
             try Task.checkCancellation()
@@ -576,7 +556,7 @@ actor ASRService {
                 version: version
             )
             await MainActor.run {
-                NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+                NotificationCenter.default.post(name: .modelIntegrityDidCheck, object: nil)
             }
             switch integrity {
             case .verified:
@@ -596,21 +576,23 @@ actor ASRService {
                 throw ASRError.invalidModelFiles(version: version, expectedPath: modelDirectory.path)
             }
 
-            let loadedBackend = try await loadModel(modelDirectory, library, version, Self.managerConfig(for: selection))
-            let detectedLadder = generation == loadGeneration
-                ? await ModelsConfiguration.withSecurityScopedAccess(to: library) {
-                    await Self.detectEncoderLadderSeconds(from: modelDirectory, version: version)
-                }
-                : []
-            guard generation == loadGeneration else {
-                // The old backend belongs only to the recordings that requested it.
+            let functions = await ModelsConfiguration.withSecurityScopedAccess(to: library) {
+                await Self.encoderFunctions(from: modelDirectory, version: version)
+            }
+            try Task.checkCancellation()
+            let config = Self.managerConfig(for: selection)
+            let loadedBackend: any ASRBackend
+            if let loadModel {
+                loadedBackend = try await loadModel(modelDirectory, library, version, config)
+            } else {
+                loadedBackend = try await Self.loadFromDisk(modelDirectory, library, version, config, functions)
+            }
+            let detectedLadder = functions.seconds
+            guard registry.activate(loadedBackend, for: selection, generation: generation, ladder: detectedLadder) else {
                 await lifetime.recordingModel?.complete(with: loadedBackend)
                 return
             }
-            backend = loadedBackend
-            currentSelection = selection
             lastActiveAt = .now
-            encoderLadderSeconds = detectedLadder
             if detectedLadder.isEmpty {
                 logger.info("ASR initialized with model=\(version.displayName, privacy: .public)")
             } else {
@@ -633,12 +615,12 @@ actor ASRService {
             }
             await lifetime.recordingModel?.complete(with: loadedBackend)
         } catch {
-            if generation == loadGeneration {
+            if generation == registry.loadGeneration {
                 lastInitializationErrorDescription = error.localizedDescription
                 lastASRError = error as? ASRError
                 lastASRErrorSelection = selection
                 isSetupIssue = lastASRError?.isSetupRelated ?? true
-                pendingLoad = nil
+                registry.pendingLoad = nil
             }
             await lifetime.recordingModel?.complete(with: nil)
             throw error
@@ -680,7 +662,7 @@ actor ASRService {
     /// `Decoder`, `JointDecision[v3]`, and vocabulary) concurrently under the active
     /// security-scoped access token. Falls back to `AsrModels.load(...)` whenever
     /// a fused model or multifunction `encoderLadder` is present.
-    static func loadSplitModelsInParallel(
+    private static func loadSplitModelsInParallel(
         from modelDirectory: URL,
         version: ASRModelVersion
     ) async throws -> AsrModels? {
@@ -707,13 +689,6 @@ actor ASRService {
               fm.fileExists(atPath: decoderURL.path),
               fm.fileExists(atPath: jointURL.path),
               fm.fileExists(atPath: vocabURL.path) else {
-            return nil
-        }
-
-        if #available(macOS 15.0, *),
-           let asset = try? MLModelAsset(url: encoderURL),
-           let names = try? await asset.functionNames,
-           names.contains(where: { $0.hasPrefix("enc_") && $0.hasSuffix("ms") }) {
             return nil
         }
 
@@ -774,7 +749,8 @@ actor ASRService {
     }
 
     private static func loadFromDisk(
-        _ modelDirectory: URL, _ modelLibraryURL: URL, _ version: ASRModelVersion, _ asrConfig: ASRConfig
+        _ modelDirectory: URL, _ modelLibraryURL: URL, _ version: ASRModelVersion, _ asrConfig: ASRConfig,
+        _ functions: EncoderFunctions
     ) async throws -> any ASRBackend {
         switch version.engineFamily {
         case .parakeetTDT:
@@ -783,7 +759,8 @@ actor ASRService {
             }
             let models: AsrModels = try await ModelsConfiguration.withSecurityScopedAccess(to: modelLibraryURL) {
                 do {
-                    if let parallel = try await loadSplitModelsInParallel(from: modelDirectory, version: version) {
+                    if !functions.requiresStandardLoader,
+                       let parallel = try await loadSplitModelsInParallel(from: modelDirectory, version: version) {
                         return parallel
                     }
                 } catch is CancellationError {
@@ -846,37 +823,53 @@ actor ASRService {
         return counts
     }
 
-    static func detectEncoderLadderSeconds(from modelDirectory: URL, version: ASRModelVersion) async -> [Double] {
+    private static func encoderFunctions(from modelDirectory: URL, version: ASRModelVersion) async -> EncoderFunctions {
         guard #available(macOS 15.0, *),
               let fluidVersion = version.fluidAudioVersion,
               !fluidVersion.hasFusedEncoder else {
-            return []
+            return EncoderFunctions()
         }
         let encoderURL = modelDirectory.appendingPathComponent(ModelNames.ASR.encoderFile)
         guard FileManager.default.fileExists(atPath: encoderURL.path),
               let asset = try? MLModelAsset(url: encoderURL),
               let names = try? await asset.functionNames else {
-            return []
+            return EncoderFunctions()
         }
-        let parsed = names.compactMap { name -> Double? in
-            guard name.hasPrefix("enc_"), name.hasSuffix("ms"),
-                  let ms = Int(name.dropFirst(4).dropLast(2)), ms > 0 else {
-                return nil
+        return EncoderFunctions(names: Array(names))
+    }
+
+    private var inference = ASRInferenceGate()
+
+    private func acquireInference(background: Bool = false) async throws {
+        try Task.checkCancellation()
+        if inference.tryAcquire() { return }
+        let id = UUID()
+        let priority = background ? TaskPriority.background : Task.currentPriority
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                inference.enqueue(id, priority: priority, continuation: continuation)
             }
-            return Double(ms) / 1000.0
+        } onCancel: {
+            Task { await self.cancelQueuedInference(id) }
         }
-        return Array(Set(parsed)).sorted()
+    }
+
+    private func cancelQueuedInference(_ id: UUID) {
+        inference.cancel(id)
     }
 
     private func runWarmUp(backend loadedBackend: any ASRBackend, generation: Int) async {
         defer {
-            if loadGeneration == generation {
+            if registry.loadGeneration == generation {
                 warmupTask = nil
             }
         }
+        do { try await acquireInference(background: true) } catch { return }
+        defer { inference.release() }
+        guard !Task.isCancelled, registry.loadGeneration == generation else { return }
         if let hook = warmUpHook {
             await hook(loadedBackend)
-            if !Task.isCancelled, loadGeneration == generation {
+            if !Task.isCancelled, registry.loadGeneration == generation {
                 lastActiveAt = .now
             }
         } else {
@@ -884,9 +877,9 @@ actor ASRService {
         }
     }
 
-    func reWarmIfIdle(afterIdleSeconds: TimeInterval? = nil) {
-        guard let loadedBackend = backend,
-              pendingLoad == nil,
+    func reWarmIfIdle(afterIdleSeconds: TimeInterval? = nil, hasActiveRecording: Bool = false) {
+        guard let loadedBackend = registry.backend,
+              registry.pendingLoad == nil,
               warmupTask == nil else {
             return
         }
@@ -899,10 +892,10 @@ actor ASRService {
         let decision = ASRWarmUpPolicy.decide(ASRWarmUpConditions(
             thermalState: env.thermalState,
             isLowPowerModeEnabled: env.isLowPowerModeEnabled,
-            hasActiveRecording: false
+            hasActiveRecording: hasActiveRecording
         ))
         guard case .run = decision else { return }
-        let generation = loadGeneration
+        let generation = registry.loadGeneration
         warmupTask = Task(priority: .utility) {
             await self.runWarmUp(backend: loadedBackend, generation: generation)
         }
@@ -915,11 +908,11 @@ actor ASRService {
     #endif
 
     private func warmUpCurrentBackend(generation: Int) async {
-        guard loadGeneration == generation, let backend else { return }
+        guard registry.loadGeneration == generation, let backend = registry.backend else { return }
 
         do {
-            let bucketCount = try await backend.warmUp(ladderSeconds: encoderLadderSeconds)
-            guard !Task.isCancelled, loadGeneration == generation else { return }
+            let bucketCount = try await backend.warmUp(ladderSeconds: registry.encoderLadderSeconds)
+            guard !Task.isCancelled, registry.loadGeneration == generation else { return }
             lastActiveAt = .now
             logger.info("ASR warm-up completed buckets=\(bucketCount, privacy: .public)")
         } catch is CancellationError {
@@ -939,14 +932,17 @@ actor ASRService {
         // A cancelled request must leave the active model and warmup alone.
         try Task.checkCancellation()
         if let testTranscriber {
-            let selection = configuration?.asrSelection ?? currentSelection
-            guard let selection, currentSelection == selection else { throw ASRError.notInitialized }
+            let selection = configuration?.asrSelection ?? registry.currentSelection
+            guard let selection, registry.currentSelection == selection else { throw ASRError.notInitialized }
             let options = configuration.map { ASRTranscriptionOptions(cleanupConfig: $0.textCleanup) } ?? .default
+            try await acquireInference()
+            defer { inference.release() }
+            try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
         let config = configuration ?? ModelsConfiguration.load()
         try await initialize(using: config)
-        guard currentSelection == config.asrSelection, let backend else { throw ASRError.notInitialized }
+        guard registry.currentSelection == config.asrSelection, let backend = registry.backend else { throw ASRError.notInitialized }
         let options = ASRTranscriptionOptions(cleanupConfig: config.textCleanup)
         return try await recognize(pcm, with: backend, reuse: reuse, options: options)
     }
@@ -959,7 +955,10 @@ actor ASRService {
     ) async throws -> ASRTranscript {
         var pcm = consume samples
         defer { pcm.secureZero() }
-        if let testTranscriber = await recordingModel.testTranscriber {
+        if let testTranscriber = recordingModel.testTranscriber {
+            try Task.checkCancellation()
+            try await acquireInference()
+            defer { inference.release() }
             try Task.checkCancellation()
             return try await testTranscriber(pcm, reuse, options)
         }
@@ -971,17 +970,23 @@ actor ASRService {
     /// array keeps the prepared prefix available after FluidAudio returns.
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext) async {
         if let testTranscriber {
-            guard !Task.isCancelled, currentSelection?.version.supportsBatchWindowReuse != false else { return }
+            guard !Task.isCancelled, registry.currentSelection?.version.supportsBatchWindowReuse != false else { return }
+            do { try await acquireInference(background: true) } catch { return }
+            defer { inference.release() }
+            guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
-        guard let backend, backend.supportsBatchWindowReuse else { return }
+        guard let backend = registry.backend, backend.supportsBatchWindowReuse else { return }
         _ = try? await recognize(samples, with: backend, reuse: context, options: .priming)
     }
 
     func primeWindowReuse(samples: [Float], context: BatchWindowReuseContext, recordingModel: RecordingModel) async {
-        if let testTranscriber = await recordingModel.testTranscriber {
+        if let testTranscriber = recordingModel.testTranscriber {
             guard !Task.isCancelled, recordingModel.selection.version.supportsBatchWindowReuse else { return }
+            do { try await acquireInference(background: true) } catch { return }
+            defer { inference.release() }
+            guard !Task.isCancelled else { return }
             _ = try? await testTranscriber(samples, context, .default)
             return
         }
@@ -997,10 +1002,13 @@ actor ASRService {
     ) async throws -> ASRTranscript {
         try Task.checkCancellation()
         // An older recording must not cancel the replacement model's warmup.
-        if backend === self.backend {
+        if backend === registry.backend {
             warmupTask?.cancel()
             warmupTask = nil
         }
+        try await acquireInference(background: options.isPriming)
+        defer { inference.release() }
+        try Task.checkCancellation()
         let transcript = try await backend.transcribe(pcm: pcm, reuse: reuse, options: options)
         lastActiveAt = .now
         return transcript

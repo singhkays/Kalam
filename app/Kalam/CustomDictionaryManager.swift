@@ -87,7 +87,19 @@ final class CustomDictionaryManager: ObservableObject {
         return !hasPendingSave
     }
 
+    enum ImportFailure: LocalizedError {
+        case protectedOriginal, writeFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .protectedOriginal: return "Import stopped because the existing dictionary could not be backed up."
+            case .writeFailed: return "The imported entries are temporary. Retry the import to save them."
+            }
+        }
+    }
+
     func importJSON(from url: URL) throws {
+        guard !protectsOriginal else { throw ImportFailure.protectedOriginal }
         let data = try Data(contentsOf: url)
         let decoded = try JSONDecoder().decode([DictionaryEntry].self, from: data)
         // An explicit import makes the entries user-owned.
@@ -96,9 +108,8 @@ final class CustomDictionaryManager: ObservableObject {
             owned.userAdded = true
             return owned
         }
-        if replaceEntries(with: imported) {
-            flushPendingSave()
-        }
+        replaceEntries(with: imported)
+        guard flushPendingSave() else { throw ImportFailure.writeFailed }
     }
 
     private func load() -> [DictionaryEntry] {
@@ -123,7 +134,8 @@ final class CustomDictionaryManager: ObservableObject {
     }
 
     private func preserveCorruptFile(_ original: Data, at url: URL) -> Bool {
-        let backup = url.appendingPathExtension("bak")
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let backup = url.appendingPathExtension("\(timestamp)-\(UUID().uuidString).bak")
         let staged = url.deletingLastPathComponent().appendingPathComponent(".dictionary-\(UUID()).tmp")
         defer { try? FileManager.default.removeItem(at: staged) }
         do {
@@ -136,10 +148,9 @@ final class CustomDictionaryManager: ObservableObject {
         }
     }
 
-    /// Both files are siblings. Rename atomically replaces the old backup
-    /// after the new file is ready and preserves it if replacement fails.
+    /// Publish the completed backup without replacing any previous recovery copy.
     nonisolated private static func installBackup(_ staged: URL, _ backup: URL) throws {
-        if rename(staged.path, backup.path) != 0 {
+        if renamex_np(staged.path, backup.path, UInt32(RENAME_EXCL)) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
@@ -150,12 +161,13 @@ final class CustomDictionaryManager: ObservableObject {
     func flushPendingSave() -> Bool {
         debounceWork?.cancel()
         debounceWork = nil
-        guard !protectsOriginal else { return false }
         guard hasPendingSave else { return true }
+        guard !protectsOriginal else { return false }
         do {
             let data = try JSONEncoder().encode(entries)
             try data.write(to: appSupportURL, options: .atomic)
             hasPendingSave = false
+            loadFailureNotice = nil
             logger.info("Custom dictionary saved entries=\(self.entries.count, privacy: .public)")
             return true
         } catch {

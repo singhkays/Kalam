@@ -70,8 +70,9 @@ final class HotkeyRegistrationController {
         if persist {
             configuration.save(to: defaults)
         }
-        let changed = configuration != activeConfiguration
-        activeConfiguration = configuration
+        let nextActive: PTTHotkeyConfiguration? = configuration.isUnset ? nil : configuration
+        let changed = nextActive != activeConfiguration
+        activeConfiguration = nextActive
         registrationError = nil
         onChange?(changed)
         NotificationCenter.default.post(name: .pttHotkeyConfigurationDidChange, object: self)

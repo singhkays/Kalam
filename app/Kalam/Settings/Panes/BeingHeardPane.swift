@@ -48,8 +48,8 @@ struct BeingHeardPane: View {
             toggleRow("Launch at login", "Starts with the Mac and waits in the menu bar.", $model.launchAtLogin, first: true)
             toggleRow("Show in Dock", "Off keeps Kalam out of the app switcher.", $model.showInDock)
             toggleRow("Escape cancels recording", "Discards the take.", $model.escapeCancels)
-            toggleRow("Mute other audio while recording", "Pauses playback.", $model.muteOtherAudio)
-            toggleRow("Backup microphone", "Record a second mic without Voice Isolation in case the first goes silent or stops.", $model.backupMicrophone)
+            toggleRow("Mute other audio while recording", "Mutes supported speakers while playback continues.", $model.muteOtherAudio)
+            toggleRow("Backup microphone", "Record a second mic in case the first goes silent or stops.", $model.backupMicrophone)
             indicatorRow
             styleRow
             appearanceRow
@@ -92,6 +92,8 @@ struct BeingHeardPane: View {
                 .cornerRadius(SettingsLayout.radiusButton)
             }
             .menuStyle(.borderlessButton)
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(chipLabel))
             .fixedSize()
         }
         .padding(SettingsLayout.diveRowPad)
@@ -385,7 +387,7 @@ struct BeingHeardPane: View {
                 Text(detail).font(SettingsType.styleRowDetail).foregroundStyle(Color.kInk2)
             }
             Spacer()
-            PaperToggle(isOn: binding)
+            PaperToggle(label: title, isOn: binding)
         }
         .padding(SettingsLayout.diveRowPad)
         .rowTopEdge(first: first)

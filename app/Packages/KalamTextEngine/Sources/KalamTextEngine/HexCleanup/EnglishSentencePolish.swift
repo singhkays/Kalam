@@ -160,8 +160,11 @@ public enum EnglishSentencePolish {
         if gerundTail.firstMatch(in: right, range: range) != nil, !hasFiniteVerb(right) {
             return (1, " ", lowercasedFirstWord(asking(right)))
         }
-        // 3. Prepositional / subordinating fragment ("With the new screens?", "To GitHub.", "While saving the file.").
-        if prepTail.firstMatch(in: right, range: range) != nil, !hasIndependentClause(right) {
+        // A declarative answer ("To the store.") must stay separate.
+        let asksForDetail = ["where", "when", "who", "what", "how"].contains(
+            left.prefix(while: { $0.isLetter }).lowercased()
+        )
+        if (!asksForDetail || right.hasSuffix("?")), prepTail.firstMatch(in: right, range: range) != nil, !hasIndependentClause(right) {
             return (1, " ", lowercasedFirstWord(asking(right)))
         }
         // 4. Alternative "Or ..." tail ("Or some other model?", "Or did it fail on CI.").
@@ -175,16 +178,6 @@ public enum EnglishSentencePolish {
     private static func join(_ left: String, _ right: String, questionsOnly: Bool) -> (remove: Int, insert: String, rest: String)? {
         let range = NSRange(location: 0, length: right.utf16.count)
         guard left.hasSuffix("."), left.contains(" ") else { return nil }
-        // The app name disambiguates the homophone. Keep "build-off"
-        // as dictated in every other context.
-        if !questionsOnly, left.hasSuffix(" build-off."),
-           let modifier = left.split(separator: " ").dropLast().last,
-           ["new", "latest", "previous", "test", "current"].contains(modifier.lowercased()),
-           let name = right.split(separator: " ").first,
-           let product = ["latency": "Latency", "kalam": "Kalam"][name.lowercased()],
-           right.dropFirst(name.count).hasPrefix(" app ") {
-            return ("-off.".count, " of the ", product + right.dropFirst(name.count))
-        }
         if !questionsOnly, continuation.firstMatch(in: right, range: range) != nil, !right.hasSuffix("?") {
             return (1, ", ", right)
         }

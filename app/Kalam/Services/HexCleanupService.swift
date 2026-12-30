@@ -1,4 +1,5 @@
 import CoreML
+import CryptoKit
 import Foundation
 import KalamTextEngine
 import OSLog
@@ -71,7 +72,8 @@ actor HexCleanupService {
         _ text: String,
         asr: CleanupV3Asr = .parakeet,
         protectedTerms: [String],
-        libraryURL: URL?
+        libraryURL: URL?,
+        features: CleanupV3FeatureMask = .init()
     ) -> String? {
         guard !Task.isCancelled, !text.isEmpty, text.utf8.count <= Self.maxInputUTF8Bytes, let libraryURL else {
             return nil
@@ -104,6 +106,7 @@ actor HexCleanupService {
                 asr: asr,
                 casual: false,
                 protectedTerms: protectedTerms,
+                features: features,
                 deadline: deadline
             ) { words, asr, casual, lineDeadline in
                 try Task.checkCancellation()
@@ -136,6 +139,17 @@ actor HexCleanupService {
         loaded != nil
     }
 
+    static func verifiedJSON(_ name: String, in directory: URL) throws -> Data {
+        guard let pin = HexCleanupModelSupport.pinnedManifest.entries.first(where: { $0.relativePath == name }),
+              !ModelIntegrityVerifier.hasUnsafePath(directory.appendingPathComponent(name), under: directory)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let data = try Data(contentsOf: directory.appendingPathComponent(name))
+        guard data.count == pin.byteCount,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == pin.sha256
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return data
+    }
+
     private func ensureLoaded(
         modelDirectory: URL,
         libraryURL: URL,
@@ -150,9 +164,9 @@ actor HexCleanupService {
 
         let started = ContinuousClock.now
         let (config, tokenizer, mlpackageURL, initialCompiledURL) = try ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
-            let runtimeData = try Data(contentsOf: modelDirectory.appendingPathComponent("runtime.json"))
+            let runtimeData = try Self.verifiedJSON("runtime.json", in: modelDirectory)
             let config = try CleanupV3Config.parse(runtimeData)
-            let tokenizerData = try Data(contentsOf: modelDirectory.appendingPathComponent("tokenizer.json"))
+            let tokenizerData = try Self.verifiedJSON("tokenizer.json", in: modelDirectory)
             let tokenizer = try BpeTokenizer.fromJSON(tokenizerData)
 
             if config.prefixTokens {
@@ -179,9 +193,8 @@ actor HexCleanupService {
             model = try MLModel(contentsOf: initialCompiledURL, configuration: configuration)
         } catch {
             // Self-heal if a crash or interrupted copy left a corrupt cached .mlmodelc.
-            try? FileManager.default.removeItem(at: initialCompiledURL)
             let rebuiltURL = try ModelsConfiguration.withSecurityScopedAccess(to: libraryURL) {
-                try cachedOrCompiledModelURL(mlpackageURL: mlpackageURL, manifestDigest: manifestDigest)
+                try cachedOrCompiledModelURL(mlpackageURL: mlpackageURL, manifestDigest: manifestDigest, rebuild: true)
             }
             model = try MLModel(contentsOf: rebuiltURL, configuration: configuration)
         }
@@ -209,15 +222,27 @@ actor HexCleanupService {
         return state
     }
 
-    private func cachedOrCompiledModelURL(mlpackageURL: URL, manifestDigest: String) throws -> URL {
+    func cachedOrCompiledModelURL(mlpackageURL: URL, manifestDigest: String, rebuild: Bool = false) throws -> URL {
+        guard manifestDigest == HexCleanupModelSupport.pinnedManifest.manifestDigest else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         let fm = FileManager.default
         let digestDir = cacheRoot.appendingPathComponent(manifestDigest, isDirectory: true)
         let destinationURL = digestDir.appendingPathComponent(Self.compiledBundleName, isDirectory: true)
 
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: destinationURL.path, isDirectory: &isDir), isDir.boolValue {
+        guard !ModelIntegrityVerifier.hasUnsafePath(destinationURL, under: cacheRoot) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        if !rebuild, verifier.matchesCompiledBundle(destinationURL, sourceDigest: manifestDigest) {
             return destinationURL
         }
+
+        let library = mlpackageURL.deletingLastPathComponent().deletingLastPathComponent()
+        guard mlpackageURL.lastPathComponent == "CleanupTaggerV3.mlpackage",
+              mlpackageURL.deletingLastPathComponent().lastPathComponent == HexCleanupModelSupport.folderName,
+              case .verified(let digest) = HexCleanupModelSupport.verify(
+                libraryURL: library, forceFullHash: true, verifier: verifier
+              ), digest == manifestDigest else { throw CocoaError(.fileReadCorruptFile) }
 
         try fm.createDirectory(at: digestDir, withIntermediateDirectories: true)
         let tempCompiledURL = try MLModel.compileModel(at: mlpackageURL)
@@ -231,6 +256,7 @@ actor HexCleanupService {
             try? fm.removeItem(at: destinationURL)
         }
         try fm.moveItem(at: tempCompiledURL, to: destinationURL)
+        try verifier.recordCompiledBundle(destinationURL, sourceDigest: manifestDigest)
         pruneOldCacheDirectories(keeping: manifestDigest)
         return destinationURL
     }

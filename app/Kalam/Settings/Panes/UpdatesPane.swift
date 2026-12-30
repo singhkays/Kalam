@@ -20,7 +20,7 @@ struct UpdatesPane: View {
                 Text(model.versionString)
                     .font(SettingsType.styleUpdatesFigure).compassTracking(SettingsType.trackUpdatesFigure)
                     .foregroundStyle(Color.kInk)
-                Text("Universal build for Apple silicon and Intel.")
+                Text("Built for Apple silicon.")
                     .font(SettingsFont.body(13))
                     .foregroundStyle(Color.kInk2)
                     .frame(maxWidth: 320, alignment: .leading)
@@ -98,9 +98,7 @@ struct UpdatesPane: View {
         diagnosticsFailed = false
         diagnosticsCopyGeneration += 1
         let generation = diagnosticsCopyGeneration
-        let bundle = DiagnosticsSnapshot.makeBundle(
-            model: model, dictionaryEntries: CustomDictionaryManager.shared.entries
-        )
+        let bundle = DiagnosticsSnapshot.makeBundle(model: model)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         guard pasteboard.setString(bundle, forType: .string) else {

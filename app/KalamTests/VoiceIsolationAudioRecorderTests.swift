@@ -1,9 +1,28 @@
 import AVFoundation
 import CoreAudio
+import os
 import XCTest
 @testable import Kalam_test
 
 final class VoiceIsolationAudioRecorderTests: XCTestCase {
+    func testIdleBluetoothPrepareLeavesEngineUninitialized() throws {
+        let recorder = AudioRecorder(microphoneAuthorization: { .denied }, transportTag: { _ in "bluetooth" })
+        recorder.syncVoiceIsolationEnabled(true)
+        try recorder.prepareForTesting(preferredInputDeviceID: 89, idle: true)
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .off)
+    }
+
+    func testRawBluetoothNotificationsCannotLatchPreviousVoiceProcessingDevice() {
+        let recorder = AudioRecorder()
+        recorder.syncVoiceIsolationEnabled(true)
+        recorder.seedActiveVoiceIsolationDeviceForTesting("USB")
+        recorder.setTransportTagForTesting("bluetooth")
+        for t in 0..<4 { recorder.handleEngineConfigurationChange(at: Int64(t * 100)) }
+        XCTAssertNil(recorder.voiceIsolationPolicySnapshotForTesting.fallbackReason)
+        XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .off)
+    }
+
     private enum SyntheticStartError: Error, Equatable {
         case startFailed
         case rawFallbackFailed
@@ -199,20 +218,19 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertNil(recorder.voiceIsolationPolicySnapshotForTesting.fallbackReason)
     }
 
-    func testWarmPoolRuleStaysRawOnlyAndFallbackUsesRawSpare() throws {
-        XCTAssertFalse(AudioRecorder.shouldConsultWarmPool(wantedVoiceProcessing: true))
-        XCTAssertTrue(AudioRecorder.shouldConsultWarmPool(wantedVoiceProcessing: false))
-
-        let pool = WarmEnginePool(
-            debounceInterval: 0.25,
-            permissionCheck: { true },
-            currentDeviceProvider: { "A" },
-            engineFactory: { _ in AVAudioEngine() },
-            scheduler: { _, _ in NoopCancellable() }
+    func testVoiceIsolationFallbackPreparesInputOnlyWithoutAVAudioEngine() throws {
+        let preparedDevices = OSAllocatedUnfairLock<[AudioDeviceID]>(initialState: [])
+        let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let recorder = AudioRecorder(
+            makeInput: { _, _ in
+                StubLocalMicrophone(
+                    onPrepare: { device in preparedDevices.withLock { $0.append(device) } },
+                    onStart: { startCount.withLock { $0 += 1 } }
+                )
+            },
+            microphoneAuthorization: { .authorized },
+            transportTag: { _ in "builtin" }
         )
-        pool.prewarm(for: "A")
-        pool.waitForLifecycleIdleForTesting()
-        let recorder = AudioRecorder()
         recorder.syncVoiceIsolationEnabled(true)
         recorder.seedActiveVoiceIsolationDeviceForTesting("A")
         recorder.handleEngineConfigurationChange(at: 0)
@@ -221,9 +239,11 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         recorder.handleEngineConfigurationChange(at: 3_000)
         XCTAssertEqual(recorder.voiceIsolationPolicySnapshotForTesting.mode, .fallback)
 
-        // When latched in fallback, raw warm spare IS consulted and adopted.
-        try recorder.prepare(preferredInputDeviceID: 42, preferredUID: "A", warmPool: pool)
-        XCTAssertNil(pool.spareForTesting)
+        // When latched in fallback, raw input-only prepare runs without constructing AVAudioEngine.
+        try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "A")
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertEqual(preparedDevices.withLock { $0 }, [42])
+        XCTAssertEqual(startCount.withLock { $0 }, 0)
         XCTAssertFalse(recorder.voiceIsolationPolicySnapshotForTesting.isPreparedWithVP)
         XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .fallback)
         XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingFallbackReason, .configChangeLoop)
@@ -370,8 +390,117 @@ final class VoiceIsolationAudioRecorderTests: XCTestCase {
         XCTAssertTrue(AudioRecorder.supportsVoiceProcessing(transportTag: "builtin"))
         XCTAssertTrue(AudioRecorder.supportsVoiceProcessing(transportTag: "usb"))
     }
+
+    func testInputOnlyPrepareFailureThrowsSoNextCandidateCanPrepare() throws {
+        let prepared = OSAllocatedUnfairLock<[AudioDeviceID]>(initialState: [])
+        let recorder = AudioRecorder(
+            makeInput: { _, _ in
+                StubLocalMicrophone(
+                    onPrepare: { device in
+                        prepared.withLock { $0.append(device) }
+                        if device == 42 {
+                            throw AudioRecorderError.invalidInputFormat
+                        }
+                    }
+                )
+            },
+            microphoneAuthorization: { .authorized },
+            transportTag: { _ in "usb" }
+        )
+
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "broken"))
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertNil(recorder.preparedBoundDeviceIDForTesting)
+
+        // Calling prepare again for the same failing device must still throw (isPrepared remained false).
+        XCTAssertThrowsError(try recorder.prepareForTesting(preferredInputDeviceID: 42, preferredUID: "broken"))
+        XCTAssertNil(recorder.preparedBoundDeviceIDForTesting)
+
+        // Next healthy candidate must prepare cleanly.
+        XCTAssertNoThrow(try recorder.prepareForTesting(preferredInputDeviceID: 99, preferredUID: "healthy"))
+        XCTAssertEqual(recorder.preparedBoundDeviceIDForTesting, 99)
+        XCTAssertFalse(recorder.hasLegacyEngineForTesting)
+        XCTAssertEqual(prepared.withLock { $0 }, [42, 42, 99])
+    }
+
+    @MainActor
+    func testVoiceProcessingStartFallbackStartsInputOnlyBackendWithoutAVAudioEngine() async throws {
+        let failureModes: [(reason: VoiceIsolationFallbackReason, startVP: () throws -> AudioDeviceID?)] = [
+            (.startFailed, { throw SyntheticStartError.startFailed }),
+            (.deviceHijacked, { 99 }),
+        ]
+
+        for transport in ["builtin", "usb"] {
+            for mode in failureModes {
+                let preparedDevices = OSAllocatedUnfairLock<[AudioDeviceID]>(initialState: [])
+                let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+                let stub = StubLocalMicrophone(
+                    onPrepare: { device in preparedDevices.withLock { $0.append(device) } },
+                    onStart: { startCount.withLock { $0 += 1 } }
+                )
+                let recorder = AudioRecorder(
+                    makeInput: { _, _ in stub },
+                    microphoneAuthorization: { .authorized },
+                    transportTag: { _ in transport }
+                )
+                recorder.seedPreparedVoiceProcessingForTesting(deviceID: 42, deviceKey: "A", transport: transport)
+
+                try recorder.startCollectingWithVoiceProcessingStartForTesting(startVoiceProcessing: mode.startVP)
+
+                XCTAssertFalse(recorder.hasLegacyEngineForTesting, "\(transport)/\(mode.reason)")
+                XCTAssertEqual(preparedDevices.withLock { $0 }, [42], "\(transport)/\(mode.reason)")
+                XCTAssertEqual(startCount.withLock { $0 }, 1, "\(transport)/\(mode.reason)")
+                XCTAssertTrue(stub.running, "\(transport)/\(mode.reason)")
+                XCTAssertEqual(recorder.captureInputDeviceID, 42, "\(transport)/\(mode.reason)")
+                XCTAssertTrue(recorder.captureEngineIsRunning, "\(transport)/\(mode.reason)")
+                XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingMode, .fallback, "\(transport)/\(mode.reason)")
+                XCTAssertEqual(recorder.lastSessionTiming.voiceProcessingFallbackReason, mode.reason, "\(transport)/\(mode.reason)")
+
+                _ = recorder.finishStop(expectedGeneration: recorder.captureGeneration)
+                let idle = await recorder.waitForStartSlot(until: .now + .seconds(2))
+                XCTAssertTrue(idle, "\(transport)/\(mode.reason)")
+            }
+        }
+    }
 }
 
-private final class NoopCancellable: WarmEnginePoolCancellable {
-    func cancel() {}
+private final class StubLocalMicrophone: LocalMicrophone, @unchecked Sendable {
+    private let onPrepare: @Sendable (AudioDeviceID) throws -> Void
+    private let onStart: @Sendable () -> Void
+    private let state = OSAllocatedUnfairLock<(device: AudioDeviceID?, running: Bool)>(initialState: (nil, false))
+
+    init(
+        onPrepare: @escaping @Sendable (AudioDeviceID) throws -> Void = { _ in },
+        onStart: @escaping @Sendable () -> Void = {}
+    ) {
+        self.onPrepare = onPrepare
+        self.onStart = onStart
+    }
+
+    var currentDevice: AudioDeviceID? { state.withLock { $0.device } }
+    var running: Bool { state.withLock { $0.running } }
+
+    func prepare(device: AudioDeviceID) throws {
+        try onPrepare(device)
+        state.withLock { $0.device = device }
+    }
+
+    func matches(_ device: AudioDeviceID) -> Bool {
+        state.withLock { $0.device == device && !$0.running }
+    }
+
+    func start(cancelled: () -> Bool) throws {
+        guard !cancelled() else { throw CancellationError() }
+        state.withLock { $0.running = true }
+        onStart()
+    }
+
+    func suspend() -> Bool {
+        state.withLock { $0.running = false }
+        return true
+    }
+
+    func stop() {
+        state.withLock { $0.running = false }
+    }
 }

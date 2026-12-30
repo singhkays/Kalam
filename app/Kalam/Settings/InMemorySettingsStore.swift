@@ -41,13 +41,13 @@ final class InMemorySettingsStore: SettingsBacking {
     var hexCleanupInstallCommand: String {
         HexCleanupModelSupport.installCommand(libraryURL: modelFolder)
     }
-    func rescanHexCleanupModel() { ping() }
     func verifyHexCleanupModel() async { ping() }
     var removeFillers: Bool = true { didSet { ping() } }
     var handleBacktracks: Bool = false { didSet { ping() } }
     var formatLists: Bool = true { didSet { ping() } }
     var normalizePunctuation: Bool = true { didSet { ping() } }
 
+    var enabledRuleCount: Int { rules.count }
     var rules: [ReplacementRule] = [] { didSet { ping() } }
 
     func addRule(_ rule: ReplacementRule) { rules.append(rule) }
@@ -204,8 +204,7 @@ final class InMemorySettingsStore: SettingsBacking {
     /// Full `hf download` command — rebuilt per user directive.
     /// InMemory preview uses the selected version so the picker → command binding is observable.
     var downloadCommand: String {
-        let config = ModelsConfiguration.load(from: UserDefaults.standard)
-        return ModelSetupSupport.downloadCommand(for: _selectedDownloadVersion, config: config)
+        downloadCommand(for: _selectedDownloadVersion)
     }
 
     func downloadCommand(for version: ASRModelVersion) -> String {
@@ -226,10 +225,6 @@ final class InMemorySettingsStore: SettingsBacking {
 
     var availableModelVersions: [ASRModelVersion] {
         ASRModelVersion.allCases
-    }
-
-    func isModelVersionInstalled(_ version: ASRModelVersion) -> Bool {
-        _installed.contains(version)
     }
 
     // MARK: Fixtures

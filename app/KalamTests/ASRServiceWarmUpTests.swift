@@ -5,6 +5,51 @@ import XCTest
 
 @MainActor
 final class ASRServiceWarmUpTests: XCTestCase {
+    func testOneEncoderProbeDrivesBothLoadStrategyAndWarmUp() {
+        let ladder = EncoderFunctions(names: ["enc_7000ms", "enc_3000ms", "enc_3000ms", "main"])
+        XCTAssertTrue(ladder.requiresStandardLoader)
+        XCTAssertEqual(ladder.seconds, [3, 7])
+        let unknown = EncoderFunctions(names: ["enc_unknownms", "enc_0ms"])
+        XCTAssertTrue(unknown.requiresStandardLoader)
+        XCTAssertEqual(unknown.seconds, [])
+        XCTAssertFalse(EncoderFunctions(names: ["main"]).requiresStandardLoader)
+    }
+
+    func testConcurrentInferenceWaitsForCancelledOwnerToUnwind() async throws {
+        actor Probe {
+            var active = 0
+            var peak = 0
+            func enter() { active += 1; peak = max(peak, active) }
+            func exit() { active -= 1 }
+        }
+        let probe = Probe()
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let service = ASRService(testingSelection: .init(version: .v2, library: nil, ultraAlternateChunking: false)) { samples, _ in
+            await probe.enter()
+            if samples[0] == 1 {
+                entered.continuation.yield()
+                let unwinding = Task { for await _ in release.stream { break } }
+                await unwinding.value
+            }
+            await probe.exit()
+            return ASRTranscript(text: "ok")
+        }
+        let first = Task { try await service.transcribe(samples: [1]) }
+        for await _ in entered.stream { break }
+        first.cancel()
+        let second = Task { try await service.transcribe(samples: [2]) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await service.queuedInferenceCountForTesting == 0, .now < deadline { await Task.yield() }
+        let waiting = await service.queuedInferenceCountForTesting
+        XCTAssertEqual(waiting, 1)
+        release.continuation.yield()
+        _ = try? await first.value
+        _ = try await second.value
+        let peak = await probe.peak
+        XCTAssertEqual(peak, 1)
+    }
+
     private func makeConfig(_ version: ASRModelVersion = .v2, in library: URL) throws -> ModelsConfiguration {
         let directory = library.appendingPathComponent(version.repositoryFolderName)
         try ModelLayoutFixture.write(ModelSetupSupport.requiredModelFiles(for: version), to: directory)
@@ -210,6 +255,7 @@ final class ASRServiceWarmUpTests: XCTestCase {
         try await service.initialize(using: config)
         await counter.waitUntil(atLeast: 1)
 
+        await service.reWarmIfIdle(hasActiveRecording: true)
         // With a recent lastActiveAt, a 15-minute idle threshold skips re-warm.
         await service.reWarmIfIdle(afterIdleSeconds: 15 * 60)
         try await Task.sleep(for: .milliseconds(40))

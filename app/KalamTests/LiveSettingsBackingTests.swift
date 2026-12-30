@@ -7,6 +7,18 @@ import KalamTextEngine
 /// stores without a second UserDefaults schema. Isolated defaults + temp dictionary files.
 @MainActor
 final class LiveSettingsBackingTests: XCTestCase {
+    func testCLIConfirmationMigratesOnceAndSharesOnboardingState() {
+        suite.set(true, forKey: "engine.hfCLIConfirmed")
+        let backing = makeBacking()
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+        XCTAssertNil(suite.object(forKey: "engine.hfCLIConfirmed"))
+        backing.hasConfirmedHFCLIInstall = false
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+        backing.hasConfirmedHFCLIInstall = true
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
+    }
+
+
 
     private var suite: UserDefaults!
     private var manager: CustomDictionaryManager!
@@ -194,6 +206,167 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertEqual(reloaded.keyCombination, .notSpecified)
         XCTAssertNil(reloaded.customChord)
         XCTAssertNil(makeBacking().hotkey)
+    }
+
+    func testSelectingNotSpecifiedClearsRegistrationWithoutGhostCarbonChord() {
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        let backing = LiveSettingsBacking(
+            manager: manager, defaults: suite, hotkeyRegistration: registration
+        )
+
+        var preset = PTTHotkeyConfiguration.defaults
+        preset.apply(keyCombination: .rightOption)
+        preset.save(to: suite)
+        registration.start()
+        XCTAssertTrue(registrar.attempts.isEmpty)
+        XCTAssertTrue(registrar.active.isEmpty)
+
+        // Switching to "Not specified" must NOT register legacy Option+Space.
+        backing.hotkey = nil
+        XCTAssertTrue(registrar.attempts.isEmpty, "Unset hotkey must not register a Carbon shortcut: \(registrar.attempts)")
+        XCTAssertTrue(registrar.active.isEmpty)
+        XCTAssertNil(registration.activeConfiguration)
+        XCTAssertNil(registration.registrationError)
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).displayString, "Not specified")
+    }
+
+    func testLegacyNonPresetShortcutMigratesOnLoadAndRegisters() {
+        suite.removeObject(forKey: "pttHotkey.keyCombination")
+        suite.set("k", forKey: "pttHotkey.key")
+        suite.set(NSEvent.ModifierFlags.command.rawValue, forKey: "pttHotkey.modifiers")
+
+        let loaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertFalse(loaded.isUnset)
+        XCTAssertEqual(loaded.customChord?.keyCode, PTTHotkeyKey.k.keyCode)
+        XCTAssertEqual(loaded.customChord?.modifiersRaw, NSEvent.ModifierFlags.command.rawValue)
+        XCTAssertEqual(loaded.customChord?.displayCompact, "⌘ K")
+
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        registration.start()
+        XCTAssertEqual(registrar.attempts.count, 1)
+        XCTAssertEqual(registrar.attempts.first?.keyCode, 40)
+        XCTAssertEqual(registrar.attempts.first?.modifiers, NSEvent.ModifierFlags.command.carbonFlags)
+        XCTAssertNil(registration.registrationError)
+
+        // Invalid bare non-function legacy key must not invent a modifier.
+        suite.set(UInt(0), forKey: "pttHotkey.modifiers")
+        let invalidLegacy = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertNil(invalidLegacy.customChord)
+        XCTAssertTrue(invalidLegacy.isUnset)
+    }
+
+    func testExplicitlyClearedShortcutStaysDisabledAfterReload() {
+        let initialRegistrar = SyntheticHotkeyRegistrar()
+        let initialRegistration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: initialRegistrar.register(_:onChange:))
+        )
+        let backing = LiveSettingsBacking(
+            manager: manager, defaults: suite, hotkeyRegistration: initialRegistration
+        )
+        var preset = PTTHotkeyConfiguration.defaults
+        preset.apply(keyCombination: .rightOption)
+        preset.save(to: suite)
+        initialRegistration.start()
+
+        backing.hotkey = nil
+        let reloaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertTrue(reloaded.isUnset)
+        XCTAssertEqual(reloaded.displayString, "Not specified")
+
+        let reloadRegistrar = SyntheticHotkeyRegistrar()
+        let reloadRegistration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: reloadRegistrar.register(_:onChange:))
+        )
+        reloadRegistration.start()
+        XCTAssertTrue(reloadRegistrar.attempts.isEmpty)
+        XCTAssertTrue(reloadRegistrar.active.isEmpty)
+        XCTAssertNil(reloadRegistration.activeConfiguration)
+        XCTAssertNil(reloadRegistration.registrationError)
+    }
+
+    func testLegacyFunctionKeysAllowExplicitZeroModifiers() {
+        suite.set(0, forKey: "pttHotkey.modifiers")
+        suite.set("f1", forKey: "pttHotkey.key")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).customChord?.keyCode, PTTHotkeyKey.f1.keyCode)
+
+        // The retired Fn alias used to be stored as bare F12.
+        suite.set("f12", forKey: "pttHotkey.key")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightOption)
+    }
+
+    func testCompleteLegacyPresetMigratesAndExplicitPresetWinsOverPartialLegacyData() {
+        suite.set("space", forKey: "pttHotkey.key")
+        suite.set(NSEvent.ModifierFlags.shift.rawValue, forKey: "pttHotkey.modifiers")
+        let legacy = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(legacy.keyCombination, .rightShift)
+        XCTAssertNil(legacy.customChord)
+
+        suite.removeObject(forKey: "pttHotkey.key")
+        suite.set("rightControl", forKey: "pttHotkey.keyCombination")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightControl)
+    }
+
+    func testIncompleteOrInvalidLegacyShortcutDefaultsDoNotInventChord() {
+        // Empty defaults still fall back to the app default preset.
+        suite.removeObject(forKey: "pttHotkey.keyCombination")
+        suite.removeObject(forKey: "pttHotkey.key")
+        suite.removeObject(forKey: "pttHotkey.modifiers")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightOption)
+
+        let cases: [(name: String, key: Any?, modifiers: Any?)] = [
+            ("missing key + command", nil, NSEvent.ModifierFlags.command.rawValue),
+            ("k + missing modifiers", "k", nil),
+            ("invalid key + command", "bogus", NSEvent.ModifierFlags.command.rawValue),
+            ("missing key + shift", nil, NSEvent.ModifierFlags.shift.rawValue),
+            ("invalid key + control", "bogus", NSEvent.ModifierFlags.control.rawValue),
+            ("missing key + control option", nil, NSEvent.ModifierFlags([.control, .option]).rawValue),
+            ("space + missing modifiers", "space", nil),
+            ("invalid key alone", "bogus", nil),
+            ("non-string key + command", 1, NSEvent.ModifierFlags.command.rawValue),
+            ("invalid modifiers alone", nil, "invalid"),
+            ("negative modifiers", "k", -1),
+            ("boolean modifiers", "f1", false),
+            ("unsupported modifier bits", "space", NSEvent.ModifierFlags.shift.rawValue | 1),
+            ("fractional modifiers", "space", Double(NSEvent.ModifierFlags.shift.rawValue) + 0.5),
+        ]
+
+        for testCase in cases {
+            suite.removeObject(forKey: "pttHotkey.keyCombination")
+            if let key = testCase.key {
+                suite.set(key, forKey: "pttHotkey.key")
+            } else {
+                suite.removeObject(forKey: "pttHotkey.key")
+            }
+            if let modifiers = testCase.modifiers {
+                suite.set(modifiers, forKey: "pttHotkey.modifiers")
+            } else {
+                suite.removeObject(forKey: "pttHotkey.modifiers")
+            }
+
+            let loaded = PTTHotkeyConfiguration.load(from: suite)
+            XCTAssertNil(loaded.customChord, testCase.name)
+            XCTAssertTrue(loaded.isUnset, testCase.name)
+            XCTAssertEqual(loaded.displayString, "Not specified", testCase.name)
+
+            let registrar = SyntheticHotkeyRegistrar()
+            let registration = HotkeyRegistrationController(
+                defaults: suite,
+                listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+            )
+            registration.start()
+            XCTAssertTrue(registrar.attempts.isEmpty, "\(testCase.name): \(registrar.attempts)")
+            XCTAssertNil(registration.activeConfiguration, testCase.name)
+        }
     }
 
     func testCustomChordPersistsAndWins() {
@@ -565,16 +738,16 @@ final class LiveSettingsBackingTests: XCTestCase {
 
     func testHFCLIConfirmedDefaultsFalse() {
         XCTAssertFalse(makeBacking().hasConfirmedHFCLIInstall)
-        XCTAssertFalse(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
     }
 
     func testHFCLIConfirmedRoundTrip() {
         let backing = makeBacking()
         backing.hasConfirmedHFCLIInstall = true
-        XCTAssertTrue(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
         XCTAssertTrue(makeBacking().hasConfirmedHFCLIInstall)
         backing.hasConfirmedHFCLIInstall = false
-        XCTAssertFalse(suite.bool(forKey: "engine.hfCLIConfirmed"))
+        XCTAssertFalse(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall)
         XCTAssertFalse(makeBacking().hasConfirmedHFCLIInstall)
     }
 
@@ -590,7 +763,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         try config.setModelLibraryURL(dir)
         config.save(to: suite)
 
-        XCTAssertTrue(suite.bool(forKey: "engine.hfCLIConfirmed"), "choosing a folder must not reset the machine-wide attestation")
+        XCTAssertTrue(OnboardingConfiguration.load(from: suite).hasConfirmedHFCLIInstall, "choosing a folder must not reset the machine-wide attestation")
         XCTAssertTrue(makeBacking().hasConfirmedHFCLIInstall)
     }
 
@@ -826,8 +999,7 @@ final class LiveSettingsBackingTests: XCTestCase {
         let model = SettingsModel(store: makeBacking())
         XCTAssertEqual(model.activeSelection, .v2)
         if case .verified = model.engine {} else { XCTFail("Expected verified v2 engine") }
-        XCTAssertEqual(model.uninstalledModelVersions, [.ultra, .tdtCtc110m, .cohere2Nano])
-        XCTAssertEqual(model.preferredAdditionalDownloadVersion, .ultra)
+        XCTAssertEqual(model.activeInstalledVersions, [.v2])
 
         let ultraCommand = model.downloadCommand(for: .ultra)
         XCTAssertTrue(ultraCommand.contains("FluidInference/parakeet-ultra-coreml"))
@@ -853,6 +1025,6 @@ final class LiveSettingsBackingTests: XCTestCase {
         let ok = await backing.useParentModelFolder()
         XCTAssertTrue(ok)
         XCTAssertEqual(backing.modelFolder.standardizedFileURL, library)
-        XCTAssertTrue(backing.isModelVersionInstalled(.cohere2Nano))
+        XCTAssertTrue(backing.installedModelVersions.contains(.cohere2Nano))
     }
 }

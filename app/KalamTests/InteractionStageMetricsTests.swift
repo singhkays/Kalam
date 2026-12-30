@@ -40,7 +40,7 @@ final class InteractionStageMetricsTests: XCTestCase {
         defaults.set(false, forKey: "internal.latency.snrAwareEnabled")
         defaults.set(50, forKey: "internal.latency.postRollMinMs")
         defaults.set(60, forKey: "internal.latency.postRollMaxMs")
-        defaults.set(false, forKey: "duckEnabled")
+        defaults.set(false, forKey: GeneralSettingsKeys.muteWhileRecording)
         defaults.set(false, forKey: "textCleanup.enabled")
         defaults.set(false, forKey: "internal.itn.enabled")
         return defaults

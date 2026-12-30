@@ -4,6 +4,13 @@ import Testing
 
 @Suite("SoundAlikeMatcherTests")
 struct SoundAlikeMatcherTests {
+    @Test func wave3SplitProse() {
+        let index = SoundAlikeIndex.compile(entries: [smart("fastapi", "FastAPI"), smart("kalman", "Kalman")])
+        for text in ["fast tap", "vast tip", "call men"] {
+            #expect(SoundAlikeMatcher.apply(index: index, to: text).text == text)
+        }
+    }
+
     // MARK: - PhoneticEncoder
 
     private func codesOverlap(_ a: String, _ b: String) -> Bool {

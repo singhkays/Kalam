@@ -3,6 +3,16 @@ import XCTest
 
 /// settings redesign (settings UI): capture allowlist + display formatting for "Record shortcut…".
 final class KeyChordFormatterTests: XCTestCase {
+    func testCapturedBareRightModifiersMatchPresets() throws {
+        for (code, flags, preset): (UInt16, NSEvent.ModifierFlags, HotkeyPreset) in [
+            (61, .option, .rightOpt), (54, .command, .rightCmd), (60, .shift, .rightShift), (62, .control, .rightCtrl)
+        ] {
+            let chord = try XCTUnwrap(KeyChordFormatter.chord(from: keyDown(code, flags: flags)))
+            XCTAssertEqual(HotkeyPreset.preset(matching: chord), preset)
+        }
+    }
+
+
 
     private func keyDown(
         _ keyCode: UInt16,

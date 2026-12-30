@@ -22,7 +22,7 @@ enum IndicatorStyle: String, CaseIterable, Codable, Sendable {
         case .machined:
             "Dark deck, waveform hero, works everywhere"
         case .whisper:
-            "Smallest footprint, follows light and dark"
+            "Smallest footprint, always dark"
         }
     }
 

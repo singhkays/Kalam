@@ -4,6 +4,32 @@ import Foundation
 
 @Suite("ScreenVocabularyMatcherTests")
 struct ScreenVocabularyMatcherTests {
+    @Test func literalTriggerWinsWithoutDisablingOtherScreenTerms() {
+        let snapshot = ScreenVocabularySnapshot(generation: 1, terms: [
+            term("DictationRuntime.swift", .filename), term("DictationRuntime", .identifier),
+            term("AccessibilityWorker", .identifier), term("Kalam", .identifier)
+        ])
+        for trigger in ["dictation runtime dot swift", "dictation runtime.swift", "accessibility worker"] {
+            let engine = ReplacementCompiler.compile(entries: [
+                DictionaryEntry(trigger: trigger, replacement: "Custom.swift", preserveCase: false)
+            ])
+            let text = "open \(trigger) with kalam"
+            let matched = ScreenVocabularyMatcher.apply(snapshot, to: text, excluding: engine.triggerRanges(in: text))
+            let result = engine.apply(to: matched.text, initialLockedRanges: matched.editedRanges)
+            #expect(result.0 == "open Custom.swift with Kalam")
+            #expect(result.1 == 1)
+        }
+    }
+
+    @Test func wave3BoundariesAndPaths() {
+        let snapshot = ScreenVocabularySnapshot(generation: 1, terms: [term("server.go", .filename), term("Kalam", .identifier)])
+        for text in ["Restart the server. Go check the logs.", "server. go now", "src/kalam", "./kalam", "(src/kalam)", "\"src/kalam\"", "../src/kalam"] {
+            #expect(ScreenVocabularyMatcher.apply(snapshot, to: text).text == text)
+        }
+        #expect(ScreenVocabularyMatcher.apply(snapshot, to: "open server dot go").text == "open server.go")
+        #expect(ScreenVocabularyMatcher.apply(snapshot, to: "open kalam").text == "open Kalam")
+    }
+
     private func term(_ text: String, _ kind: ScreenVocabularyTerm.Kind, uncommon: Bool = true) -> ScreenVocabularyTerm {
         let stem = kind == .filename ? ScreenVocabularySnapshot.filenameStem(text) : text
         let words = ScreenVocabularyExtractor.splitIdentifier(stem)
@@ -113,8 +139,8 @@ struct ScreenVocabularyMatcherTests {
         #expect(r1.replacements == 1)
 
         let r2 = ScreenVocabularyMatcher.apply(snapshot, to: "Check screen vocabulary extractor tests. Swift.")
-        #expect(r2.text == "Check ScreenVocabularyExtractorTests.swift.")
-        #expect(r2.replacements == 1)
+        #expect(r2.text == "Check screen vocabulary extractor tests. Swift.")
+        #expect(r2.replacements == 0)
 
         let r3 = ScreenVocabularyMatcher.apply(snapshot, to: "open package. json")
         #expect(r3.text == "open package.json")

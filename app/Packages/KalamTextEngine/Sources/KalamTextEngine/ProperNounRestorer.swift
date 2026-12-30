@@ -156,8 +156,12 @@ public enum ProperNounRestorer {
     /// Extracts lowercased word tokens from enabled case-sensitive dictionary
     /// triggers so proper-noun restoration never prevents an exact trigger match.
     public static func caseSensitiveTriggerWords(from engine: CompiledReplacementEngine) -> Set<String> {
+        engine.protectedLowercaseTerms
+    }
+
+    static func caseSensitiveTriggerWords(rules: [CompiledRule]) -> Set<String> {
         var words: Set<String> = []
-        for rule in engine.rules where rule.entry.isEnabled && !rule.entry.caseInsensitive {
+        for rule in rules where rule.entry.isEnabled && !rule.entry.caseInsensitive {
             let trigger = rule.entry.trigger.lowercased()
             let tokenizer = NLTokenizer(unit: .word)
             tokenizer.string = trigger

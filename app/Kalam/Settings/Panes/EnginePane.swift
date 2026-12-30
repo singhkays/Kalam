@@ -14,7 +14,7 @@ struct EnginePane: View {
                 lede: model.setupStep.lede
             )
 
-            if model.setupStep.activeStep == .done {
+            if !model.activeInstalledVersions.isEmpty {
                 EngineActiveCard(model: model)
                     .padding(.top, 18)
 
@@ -29,9 +29,6 @@ struct EnginePane: View {
                     .padding(.top, 14)
             } else {
                 EngineGetTheModelCard(model: model)
-                    .padding(.top, 18)
-
-                EngineActiveCard(model: model)
                     .padding(.top, 18)
 
                 EngineHexCleanupCard(model: model, onNavigateToCleanup: onNavigateToCleanup)
@@ -68,6 +65,7 @@ struct EnginePane: View {
                      model.ultraLanguages.sorted().joined(separator: ", "))
                     .lineLimit(1)
             }
+            .menuStyle(.borderlessButton)
             .accessibilityLabel("Dictation languages")
             .padding(.horizontal, 18)
             Text("Choose languages to filter out other alphabets after transcription. Latin letters and numbers always stay. If filtering leaves only punctuation, Kalam skips the paste. Languages that share an alphabet stay together.")

@@ -4,6 +4,56 @@ import XCTest
 
 @MainActor
 final class CaptureDrainTests: XCTestCase {
+    func testSupersededCompletionCannotReleaseNewCaptureOwners() {
+        let coordinator = AudioCaptureCoordinator<NSObject>()
+        let old = NSObject(), current = NSObject()
+        coordinator.beginDrain(old)
+        coordinator.beginStart(current)
+        XCTAssertFalse(coordinator.endStart(old))
+        XCTAssertTrue(coordinator.pendingStart === current)
+        XCTAssertTrue(coordinator.endDrain(old))
+        XCTAssertTrue(coordinator.endStart(current))
+        coordinator.beginDrain(current)
+        XCTAssertFalse(coordinator.endDrain(old))
+        XCTAssertTrue(coordinator.drainingSession === current)
+        XCTAssertFalse(coordinator.isIdle(recording: false, pending: false))
+        XCTAssertTrue(coordinator.endDrain(current))
+        XCTAssertTrue(coordinator.isIdle(recording: false, pending: false))
+    }
+
+    func testResetDuringContendedCopyFencesBothCaptureInputs() throws {
+        for sink in [false, true] {
+            for rebuild in [false, true] {
+                let exchange = AudioCaptureExchange()
+                exchange.resetForNewSession()
+                let held = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                Thread {
+                    exchange.withExclusiveAccess { _ in
+                        held.signal()
+                        XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+                    }
+                }.start()
+                XCTAssertEqual(held.wait(timeout: .now() + 3), .success)
+                exchange.afterDeferredCopyForTesting = { [weak exchange] in
+                    release.signal()
+                    if rebuild { exchange?.resetForFormatRebuild() }
+                    else { exchange?.resetForNewSession() }
+                }
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: exchange.targetFormat, frameCapacity: 960))
+                buffer.frameLength = 960
+                buffer.floatChannelData![0].update(repeating: 0.4, count: 960)
+                if sink {
+                    exchange.publish(audioBufferList: buffer.audioBufferList, frameCount: 960, format: buffer.format)
+                } else { exchange.publish(buffer) }
+                release.signal()
+                XCTAssertTrue(exchange.stopCapture().isEmpty)
+                XCTAssertTrue(exchange.drainDeferredChunks(expectedGeneration: nil).isEmpty)
+                XCTAssertEqual(exchange.stats().dropped, 0)
+            }
+        }
+    }
+
     func runtime(timing: Bool = true) -> DictationRuntime {
         let suite = "CaptureDrainTests.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -91,7 +141,7 @@ final class CaptureDrainTests: XCTestCase {
         let drain = recorder.startDrain(
             generation: old, config: .init(minMs: 60, maxMs: 150),
             segmentEstimateMs: 500, trace: trace
-        ) { pcm in
+        ) { pcm, _ in
             completions += 1
             return pcm
         }
@@ -138,7 +188,7 @@ final class CaptureDrainTests: XCTestCase {
             generation: recorder.captureGeneration,
             config: .init(minMs: 60, maxMs: 100, extensionPolicy: .snrAware(.init())),
             segmentEstimateMs: 200, trace: trace
-        ) { $0 }
+        ) { pcm, _ in pcm }
         XCTAssertTrue(startsDuringHandler(trace))
         feed(-0.25)
         let pcm = await drain.value
@@ -163,7 +213,7 @@ final class CaptureDrainTests: XCTestCase {
             generation: recorder.captureGeneration,
             config: .init(minMs: 0, maxMs: 1500, requiredSilentPolls: 1),
             segmentEstimateMs: 500, trace: trace
-        ) { $0 }
+        ) { pcm, _ in pcm }
         XCTAssertTrue(startsDuringHandler(trace))
         input.floatChannelData![0].update(repeating: 0, count: 1600)
         recorder.process(buffer: input)

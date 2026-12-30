@@ -7,6 +7,52 @@ import XCTest
 // monitor is MainActor-isolated (dictionary data-loss edge cases pattern).
 @MainActor
 final class AudioDeviceMonitorTests: XCTestCase {
+    func testLiveDeviceChurnSoak() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KALAM_DEVICE_CHURN_SOAK"] == "1",
+                          "Opt in and disconnect/reconnect an input twice over 60 seconds.")
+        let monitor = AudioDeviceMonitor()
+        var events = 0
+        var topologies = Set<Set<String>>()
+        func sample() {
+            topologies.insert(Set(MicrophoneDeviceService.availableInputDevices().map(\.uid)))
+        }
+        sample()
+        monitor.start(onDeviceChange: { events += 1; sample() }, onWake: {})
+        defer { monitor.stop() }
+        for _ in 0..<120 { try await Task.sleep(for: .milliseconds(500)) }
+        XCTAssertGreaterThanOrEqual(events, 4)
+        XCTAssertGreaterThanOrEqual(topologies.count, 2)
+    }
+
+    func testListenerFromStoppedGenerationCannotRefreshReplacement() async {
+        var listener: AudioObjectPropertyListenerBlock?
+        let monitor = AudioDeviceMonitor(debounceInterval: 0, properties: .init(
+            add: { _, address, block in
+                if address.mSelector == kAudioHardwarePropertyDefaultInputDevice { listener = block }
+                return noErr
+            }, remove: { _, _, _ in }, defaultInput: { 67 }, deviceTopology: { nil }
+        ))
+        monitor.start(onDeviceChange: {}, onWake: {})
+        let old = listener
+        var address = AudioObjectPropertyAddress()
+        old?(1, &address)
+        let fired = expectation(description: "Only the current listener may refresh")
+        fired.isInverted = true
+        monitor.start(onDeviceChange: { fired.fulfill() }, onWake: {})
+        await fulfillment(of: [fired], timeout: 0.1)
+    }
+
+    func testReleaseWithoutExplicitStopUnregistersListeners() {
+        var removed = 0
+        let properties = AudioDeviceMonitor.PropertyIO(
+            add: { _, _, _ in noErr }, remove: { _, _, _ in removed += 1 },
+            defaultInput: { 67 }, deviceTopology: { nil })
+        var monitor: AudioDeviceMonitor? = AudioDeviceMonitor(properties: properties)
+        monitor?.start(onDeviceChange: {}, onWake: {})
+        monitor = nil
+        XCTAssertEqual(removed, 3)
+    }
+
     func testRegistersReadableSelectorsAndRemovesEveryRegistration() {
         var added: [(AudioObjectID, AudioObjectPropertyAddress)] = []
         var removed: [(AudioObjectID, AudioObjectPropertyAddress)] = []

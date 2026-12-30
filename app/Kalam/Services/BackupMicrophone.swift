@@ -7,7 +7,7 @@ final class BackupMicrophone {
     // Keep startup allowance separate from one coalesced tap of tail jitter.
     static let openingBudgetMs = 220
     static let tailToleranceMs = 100
-    static let stallMs = 250
+    nonisolated static let stallMs = 250
 
     // Some Mac arrays expose only one channel. VoiceIO can report a
     // successful start and then stop because it expects three or four.
@@ -18,11 +18,11 @@ final class BackupMicrophone {
         return nil
     }
 
-    static func stalled(_ stats: CaptureStats, expectedMs: Int) -> Bool {
+    nonisolated static func stalled(_ stats: CaptureStats, expectedMs: Int) -> Bool {
         expectedMs - stats.durationMs >= stallMs
     }
 
-    static func needsRecovery(_ stats: CaptureStats, expectedMs: Int) -> Bool {
+    nonisolated static func needsRecovery(_ stats: CaptureStats, expectedMs: Int) -> Bool {
         stats.nonZeroCount == 0 || stalled(stats, expectedMs: expectedMs)
             || CaptureHealthGuard.assess(stats: stats, holdMs: expectedMs).reason == .silence
     }
@@ -34,9 +34,13 @@ final class BackupMicrophone {
     }
 
     func watchdogCallbacks(since onset: ContinuousClock.Instant) -> Int {
-        guard let generation, recorder.lastSessionTiming.firstBufferAt != nil,
-              openingLagMs(after: onset) <= Self.openingBudgetMs else { return 0 }
-        return recorder.usableBackupCallbacks(expectedGeneration: generation)
+        guard let generation, recorder.lastSessionTiming.firstBufferAt != nil else { return 0 }
+        return Self.eligibleCallbacks(openingLagMs: openingLagMs(after: onset),
+                                     usable: recorder.usableBackupCallbacks(expectedGeneration: generation))
+    }
+
+    static func eligibleCallbacks(openingLagMs: Int, usable: @autoclosure () -> Int) -> Int {
+        openingLagMs <= openingBudgetMs ? usable() : 0
     }
 
     let recorder: AudioRecorder
@@ -123,7 +127,19 @@ final class BackupMicrophone {
         start = nil
         guard let generation else { return nil }
         self.generation = nil
-        return CapturedPCM(recorder.finishStop(expectedGeneration: generation))
+        return CapturedPCM(recorder.finishStop(expectedGeneration: generation, reuseInput: false))
+    }
+
+    func finish(config: PostRollDecision.Config?, segmentMs: Int, trace: CaptureDrainTrace?) async -> CapturedPCM? {
+        guard let config else { return finish() }
+        start?.cancel()
+        start = nil
+        guard let generation else { return nil }
+        self.generation = nil
+        return CapturedPCM(await recorder.stopWithEarlyExit(
+            pinnedGeneration: generation, config: config, segmentEstimateMs: segmentMs,
+            trace: trace, reuseInput: false
+        ))
     }
 
     func discard() {
@@ -131,7 +147,7 @@ final class BackupMicrophone {
         start = nil
         guard let generation else { return }
         self.generation = nil
-        recorder.discardInput(expectedGeneration: generation)
+        recorder.discardInput(expectedGeneration: generation, reuseInput: false)
     }
 
     func terminate() {

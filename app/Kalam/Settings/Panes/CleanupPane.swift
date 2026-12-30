@@ -21,14 +21,14 @@ struct CleanupPane: View {
                 SettingsCardHeader(title: "Master")
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Deterministic cleanup")
+                        Text("Text cleanup")
                             .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
                         Text("Turns the whole cleanup pass on or off.")
                             .font(SettingsType.styleRowDetail)
                             .foregroundStyle(Color.kInk2)
                     }
                     Spacer()
-                    PaperToggle(isOn: $model.cleanupEnabled)
+                    PaperToggle(label: "Text cleanup", isOn: $model.cleanupEnabled)
                 }
                 .padding(SettingsLayout.diveRowPad)
                 .rowTopEdge(first: true)
@@ -53,7 +53,7 @@ struct CleanupPane: View {
                     }
                     Spacer()
                     PaperToggle(
-                        isOn: hexToggleBinding,
+                        label: "Smart cleanup (Hex)", isOn: hexToggleBinding,
                         disabled: !model.cleanupEnabled || !model.hexCleanupModelStatus.isVerified
                     )
                 }
@@ -176,7 +176,7 @@ struct CleanupPane: View {
             Text(title)
                 .font(SettingsType.styleRowTitle).compassTracking(SettingsType.trackRowTitle)
             Spacer()
-            PaperToggle(isOn: binding, disabled: !model.cleanupEnabled)
+            PaperToggle(label: title, isOn: binding, disabled: !model.cleanupEnabled)
         }
         .padding(SettingsLayout.diveRowPad)
         .rowTopEdge(first: first)

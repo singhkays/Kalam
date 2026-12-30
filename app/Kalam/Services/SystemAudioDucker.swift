@@ -15,14 +15,16 @@ private extension Float {
 
 @MainActor
 final class SystemAudioDucker {
-    static let shared = SystemAudioDucker()
-    private static let logger = Logger(subsystem: "singhkays.Kalam", category: "SystemAudioDucker")
+    static let shared = SystemAudioDucker(volume: VolumeIO(restoreOnWorker: true))
+    nonisolated private static let logger = Logger(subsystem: "singhkays.Kalam", category: "SystemAudioDucker")
     private let capabilitiesProvider: () -> RuntimeCapabilities
 
     typealias RouteChange = @MainActor @Sendable () -> Void
     typealias CancelObservation = @MainActor () -> Void
 
     struct VolumeIO {
+        // Injected test hardware runs synchronously on its owning actor.
+        var restoreOnWorker = false
         var defaultOutput: @MainActor () -> AudioDeviceID = SystemAudioDucker.getDefaultOutputDevice
         var uid: @MainActor (AudioDeviceID) -> String? = AudioDeviceDebug.deviceUID(for:)
         var speakerSource: @MainActor (AudioDeviceID) -> UInt32? = SystemAudioDucker.getSpeakerSource
@@ -44,7 +46,7 @@ final class SystemAudioDucker {
         self.isEnabled = isEnabled
     }
 
-    private struct DuckedOutput {
+    private struct DuckedOutput: Sendable {
         let id: AudioDeviceID
         let uid: String
         let source: UInt32
@@ -52,7 +54,14 @@ final class SystemAudioDucker {
     }
 
     private var duckedOutput: DuckedOutput?
+    private var restoring = false
     private var isActive = false
+
+    isolated deinit {
+        cancelDefault?()
+        cancelSource?()
+        if !restoring { restoreIfUnchanged() }
+    }
     private var observedDevice: AudioDeviceID?
     private var cancelDefault: CancelObservation?
     private var cancelSource: CancelObservation?
@@ -74,7 +83,11 @@ final class SystemAudioDucker {
 
     private func refreshRoute() {
         // Queued callbacks carry no device or volume from an earlier route.
-        guard isActive else { return }
+        guard !restoring else { return }
+        guard isActive else {
+            if duckedOutput != nil { finishRestore() }
+            return
+        }
         let device = volume.defaultOutput()
         if observedDevice != device {
             cancelSource?()
@@ -103,10 +116,55 @@ final class SystemAudioDucker {
         isActive = false
         cancelDefault?()
         cancelDefault = nil
+        if !restoring { finishRestore() }
+    }
+
+    private func finishRestore() {
+        if let output = duckedOutput {
+            if volume.restoreOnWorker {
+                restoring = true
+                Self.listenerQueue.async { [weak self] in
+                    let masked = Self.restoreSpeaker(output)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.restoring = false
+                        if !masked { self.duckedOutput = nil }
+                        if self.isActive {
+                            self.refreshRoute()
+                        } else if !masked {
+                            self.stopObservingSource()
+                        } else if self.stillMatches(output) {
+                            // The jack may have changed during the worker hop.
+                            self.finishRestore()
+                        }
+                    }
+                }
+                return
+            }
+            if volume.uid(output.id) == output.uid, volume.speakerSource(output.id) == nil {
+                return
+            }
+            restoreIfUnchanged()
+        }
+        stopObservingSource()
+    }
+
+    private func stopObservingSource() {
         cancelSource?()
         cancelSource = nil
         observedDevice = nil
-        restoreIfUnchanged()
+    }
+
+    // Keep the jack listener while headphones mask the original speaker.
+    // Never transfer a saved volume to headphones or a reused device ID.
+    nonisolated private static func restoreSpeaker(_ output: DuckedOutput) -> Bool {
+        guard AudioDeviceDebug.deviceUID(for: output.id) == output.uid else { return false }
+        guard let source = getSpeakerSource(output.id) else { return true }
+        guard source == output.source, getVirtualMainVolume(for: output.id) == 0,
+              AudioDeviceDebug.deviceUID(for: output.id) == output.uid else { return false }
+        guard getSpeakerSource(output.id) == output.source else { return true }
+        _ = setVirtualMainVolume(for: output.id, volume: output.previousVolume)
+        return false
     }
 
     private func restoreIfUnchanged() {
@@ -129,13 +187,13 @@ final class SystemAudioDucker {
     // Built-in also covers wired headphones. Prefer the selected output source
     // and reject conflicting terminal evidence. Some drivers expose only a
     // stream terminal, using either CoreAudio FourCCs or IOAudio USB codes.
-    private static let speakerTransports = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB]
-    private static let speakerTerminals = [
+    nonisolated private static let speakerTransports = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB]
+    nonisolated private static let speakerTerminals = [
         kAudioStreamTerminalTypeSpeaker, UInt32(OUTPUT_SPEAKER),
         UInt32(OUTPUT_DESKTOP_SPEAKER), UInt32(OUTPUT_ROOM_SPEAKER)
     ]
 
-    static func speakerSource(transport: UInt32, source: UInt32?, terminal: UInt32?) -> UInt32? {
+    nonisolated static func speakerSource(transport: UInt32, source: UInt32?, terminal: UInt32?) -> UInt32? {
         guard speakerTransports.contains(transport) else { return nil }
         if let terminal, terminal != kAudioStreamTerminalTypeUnknown, !speakerTerminals.contains(terminal) {
             return nil
@@ -149,7 +207,7 @@ final class SystemAudioDucker {
         return terminal
     }
 
-    private static func getSpeakerSource(_ device: AudioDeviceID) -> UInt32? {
+    nonisolated private static func getSpeakerSource(_ device: AudioDeviceID) -> UInt32? {
         let output = kAudioDevicePropertyScopeOutput
         let global = kAudioObjectPropertyScopeGlobal
         guard let transport = scalar(device, kAudioDevicePropertyTransportType, global),
@@ -168,7 +226,7 @@ final class SystemAudioDucker {
         return speakerSource(transport: transport, source: source, terminal: terminal)
     }
 
-    private static func scalar(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+    nonisolated private static func scalar(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
                                _ scope: AudioObjectPropertyScope) -> UInt32? {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: 0)
         var size: UInt32 = 0
@@ -180,6 +238,13 @@ final class SystemAudioDucker {
         return value
     }
 
+    // Deliver notifications and remove CoreAudio property listeners off the main queue to
+    // avoid the AB-BA HAL disconnect deadlock (see AudioDeviceMonitor).
+    nonisolated static let listenerQueue = DispatchQueue(
+        label: "singhkays.Kalam.audio.ducker-monitor",
+        qos: .utility
+    )
+
     // nil observes the system default. A device observes its output jack.
     private static func observeRoute(_ device: AudioDeviceID?, changed: @escaping RouteChange) -> CancelObservation? {
         let object = device ?? AudioObjectID(kAudioObjectSystemObject)
@@ -188,12 +253,18 @@ final class SystemAudioDucker {
             mScope: device == nil ? kAudioObjectPropertyScopeGlobal : kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
+        let block: @convention(block) @Sendable (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void = { _, _ in
             Task { @MainActor in changed() }
         }
         guard AudioObjectHasProperty(object, &address),
-              AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr else { return nil }
-        return { AudioObjectRemovePropertyListenerBlock(object, &address, .main, block) }
+              AudioObjectAddPropertyListenerBlock(object, &address, listenerQueue, block) == noErr else { return nil }
+        let registeredAddress = address
+        return {
+            listenerQueue.async {
+                var address = registeredAddress
+                AudioObjectRemovePropertyListenerBlock(object, &address, listenerQueue, block)
+            }
+        }
     }
 
     // MARK: - CoreAudio Volume Helpers
@@ -221,7 +292,7 @@ final class SystemAudioDucker {
         return deviceID
     }
     
-    private static func getVirtualMainVolume(for deviceID: AudioDeviceID) -> Float? {
+    nonisolated private static func getVirtualMainVolume(for deviceID: AudioDeviceID) -> Float? {
         var volume: Float = 0.0
         var dataSize = UInt32(MemoryLayout<Float>.size)
         var propertyAddress = AudioObjectPropertyAddress(
@@ -250,7 +321,7 @@ final class SystemAudioDucker {
         return volume
     }
     
-    private static func setVirtualMainVolume(for deviceID: AudioDeviceID, volume: Float) -> Bool {
+    nonisolated private static func setVirtualMainVolume(for deviceID: AudioDeviceID, volume: Float) -> Bool {
         var newVolume = volume.clamped(to: 0.0...1.0)
         let dataSize = UInt32(MemoryLayout<Float>.size)
         var propertyAddress = AudioObjectPropertyAddress(

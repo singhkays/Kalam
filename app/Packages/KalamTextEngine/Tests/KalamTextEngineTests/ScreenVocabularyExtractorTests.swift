@@ -165,7 +165,7 @@ struct ScreenVocabularyExtractorTests {
         #expect(Set(lowercased).count == lowercased.count)
     }
 
-    @Test("Handles >16 KB visible text cleanly and derives protectedTerms and protectedLeadingWords")
+    @Test("Handles >16 KB visible text cleanly and derives protectedLeadingWords")
     func boundedInputAndProtectedSets() {
         let filler = String(repeating: "ordinary prose sentence about writing notes today. ", count: 400)
         let context = ScreenVocabularyExtractor.RawWindowContext(
@@ -176,9 +176,6 @@ struct ScreenVocabularyExtractorTests {
         )
         let snapshot = ScreenVocabularyExtractor.extract(from: context, generation: 10)
         #expect(!snapshot.isEmpty)
-        #expect(snapshot.protectedTerms.contains("kalamtextengine"))
-        #expect(snapshot.protectedTerms.contains("grpc"))
-        #expect(snapshot.protectedTerms.contains("accessibilityworker"))
         #expect(snapshot.protectedLeadingWords.contains("supabase"))
         #expect(!snapshot.terms.contains(where: { $0.text == "TailSecretIdentifierShouldBeTruncated" }))
     }

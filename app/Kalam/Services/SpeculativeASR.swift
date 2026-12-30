@@ -983,6 +983,10 @@ final class SpeculativeASRSession {
     private let runWindowReusePreview: WindowReusePreview?
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
+    #if DEBUG
+    private(set) var recordingWatcherArmedForTesting = false
+    private(set) var keyUpInspectedForTesting = false
+    #endif
     private var pendingTail: PendingTail?
     /// `?`-extended speculative tail starting at the last sealed `?` chunk's lower bound.
     /// Kept separate from `pendingTail` / `parkedTails` so it can never be reused as a plain tail.
@@ -1030,7 +1034,8 @@ final class SpeculativeASRSession {
         preparation: AudioPreparation,
         asr: ASRService,
         recordingModel: ASRService.RecordingModel? = nil,
-        asrOptions: ASRTranscriptionOptions = .default
+        asrOptions: ASRTranscriptionOptions = .default,
+        vocabulary: @escaping @MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?) = { (true, nil) }
     ) {
         let allowsWindowReuse = recordingModel?.selection.version.supportsBatchWindowReuse ?? true
         let previewRunner: WindowReusePreview?
@@ -1057,7 +1062,7 @@ final class SpeculativeASRSession {
                 await Self.decode(
                     samples: consume samples, totalSnapshotCount: totalSnapshotCount, padMs: padMs,
                     postProcessor: postProcessor, preparation: preparation, asr: asr,
-                    recordingModel: recordingModel, asrOptions: asrOptions
+                    recordingModel: recordingModel, asrOptions: asrOptions, vocabulary: vocabulary
                 )
             }
         )
@@ -1082,6 +1087,9 @@ final class SpeculativeASRSession {
             var lastAnalyzedCallbacks = lastCallbacks
             var lastSpeculatedCount: Int?
             var pauseTracker = ChunkedASRPolicy.PauseTracker()
+            #if DEBUG
+            self.recordingWatcherArmedForTesting = true
+            #endif
             while !Task.isCancelled,
                   isCurrent() {
                 await self.capture.waitForNextBufferOrTimeout(
@@ -1178,12 +1186,31 @@ final class SpeculativeASRSession {
                 await self.isReady() {
                     guard !Task.isCancelled,
                           isCurrent() else { return }
+                    // A ring snapshot can miss an entire word during a delayed poll.
+                    // Never reuse audio past the split or assume an unobserved gap is quiet.
+                    @MainActor func verifiedGap(after tail: PendingTail) -> Bool {
+                        guard tail.snapshotSampleCount <= splitSample,
+                              count - tail.snapshotSampleCount <= snapshot.samples.count else { return false }
+                        let gap = tail.snapshotSampleCount..<splitSample
+                        if gap.isEmpty { return true }
+                        guard var pcm = self.capture.snapshotCapturedSamples(
+                            expectedGeneration: self.generation, range: gap
+                        ) else { return false }
+                        defer { pcm.secureZero() }
+                        guard pcm.count == gap.count else { return false }
+                        if case .quiet = SpeculativeASRPolicy.evaluateMidHoldPostSnapshot(
+                            ringSamples: pcm, postSnapshotCount: pcm.count,
+                            floorMarginDb: snrConstants.floorMarginDb
+                        ) { return true }
+                        return false
+                    }
                     let sealedChunk: DecodeTask?
                     if let existing = self.pendingTail,
                        !existing.hasPostSnapshotBlip,
                        existing.startSampleOffset == committedOffset,
                        existing.padMs == padMs,
-                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minimumChunkSamples(isBluetooth: isBluetooth) {
+                       existing.snapshotSampleCount >= committedOffset + ChunkedASRPolicy.minimumChunkSamples(isBluetooth: isBluetooth),
+                       verifiedGap(after: existing) {
                         self.pendingTail = nil
                         self.cancelParkedTails()
                         sealedChunk = existing.task
@@ -1400,6 +1427,9 @@ final class SpeculativeASRSession {
                     continue
                 }
                 defer { snapshot.samples.secureZero() }
+                #if DEBUG
+                self.keyUpInspectedForTesting = true
+                #endif
                 let isInitialKeyUpSnapshot = (lastAnalyzedCallbacks == nil)
                 lastAnalyzedCallbacks = snapshot.callbackCount
                 let count = snapshot.capturedSampleCount
@@ -1913,7 +1943,8 @@ final class SpeculativeASRSession {
         preparation: AudioPreparation,
         asr: ASRService,
         recordingModel: ASRService.RecordingModel? = nil,
-        asrOptions: ASRTranscriptionOptions = .default
+        asrOptions: ASRTranscriptionOptions = .default,
+        vocabulary: @MainActor () -> (settled: Bool, snapshot: ScreenVocabularySnapshot?)
     ) async -> SpeculativeASRTaskResult {
         guard var prepared = await preparation.prepare(samples: consume samples, padMs: padMs) else {
             return .failedOrCancelled
@@ -1945,11 +1976,12 @@ final class SpeculativeASRSession {
             guard !Task.isCancelled else { return .failedOrCancelled }
             let asrDurationMs = Int(asrStart.duration(to: .now).millisecondsDouble)
             let preProcessed: TranscriptPostProcessor.Output?
-            if let postProcessor {
+            let context = vocabulary()
+            if let postProcessor, context.settled {
                 let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 preProcessed = trimmed.isEmpty
                     ? nil
-                    : await postProcessor.processOffMain(trimmed, timings: transcript.timings)
+                    : await postProcessor.processOffMain(trimmed, timings: transcript.timings, screenVocabulary: context.snapshot)
             } else {
                 preProcessed = nil
             }

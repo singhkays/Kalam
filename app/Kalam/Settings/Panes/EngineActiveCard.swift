@@ -386,7 +386,7 @@ struct EngineActiveCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            PaperToggle(isOn: $model.ultraAlternateChunking)
+            PaperToggle(label: "Alternate chunking", isOn: $model.ultraAlternateChunking)
                 .accessibilityLabel("Alternate chunking")
                 .accessibilityHint("Checks alternate chunk boundaries on long dictation. Processing can take longer.")
         }
