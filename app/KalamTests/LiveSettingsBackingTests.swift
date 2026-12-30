@@ -282,6 +282,28 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertNil(reloadRegistration.registrationError)
     }
 
+    func testLegacyFunctionKeysAllowExplicitZeroModifiers() {
+        suite.set(0, forKey: "pttHotkey.modifiers")
+        suite.set("f1", forKey: "pttHotkey.key")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).customChord?.keyCode, PTTHotkeyKey.f1.keyCode)
+
+        // The retired Fn alias used to be stored as bare F12.
+        suite.set("f12", forKey: "pttHotkey.key")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightOption)
+    }
+
+    func testCompleteLegacyPresetMigratesAndExplicitPresetWinsOverPartialLegacyData() {
+        suite.set("space", forKey: "pttHotkey.key")
+        suite.set(NSEvent.ModifierFlags.shift.rawValue, forKey: "pttHotkey.modifiers")
+        let legacy = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertEqual(legacy.keyCombination, .rightShift)
+        XCTAssertNil(legacy.customChord)
+
+        suite.removeObject(forKey: "pttHotkey.key")
+        suite.set("rightControl", forKey: "pttHotkey.keyCombination")
+        XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightControl)
+    }
+
     func testIncompleteOrInvalidLegacyShortcutDefaultsDoNotInventChord() {
         // Empty defaults still fall back to the app default preset.
         suite.removeObject(forKey: "pttHotkey.keyCombination")
@@ -289,10 +311,21 @@ final class LiveSettingsBackingTests: XCTestCase {
         suite.removeObject(forKey: "pttHotkey.modifiers")
         XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).keyCombination, .rightOption)
 
-        let cases: [(name: String, key: String?, modifiers: UInt?)] = [
+        let cases: [(name: String, key: Any?, modifiers: Any?)] = [
             ("missing key + command", nil, NSEvent.ModifierFlags.command.rawValue),
             ("k + missing modifiers", "k", nil),
             ("invalid key + command", "bogus", NSEvent.ModifierFlags.command.rawValue),
+            ("missing key + shift", nil, NSEvent.ModifierFlags.shift.rawValue),
+            ("invalid key + control", "bogus", NSEvent.ModifierFlags.control.rawValue),
+            ("missing key + control option", nil, NSEvent.ModifierFlags([.control, .option]).rawValue),
+            ("space + missing modifiers", "space", nil),
+            ("invalid key alone", "bogus", nil),
+            ("non-string key + command", 1, NSEvent.ModifierFlags.command.rawValue),
+            ("invalid modifiers alone", nil, "invalid"),
+            ("negative modifiers", "k", -1),
+            ("boolean modifiers", "f1", false),
+            ("unsupported modifier bits", "space", NSEvent.ModifierFlags.shift.rawValue | 1),
+            ("fractional modifiers", "space", Double(NSEvent.ModifierFlags.shift.rawValue) + 0.5),
         ]
 
         for testCase in cases {
