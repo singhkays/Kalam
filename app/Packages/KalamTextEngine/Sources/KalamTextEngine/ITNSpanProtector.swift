@@ -45,7 +45,7 @@ public struct ITNSpanProtector: Sendable {
     public init() {}
 
     /// Replaces every protectable span with a unique placeholder token.
-    public func protect(_ text: String) -> (text: String, spans: [ProtectedSpan]) {
+    public func protect(_ text: String, preserveFinalPeriodWord: Bool = false) -> (text: String, spans: [ProtectedSpan]) {
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         var tagged: [(range: NSRange, temporal: Bool)] = []
         for pattern in Self.protectionPatterns {
@@ -56,6 +56,9 @@ public struct ITNSpanProtector: Sendable {
         }
         for match in Self.literalPeriod.matches(in: text, range: nsRange) {
             tagged.append((match.range(at: 1), false))
+        }
+        if preserveFinalPeriodWord, let range = text.range(of: #"(?i)\bperiod$"#, options: .regularExpression) {
+            tagged.append((NSRange(range, in: text), false))
         }
         guard !tagged.isEmpty else { return (text, []) }
 
@@ -84,7 +87,15 @@ public struct ITNSpanProtector: Sendable {
                 token = "XXKALAMSPAN\(nextTokenIndex)XX"
                 nextTokenIndex += 1
             } while text.contains(token)
-            let rendered = item.temporal ? (Self.renderClockTime(original) ?? original) : original
+            // An overlapping conjunction can extend beyond the clock expression.
+            var rendered = original
+            if item.temporal {
+                for clock in Self.temporalPattern.matches(in: original, range: NSRange(original.startIndex..., in: original)).reversed() {
+                    guard let range = Range(clock.range, in: rendered),
+                          let time = Self.renderClockTime(String(rendered[range])) else { continue }
+                    rendered.replaceSubrange(range, with: time)
+                }
+            }
             spans.append(ProtectedSpan(token: token, original: original, rendered: rendered))
             masked += token
             cursor = swiftRange.upperBound
@@ -172,8 +183,8 @@ public struct ITNSpanProtector: Sendable {
     /// ("02:53"), so the mask stops after tens/teens minutes and refuses
     /// when another number word follows — those stay with Nemo's correct
     /// time handler. Hour one-twelve keeps phone sequences and years out.
-    private static let clockPrefix = "(?i)\\b(?:at|until|by|around)\\s+" + simpleNumberWord + "[,\\s.]"
-    private static let clockMinuteWord = "(?:" + tensWord + "|" + teensWord + ")"
+    private static let clockPrefix = "(?i)\\b(?:at|until|by|around)\\s+" + simpleNumberWord + "[,\\s.]+"
+    private static let clockMinuteWord = "(?:twenty|thirty|forty|fifty|" + teensWord + ")"
     private static let temporalPattern = try! NSRegularExpression(
         pattern: clockPrefix + clockMinuteWord + "\\b(?![,\\s.]?" + numberWord + "\\b)"
     )
@@ -207,7 +218,7 @@ public struct ITNSpanProtector: Sendable {
     /// "one of us", "first of all" — fixed-width tens lookbehind keeps
     /// compound numbers ("twenty one of us" SHOULD normalize) out.
     private static let idiomPattern = try! NSRegularExpression(
-        pattern: "(?i)(?<!\\b" + tensWord + "\\s)\\b(?:" + simpleNumberWord + "|" + ordinalWord + ")\\s+of\\b",
+        pattern: "(?i)(?<!\\b" + tensWord + "[\\s-])\\b(?:" + simpleNumberWord + "|" + ordinalWord + ")\\s+of\\b",
         options: []
     )
 
@@ -228,7 +239,11 @@ public struct ITNSpanProtector: Sendable {
             + #"time|minute|hour|day|week|month|year)\h+(period)\b"#
     )
 
+    private static let numericMultiplierPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b\d+\s+(?:hundred|thousand|million|billion|trillion)\b"#
+    )
+
     private static let protectionPatterns: [NSRegularExpression] = [
-        temporalPattern, clockLookalikePattern, rangePattern, andPattern, idiomPattern, runPattern
+        numericMultiplierPattern, temporalPattern, clockLookalikePattern, rangePattern, andPattern, idiomPattern, runPattern
     ]
 }

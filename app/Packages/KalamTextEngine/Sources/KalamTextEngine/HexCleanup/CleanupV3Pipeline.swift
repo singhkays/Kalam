@@ -110,6 +110,7 @@ public enum CleanupV3Pipeline {
         asr: CleanupV3Asr,
         casual: Bool,
         protectedTerms: [String],
+        features: CleanupV3FeatureMask = .init(),
         deadline: ContinuousClock.Instant,
         scoreLine: (_ words: [String], _ asr: CleanupV3Asr, _ casual: Bool, _ deadline: ContinuousClock.Instant) throws -> ([CleanupV3Logits], CleanupV3Config)
     ) throws -> String {
@@ -120,7 +121,6 @@ public enum CleanupV3Pipeline {
         guard hasWords else { return text }
 
         let protected = CleanupV3ProtectedTerms(protectedTerms)
-        let compounds = CleanupV3CompoundVocabulary.CompoundVocabulary(terms: protectedTerms)
 
         var cleanedLines: [String] = []
         cleanedLines.reserveCapacity(lines.count)
@@ -137,9 +137,9 @@ public enum CleanupV3Pipeline {
                 logits: logits,
                 config: config,
                 asr: asr,
-                protectedTerms: protected
+                protectedTerms: protected, features: features
             )
-            cleanedLines.append(compounds.join(rendered))
+            cleanedLines.append(rendered)
         }
 
         return cleanedLines.joined(separator: "\n")

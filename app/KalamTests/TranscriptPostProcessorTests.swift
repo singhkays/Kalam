@@ -9,6 +9,57 @@ import KalamTextEngine
 /// inline pipeline; the off-main hop itself is exercised by
 /// `TranscriptPostProcessor.processOffMain` in production.
 final class TranscriptPostProcessorTests: XCTestCase {
+    func testScreenNameSurvivesLaterSoundAlikeCorrection() {
+        var config = TextCleanupConfiguration.defaults
+        config.enabled = false
+        let processor = makeProcessor(entries: [.init(trigger: "kieran", replacement: "Kieran")], config: config)
+        let vocab = ScreenVocabularySnapshot(generation: 9, terms: [
+            .init(text: "Keiran", kind: .properNoun, splitWords: ["keiran"], isUncommonSingleWord: true)
+        ])
+        let output = processor.process("call keiran", screenVocabulary: vocab)
+        XCTAssertEqual(output.text, "call Keiran")
+        XCTAssertEqual(output.screenVocabMatches, 1)
+        XCTAssertEqual(output.replacements, 0)
+    }
+
+    func testSpeculativeOutputCarriesOnlyTheAppliedVocabularyGeneration() async {
+        let out = await makeProcessor().processOffMain("open accessibility worker", screenVocabulary: makeScreenVocab(generation: 54))
+        XCTAssertEqual(out.screenVocabularyGeneration, 54)
+        XCTAssertTrue(out.text.contains("AccessibilityWorker"))
+    }
+
+    func testMultilingualFillerAndRawParity() async {
+        var configuration = TextCleanupConfiguration.defaults
+        configuration.hexCleanupEnabled = false
+        let processor = TranscriptPostProcessor(cleanupConfig: configuration,
+            dictionaryEngine: ReplacementCompiler.compile(entries: []), isEnglishOnlyModel: false)
+        let german = "Wir treffen uns um drei."
+        XCTAssertTrue(processor.process(german).text.contains("um drei"))
+        let asyncResult = await processor.processOffMain(TranscriptInput(text: "  \(german)  "))
+        XCTAssertEqual(asyncResult.text, processor.process("  \(german)  ").text)
+    }
+
+    func testSpokenAndAttachedFilenameTriggersWin() {
+        var config = TextCleanupConfiguration.defaults
+        config.enabled = false
+        for trigger in ["dictation runtime dot swift", "dictation runtime.swift", "accessibility worker"] {
+            let processor = makeProcessor(entries: [.init(trigger: trigger, replacement: "Custom.swift", preserveCase: false)], config: config)
+            for vocab in [nil, makeScreenVocab()] {
+                let out = processor.process("open \(trigger) with grpc", screenVocabulary: vocab)
+                XCTAssertEqual(out.text, "open Custom.swift with " + (vocab == nil ? "grpc" : "GRPC"))
+                XCTAssertEqual(out.replacements, 1)
+            }
+        }
+    }
+
+    func testLiteralPeriodAndNumericMultiplier() throws {
+        try XCTSkipUnless(NemoTextProcessing.isAvailable)
+        let processor = makeProcessor()
+        XCTAssertEqual(processor.process("Did you say period?").text, "Did you say period?")
+        let out = processor.process("5 million on january fifth twenty twenty five")
+        XCTAssertTrue(out.text.contains("5 million"))
+        XCTAssertTrue(out.text.contains("2025"))
+    }
 
     private func makeProcessor(
         entries: [DictionaryEntry] = [],
@@ -172,7 +223,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
         let processor = makeProcessor(config: config)
         let cases = [
             ("At ten thirty", "At 10:30", 1),
-            ("at ten sixty", "at ten sixty", 1),
+            ("at ten sixty", "at 10 60", 0),
             ("at ten thirtysomething", "at ten thirtysomething", 1),
             ("XXKALAMSPAN0XX and one of us", "XXKALAMSPAN0XX and one of us", 1),
             ("At ten thirty we agreed one of us should check with five to ten people.",
@@ -425,7 +476,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertTrue(merged.contains("dictation"))
     }
 
-    func testHexCompoundRetryPreservesLiteralAndSpokenPeriod() async throws {
+    func testPostGateCompoundPreservesLiteralAndSpokenPeriod() async throws {
         try XCTSkipUnless(NemoTextProcessing.isAvailable)
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
@@ -436,8 +487,8 @@ final class TranscriptPostProcessorTests: XCTestCase {
             ]),
             hexCleaner: { text, _ in
                 text.lowercased().contains("trial")
-                    ? "Extend AmberGate trial period."
-                    : "Launch AmberGate period."
+                    ? "Extend amber gate trial period."
+                    : "Launch amber gate period."
             }
         )
         for (raw, expected) in [
@@ -452,7 +503,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
         }
     }
 
-    func testRejectedHexCompoundUsesValidatedDictionaryPath() async {
+    func testUnjoinedHexUsesValidatedDictionaryPath() async {
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = true
         let dictionary = ReplacementCompiler.compile(entries: [
@@ -462,7 +513,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
         let expected = "Please launch AmberGate now."
         let processor = TranscriptPostProcessor(
             cleanupConfig: config, dictionaryEngine: dictionary,
-            hexCleaner: { _, _ in expected }
+            hexCleaner: { _, _ in raw }
         )
         let split = TranscriptInput(chunks: [("Please launch amber", []), ("gate now.", [])])
         for input in [TranscriptInput(text: raw), split] {

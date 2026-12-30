@@ -12,7 +12,10 @@ public enum ScreenVocabularyMatcher {
         public let text: String
         public let replacements: Int
 
-        public init(text: String, replacements: Int) {
+        public let editedRanges: [NSRange]
+
+        public init(text: String, replacements: Int, editedRanges: [NSRange] = []) {
+            self.editedRanges = editedRanges
             self.text = text
             self.replacements = replacements
         }
@@ -55,7 +58,7 @@ public enum ScreenVocabularyMatcher {
 
     private static let linkDetector = try! NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     private static let slashPathPattern = try! NSRegularExpression(
-        pattern: #"(?:^|(?<=\s))(?:\./|\.\./|~/|/)[^\s,;!?]+"#
+        pattern: #"[^\s,;!?()\"“”']*/[^\s,;!?()\"“”']+"#
     )
     private static let wordTokenPattern = try! NSRegularExpression(
         pattern: #"[A-Za-z0-9]+(?:[._\-][A-Za-z0-9]+)*"#
@@ -67,12 +70,12 @@ public enum ScreenVocabularyMatcher {
         pattern: #"^\.[ \t]+$"#
     )
 
-    public static func apply(_ snapshot: ScreenVocabularySnapshot, to text: String) -> Result {
+    public static func apply(_ snapshot: ScreenVocabularySnapshot, to text: String, excluding ranges: [NSRange] = []) -> Result {
         guard !snapshot.isEmpty, !text.isEmpty else {
             return Result(text: text, replacements: 0)
         }
 
-        let protected = protectedRanges(in: text)
+        let protected = protectedRanges(in: text) + ranges
         let tokens = tokenize(text)
         guard !tokens.isEmpty else {
             return Result(text: text, replacements: 0)
@@ -109,6 +112,10 @@ public enum ScreenVocabularyMatcher {
                             isDotFilename = (key.count >= 3 && key[key.count - 2] == "dot")
                                 || (key.last?.contains(".") == true)
                         case .trailingPeriodSpace:
+                            let suffix = tokens[spanEnd - 1]
+                            guard !suffix.startsWithUpper,
+                                  !["go", "sh", "as", "is", "in", "md", "c", "h", "m"].contains(suffix.lower)
+                            else { continue }
                             lookupResult = tables.dotSpaceFilename[key]
                             isDotFilename = true
                         }
@@ -162,7 +169,23 @@ public enum ScreenVocabularyMatcher {
         for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
             mutable.replaceCharacters(in: edit.range, with: edit.replacement)
         }
-        return Result(text: String(mutable), replacements: edits.count)
+        var shift = 0
+        let ranges = edits.sorted { $0.range.location < $1.range.location }.map { edit in
+            let length = edit.replacement.utf16.count
+            defer { shift += length - edit.range.length }
+            return NSRange(location: edit.range.location + shift, length: length)
+        }
+        return Result(text: String(mutable), replacements: edits.count, editedRanges: ranges)
+    }
+
+    public static func aliases(for term: ScreenVocabularyTerm) -> Set<String> {
+        let tables = buildLookupTables(from: [term])
+        var keys = Set([term.text.lowercased(), term.splitWords.joined(separator: " ")])
+        for words in tables.multiWord.keys { keys.insert(words.joined(separator: " ")) }
+        for words in tables.dotSpaceFilename.keys {
+            if let ext = words.last { keys.insert(words.dropLast().joined(separator: " ") + ". " + ext) }
+        }
+        return keys
     }
 
     private struct LookupTables {

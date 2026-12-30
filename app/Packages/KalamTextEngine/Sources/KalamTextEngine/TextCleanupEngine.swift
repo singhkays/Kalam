@@ -194,6 +194,7 @@ public struct TextCleanupEngine: Sendable {
             stats.listItemsFormatted = count
         }
 
+        var spans: [ProtectedSpan]?
         if configuration.punctuation {
             let (updated, count) = normalizePunctuation(in: out)
             out = updated
@@ -208,6 +209,22 @@ public struct TextCleanupEngine: Sendable {
                 stats.punctuationEdits += 1
             }
 
+            if linguisticPolish {
+                let (formatted, count) = ASRFormatPolish.apply(in: out, protectedSpans: &spans,
+                    protectedLowercaseTerms: protectedLowercaseTerms)
+                out = formatted
+                stats.punctuationEdits += count
+            }
+        }
+        if restoreProperNouns {
+            var tagger: NLTagger?
+            let protected = spans ?? ProtectedSpanDetector.detect(in: out, kinds: [.link, .phoneNumber])
+            let (updated, count) = ProperNounRestorer.restore(in: out, protectedSpans: protected,
+                protectedLowercaseTerms: protectedLowercaseTerms, tagger: &tagger)
+            out = updated
+            stats.properNounEdits += count
+        }
+        if configuration.punctuation {
             let (capitalized, capCount) = normalizeLeadingSentenceCapitalization(in: out)
             out = capitalized
             stats.punctuationEdits += capCount
@@ -258,7 +275,8 @@ public struct TextCleanupEngine: Sendable {
                     let isMixedOrProtected = token.contains(where: { $0.isUppercase || $0.isNumber })
                         || token.contains("@") || token.contains("/") || token.contains("_")
                         || token.dropLast().contains(".")
-                    if !inLink && !isMixedOrProtected {
+                    let word = token.prefix(while: { $0.isLetter }).lowercased()
+                    if !inLink && !isMixedOrProtected && !protectedLowercaseTerms.contains(word) {
                         let upper = String(ch).uppercased()
                         if upper.count == 1, let upperChar = upper.first {
                             chars[i] = upperChar

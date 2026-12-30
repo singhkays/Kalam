@@ -4,6 +4,18 @@ import Foundation
 ///
 /// Strict single-ITN posture: Kalam delegates all inverse text normalization to NeMo ITN
 /// + `ITNSpanProtector`, so this renderer omits span ITN and clock formatting.
+public struct CleanupV3FeatureMask: Sendable {
+    public let removeFillers: Bool
+    public let backtrack: Bool
+    public let punctuation: Bool
+
+    public init(removeFillers: Bool = true, backtrack: Bool = true, punctuation: Bool = true) {
+        self.removeFillers = removeFillers
+        self.backtrack = backtrack
+        self.punctuation = punctuation
+    }
+}
+
 public enum CleanupV3Decoder {
     private static let openingWrappers: Set<Unicode.Scalar> = [
         "\"", "'", "(", "[", "{", "\u{201c}", "\u{2018}", "\u{00ab}",
@@ -82,13 +94,22 @@ public enum CleanupV3Decoder {
         logits: [CleanupV3Logits],
         config: CleanupV3Config,
         asr: CleanupV3Asr,
-        protectedTerms: CleanupV3ProtectedTerms
+        protectedTerms: CleanupV3ProtectedTerms,
+        features: CleanupV3FeatureMask = .init()
     ) throws -> (rendered: String, states: [Int], restored: Int) {
         guard atoms.items.count == logits.count else {
             throw CleanupV3Config.ConfigError.invalid("cleanup v3 atom count mismatch")
         }
         let settings = config.decode(for: asr)
         var emissions = logits.map(\.action)
+        for i in emissions.indices {
+            if !features.removeFillers {
+                for state in 1...6 { emissions[i][state] = -.infinity }
+            }
+            if !features.backtrack {
+                for state in 7...14 { emissions[i][state] = -.infinity }
+            }
+        }
         if !settings.deleteOpeners {
             for index in emissions.indices {
                 emissions[index][1] = -.infinity
@@ -115,7 +136,7 @@ public enum CleanupV3Decoder {
             actions: actions,
             pair: config.punctPair,
             decode: settings,
-            asr: asr
+            asr: asr, punctuationEnabled: features.punctuation
         )
         return (rendered, states, restored)
     }
@@ -212,7 +233,8 @@ public enum CleanupV3Decoder {
         actions: [CleanupV3Action],
         pair: CleanupV3PairReadout,
         decode: CleanupV3Decode,
-        asr: CleanupV3Asr
+        asr: CleanupV3Asr,
+        punctuationEnabled: Bool = true
     ) -> String {
         let kept = actions.enumerated().compactMap { index, action in
             action.isDelete ? nil : index
@@ -287,7 +309,7 @@ public enum CleanupV3Decoder {
             let punctFloor = (asr.punctuated && !seam)
                 ? Double(decode.minNonseamPunctEditProb)
                 : decode.minPunctEditProb
-            var punctEdit = surfaceLocked ? 0 : winner(scores, floor: punctFloor)
+            var punctEdit = !punctuationEnabled || surfaceLocked ? 0 : winner(scores, floor: punctFloor)
             if !seam,
                !rawPunct,
                punctEdit == 3 || punctEdit == 4,

@@ -72,7 +72,8 @@ actor HexCleanupService {
         _ text: String,
         asr: CleanupV3Asr = .parakeet,
         protectedTerms: [String],
-        libraryURL: URL?
+        libraryURL: URL?,
+        features: CleanupV3FeatureMask = .init()
     ) -> String? {
         guard !Task.isCancelled, !text.isEmpty, text.utf8.count <= Self.maxInputUTF8Bytes, let libraryURL else {
             return nil
@@ -105,6 +106,7 @@ actor HexCleanupService {
                 asr: asr,
                 casual: false,
                 protectedTerms: protectedTerms,
+                features: features,
                 deadline: deadline
             ) { words, asr, casual, lineDeadline in
                 try Task.checkCancellation()

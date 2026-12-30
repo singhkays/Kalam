@@ -283,12 +283,12 @@ public enum ScreenVocabularyExtractor {
         let nsRange = NSRange(sanitizedText.startIndex..<sanitizedText.endIndex, in: sanitizedText)
         let matches = rawTokenPattern.matches(in: sanitizedText, range: nsRange)
 
-        var sentenceStartOffsets: Set<Int> = []
+        var sentenceStartOffsets: Set<String.Index> = []
         let sentenceTokenizer = NLTokenizer(unit: .sentence)
         sentenceTokenizer.string = sanitizedText
         sentenceTokenizer.enumerateTokens(in: sanitizedText.startIndex..<sanitizedText.endIndex) { range, _ in
             if let firstLetter = sanitizedText[range].firstIndex(where: { $0.isLetter }) {
-                sentenceStartOffsets.insert(sanitizedText.utf16.distance(from: sanitizedText.startIndex, to: firstLetter))
+                sentenceStartOffsets.insert(firstLetter)
             }
             return true
         }
@@ -370,8 +370,7 @@ public enum ScreenVocabularyExtractor {
             let isNamedEntity = nameTag == .personalName || nameTag == .placeName || nameTag == .organizationName
             let (lemmaTag, _) = tagger.tag(at: tokenRange.lowerBound, unit: .word, scheme: .lemma)
             let lemma = lemmaTag?.rawValue
-            let utf16Offset = sanitizedText.utf16.distance(from: sanitizedText.startIndex, to: tokenRange.lowerBound)
-            let isSentenceStart = sentenceStartOffsets.contains(utf16Offset)
+            let isSentenceStart = sentenceStartOffsets.contains(tokenRange.lowerBound)
 
             // Accept if:
             // - NLTagger identifies it as a named entity, OR

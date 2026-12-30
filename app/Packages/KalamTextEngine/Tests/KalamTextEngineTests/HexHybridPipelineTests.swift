@@ -2,6 +2,21 @@ import Foundation
 import Testing
 @testable import KalamTextEngine
 
+@Test func postHexRespectsProtectedLowercaseTermsWhenPunctuationIsDisabled() {
+    var configuration = TextCleanupConfiguration.defaults
+    configuration.punctuation = false
+    let input = "meet monday in tokyo"
+    let engine = TextCleanupEngine.production(protectedLowercaseTerms: ["monday"])
+    let result = engine.applyPostHexFormatting(input, originalInput: TranscriptInput(text: input),
+                                                configuration: configuration, backtrackEdits: 0)
+    #expect(result.text == "meet monday in Tokyo")
+}
+
+@Test func wave3BrandsAndListMarkers() {
+    #expect(HexRepunctuationPreparer.prepare("1. Buy milk, 2. Call Sam.").contains("2. Call"))
+    #expect(HexRepunctuationPreparer.prepare("I like Swift. Rust is fast.").contains("Rust"))
+}
+
 @Test func configurationDefaultsHexOnAndHonorsSavedOptOut() async throws {
     let suite = "HexConfigTests.\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))

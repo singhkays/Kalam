@@ -111,6 +111,7 @@ public final class BpeTokenizer: Sendable {
     private let vocab: [String: UInt32]
     private let merges: [UInt64: MergeResult]
     private let byteTokenIDs: [UInt32?]
+    private let addedTokenStarts: Set<Character>
     private let addedTokens: [(content: String, id: UInt32)]
     public let clsID: UInt32
     public let sepID: UInt32
@@ -127,6 +128,7 @@ public final class BpeTokenizer: Sendable {
         self.merges = merges
         self.byteTokenIDs = byteTokenIDs
         self.addedTokens = addedTokens
+        addedTokenStarts = Set(addedTokens.compactMap { $0.content.first })
         self.clsID = clsID
         self.sepID = sepID
     }
@@ -233,6 +235,10 @@ public final class BpeTokenizer: Sendable {
         var rest = normalized[...]
 
         while !rest.isEmpty {
+            guard rest.contains(where: addedTokenStarts.contains) else {
+                encodeText(String(rest), into: &ids)
+                break
+            }
             var bestRange: Range<String.Index>?
             var bestTokenID: UInt32 = 0
             var bestLength = 0
