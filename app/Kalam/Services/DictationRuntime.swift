@@ -2765,11 +2765,28 @@ extension DictationRuntime {
         if let session = activeSession { whenPrimaryReady(session, ready: ready) }
     }
 
+    var keyUpInspectedForTesting: Bool {
+        activeSession?.speculativeASR?.keyUpInspectedForTesting == true
+    }
+
+    var recordingWatcherArmedForTesting: Bool {
+        activeSession?.speculativeASR?.recordingWatcherArmedForTesting == true
+    }
+
     func feedSyntheticBufferForTesting(_ buffer: AVAudioPCMBuffer) {
         audio.process(buffer: buffer)
     }
 
-    func stopSyntheticRecordingForTesting(interrupted: Bool = false, elapsedMs: Int? = nil) -> Task<Void, Never>? {
+    func stopSyntheticRecordingForTesting(
+        interrupted: Bool = false, elapsedMs: Int? = nil,
+        postRoll: (@MainActor @Sendable () async -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        audio.syntheticPostRoll.withLock { $0 = postRoll }
+        defer {
+            if interrupted || activeSession == nil {
+                audio.syntheticPostRoll.withLock { $0 = nil }
+            }
+        }
         let taskBefore = activeSession?.transcriptionTask
         let origin = audio.lastSessionTiming.firstBufferAt ?? activeSession?.pressedAt ?? .now
         stopRecordingAndTranscribe(releasedAt: elapsedMs.map { origin + .milliseconds($0) } ?? .now,

@@ -983,6 +983,10 @@ final class SpeculativeASRSession {
     private let runWindowReusePreview: WindowReusePreview?
     private var phase: Phase = .recording
     private var watcher: Task<Void, Never>?
+    #if DEBUG
+    private(set) var recordingWatcherArmedForTesting = false
+    private(set) var keyUpInspectedForTesting = false
+    #endif
     private var pendingTail: PendingTail?
     /// `?`-extended speculative tail starting at the last sealed `?` chunk's lower bound.
     /// Kept separate from `pendingTail` / `parkedTails` so it can never be reused as a plain tail.
@@ -1083,6 +1087,9 @@ final class SpeculativeASRSession {
             var lastAnalyzedCallbacks = lastCallbacks
             var lastSpeculatedCount: Int?
             var pauseTracker = ChunkedASRPolicy.PauseTracker()
+            #if DEBUG
+            self.recordingWatcherArmedForTesting = true
+            #endif
             while !Task.isCancelled,
                   isCurrent() {
                 await self.capture.waitForNextBufferOrTimeout(
@@ -1420,6 +1427,9 @@ final class SpeculativeASRSession {
                     continue
                 }
                 defer { snapshot.samples.secureZero() }
+                #if DEBUG
+                self.keyUpInspectedForTesting = true
+                #endif
                 let isInitialKeyUpSnapshot = (lastAnalyzedCallbacks == nil)
                 lastAnalyzedCallbacks = snapshot.callbackCount
                 let count = snapshot.capturedSampleCount
