@@ -55,14 +55,16 @@ final class LiveSettingsBacking: SettingsBacking {
         ] {
             notificationObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.clearDerivedCaches()
-                    self?.ping()
+                    MainActor.assumeIsolated {
+                        self?.clearDerivedCaches()
+                        self?.ping()
+                    }
                 }
             )
         }
         notificationObservers.append(
             center.addObserver(forName: .pttHotkeyConfigurationDidChange, object: hotkeyRegistration, queue: .main) { [weak self] _ in
-                self?.ping()
+                MainActor.assumeIsolated { self?.ping() }
             }
         )
         // Audio topology changes must RE-ENUMERATE, not just ping: `microphones`
@@ -73,7 +75,7 @@ final class LiveSettingsBacking: SettingsBacking {
             center.addObserver(forName: Notification.Name.audioDevicesDidChange, object: nil, queue: .main) { [weak self] _ in
                 // Topology storms (diagnostic log showed ~10 rapid re-enumeration
                 // events per device swap): coalesce into one trailing refresh.
-                self?.scheduleAudioRefresh()
+                MainActor.assumeIsolated { self?.scheduleAudioRefresh() }
             }
         )
     }

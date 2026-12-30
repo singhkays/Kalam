@@ -238,7 +238,7 @@ final class SystemAudioDucker {
         return value
     }
 
-    // Register and remove CoreAudio property listeners off the main queue to
+    // Deliver notifications and remove CoreAudio property listeners off the main queue to
     // avoid the AB-BA HAL disconnect deadlock (see AudioDeviceMonitor).
     nonisolated static let listenerQueue = DispatchQueue(
         label: "singhkays.Kalam.audio.ducker-monitor",
@@ -253,7 +253,7 @@ final class SystemAudioDucker {
             mScope: device == nil ? kAudioObjectPropertyScopeGlobal : kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
+        let block: @convention(block) @Sendable (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void = { _, _ in
             Task { @MainActor in changed() }
         }
         guard AudioObjectHasProperty(object, &address),
