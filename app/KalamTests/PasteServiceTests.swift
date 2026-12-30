@@ -143,7 +143,7 @@ final class PasteServiceTests: XCTestCase {
         let original = "original-\(UUID().uuidString)"
         pasteboard.setString(original, forType: .string)
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.postCmdV = { _ in false }                                   // Cmd+V fails
@@ -250,7 +250,7 @@ final class PasteServiceTests: XCTestCase {
         let original = "original-\(UUID().uuidString)"
         pasteboard.setString(original, forType: .string)
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.postCmdV = { _ in true }                                     // Cmd+V succeeds
@@ -413,7 +413,7 @@ final class PasteServiceTests: XCTestCase {
         pasteboard.setString(original, forType: .string)
         let transcript = "transcript-\(UUID().uuidString)"
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.postCmdV = { _ in false }                                    // Cmd+V fails
@@ -454,7 +454,7 @@ final class PasteServiceTests: XCTestCase {
         pasteboard.clearContents()
         pasteboard.setString("stale", forType: .string)
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.pasteboard = pasteboard
         let service = PasteService(strategies: strategies)
 
@@ -635,7 +635,7 @@ final class PasteServiceTests: XCTestCase {
 
         let element = AXUIElementCreateSystemWide()
         let insertedElement = TestBox<AXUIElement>()
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         var document = ""
         strategies.isSecureEventInputEnabled = { false }
@@ -661,7 +661,7 @@ final class PasteServiceTests: XCTestCase {
     }
 
     func testPasteIntoCapturedElementThrowsOnInsertFailure() async {
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -679,7 +679,7 @@ final class PasteServiceTests: XCTestCase {
 
     func testPasteIntoCapturedElementRequiresTrust() async {
         var insertCalled = false
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { false }
         strategies.axSetSelectedText = { _, _ in
             insertCalled = true
@@ -744,7 +744,7 @@ final class PasteServiceTests: XCTestCase {
     /// Helper forcing the Cmd+V leg (unicode fails) on an isolated pasteboard,
     /// so the user's real clipboard is never touched.
     private func makeFailingUnicodeStrategies() -> PasteService.PasteStrategies {
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.postUnicodeText = { _ in false }
         strategies.pasteboard = makeIsolatedPasteboard()
@@ -1086,7 +1086,7 @@ final class PasteServiceTests: XCTestCase {
             pasteboard.setString("original", forType: .string)
             let startChangeCount = pasteboard.changeCount
 
-            var strategies = PasteService.PasteStrategies()
+            var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
             strategies.isProcessTrusted = { true }
             strategies.isSecureEventInputEnabled = { false }
             strategies.secureInputOwnerPID = { nil }
@@ -1097,7 +1097,8 @@ final class PasteServiceTests: XCTestCase {
             strategies.getElementSubrole = { _ in nil }
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
             strategies.pasteboard = pasteboard
-            strategies.activeModifierFlags = { .maskCommand }
+            var holdingCommand = true
+            strategies.activeModifierFlags = { holdingCommand ? .maskCommand : [] }
             strategies.resolveFocusedElement = { _ in
                 fullResolveCalls += 1
                 return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
@@ -1107,6 +1108,7 @@ final class PasteServiceTests: XCTestCase {
                 return .success(AccessibilityFocusedElementResolution(element: currentField, appName: "Editor", strategy: "test"))
             }
             strategies.sleepMilliseconds = { _ in
+                holdingCommand = false
                 // User switches to another field in the same app (same PID 42) during settle wait.
                 currentField = fieldB
             }
@@ -1152,7 +1154,7 @@ final class PasteServiceTests: XCTestCase {
         pasteboard.clearContents()
         pasteboard.setString("original", forType: .string)
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -1203,7 +1205,7 @@ final class PasteServiceTests: XCTestCase {
         let pasteboard = makeIsolatedPasteboard()
         let startChangeCount = pasteboard.changeCount
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -1264,7 +1266,7 @@ final class PasteServiceTests: XCTestCase {
             pasteboard.setString("original", forType: .string)
             let startChangeCount = pasteboard.changeCount
 
-            var strategies = PasteService.PasteStrategies()
+            var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
             strategies.isProcessTrusted = { true }
             strategies.isSecureEventInputEnabled = { false }
             strategies.secureInputOwnerPID = { nil }
@@ -1277,7 +1279,8 @@ final class PasteServiceTests: XCTestCase {
             }
             strategies.axSetSelectedText = { _, _ in .attributeUnsupported }
             strategies.pasteboard = pasteboard
-            strategies.activeModifierFlags = { .maskCommand }
+            var holdingCommand = true
+            strategies.activeModifierFlags = { holdingCommand ? .maskCommand : [] }
             strategies.resolveFocusedElement = { _ in
                 if let currentResolution { return .success(currentResolution) }
                 return .failure(AccessibilityFocusResolutionError(reason: "unresolved initially"))
@@ -1287,6 +1290,7 @@ final class PasteServiceTests: XCTestCase {
                 return .failure(AccessibilityFocusResolutionError(reason: "unresolved initially"))
             }
             strategies.sleepMilliseconds = { _ in
+                holdingCommand = false
                 currentResolution = AccessibilityFocusedElementResolution(element: secureField, appName: "Editor", strategy: "test")
             }
             strategies.postUnicodeChunk = { _ in
@@ -1324,7 +1328,7 @@ final class PasteServiceTests: XCTestCase {
         var sentChunks: [[UInt16]] = []
         var cmdVCalls = 0
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -1370,7 +1374,7 @@ final class PasteServiceTests: XCTestCase {
         var noCrawlResolveCalls = 0
         var sentChunks: [[UInt16]] = []
 
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }
         strategies.secureInputOwnerPID = { nil }
@@ -1702,7 +1706,7 @@ final class PasteServiceTests: XCTestCase {
             let beforeChangeCount = pasteboard.changeCount
 
             let fakeElement = AXUIElementCreateSystemWide()
-            var strategies = PasteService.PasteStrategies()
+            var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
             strategies.isProcessTrusted = { true }
             strategies.pasteboard = pasteboard
             strategies.maxClipboardSnapshotBytes = 10
@@ -1864,7 +1868,7 @@ final class PasteServiceTests: XCTestCase {
         let poisonWorker = AccessibilityWorker(backend: backend, queueLabel: "PasteServiceTests.poisonWorker")
 
         var posted: [String] = []
-        var strategies = PasteService.PasteStrategies()
+        var strategies = PasteService.PasteStrategies(activeModifierFlags: { [] })
         strategies.accessibilityWorker = poisonWorker
         strategies.isProcessTrusted = { true }
         strategies.isSecureEventInputEnabled = { false }

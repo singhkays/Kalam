@@ -4,6 +4,72 @@ import XCTest
 
 @MainActor
 final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testRevokedSessionCannotDeliverFromUncancelledCallback() async {
+        let center = NotificationCenter()
+        var posts = 0
+        let runtime = DictationRuntime(paster: makeRecordingPaster { _ in posts += 1 },
+            distributedNotificationCenter: center, workspaceNotificationCenter: center,
+            defaults: makeDefaults(escapeCancels: true))
+        let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        let revoked = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: revoked, destination: dest))
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        await runtime.deliverTranscriptForTesting("fixture", session: revoked, destination: dest)
+        XCTAssertEqual(posts, 0)
+        let next = runtime.beginDictationForTesting(phase: .transcribing)
+        XCTAssertTrue(runtime.acceptTranscribedText("next", session: next, destination: dest))
+        await runtime.deliverTranscriptForTesting("next", session: next, destination: dest)
+        XCTAssertEqual(posts, 1)
+        XCTAssertFalse(runtime.hasHeldTranscript)
+    }
+
+
+    func testLockDuringClipboardCommitCancelsPostAndRespectsNewClipboardOwner() async throws {
+        for replaced in [true, false] {
+            let board = NSPasteboard(name: .init("LockTests.\(UUID().uuidString)"))
+            defer { board.releaseGlobally() }
+            board.clearContents()
+            board.setString("prior", forType: .string)
+            var resume: CheckedContinuation<Void, Never>?
+            var s = PasteService.PasteStrategies()
+            s.pasteboard = board
+            s.frontmostPID = { 42 }
+            s.isProcessTrusted = { true }
+            s.isSecureEventInputEnabled = { false }
+            s.secureInputOwnerPID = { nil }
+            s.activeModifierFlags = { [] }
+            s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "partial AX")) }
+            s.postUnicodeText = { _ in false }
+            s.postCmdV = { _ in XCTFail("Posted after lock"); return true }
+            s.afterClipboardWrite = { await withCheckedContinuation { resume = $0 } }
+            let center = NotificationCenter()
+            let runtime = DictationRuntime(paster: PasteService(strategies: s), distributedNotificationCenter: center,
+                workspaceNotificationCenter: center, defaults: makeDefaults(escapeCancels: true))
+            let dest = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+            let id = runtime.beginDictationForTesting(phase: .transcribing)
+            XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: id, destination: dest))
+            let task = Task { @MainActor in
+                await runtime.deliverTranscriptForTesting("fixture", session: id, destination: dest)
+            }
+            runtime.setDictationWorkForTesting(session: id, transcription: task)
+            try await waitUntil { resume != nil }
+            XCTAssertEqual(board.string(forType: .string), "fixture")
+            center.post(name: SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName, object: nil)
+            if replaced {
+                board.clearContents()
+                board.setString("new", forType: .string)
+            }
+            try XCTUnwrap(resume).resume()
+            await task.value
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertNil(runtime.dictationStateForTesting.phase)
+            XCTAssertFalse(runtime.hasHeldTranscript)
+            XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+            XCTAssertEqual(board.string(forType: .string), replaced ? "new" : "prior")
+        }
+    }
+
+
     func testSecurityBoundaryDiscardsInsertingAndLateResults() async throws {
         for name in [SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
                      NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,

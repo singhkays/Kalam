@@ -43,11 +43,13 @@ actor AccessibilityWorker {
         var elementRole: @Sendable (AXElementToken) -> String? = { token in
             AccessibilityWorker.stringAttribute(kAXRoleAttribute, of: token.element)
         }
-        var elementSubrole: @Sendable (AXElementToken) -> String? = { token in
-            AccessibilityWorker.stringAttribute(kAXSubroleAttribute, of: token.element)
+        var elementSubrole: @Sendable (AXElementToken) throws -> String? = { token in
+            try AccessibilityWorker.optionalSubrole(of: token.element)
         }
-        var elementIsWebContent: @Sendable (AXElementToken) -> Bool = { token in
-            AccessibilityWorker.isWebContentElement(token.element)
+        var now: @Sendable () -> ContinuousClock.Instant = { .now }
+        var attributeNames: @Sendable (AXElementToken) -> [String]? = { AccessibilityWorker.attributeNames(of: $0.element) }
+        var parent: @Sendable (AXElementToken) -> AXElementToken? = {
+            AccessibilityWorker.parentElement(of: $0.element).map(AXElementToken.init)
         }
         var elementIsFocused: @Sendable (AXElementToken) -> Bool = { token in
             AccessibilityWorker.boolAttribute(kAXFocusedAttribute, of: token.element) == true
@@ -70,8 +72,8 @@ actor AccessibilityWorker {
         var setSelectedText: @Sendable (AXElementToken, String) -> AXError = { token, text in
             AXUIElementSetAttributeValue(token.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
         }
-        var setMessagingTimeout: @Sendable (AXElementToken, Float) -> Void = { token, seconds in
-            _ = AXUIElementSetMessagingTimeout(token.element, seconds)
+        var setMessagingTimeout: @Sendable (AXElementToken, Float) -> Bool = { token, seconds in
+            AXUIElementSetMessagingTimeout(token.element, seconds) == .success
         }
 
         init() {}
@@ -125,11 +127,11 @@ actor AccessibilityWorker {
         return backend.elementFrame(token)
     }
 
-    func elementMetadata(_ token: AXElementToken) -> AccessibilityElementMetadata {
+    func elementMetadata(_ token: AXElementToken) throws -> AccessibilityElementMetadata {
         AccessibilityElementMetadata(
             pid: backend.elementPid(token),
             role: backend.elementRole(token),
-            subrole: backend.elementSubrole(token)
+            subrole: try backend.elementSubrole(token)
         )
     }
 
@@ -141,12 +143,8 @@ actor AccessibilityWorker {
         backend.elementRole(token)
     }
 
-    func elementSubrole(_ token: AXElementToken) -> String? {
-        backend.elementSubrole(token)
-    }
-
-    func elementIsWebContent(_ token: AXElementToken) -> Bool {
-        backend.elementIsWebContent(token)
+    func elementSubrole(_ token: AXElementToken) throws -> String? {
+        try backend.elementSubrole(token)
     }
 
     func elementIsFocused(_ token: AXElementToken) -> Bool {
@@ -162,7 +160,7 @@ actor AccessibilityWorker {
     }
 
     func setMessagingTimeout(_ token: AXElementToken, seconds: Float) {
-        backend.setMessagingTimeout(token, seconds)
+        _ = backend.setMessagingTimeout(token, seconds)
     }
 
     func prepareInsert(
@@ -170,7 +168,7 @@ actor AccessibilityWorker {
         timeoutOverrideSeconds: Float?
     ) -> AccessibilityInsertBaseline {
         if let timeoutOverrideSeconds {
-            backend.setMessagingTimeout(token, timeoutOverrideSeconds)
+            _ = backend.setMessagingTimeout(token, timeoutOverrideSeconds)
         }
         guard var before = backend.elementValue(token) else {
             return AccessibilityInsertBaseline(value: nil, selection: backend.elementSelection(token))
@@ -288,41 +286,42 @@ actor AccessibilityWorker {
         kAXPopoverRole
     ]
 
-    nonisolated static func isWebContentElement(
+    enum ContentKind: Sendable { case native, web, uncertain }
+
+    nonisolated static func classify(
         attributeNames: [String]?,
         roleAtDepth: (Int) -> String?,
         maxAncestorDepth: Int = 10
-    ) -> Bool {
-        if let attributeNames, !webContentAttributeNames.isDisjoint(with: attributeNames) {
-            return true
-        }
+    ) -> ContentKind {
+        if let attributeNames, !webContentAttributeNames.isDisjoint(with: attributeNames) { return .web }
         for depth in 0...maxAncestorDepth {
-            guard let role = roleAtDepth(depth) else { return false }
-            if role == "AXWebArea" { return true }
-            if depth > 0 && webAncestorStopRoles.contains(role) { return false }
+            guard let role = roleAtDepth(depth) else { return .uncertain }
+            if role == "AXWebArea" { return .web }
+            if depth > 0 && webAncestorStopRoles.contains(role) { return .native }
         }
-        return false
+        return .uncertain
     }
 
-    nonisolated static func isWebContentElement(
-        _ element: AXUIElement,
-        maxAncestorDepth: Int = 10
-    ) -> Bool {
-        let names = attributeNames(of: element)
-        var current: AXUIElement? = element
-        var currentDepth = 0
-        return isWebContentElement(
-            attributeNames: names,
-            roleAtDepth: { depth in
-                while currentDepth < depth, let node = current {
-                    current = parentElement(of: node)
-                    currentDepth += 1
-                }
-                guard let node = current else { return nil }
-                return stringAttribute(kAXRoleAttribute, of: node)
-            },
-            maxAncestorDepth: maxAncestorDepth
-        )
+    func classify(_ token: AXElementToken, budget: Duration = .milliseconds(750)) -> ContentKind {
+        let deadline = backend.now().advanced(by: budget)
+        func prepare(_ node: AXElementToken) -> Bool {
+            let remaining = backend.now().duration(to: deadline)
+            guard remaining > .zero, !Task.isCancelled else { return false }
+            return backend.setMessagingTimeout(node, Float(remaining.millisecondsDouble / 1000))
+                && backend.now() < deadline && !Task.isCancelled
+        }
+        guard prepare(token), let names = backend.attributeNames(token),
+              backend.now() < deadline else { return .uncertain }
+        var current = token
+        return Self.classify(attributeNames: names, roleAtDepth: { depth in
+            if depth > 0 {
+                guard prepare(current), let parent = backend.parent(current) else { return nil }
+                current = parent
+            }
+            guard prepare(current) else { return nil }
+            let role = backend.elementRole(current)
+            return backend.now() < deadline ? role : nil
+        })
     }
 
     nonisolated static func attributeNames(of element: AXUIElement) -> [String]? {

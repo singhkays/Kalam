@@ -3,6 +3,20 @@ import AVFoundation
 @testable import Kalam_test
 
 final class PostRollEarlyExitIntegrationTests: XCTestCase {
+    @MainActor
+    func testPostRollBoundsRespectEarlyExitFloorAndInjectedDefaults() throws {
+        let name = "PostRoll.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let runtime = DictationRuntime(defaults: defaults)
+        defaults.set(50, forKey: "internal.latency.postRollMinMs")
+        defaults.set(55, forKey: "internal.latency.postRollMaxMs")
+        XCTAssertEqual(runtime.postRollBoundsForTesting, 60...60)
+        defaults.set(85, forKey: "internal.latency.postRollMinMs")
+        defaults.set(175, forKey: "internal.latency.postRollMaxMs")
+        XCTAssertEqual(runtime.postRollBoundsForTesting, 85...175)
+    }
+
     private func buffer(seconds: Double, amplitude: Float, sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let frames = AVAudioFrameCount(sampleRate * seconds)

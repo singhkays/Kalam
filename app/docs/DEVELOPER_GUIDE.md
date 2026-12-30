@@ -198,7 +198,7 @@ Current ordering in code:
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), digit-by-digit sequences, and literal uses of “period” survive normalization (ITN span protection).
 5. `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
 6. Custom dictionary replacements (`CustomDictionaryManager.apply(...)`, including §2.2 sound-alike/split-compound matching) apply last.
-7. Paste into the frontmost app (`PasteService` skips Tier-1 AX writes on web/Chromium/Electron elements detected by `AccessibilityWorker.isWebContentElement` while preserving read-only `SmartSpacing`, and bypasses Tier-1 AX on explicit `deliveryUnconfirmed` retries; `HeldTranscript` excludes screen vocabulary).
+7. Deliver to the original destination. `AccessibilityWorker.classify` distinguishes native, web and uncertain targets. Web targets and explicit retries of unconfirmed writes skip initial AX insertion. Uncertain targets skip all AX writes and formatting reads. Held retries exclude screen vocabulary.
 
 ## Recording Start Latency
 
@@ -292,11 +292,14 @@ The manifest checks the selected model directory inside the bookmarked library.
 A partial install lists the files missing from that directory. Before CoreML
 loads an installed model, `ModelIntegrityVerifier` performs offline `CryptoKit`
 SHA-256 verification on import, first load, and on-demand verification in
-Settings (using fast path/size/mtime metadata checks on subsequent normal
-launches so unchanged weights add zero launch-time hashing). It rejects
-symlinks inside model bundles, distinguishes upstream-pinned manifests from
-custom local variants (`kalam-manifest.json` sidecar or local trust store), and
-blocks tampered models from loading until repaired or explicitly re-trusted.
+Settings. Normal launches compare paths, sizes, modification and change times
+and inode numbers to the last verified local record before reusing hashes.
+Kalam rejects symlinks from the selected root through the model bundle.
+ASR uses local trust on first import, optionally checked against a sidecar.
+Hex uses an embedded source manifest, verifies the JSON bytes it decodes
+and checks the compiled cache against a local digest before reuse. A missing
+or changed cache requires verified source for recompilation. See [model trust
+limits](SECURITY.md) for the remaining verification-to-open gap.
 Identical load requests share an in-flight load. A newer selection owns
 readiness and errors for Settings and the next recording. If a recording
 captured the previous selection, its pending load can still finish for that
@@ -342,7 +345,7 @@ strictly memory-resident and obey an explicit disposal policy
 5 minutes (`300 s`) of inactivity on a monotonic `ContinuousClock` (with a
 generation guard so a replaced or retried held transcript resets the timer
 without race-clearing from an earlier timer) and are cleared immediately on
-screen lock (`com.apple.screenIsLocked`), screen sleep
+screen lock (`com.apple.screenIsLocked`), system sleep, screen sleep
 (`NSWorkspace.screensDidSleepNotification`), user switching / session resignation
 (`NSWorkspace.sessionDidResignActiveNotification`), app termination, or manual
 discard (**Discard** on the overlay or **Discard Held Transcript** in the menu
@@ -478,25 +481,31 @@ recorded destination. Escape always abandons a pending microphone start.
 the focused AX element. Successful resolution skips the separate AX wake read.
 If resolution fails, the best-effort wake uses the pinned PID and leaves the element
 unset. At key-up, the session retains the recorded app and element. Once recognition finishes,
-Kalam prefetches a clipboard snapshot for non-AX or force-paste targets only when
-the trimmed transcript exceeds 200 UTF-16 units. This can overlap post-processing.
-Cmd+V snapshots on demand if prefetch was skipped or the clipboard changed.
-Successful short Unicode insertion needs no snapshot. On the `.frontmost` route, Tier-1 AX insertion runs
-immediately with zero settle sleep, and if falling back to CGEvent Unicode or Cmd+V,
-`PasteService.frontmostSettleDelayMs` and `waitForKeyEventSettle` inspect live HID
-modifier flags (`CGEventSource.flagsState(.hidSystemState)`) so clean modifiers cap the
-settle floor at `12 ms` (`minCleanModifierSettleMs`) and exit early instead of blindly
-sleeping 50 or 80 ms while modifiers are already released; it also skips
-redundant depth-12 AX descendant crawls when key-down already found the app partial-AX. If the app changes, Kalam can write directly to the captured
-element or reactivate the original process and wait for it to become frontmost.
-Kalam rechecks the destination before posting events, including after the clipboard wait.
+Kalam checks Secure Input before prefetching a clipboard snapshot for non-AX
+or force-paste targets with more than 200 UTF-16 units. Cmd+V snapshots on
+demand if prefetch was skipped or the clipboard changed. Successful short
+Unicode insertion needs no snapshot.
+
+Native AX insertion has no modifier delay. Before key events, including after
+reactivation and on retry, Kalam checks live HID modifier flags. The clean
+frontmost path credits elapsed work toward a floor capped at 12 ms. Held
+modifiers get up to the greater of the configured delay and a provisional
+250 ms, polled every 10 ms. Kalam rechecks focus, destination, Secure Input
+and modifiers before each Unicode burst and Cmd+V post. Persistent modifiers
+hold the transcript for retry. An interrupted partial write is unconfirmed.
+
+A single 750 ms deadline covers AX attribute names, roles and parent traversal.
+Web content skips AX writes. If classification is incomplete, Kalam skips
+formatting and AX writes for the attempt, even after reactivation. Key events
+then require a known focused field that passes destination and security checks.
 The optional PID-posted Cmd+V path can fall back to a global post after a refusal.
 Unicode event chunking uses cooperative async 4 ms pacing between ≤64-unit bursts.
 
 **Smart spacing and mid-sentence continuation casing.** Readable values require no extra AX calls.
 `PasteService.insertAndVerify` reuses the `(value, selection)` baseline already fetched by
 `AccessibilityWorker.prepareInsert` and calls `SmartSpacing.adjust` (in `KalamTextEngine`).
-Both native and web delivery use the same formatting. If the value is unavailable,
+Web, forced and unconfirmed retry routes request only the selection and a bounded
+prefix for formatting. On those routes and when the native value is unavailable,
 the worker requests up to 80 UTF-16 units before a collapsed caret via
 `AXStringForRange`. Unsupported or wrong-length replies skip spacing. A prefix
 cannot verify a write. The validated search subrole triggers removal of a single
@@ -582,9 +591,10 @@ offset-invariant, so normalization cannot change its verdict.
   the replacement process starts on relaunch.
 - Opening Settings leaves a valid empty dictionary on disk. The one-time
   migration still enables legacy disabled rules.
-- Recovery prepares a sibling backup and installs it atomically. If the backup
-  fails, the current process preserves the original file and keeps subsequent
-  dictionary edits in memory.
+- Recovery creates a timestamped, unique sibling `.bak` without overwriting
+  older backups. Failed recovery protects the original and keeps edits in
+  memory. Import reports a failed save and can retry unchanged entries.
+  Pending edits that cannot be saved prevent relaunch and restore the shortcut.
 - **Smart Match (Default)**: Automatically handles capitalization mimicry, plurals, and possessives.
 - **Rules Pipeline**:
   - Phrase rules first (longest trigger first)

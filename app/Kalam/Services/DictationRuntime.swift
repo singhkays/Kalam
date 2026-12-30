@@ -287,7 +287,7 @@ final class DictationRuntime {
         let defaults: UserDefaults
 
         var postRollBounds: ClosedRange<Int> {
-            let minimum = max(50, min(400, defaults.integer(forKey: LatencyTuningOptions.postRollMinMsKey)))
+            let minimum = max(DictationRuntime.postRollEarlyExitMinMs, min(400, defaults.integer(forKey: LatencyTuningOptions.postRollMinMsKey)))
             let maximum = max(minimum, min(500, defaults.integer(forKey: LatencyTuningOptions.postRollMaxMsKey)))
             return minimum...maximum
         }
@@ -462,7 +462,7 @@ final class DictationRuntime {
 
     func prepareForLaunch() {
         prepareRecordingChime()
-        UserDefaults.standard.register(defaults: [
+        defaults.register(defaults: [
             LatencyTuningOptions.postRollMinMsKey: LatencyTuningOptions.defaultPostRollMinMs,
             LatencyTuningOptions.postRollMaxMsKey: LatencyTuningOptions.defaultPostRollMaxMs,
             LatencyTuningOptions.pasteDelayShortMsKey: LatencyTuningOptions.defaultPasteDelayShortMs,
@@ -555,7 +555,8 @@ final class DictationRuntime {
         appNapGuard.endIfNeeded()
     }
 
-    func handleEscapeEvent(_ event: NSEvent, defaults: UserDefaults = .standard) {
+    func handleEscapeEvent(_ event: NSEvent, defaults override: UserDefaults? = nil) {
+        let defaults = override ?? self.defaults
         guard event.keyCode == 53 else { return } // Escape
         // Abandon a bounded start even when cancellation of committed sessions is disabled.
         if cancelPendingStartIfActive(reason: "escDuringPending") { return }
@@ -1089,8 +1090,8 @@ final class DictationRuntime {
             guard let self else { return }
             self.presentRecordingReady(for: session, isHoldMode: presentedHoldMode, isBluetoothStart: isBluetoothStart, settings: settings)
         }
-        if pickedUID != UserDefaults.standard.string(forKey: GeneralSettingsKeys.selectedInputUID) {
-            UserDefaults.standard.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
+        if pickedUID != defaults.string(forKey: GeneralSettingsKeys.selectedInputUID) {
+            defaults.set(pickedUID, forKey: GeneralSettingsKeys.selectedInputUID)
         }
         audioMonitor?.trackRecordingDevice(audio.captureInputDeviceID)
         // NOTE: indicatorShown + the latency summary line now live in
@@ -1509,7 +1510,6 @@ final class DictationRuntime {
             ?? settings.makePostProcessor(dictionaryEngine: dictionaryEngine())
         session.screenVocabularyTask?.cancel()
         defer { session.clearScreenVocabulary() }
-        func sessionVocabulary() -> ScreenVocabularySnapshot? { session.screenVocabulary }
         let stageTimingEnabled = settings.stageTimingEnabled
         let pipelineStart = ContinuousClock.now
         var mark = pipelineStart
@@ -1762,11 +1762,11 @@ final class DictationRuntime {
             if let session = speculativeSession, sealedChunkResults == nil, session.committedSampleOffset > 0 {
                 stageRecovery = .chunkFallback
             }
-            if let session = speculativeSession, let sealedChunkResults {
+            if let speculativeSession, let sealedChunkResults {
                 guard !Task.isCancelled, self.lifecycle.session == stopSessionID else { return }
-                let committedOffset = session.committedSampleOffset
-                let tailReuse = session.windowReuseContext(for: padMs, startSampleOffset: committedOffset)
-                let pendingTailResult = await session.tailResult(
+                let committedOffset = speculativeSession.committedSampleOffset
+                let tailReuse = speculativeSession.windowReuseContext(for: padMs, startSampleOffset: committedOffset)
+                let pendingTailResult = await speculativeSession.tailResult(
                     finalSamples: samples, padMs: padMs, floorMarginDb: floorMarginDb
                 )
                 let sealedAndTailDoneAt = ContinuousClock.now
@@ -1783,19 +1783,19 @@ final class DictationRuntime {
                     sealedChunks: sealedChunkResults,
                     pendingTailResult: pendingTailResult,
                     windowReuseContext: tailReuse,
-                    protectedLeadingWords: postProcessor.effectiveProtectedLeadingWords(screenVocabulary: sessionVocabulary()),
+                    protectedLeadingWords: postProcessor.effectiveProtectedLeadingWords(screenVocabulary: session.screenVocabulary),
                     predecodedInteriorSeam: { range in
-                        await session.predecodedSeamResult(for: range, padMs: padMs)
+                        await speculativeSession.predecodedSeamResult(for: range, padMs: padMs)
                     },
                     predecodedTailSeam: { range in
-                        await session.extendedTailResult(
+                        await speculativeSession.extendedTailResult(
                             for: range,
                             finalSamples: samples,
                             padMs: padMs,
                             floorMarginDb: floorMarginDb
                         )
                     },
-                    discardPendingTail: { session.discardPendingTail() },
+                    discardPendingTail: { speculativeSession.discardPendingTail() },
                     isCurrent: { self.lifecycle.session == stopSessionID },
                     enterTranscribing: { enterTranscribingIfNeeded(&enteredTranscribing) },
                     prepare: { slice, slicePadMs in
@@ -1836,7 +1836,7 @@ final class DictationRuntime {
                         ranTailASR: ranTailASR
                     )
                 case .fallbackToFullClip:
-                    session.cancel()
+                    speculativeSession.cancel()
                     stageRecovery = .chunkFallback
                     chunkedOutcome = nil
                 case .cancelled:
@@ -2125,6 +2125,8 @@ final class DictationRuntime {
         heldProtectedLeadingWords: Set<String>? = nil,
         metrics: PasteService.PasteMetricsCollector? = nil
     ) async -> InteractionStageMetrics.Outcome {
+        // A late callback may run outside the task cancelled at a security boundary.
+        guard lifecycle == .inserting(session: stopSessionID), !Task.isCancelled else { return .cancelled }
         do {
             guard let destination, destination.isAlive() else {
                 throw PasteServiceError.destinationUnavailable
@@ -2153,6 +2155,12 @@ final class DictationRuntime {
                         protectedLeadingWords: protectedLeadingWords,
                         metrics: metrics
                     )
+                } catch PasteServiceError.uncertainContent {
+                    try await paster.pasteAfterActivation(
+                        text, destination: destination, expectedElement: element,
+                        bringToFront: bringDestinationToFront, protectedLeadingWords: protectedLeadingWords,
+                        uncertainContent: true, metrics: metrics
+                    )
                 } catch PasteServiceError.pasteExecutionFailed {
                     try await paster.pasteAfterActivation(
                         text,
@@ -2179,7 +2187,7 @@ final class DictationRuntime {
                     overlay.hide()
                 }
             }
-            guard lifecycle.session == stopSessionID, !Task.isCancelled else { return .cancelled }
+            guard lifecycle == .inserting(session: stopSessionID), !Task.isCancelled else { return .cancelled }
             overlay.hide()
             dispatchLifecycle(.insertSucceeded(session: stopSessionID, outcome: .pasted), context: "paste-ok")
             scheduleAudioPreparation(after: stopSessionID)
@@ -2327,7 +2335,7 @@ final class DictationRuntime {
 
     // MARK: - K-52 lifecycle plumbing
 
-    private func syncAppNapActivity(defaults: UserDefaults = .standard) {
+    private func syncAppNapActivity() {
         let active = isPreparingRuntime || pendingStart != nil || lifecycle.isActive
         let keepAlwaysAwake = defaults.bool(forKey: AppNapActivityGuard.keepAlwaysAwakeDefaultsKey)
         appNapGuard.sync(active: active, keepAlwaysAwake: keepAlwaysAwake)
@@ -2558,6 +2566,8 @@ final class DictationRuntime {
                 message = "Check \(name) for the transcript before retrying."
             case .clipboardIncomplete:
                 message = "Clipboard item couldn't be saved. Paste into \(name)?"
+            case .modifiersHeld:
+                message = "Release the modifier keys, then retry pasting into \(name)."
             case .clipboardTooLarge:
                 message = "Clipboard is too large to save. Paste into \(name)?"
             case nil:
@@ -2595,10 +2605,8 @@ final class DictationRuntime {
                 }
             } catch {
                 guard self.heldTranscript?.session == held.session else { return }
-                if let reason = PasteService.HeldTranscript.HoldReason(error: error) {
-                    self.heldTranscript?.holdReason = reason
-                } else if self.heldTranscript?.holdReason != .deliveryUnconfirmed {
-                    self.heldTranscript?.holdReason = nil
+                if self.heldTranscript?.holdReason != .deliveryUnconfirmed {
+                    self.heldTranscript?.holdReason = PasteService.HeldTranscript.HoldReason(error: error)
                 }
                 self.heldTranscriptGeneration &+= 1
                 self.scheduleHeldTranscriptExpiry()
@@ -2911,6 +2919,7 @@ extension DictationRuntime {
         )
     }
 
+    var postRollBoundsForTesting: ClosedRange<Int> { SessionSettings(defaults: defaults).postRollBounds }
     var dictationStateForTesting: DictationState { lifecycle }
     var heldTranscriptForTesting: PasteService.HeldTranscript? { heldTranscript }
     var heldTranscriptGenerationForTesting: UInt64 { heldTranscriptGeneration }

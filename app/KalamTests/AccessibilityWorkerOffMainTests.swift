@@ -5,6 +5,71 @@ import XCTest
 
 @MainActor
 final class AccessibilityWorkerOffMainTests: XCTestCase {
+    func testNoLookupWhenAXRefusesMessageTimeout() async {
+        var backend = AccessibilityWorker.Backend()
+        backend.setMessagingTimeout = { _, _ in false }
+        backend.attributeNames = { _ in XCTFail("Unbounded lookup"); return nil }
+        let token = AXElementToken(AXUIElementCreateSystemWide())
+        let kind = await AccessibilityWorker(backend: backend).classify(token)
+        XCTAssertEqual(kind, .uncertain)
+    }
+
+
+    func testNoLookupIfDeadlineExpiresSettingTimeout() async {
+        let time = LockedState(ContinuousClock.now)
+        var backend = AccessibilityWorker.Backend()
+        backend.now = { time.withLock { $0 } }
+        backend.setMessagingTimeout = { _, _ in
+            time.withLock { $0 += .milliseconds(51) }
+            return true
+        }
+        backend.attributeNames = { _ in XCTFail("Lookup started past deadline"); return [] }
+        let token = AXElementToken(AXUIElementCreateSystemWide())
+        let kind = await AccessibilityWorker(backend: backend).classify(token, budget: .milliseconds(50))
+        XCTAssertEqual(kind, .uncertain)
+    }
+
+
+    func testWebClassificationChargesFirstLookupAndParentWalkToOneDeadline() async {
+        for expireAt in ["attributes", "parent", "never"] {
+            let state = LockedState((now: ContinuousClock.now, calls: [String](), limits: [Float]()))
+            let token = AXElementToken(AXUIElementCreateSystemWide())
+            let parent = AXElementToken(AXUIElementCreateApplication(123))
+            var backend = AccessibilityWorker.Backend()
+            backend.now = { state.withLock { $0.now } }
+            backend.setMessagingTimeout = { _, timeout in
+                state.withLock { $0.limits.append(timeout) }
+                return true
+            }
+            backend.attributeNames = { _ in
+                state.withLock {
+                    $0.calls.append("names")
+                    $0.now += .milliseconds(expireAt == "attributes" ? 51 : 10)
+                }
+                return []
+            }
+            backend.elementRole = { node in
+                state.withLock { $0.calls.append("role") }
+                return node == token ? "AXTextArea" : "AXWebArea"
+            }
+            backend.parent = { _ in
+                state.withLock {
+                    $0.calls.append("parent")
+                    if expireAt == "parent" { $0.now += .milliseconds(41) }
+                }
+                return parent
+            }
+            let kind = await AccessibilityWorker(backend: backend).classify(token, budget: .milliseconds(50))
+            XCTAssertEqual(kind, expireAt == "never" ? .web : .uncertain)
+            let result = state.withLock { $0 }
+            let expected = expireAt == "attributes" ? ["names"] : ["names", "role", "parent"]
+            XCTAssertEqual(result.calls, expected + (expireAt == "never" ? ["role"] : []))
+            XCTAssertEqual(result.limits.count, result.calls.count)
+            XCTAssertEqual(result.limits.first ?? 0, 0.05, accuracy: 0.0001)
+            XCTAssertTrue(result.limits.dropFirst().allSatisfy { $0 <= 0.0401 && $0 > 0 })
+        }
+    }
+
 
     private final class LockedState<Value>: @unchecked Sendable {
         private let lock = NSLock()
@@ -92,11 +157,15 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
                 strategy: "test-stalled"
             ))
         }
+        backend.setMessagingTimeout = { _, _ in true }
+        backend.attributeNames = { _ in [] }
+        backend.parent = { _ in AXElementToken(AXUIElementCreateApplication(42)) }
         backend.elementPid = { _ in
             if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
             return 42
         }
-        backend.elementRole = { _ in
+        backend.elementRole = { node in
+            if node != fakeToken { return "AXWindow" }
             if Thread.isMainThread { state.withLock { $0.ranOffMain = false } }
             return "AXTextField"
         }
@@ -266,8 +335,11 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
                 strategy: "test-fifo"
             ))
         }
+        backend.setMessagingTimeout = { _, _ in true }
+        backend.attributeNames = { _ in [] }
+        backend.parent = { _ in AXElementToken(AXUIElementCreateApplication(42)) }
         backend.elementPid = { _ in 42 }
-        backend.elementRole = { _ in "AXTextField" }
+        backend.elementRole = { $0 == fakeToken ? "AXTextField" : "AXWindow" }
         backend.elementSubrole = { _ in nil }
         backend.elementValue = { _ in state.withLock { $0.document } }
         backend.elementSelection = { _ in
