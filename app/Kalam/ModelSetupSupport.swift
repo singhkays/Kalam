@@ -263,5 +263,7 @@ enum ModelSetupSupport {
 }
 
 extension Notification.Name {
+    // A launch result refreshes status only. A user repair can also request a retry.
+    static let modelIntegrityDidCheck = Notification.Name("modelIntegrityDidCheck")
     static let modelIntegrityDidChange = Notification.Name("modelIntegrityDidChange")
 }

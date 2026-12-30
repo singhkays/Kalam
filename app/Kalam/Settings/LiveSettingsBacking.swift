@@ -51,6 +51,7 @@ final class LiveSettingsBacking: SettingsBacking {
             Notification.Name.generalSettingsConfigurationDidChange,
             Notification.Name.modelsConfigurationDidChange,
             Notification.Name.microphonePriorityDidChange,
+            Notification.Name.modelIntegrityDidCheck,
             Notification.Name.modelIntegrityDidChange,
         ] {
             notificationObservers.append(

@@ -579,7 +579,7 @@ actor ASRService {
                 version: version
             )
             await MainActor.run {
-                NotificationCenter.default.post(name: .modelIntegrityDidChange, object: nil)
+                NotificationCenter.default.post(name: .modelIntegrityDidCheck, object: nil)
             }
             switch integrity {
             case .verified:

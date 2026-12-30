@@ -152,6 +152,12 @@ final class ModelIntegrityTests: XCTestCase {
             },
             integrityVerifier: verifier
         )
+        let checked = expectation(forNotification: .modelIntegrityDidCheck, object: nil)
+        // Launch checks must not request a new prepare when the model remains invalid.
+        let token = NotificationCenter.default.addObserver(
+            forName: .modelIntegrityDidChange, object: nil, queue: .main
+        ) { _ in XCTFail("ASR reported its own load attempt as a repair") }
+        defer { NotificationCenter.default.removeObserver(token) }
         do {
             try await service.initialize(using: config)
             XCTFail("Expected modelIntegrityTampered error")
@@ -162,6 +168,7 @@ final class ModelIntegrityTests: XCTestCase {
         XCTAssertFalse(status.isReady)
         XCTAssertTrue(status.isSetupIssue)
         XCTAssertEqual(status.recordingBlockMessage, "Model integrity check failed")
+        await fulfillment(of: [checked], timeout: 1)
     }
 
     func testSameSizeAndSameMtimeTamperDetectedOnDemand() throws {
