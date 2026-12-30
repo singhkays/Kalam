@@ -518,3 +518,24 @@ struct SoundAlikeMatcherTests {
         #expect(r4.replacements == 0)
     }
 }
+
+@Test func sentenceCapitalizationIsNotEvidenceForABrand() {
+    let index = SoundAlikeIndex.compile(entries: [
+        .init(trigger: "fastapi", replacement: "FastAPI"), .init(trigger: "kalman", replacement: "Kalman")
+    ])
+    for input in ["Fast tap water.", "Try it. Fast tap water.", "Call men today.", "Vast tip."] {
+        #expect(SoundAlikeMatcher.apply(index: index, to: input).text == input)
+    }
+    #expect(SoundAlikeMatcher.apply(index: index, to: "Use fast a p i").text == "Use FastAPI")
+}
+
+@Test func splitPronunciationsGeneralizeBeyondOriginalDictionary() {
+    let targets = ["PyCharm", "PyTest", "XTools", "Vercel", "FastAPI", "MeetBall", "RiseCream"]
+    let index = SoundAlikeIndex.compile(entries: targets.map { .init(trigger: $0.lowercased(), replacement: $0) })
+    for (input, expected) in [("pie charm", "PyCharm"), ("pie test", "PyTest"), ("ex tools", "XTools"),
+                              ("ver cell", "Vercel"), ("meat ball", "meat ball"), ("rice cream", "rice cream"),
+                              ("fast tap", "fast tap"), ("Fast tap", "Fast tap")] {
+        let result = SoundAlikeMatcher.apply(index: index, to: input)
+        #expect(result.text == expected)
+    }
+}

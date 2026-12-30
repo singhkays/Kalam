@@ -280,3 +280,30 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
     let input = "Where did you go? To the store."
     #expect(EnglishSentencePolish.afterHex(input, input: TranscriptInput(text: input)) == input)
 }
+
+@Test func symbolTriggersRespectEitherEdgeWithoutSplittingWords() {
+    for (token, negative) in [
+        ("c++", ["c++20", "c+++", "xc++", "c++_tool"]),
+        ("c#", ["c#9", "xc#", "c##"]),
+        (".net", ["v2.net", "/Users/k/.net", "host.net", ".network"]),
+        ("@team", ["foo@team", "@teammate", "@@team"]),
+        ("use c++", ["use c++20", "use c+++", "abuse c++"]),
+        ("can", ["can't", "can’t"]), ("foo", ["foo.bar"])
+    ] {
+        for smart in [false, true] {
+            let engine = ReplacementCompiler.compile(entries: [
+                .init(trigger: token, replacement: "custom", caseInsensitive: smart, preserveCase: smart)
+            ])
+            for input in negative { #expect(engine.apply(to: input).0 == input) }
+            #expect(engine.apply(to: "(\(token)),").0 == "(custom),")
+        }
+    }
+    let smart = ReplacementCompiler.compile(entries: [.init(trigger: "c++", replacement: "custom")])
+    #expect(smart.apply(to: "C++!").0 == "CUSTOM!")
+}
+
+@Test func calendarAndLanguageWordsInsideIdentifiersStayLiteral() {
+    let input = "monday2 english2 2french january2"
+    #expect(ProperNounRestorer.restore(in: input).text == input)
+    #expect(ProperNounRestorer.restore(in: "on monday").text == "on Monday")
+}

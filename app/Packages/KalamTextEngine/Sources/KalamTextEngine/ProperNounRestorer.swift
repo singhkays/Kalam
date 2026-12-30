@@ -270,7 +270,7 @@ public enum ProperNounRestorer {
         if range.lowerBound > text.startIndex {
             let prevIdx = text.index(before: range.lowerBound)
             let prev = text[prevIdx]
-            if prev == "/" || prev == "\\" || prev == "_" || prev == "@" {
+            if prev.isNumber || prev == "/" || prev == "\\" || prev == "_" || prev == "@" {
                 return true
             }
             if prev == ".", prevIdx > text.startIndex {
@@ -282,7 +282,7 @@ public enum ProperNounRestorer {
         }
         if range.upperBound < text.endIndex {
             let next = text[range.upperBound]
-            if next == "/" || next == "\\" || next == "_" || next == "@" {
+            if next.isNumber || next == "/" || next == "\\" || next == "_" || next == "@" {
                 return true
             }
             if next == "." {

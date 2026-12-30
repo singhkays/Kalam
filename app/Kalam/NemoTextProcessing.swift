@@ -1,4 +1,5 @@
 import Foundation
+import KalamTextEngine
 #if canImport(CNemoTextProcessing)
 import CNemoTextProcessing
 #endif
@@ -39,15 +40,7 @@ public enum NemoTextProcessing {
 
         defer { nemo_free_string(resultPtr) }
 
-        let normalized = String(cString: resultPtr)
-        // NeMo may leave a gap before a spoken percent sign. Do not collapse
-        // literal modulo operators in code or arithmetic.
-        guard normalized.contains(" %"), !input.contains("%"), input.range(of: "percent", options: .caseInsensitive) != nil else {
-            return normalized
-        }
-        return normalized.replacingOccurrences(
-            of: #"(?<=\d)\h+%(?!\h*\d)"#, with: "%", options: .regularExpression
-        )
+        return ITNSpanProtector.attachSpokenPercent(in: String(cString: resultPtr), original: input)
         #else
         return input
         #endif

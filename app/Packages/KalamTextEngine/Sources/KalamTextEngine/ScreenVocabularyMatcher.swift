@@ -12,10 +12,10 @@ public enum ScreenVocabularyMatcher {
         public let text: String
         public let replacements: Int
 
-        public let editedRanges: [NSRange]
+        public let lockedRanges: [NSRange]
 
-        public init(text: String, replacements: Int, editedRanges: [NSRange] = []) {
-            self.editedRanges = editedRanges
+        public init(text: String, replacements: Int, lockedRanges: [NSRange] = []) {
+            self.lockedRanges = lockedRanges
             self.text = text
             self.replacements = replacements
         }
@@ -157,7 +157,7 @@ public enum ScreenVocabularyMatcher {
             guard let canonical = tables.singleWord[token.lower], let replacement = canonical else {
                 continue
             }
-            guard token.raw != replacement else { continue }
+            // Exact screen names also protect their output range from fuzzy matching.
             edits.append(Edit(range: token.nsRange, replacement: replacement))
         }
 
@@ -166,7 +166,10 @@ public enum ScreenVocabularyMatcher {
         }
 
         let mutable = NSMutableString(string: text)
+        var changed = 0
         for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
+            guard mutable.substring(with: edit.range) != edit.replacement else { continue }
+            changed += 1
             mutable.replaceCharacters(in: edit.range, with: edit.replacement)
         }
         var shift = 0
@@ -175,7 +178,7 @@ public enum ScreenVocabularyMatcher {
             defer { shift += length - edit.range.length }
             return NSRange(location: edit.range.location + shift, length: length)
         }
-        return Result(text: String(mutable), replacements: edits.count, editedRanges: ranges)
+        return Result(text: String(mutable), replacements: changed, lockedRanges: ranges)
     }
 
     public static func aliases(for term: ScreenVocabularyTerm) -> Set<String> {

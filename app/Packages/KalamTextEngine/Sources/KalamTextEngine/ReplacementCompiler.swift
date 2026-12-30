@@ -396,12 +396,21 @@ public enum ReplacementCompiler {
         return CompiledReplacementEngine(rules: rules, soundAlikeIndex: soundAlikeIndex)
     }
 
+    // ICU treats punctuation as a word boundary even inside a path or symbol.
+    // Keep its Unicode behavior for lexical edges, including contractions.
+    private static func bounded(_ pattern: String, trigger: String) -> String {
+        guard let first = trigger.first, let last = trigger.last else { return pattern }
+        let left = first.isLetter || first.isNumber ? #"\b"# : #"(?<![\p{L}\p{M}\p{N}_/\\.@#+])\b"#
+        let right = last.isLetter || last.isNumber ? #"\b"# : #"\b(?![\p{L}\p{M}\p{N}_/\\@#+])"#
+        return left + pattern + right
+    }
+
     private static func compilePhraseRule(_ e: DictionaryEntry) -> CompiledRule? {
         let tokens = e.trigger.precomposedStringWithCanonicalMapping
             .split(whereSeparator: { $0.isWhitespace })
             .map { NSRegularExpression.escapedPattern(for: String($0)) }
         guard !tokens.isEmpty else { return nil }
-        let pattern = "\\b" + tokens.joined(separator: "\\s+") + "\\b"
+        let pattern = bounded(tokens.joined(separator: "\\s+"), trigger: e.trigger)
 
         var opts: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
         if e.caseInsensitive {
@@ -414,7 +423,7 @@ public enum ReplacementCompiler {
     private static func compileWordRule(_ e: DictionaryEntry) -> CompiledRule? {
         let trigger = NSRegularExpression.escapedPattern(for: e.trigger.precomposedStringWithCanonicalMapping)
         let suffix = e.isLiteral ? "" : "('s|’s|s'|es|s)?"
-        let pattern = "\\b(" + trigger + ")" + suffix + "\\b"
+        let pattern = bounded("(" + trigger + ")" + suffix, trigger: e.trigger)
 
         var opts: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
         if e.caseInsensitive { opts.insert(.caseInsensitive) }

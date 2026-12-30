@@ -284,3 +284,12 @@ private func restored(_ text: String) -> String {
         #expect(masked(text) == text)
     }
 }
+
+@Test func clockDoesNotSwallowNextSentenceOrThirdNumber() {
+    #expect(restored("Stop at ten. Thirty people arrived.") == "Stop at ten. Thirty people arrived.")
+    #expect(restored("at ten, thirty") == "at 10:30")
+    #expect(restored("at ten. thirty") == "at 10:30")
+    for value in ["at two fifty, three", "at two fifty   three"] {
+        #expect(masked(value) == value)
+    }
+}

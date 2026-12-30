@@ -91,9 +91,11 @@ private enum GoldenCorpus {
 @Test func containmentFloor() {
     // Raw 10 distinct tokens, cleaned shares only 2 => 0.2 <0.30 => reject
     let raw = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
-    let cleaned = "alpha beta unrelated1 unrelated2 unrelated3"
+    let cleaned = "alpha gamma"
     let m = ValidationGate.metrics(raw: raw, cleaned: cleaned)
-    #expect(m.tokenContainment < 0.30)
+    #expect(m.tokenContainment == 0.2)
+    #expect(m.trigramOverlap == nil)
+    #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned, thresholds: .init(containmentFloor: 0)) == .accept)
     #expect(ValidationGate.verdict(raw: raw, cleaned: cleaned) != .accept)
     for (candidate, fraction) in [("alpha beta gamma other1 other2", 0.3),
                                   ("alpha beta gamma delta other1", 0.4)] {
