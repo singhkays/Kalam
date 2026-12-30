@@ -289,7 +289,9 @@ private func restored(_ text: String) -> String {
     #expect(restored("Stop at ten. Thirty people arrived.") == "Stop at ten. Thirty people arrived.")
     #expect(restored("at ten, thirty") == "at 10:30")
     #expect(restored("at ten. thirty") == "at 10:30")
-    for value in ["at two fifty, three", "at two fifty   three"] {
+    #expect(restored("Meet at ten thirty. Five people arrived.") == "Meet at 10:30. Five people arrived.")
+    #expect(restored("Meet at ten, thirty. Three left.") == "Meet at 10:30. Three left.")
+    for value in ["at two fifty, three", "at two fifty   three", "at two fifty. three"] {
         #expect(masked(value) == value)
     }
 }

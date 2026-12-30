@@ -284,6 +284,7 @@ func canonicalTriggerMatchesAcrossEncodings(literal: Bool, phrase: Bool) {
 @Test func symbolTriggersRespectEitherEdgeWithoutSplittingWords() {
     for (token, negative) in [
         ("c++", ["c++20", "c+++", "xc++", "c++_tool"]),
+        ("foo-bar-", ["foo-bar--"]), ("$foo", ["$$foo"]), ("a&", ["a&&"]),
         ("c#", ["c#9", "xc#", "c##"]),
         (".net", ["v2.net", "/Users/k/.net", "host.net", ".network"]),
         ("@team", ["foo@team", "@teammate", "@@team"]),

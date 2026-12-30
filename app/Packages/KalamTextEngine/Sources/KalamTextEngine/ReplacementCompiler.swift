@@ -400,8 +400,17 @@ public enum ReplacementCompiler {
     // Keep its Unicode behavior for lexical edges, including contractions.
     private static func bounded(_ pattern: String, trigger: String) -> String {
         guard let first = trigger.first, let last = trigger.last else { return pattern }
-        let left = first.isLetter || first.isNumber ? #"\b"# : #"(?<![\p{L}\p{M}\p{N}_/\\.@#+])\b"#
-        let right = last.isLetter || last.isNumber ? #"\b"# : #"\b(?![\p{L}\p{M}\p{N}_/\\@#+])"#
+        // ICU can put a boundary between repeated symbols in the same token.
+        var left = #"\b"#
+        var right = #"\b"#
+        if !first.isLetter && !first.isNumber {
+            let symbol = NSRegularExpression.escapedPattern(for: String(first))
+            left = #"(?<![\p{L}\p{M}\p{N}_/\\.@#+])(?<!\#(symbol))\b"#
+        }
+        if !last.isLetter && !last.isNumber {
+            let symbol = NSRegularExpression.escapedPattern(for: String(last))
+            right = #"\b(?![\p{L}\p{M}\p{N}_/\\@#+])(?!\#(symbol))"#
+        }
         return left + pattern + right
     }
 

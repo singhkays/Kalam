@@ -169,6 +169,7 @@ final class DictationOverlayController {
 
     func showStarting() {
         guard !isPresentingHeldTranscript else { return }
+        placementScreen = nil
         ceilingAdaptHoldUntil = nil
         captureAppearance()
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -181,8 +182,11 @@ final class DictationOverlayController {
         if isOverlayActive && presentationState.presentation.isStarting { hide() }
     }
 
-    func showRecording(isHoldMode: Bool) {
-        if !presentationState.presentation.isStarting { captureAppearance() }
+    func showRecording(isHoldMode: Bool, recoveringFromStall: Bool = false) {
+        if !isOverlayActive || !presentationState.presentation.isStarting {
+            if !recoveringFromStall { placementScreen = nil }
+            captureAppearance()
+        }
         // Capture the frontmost app that will receive the pasted text.
         let frontApp = NSWorkspace.shared.frontmostApplication
         let targetName = frontApp?.localizedName ?? ""

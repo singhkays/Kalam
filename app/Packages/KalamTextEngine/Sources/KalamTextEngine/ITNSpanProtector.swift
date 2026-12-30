@@ -200,11 +200,11 @@ public struct ITNSpanProtector: Sendable {
     /// ("02:53"), so the mask stops after tens/teens minutes and refuses
     /// when another number word follows — those stay with Nemo's correct
     /// time handler. Hour one-twelve keeps phone sequences and years out.
-    private static let clockPrefix = #"(?i)\b(?:at|until|by|around)\h+"# + simpleNumberWord
-        + #"(?:[,\h]+|\h*\.\h*(?-i:(?=[a-z])))"#
+    private static let clockSeparator = #"(?:[,\h]+|\h*\.\h*(?-i:(?=[a-z])))"#
+    private static let clockPrefix = #"(?i)\b(?:at|until|by|around)\h+"# + simpleNumberWord + clockSeparator
     private static let clockMinuteWord = "(?:twenty|thirty|forty|fifty|" + teensWord + ")"
     private static let temporalPattern = try! NSRegularExpression(
-        pattern: clockPrefix + clockMinuteWord + #"\b(?![,\h.]+"# + numberWord + #"\b(?!\h+of\b))"#
+        pattern: clockPrefix + clockMinuteWord + #"\b(?!"# + clockSeparator + numberWord + #"\b(?!\h+of\b))"#
     )
 
     /// A minute prefix inside a longer word is not a time. Keep the phrase
