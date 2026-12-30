@@ -11,6 +11,33 @@ import XCTest
 /// is never touched.
 @MainActor
 final class PasteServiceTests: XCTestCase {
+    func testDescendantFallbackAfterFirstBurstStopsWithoutReplay() async throws {
+        let element = AXUIElementCreateSystemWide()
+        var s = makeFailingUnicodeStrategies()
+        var posts = 0
+        var secure = false
+        s.axGetPid = { _ in 99 }
+        s.activeModifierFlags = { [] }
+        s.getElementRole = { _ in "AXTextField" }
+        s.getElementSubrole = { _ in nil }
+        s.getSelection = { _ in nil }
+        s.axSetSelectedText = { _, _ in .attributeUnsupported }
+        s.isSecureEventInputEnabled = { secure }
+        s.resolveFocusedElement = { _ in
+            .success(.init(element: element, appName: "Editor", strategy: "focused window descendant search"))
+        }
+        s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "no direct focus")) }
+        s.isElementFocused = { _ in secure = posts > 0; return true }
+        s.postUnicodeText = nil
+        s.postUnicodeChunk = { _ in posts += 1; return true }
+        s.postCmdV = { _ in XCTFail("Replay"); return false }
+        do {
+            try await PasteService(strategies: s).paste(String(repeating: "a", count: 90), preferPid: 99, pidPostingEnabled: false)
+            XCTFail("Expected interrupted delivery")
+        } catch PasteServiceError.deliveryUnconfirmed {}
+        XCTAssertEqual(posts, 1)
+    }
+
 
     func testUnicodeEventChunksKeepEmojiTogetherAfter63ASCIIUnits() {
         let prefix = String(repeating: "a", count: 63)

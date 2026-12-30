@@ -632,7 +632,7 @@ final class PasteService {
             _ resolution: AccessibilityFocusedElementResolution?,
             allowUnresolvedFallback: Bool
         ) async throws -> AXUIElement? {
-            let element = resolution?.element
+            var element = resolution?.element
             if let element {
                 focusedSubrole = try await validateElement(element, expectedPID: expectedPID).subrole
                 try Task.checkCancellation()
@@ -647,7 +647,7 @@ final class PasteService {
                     try Task.checkCancellation()
                     focusedSubrole = try await validateElement(pinnedElement, expectedPID: expectedPID).subrole
                     try Task.checkCancellation()
-                    return pinnedElement
+                    element = pinnedElement
                 } else {
                     throw PasteServiceError.frontmostChanged
                 }

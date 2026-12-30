@@ -9,6 +9,34 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testDescendantFallbackRevalidatesBeforeFirstPost() async throws {
+        for change in ["none", "pid", "secure", "terminated"] {
+            let element = AXUIElementCreateSystemWide()
+            var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
+            var changed = false
+            var posts = 0
+            s.activeModifierFlags = { [] }
+            s.frontmostPID = { changed && change == "pid" ? 43 : 42 }
+            s.isSecureEventInputEnabled = { changed && change == "secure" }
+            s.resolveFocusedElement = { _ in
+                .success(.init(element: element, appName: "Editor", strategy: "focused window descendant search"))
+            }
+            s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "no direct focus")) }
+            s.isElementFocused = { _ in changed = true; return true }
+            s.axSetSelectedText = { _, _ in .attributeUnsupported }
+            s.postUnicodeText = { _ in posts += 1; return true }
+            do {
+                try await PasteService(strategies: s).paste("hello", preferPid: 42, pidPostingEnabled: false,
+                    targetIsAlive: { !(changed && change == "terminated") }, expectedElement: element)
+                XCTAssertEqual(change, "none")
+            } catch PasteServiceError.frontmostChanged { XCTAssertEqual(change, "pid") }
+              catch PasteServiceError.secureInputActive { XCTAssertEqual(change, "secure") }
+              catch PasteServiceError.destinationUnavailable { XCTAssertEqual(change, "terminated") }
+            XCTAssertTrue(changed)
+            XCTAssertEqual(posts, change == "none" ? 1 : 0, change)
+        }
+    }
+
     private func isolatedPasteboard() -> NSPasteboard {
         NSPasteboard(name: NSPasteboard.Name("Tier1Tests.\(UUID().uuidString)"))
     }
