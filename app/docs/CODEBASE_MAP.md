@@ -105,6 +105,7 @@ Supporting cast:
 | `UltraGapRecovery.swift` | Checks uncovered audio and retries up to two slices with fresh decoder state. |
 | `UltraGreekReview.swift` | Rechecks low-confidence Greek spans when no gap retry is planned. |
 | `GreekSibilant.swift` | Detects acoustic evidence for a missing final sigma. |
+| `ASRModelRegistry.swift`, `ASRInferenceGate.swift` | ASRService owns load generations, encoder metadata, and one priority-ordered inference slot. |
 | `ASRService.swift` | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
 | `ModelIntegrityVerifier.swift` | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `RecordingProcessingConfiguration.swift` | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |

@@ -5,6 +5,16 @@ import XCTest
 
 @MainActor
 final class ASRServiceWarmUpTests: XCTestCase {
+    func testOneEncoderProbeDrivesBothLoadStrategyAndWarmUp() {
+        let ladder = EncoderFunctions(names: ["enc_7000ms", "enc_3000ms", "enc_3000ms", "main"])
+        XCTAssertTrue(ladder.requiresStandardLoader)
+        XCTAssertEqual(ladder.seconds, [3, 7])
+        let unknown = EncoderFunctions(names: ["enc_unknownms", "enc_0ms"])
+        XCTAssertTrue(unknown.requiresStandardLoader)
+        XCTAssertEqual(unknown.seconds, [])
+        XCTAssertFalse(EncoderFunctions(names: ["main"]).requiresStandardLoader)
+    }
+
     func testConcurrentInferenceWaitsForCancelledOwnerToUnwind() async throws {
         actor Probe {
             var active = 0
