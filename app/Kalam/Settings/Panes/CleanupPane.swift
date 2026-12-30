@@ -140,7 +140,7 @@ struct CleanupPane: View {
         switch model.hexCleanupModelStatus {
         case .verified: Color.kGreen
         case .tampered: Color.kBad
-        case .incomplete: Color.kWarn
+        case .needsVerification, .incomplete: Color.kWarn
         case .missing, .modelLibraryNotConfigured: Color.kInk3
         }
     }
@@ -153,7 +153,7 @@ struct CleanupPane: View {
     }
 
     private var hexNavigateTitle: String {
-        model.hexCleanupModelStatus == .incomplete ? "Verify in The Engine →" : "Set up in The Engine →"
+        [.incomplete, .needsVerification].contains(model.hexCleanupModelStatus) ? "Verify in The Engine →" : "Set up in The Engine →"
     }
 
     private var hexStatusDetail: String {
@@ -162,7 +162,7 @@ struct CleanupPane: View {
             return "Choose a models folder and install the optional ~30 MB model in The Engine."
         case .missing:
             return "Optional ~30 MB model not installed yet."
-        case .incomplete:
+        case .needsVerification, .incomplete:
             return "Model files found in your models folder — verify SHA-256 in The Engine."
         case .tampered(let reason):
             return reason

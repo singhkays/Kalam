@@ -270,21 +270,22 @@ struct ModelsConfiguration: Equatable, Sendable {
         resolveBookmark: BookmarkResolver,
         makeBookmark: BookmarkCreator
     ) -> (configuration: ModelsConfiguration, libraryURL: URL?) {
-        let versionRaw = defaults.string(forKey: userDefaultsASRVersionKey)
-        let version: ASRModelVersion
-        if versionRaw == "v3" {
-            version = .ultra
-            defaults.set(version.rawValue, forKey: userDefaultsASRVersionKey)
-        } else {
-            version = versionRaw.flatMap(ASRModelVersion.init(rawValue:)) ?? Self.defaults.asrVersion
+        let (version, storedBookmarkData) = bookmarkLock.withLock {
+            (storedVersion(in: defaults), defaults.data(forKey: userDefaultsModelLibraryBookmarkKey))
         }
-        let storedBookmarkData = defaults.data(forKey: userDefaultsModelLibraryBookmarkKey)
-        let resolvedBookmark = resolvedModelLibraryBookmark(
-            from: storedBookmarkData,
-            resolveBookmark: resolveBookmark,
-            makeBookmark: makeBookmark
-        )
-        let bookmarkData = resolvedBookmark?.bookmarkData
+        let resolvedBookmark: ResolvedModelLibraryBookmark?
+        let bookmarkData: Data?
+        do {
+            resolvedBookmark = try storedBookmarkData.map {
+                try resolveAndRenew($0, resolveBookmark: resolveBookmark, makeBookmark: makeBookmark)
+            }
+            bookmarkData = resolvedBookmark?.bookmarkData
+        } catch {
+            // An unplugged drive or temporary denial cannot establish corruption.
+            // Keep the bytes for a later retry, but supply no URL to this selection.
+            resolvedBookmark = nil
+            bookmarkData = (error as? CocoaError)?.code == .fileReadCorruptFile ? nil : storedBookmarkData
+        }
         if bookmarkData != storedBookmarkData {
             bookmarkLock.withLock {
                 if defaults.data(forKey: userDefaultsModelLibraryBookmarkKey) == storedBookmarkData {
@@ -302,9 +303,42 @@ struct ModelsConfiguration: Equatable, Sendable {
         return (configuration, resolvedBookmark?.url)
     }
 
-    func save(to defaults: UserDefaults = .standard) {
-        defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
+    private static func storedVersion(in defaults: UserDefaults) -> ASRModelVersion {
+        let raw = defaults.string(forKey: userDefaultsASRVersionKey)
+        if raw == "v3" {
+            defaults.set(ASRModelVersion.ultra.rawValue, forKey: userDefaultsASRVersionKey)
+            return .ultra
+        }
+        return raw.flatMap(ASRModelVersion.init(rawValue:)) ?? Self.defaults.asrVersion
+    }
+
+    static func select(_ version: ASRModelVersion, in defaults: UserDefaults = .standard) {
+        bookmarkLock.withLock { defaults.set(version.rawValue, forKey: userDefaultsASRVersionKey) }
+    }
+
+    static func setAlternateChunking(_ enabled: Bool, in defaults: UserDefaults) {
+        defaults.set(enabled, forKey: userDefaultsUltraAlternateChunkingKey)
+    }
+
+    /// Folder scans and pickers can outlive the selection that initiated them.
+    /// Commit only the fields they own, never a snapshot of cleanup preferences.
+    func saveSelection(replacing original: Self, to defaults: UserDefaults = .standard) -> Bool {
         Self.bookmarkLock.withLock {
+            guard defaults.data(forKey: Self.userDefaultsModelLibraryBookmarkKey) == original.modelLibraryBookmarkData,
+                  Self.storedVersion(in: defaults) == original.asrVersion else { return false }
+            if modelLibraryBookmarkData != original.modelLibraryBookmarkData {
+                defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
+            }
+            if asrVersion != original.asrVersion {
+                defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
+            }
+            return true
+        }
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        Self.bookmarkLock.withLock {
+            defaults.set(asrVersion.rawValue, forKey: Self.userDefaultsASRVersionKey)
             defaults.set(modelLibraryBookmarkData, forKey: Self.userDefaultsModelLibraryBookmarkKey)
         }
         defaults.set(ultraAlternateChunking, forKey: Self.userDefaultsUltraAlternateChunkingKey)
@@ -421,21 +455,18 @@ struct ModelsConfiguration: Equatable, Sendable {
     ) -> ResolvedModelLibraryBookmark? {
         guard let bookmarkData else { return nil }
 
-        do {
-            let resolved = try resolveBookmark(bookmarkData)
-            let url = resolved.url
-            let updatedBookmarkData: Data
-            if resolved.isStale {
-                updatedBookmarkData = (try? Self.withSecurityScopedAccess(to: url) {
-                    try makeBookmark(url)
-                }) ?? bookmarkData
-            } else {
-                updatedBookmarkData = bookmarkData
-            }
-            return ResolvedModelLibraryBookmark(url: url, bookmarkData: updatedBookmarkData)
-        } catch {
-            return nil
+        return try? resolveAndRenew(bookmarkData, resolveBookmark: resolveBookmark, makeBookmark: makeBookmark)
+    }
+
+    private static func resolveAndRenew(
+        _ data: Data, resolveBookmark: BookmarkResolver, makeBookmark: BookmarkCreator
+    ) throws -> ResolvedModelLibraryBookmark {
+        let resolved = try resolveBookmark(data)
+        var updated = data
+        if resolved.isStale {
+            updated = (try? withSecurityScopedAccess(to: resolved.url) { try makeBookmark(resolved.url) }) ?? data
         }
+        return ResolvedModelLibraryBookmark(url: resolved.url, bookmarkData: updated)
     }
 
     private static func isPermissionDeniedReadingDirectory(_ url: URL) -> Bool {

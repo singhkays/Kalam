@@ -219,6 +219,20 @@ write. Leaving it restores the saved level if the user has left it at zero.
 the model against the ducker and separately exercise jack changes, reused device
 IDs, failed writes, and notifications arriving after stop.
 
+[SpeakerTermination.tla](SpeakerTermination.tla) covers the asynchronous
+quit decision separately. A pending restore can complete before Quit, during
+the wait, or after the deadline. Only the deadline can release a pending
+quit if the worker stalls. The model assumes the deadline event eventually
+runs and checks for premature exit, duplicate replies and re-muting.
+The Swift tests also exercise the deadline in AppKit's modal run loop.
+
+Run both checks from this directory.
+
+```sh
+java -cp /path/to/tla2tools.jar tlc2.TLC SpeakerDucking
+java -cp /path/to/tla2tools.jar tlc2.TLC SpeakerTermination
+```
+
 ## Microphone continuity ([Continuity.tla](Continuity.tla))
 
 Two recording sessions share a selected USB mic while the default can change to

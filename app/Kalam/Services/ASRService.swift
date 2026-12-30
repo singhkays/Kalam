@@ -572,7 +572,7 @@ actor ASRService {
                     version: version,
                     expectedPath: modelDirectory.path
                 )
-            case .unavailable:
+            case .needsVerification, .unavailable:
                 throw ASRError.invalidModelFiles(version: version, expectedPath: modelDirectory.path)
             }
 

@@ -443,6 +443,8 @@ struct EngineActiveCard: View {
         case .verified(let provenance, let digest, let fileCount, _):
             let shortHash = String(digest.prefix(12))
             return "\(provenance.displayLabel) · \(fileCount) files · sha256:\(shortHash)"
+        case .needsVerification:
+            return "Verify integrity to update checks for this model."
         case .unverifiedCustom(let fileCount, _):
             return "Custom/unpinned local model (\(fileCount) files) — verify or trust to load."
         case .tampered(let reason, let paths):
@@ -459,7 +461,7 @@ struct EngineActiveCard: View {
         switch status {
         case .tampered:
             return Color.kBad
-        case .unverifiedCustom:
+        case .unverifiedCustom, .needsVerification:
             return Color.kWarn
         case .verified, .unavailable:
             return Color.kInk2

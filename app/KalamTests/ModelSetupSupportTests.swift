@@ -4,6 +4,49 @@ import FluidAudio
 
 @MainActor
 final class ModelSetupSupportTests: XCTestCase {
+    func testConcurrentFolderAndSelectionSurviveLateNormalization() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var newer = ModelsConfiguration.defaults
+        try newer.setModelLibraryURL(folder)
+        newer.asrVersion = .cohere2Nano
+        newer.ultraAlternateChunking = true
+        let selected = ModelSetupSupport.loadPersistedNormalizedSelectedModel(from: defaults) { original in
+            newer.save(to: self.defaults)
+            var stale = original
+            stale.asrVersion = .ultra
+            return stale
+        }
+        XCTAssertEqual(ModelsConfiguration.load(from: defaults), newer)
+        XCTAssertEqual(selected, newer)
+    }
+
+    func testMissingVolumeKeepsBookmarkThroughSettingsSaveAndRemount() throws {
+        let key = "models.modelLibraryBookmark"
+        var base = ModelsConfiguration.defaults
+        try base.setModelLibraryURL(FileManager.default.temporaryDirectory)
+        let original = try XCTUnwrap(base.modelLibraryBookmarkData)
+        defaults.set(original, forKey: key)
+        let offline = ModelsConfiguration.loadASRSelection(from: defaults, resolveBookmark: { _ in
+            throw CocoaError(.fileReadNoPermission)
+        })
+        XCTAssertNil(offline.library)
+        XCTAssertEqual(defaults.data(forKey: key), original)
+        var config = ModelsConfiguration.load(from: defaults, resolveBookmark: { _ in
+            throw CocoaError(.fileNoSuchFile)
+        }, makeBookmark: { _ in XCTFail("Cannot renew an absent folder"); return Data() })
+        XCTAssertEqual(defaults.data(forKey: key), original)
+        config.asrVersion = .ultra
+        config.save(to: defaults)
+        XCTAssertEqual(defaults.data(forKey: key), original)
+        XCTAssertNotNil(ModelsConfiguration.load(from: defaults).modelLibraryURL)
+        var cleared = config
+        try cleared.setModelLibraryURL(nil)
+        XCTAssertTrue(cleared.saveSelection(replacing: config, to: defaults))
+        XCTAssertNil(defaults.data(forKey: key))
+    }
+
     func testRenewalPreservesResolvedBookmarkAndConcurrentSelection() {
         let key = "models.modelLibraryBookmark"
         let folder = FileManager.default.temporaryDirectory
@@ -331,7 +374,7 @@ final class ModelSetupSupportTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: "models.modelLibraryBookmark"), refreshedBookmark)
     }
 
-    func testLoadClearsUnresolvableModelLibraryBookmark() throws {
+    func testLoadClearsCorruptModelLibraryBookmark() throws {
         let invalidBookmark = Data([0x09, 0x08, 0x07])
         let config = ModelsConfiguration(
             asrVersion: .v2,
@@ -343,10 +386,10 @@ final class ModelSetupSupportTests: XCTestCase {
         let loaded = ModelsConfiguration.load(
             from: defaults,
             resolveBookmark: { _ in
-                throw CocoaError(.fileNoSuchFile)
+                throw CocoaError(.fileReadCorruptFile)
             },
             makeBookmark: { _ in
-                XCTFail("Unresolvable bookmarks should not be refreshed")
+                XCTFail("Corrupt bookmarks should not be refreshed")
                 return Data()
             }
         )

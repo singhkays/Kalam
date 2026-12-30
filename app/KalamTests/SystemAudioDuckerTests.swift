@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import IOKit.audio
 import XCTest
@@ -5,6 +6,69 @@ import XCTest
 
 @MainActor
 final class SystemAudioDuckerTests: XCTestCase {
+    func testQuitDeadlineRunsInAppKitModalMode() {
+        let output = VolumeFixture()
+        let ducker = output.makeDucker(restore: { _, _ in })
+        ducker.startDucking()
+        var replied = false
+        XCTAssertTrue(ducker.deferTermination(timeout: .zero) { replied = true })
+        // AppKit can run a nested modal loop until it receives a termination reply.
+        // Keep a source registered even if the implementation uses the wrong mode.
+        let sentinel = Timer(timeInterval: 1, repeats: false) { _ in }
+        RunLoop.main.add(sentinel, forMode: .modalPanel)
+        defer { sentinel.invalidate() }
+        let deadline = Date(timeIntervalSinceNow: 0.25)
+        while !replied && Date() < deadline {
+            _ = RunLoop.main.run(mode: .modalPanel, before: deadline)
+        }
+        XCTAssertTrue(replied)
+    }
+
+    func testQuitWaitsForSpeakerRestoreEvenAfterStop() throws {
+        for alreadyStopped in [false, true] {
+            let output = VolumeFixture()
+            var finish: SystemAudioDucker.RestoreCompletion?
+            var starts = 0
+            let ducker = output.makeDucker(restore: { saved, complete in
+                starts += 1
+                finish = {
+                    output.volumes[saved.id] = saved.previousVolume
+                    complete($0)
+                }
+            })
+            ducker.startDucking()
+            if alreadyStopped { ducker.stopDucking() }
+            var replies = 0
+            let deferred = ducker.deferTermination {
+                XCTAssertEqual(output.volumes[1], 0.6)
+                replies += 1
+            }
+            XCTAssertTrue(deferred)
+            XCTAssertEqual(replies, 0)
+            XCTAssertEqual(starts, 1)
+            try XCTUnwrap(finish)(false)
+            XCTAssertEqual(replies, 1)
+            ducker.startDucking()
+            XCTAssertEqual(output.volumes[1], 0.6)
+        }
+    }
+
+    func testStalledRestoreReleasesQuitOnceEvenIfWorkerCompletesLate() async throws {
+        let output = VolumeFixture()
+        var finish: SystemAudioDucker.RestoreCompletion?
+        let ducker = output.makeDucker(restore: { _, complete in finish = complete })
+        ducker.startDucking()
+        var replies = 0
+        let done = expectation(description: "deadline releases quit")
+        XCTAssertTrue(ducker.deferTermination(timeout: .zero) {
+            replies += 1
+            done.fulfill()
+        })
+        await fulfillment(of: [done], timeout: 1)
+        try XCTUnwrap(finish)(false)
+        XCTAssertEqual(replies, 1)
+    }
+
     func testRestoresOnlyWhenOriginalSpeakerReturnsAfterStop() throws {
         let output = VolumeFixture()
         let ducker = output.makeDucker()
@@ -288,8 +352,9 @@ private final class VolumeFixture {
     var notifyDefault: (@MainActor @Sendable () -> Void)?
     var notifySource: (@MainActor @Sendable () -> Void)?
 
-    func makeDucker(enabled: Bool = true) -> SystemAudioDucker {
+    func makeDucker(enabled: Bool = true, restore: SystemAudioDucker.RestoreWorker? = nil) -> SystemAudioDucker {
         SystemAudioDucker(volume: .init(
+            restoreOnWorker: restore,
             defaultOutput: { self.device },
             uid: { self.uids[$0] },
             speakerSource: { self.speakers[$0] },

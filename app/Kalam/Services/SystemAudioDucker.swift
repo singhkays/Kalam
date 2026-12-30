@@ -15,7 +15,7 @@ private extension Float {
 
 @MainActor
 final class SystemAudioDucker {
-    static let shared = SystemAudioDucker(volume: VolumeIO(restoreOnWorker: true))
+    static let shared = SystemAudioDucker(volume: VolumeIO(restoreOnWorker: restoreOnQueue))
     nonisolated private static let logger = Logger(subsystem: "singhkays.Kalam", category: "SystemAudioDucker")
     private let capabilitiesProvider: () -> RuntimeCapabilities
 
@@ -24,7 +24,7 @@ final class SystemAudioDucker {
 
     struct VolumeIO {
         // Injected test hardware runs synchronously on its owning actor.
-        var restoreOnWorker = false
+        var restoreOnWorker: RestoreWorker?
         var defaultOutput: @MainActor () -> AudioDeviceID = SystemAudioDucker.getDefaultOutputDevice
         var uid: @MainActor (AudioDeviceID) -> String? = AudioDeviceDebug.deviceUID(for:)
         var speakerSource: @MainActor (AudioDeviceID) -> UInt32? = SystemAudioDucker.getSpeakerSource
@@ -46,7 +46,7 @@ final class SystemAudioDucker {
         self.isEnabled = isEnabled
     }
 
-    private struct DuckedOutput: Sendable {
+    struct DuckedOutput: Sendable {
         let id: AudioDeviceID
         let uid: String
         let source: UInt32
@@ -75,7 +75,7 @@ final class SystemAudioDucker {
     }
     
     func startDucking() {
-        guard !isActive, isEnabled() else { return }
+        guard !terminating, !isActive, isEnabled() else { return }
         isActive = true
         cancelDefault = volume.observe(nil) { [weak self] in self?.refreshRoute() }
         refreshRoute()
@@ -83,7 +83,7 @@ final class SystemAudioDucker {
 
     private func refreshRoute() {
         // Queued callbacks carry no device or volume from an earlier route.
-        guard !restoring else { return }
+        guard !terminating, !restoring else { return }
         guard isActive else {
             if duckedOutput != nil { finishRestore() }
             return
@@ -112,6 +112,44 @@ final class SystemAudioDucker {
         if KalamDiagnosticFlags.verboseAudio { Self.logger.debug("Muted system volume for recording") }
     }
 
+    typealias RestoreCompletion = @MainActor @Sendable (Bool) -> Void
+    typealias RestoreWorker = @MainActor (DuckedOutput, @escaping RestoreCompletion) -> Void
+
+    private static func restoreOnQueue(_ output: DuckedOutput, complete: @escaping RestoreCompletion) {
+        listenerQueue.async {
+            let masked = restoreSpeaker(output)
+            Task { @MainActor in complete(masked) }
+        }
+    }
+
+    private var terminating = false
+    private var terminationReply: (@MainActor () -> Void)?
+    private var terminationDeadline: Task<Void, Never>?
+
+    /// Give the current worker one chance to restore. The half-second cap limits
+    /// quit latency even if a driver never returns from a HAL call.
+    func deferTermination(timeout: Duration = .milliseconds(500), reply: @escaping @MainActor () -> Void) -> Bool {
+        guard !terminating else { return terminationReply != nil }
+        terminating = true
+        stopDucking()
+        guard restoring else { return false }
+        terminationReply = reply
+        terminationDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.finishTermination()
+        }
+        return true
+    }
+
+    private func finishTermination() {
+        terminationDeadline?.cancel()
+        terminationDeadline = nil
+        let reply = terminationReply
+        terminationReply = nil
+        stopObservingSource()
+        reply?()
+    }
+
     func stopDucking() {
         isActive = false
         cancelDefault?()
@@ -121,22 +159,23 @@ final class SystemAudioDucker {
 
     private func finishRestore() {
         if let output = duckedOutput {
-            if volume.restoreOnWorker {
+            if let restore = volume.restoreOnWorker {
                 restoring = true
-                Self.listenerQueue.async { [weak self] in
-                    let masked = Self.restoreSpeaker(output)
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.restoring = false
-                        if !masked { self.duckedOutput = nil }
-                        if self.isActive {
-                            self.refreshRoute()
-                        } else if !masked {
-                            self.stopObservingSource()
-                        } else if self.stillMatches(output) {
-                            // The jack may have changed during the worker hop.
-                            self.finishRestore()
-                        }
+                restore(output) { [weak self] masked in
+                    guard let self else { return }
+                    self.restoring = false
+                    if !masked { self.duckedOutput = nil }
+                    if self.terminating {
+                        // Do not synchronously probe the jack on the main actor during quit.
+                        self.duckedOutput = nil
+                        self.finishTermination()
+                    } else if self.isActive {
+                        self.refreshRoute()
+                    } else if !masked {
+                        self.stopObservingSource()
+                    } else if self.stillMatches(output) {
+                        // The jack may have changed during the worker hop.
+                        self.finishRestore()
                     }
                 }
                 return

@@ -295,11 +295,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     }
 
     @objc private func quit() {
-        // Termination must never wait on the audio stack: a HAL-wedged engine
+        // Termination must never synchronously wait on audio. A stalled engine
         // start cannot block quit anymore. The pending attempt (if any) is
         // abandoned — it self-cleans or dies with the process.
         dictation.cancelPendingStartIfActive(reason: "quit")
         NSApp.terminate(nil)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let pending = SystemAudioDucker.shared.deferTermination {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return pending ? .terminateLater : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

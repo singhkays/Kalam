@@ -182,14 +182,15 @@ enum ModelSetupSupport {
         return updated
     }
 
-    static func loadPersistedNormalizedSelectedModel(from defaults: UserDefaults = .standard) -> ModelsConfiguration {
+    static func loadPersistedNormalizedSelectedModel(
+        from defaults: UserDefaults = .standard,
+        normalize: (ModelsConfiguration) -> ModelsConfiguration = normalizedSelectedModel(in:)
+    ) -> ModelsConfiguration {
         let loaded = ModelsConfiguration.load(from: defaults)
-        let normalized = normalizedSelectedModel(in: loaded)
-        if normalized != loaded {
-            // Persist the promotion (e.g. v2 -> Ultra when only Ultra is installed) so every
-            // subsequent plain load sees the same selection. Mirrors the existing
-            // load-side-effect pattern for stale bookmark refresh.
-            normalized.save(to: defaults)
+        let normalized = normalize(loaded)
+        if normalized.asrVersion != loaded.asrVersion,
+           !normalized.saveSelection(replacing: loaded, to: defaults) {
+            return ModelsConfiguration.load(from: defaults)
         }
         return normalized
     }
@@ -258,7 +259,7 @@ enum ModelSetupSupport {
         verifier: ModelIntegrityVerifier = .shared
     ) -> [ASRModelVersion: ModelIntegrityStatus] {
         guard let libraryURL = config.modelLibraryURL else { return [:] }
-        return verifier.verifyLibraryOnImport(libraryURL: libraryURL, config: config)
+        return verifier.verifyLibraryOnImport(libraryURL: libraryURL)
     }
 }
 

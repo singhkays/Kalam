@@ -254,6 +254,9 @@ The keydown-to-indicator path is latency-sensitive; keep it ordered mic-first:
    Headphones and ambiguous routes keep their volume. When leaving a speaker
    or ending dictation, Kalam restores its saved level only if the device UID
    and speaker source still match and the volume is still zero.
+   On quit, AppKit defers termination for a pending restore, including one
+   started at key-up. The main actor remains free. After 500 ms, quit proceeds
+   even if the audio driver has stalled. A late worker cannot reply twice.
 
 When recording starts with a selected USB or built-in microphone in raw mode,
 Kalam uses an input-only Core Audio unit. A change to the default output can
@@ -287,6 +290,11 @@ Completion wakes waiters immediately. Device changes cancel pending work and def
 rebuilding until the graph is free. The next press still performs its normal readiness
 and permission checks.
 
+Each preparation records the invalidation generation it started with. A
+successful rebuild acknowledges only that generation. New invalidations
+during preparation require another rebuild on both capture paths. A failed
+engine rebuild leaves the recorder unprepared even for the same device ID.
+
 ## Model selection
 
 The manifest checks the selected model directory inside the bookmarked library.
@@ -295,7 +303,18 @@ loads an installed model, `ModelIntegrityVerifier` performs offline `CryptoKit`
 SHA-256 verification on import, first load, and on-demand verification in
 Settings. Normal launches compare paths, sizes, modification and change times
 and inode numbers to the last verified local record before reusing hashes.
-Kalam rejects symlinks from the selected root through the model bundle.
+Kalam rejects symlinks from the selected root through the model bundle,
+including intermediate folders during import. Settings labels incomplete
+legacy fingerprints as needing verification. Launch or an explicit Verify
+action hashes the files off the main actor before refreshing their metadata.
+Existing trust and applicable pins must still match.
+
+If macOS cannot resolve the model folder, the current selection has no
+usable URL. Kalam keeps the bookmark for a later retry unless macOS reports
+corrupt data or the user clears it. Version and chunking edits write their
+own keys. A scan or folder picker may update the selection only while the
+original bookmark and version still match.
+
 ASR uses local trust on first import, optionally checked against a sidecar.
 Hex uses an embedded source manifest, verifies the JSON bytes it decodes
 and checks the compiled cache against a local digest before reuse. A missing
@@ -506,6 +525,11 @@ and modifiers before each Unicode burst and Cmd+V post. Persistent modifiers
 hold the transcript for retry. An interrupted partial write is unconfirmed.
 
 A single 750 ms deadline covers AX attribute names, roles and parent traversal.
+Classification resets the target timeout before returning. The baseline,
+caret prefix, insertion and verification each set an independent timeout
+of 750 ms by default. If the worker cannot set the timeout before a write,
+it stops before dispatch. A successful write without a readable initial
+value remains unconfirmed and cannot trigger an automatic second paste.
 Web content skips AX writes. If classification is incomplete, Kalam skips
 formatting and AX writes for the attempt, even after reactivation. Key events
 then require a known focused field that passes destination and security checks.

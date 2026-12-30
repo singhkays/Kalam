@@ -26,6 +26,7 @@ enum ModelIntegrityStatus: Equatable, Sendable {
         fileCount: Int,
         fastCheckOnly: Bool
     )
+    case needsVerification
     case unverifiedCustom(fileCount: Int, hasSidecarManifest: Bool)
     case tampered(reason: String, mismatchedPaths: [String])
 
@@ -46,6 +47,8 @@ enum ModelIntegrityStatus: Equatable, Sendable {
         case .verified(let provenance, _, _, let fastCheckOnly):
             let kind = provenance == .upstreamPinned ? "upstream" : "local"
             return fastCheckOnly ? "verified-\(kind)-fast" : "verified-\(kind)-full"
+        case .needsVerification:
+            return "needs-verification"
         case .unverifiedCustom:
             return "unverified-custom"
         case .tampered:
@@ -317,8 +320,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 )
             }
 
-            let diffPaths = metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata)
-            if diffPaths.isEmpty {
+            switch compareMetadata(expected: record.manifest.entries, actual: metadata) {
+            case .legacy:
+                return .needsVerification
+            case .changed(let paths):
+                return .tampered(reason: "Model files changed on disk since last verification.", mismatchedPaths: paths)
+            case .current:
                 return .verified(
                     provenance: record.provenance,
                     manifestDigest: record.manifest.manifestDigest,
@@ -326,10 +333,6 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                     fastCheckOnly: true
                 )
             }
-            return .tampered(
-                reason: "Model files changed on disk since last verification.",
-                mismatchedPaths: diffPaths
-            )
         }
     }
 
@@ -395,12 +398,17 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
     }
 
     /// Scans installed versions in a newly chosen library folder and establishes/verifies trust offline.
-    func verifyLibraryOnImport(libraryURL: URL, config: ModelsConfiguration) -> [ASRModelVersion: ModelIntegrityStatus] {
+    func verifyLibraryOnImport(libraryURL: URL) -> [ASRModelVersion: ModelIntegrityStatus] {
         withOptionalSecurityScopedAccess(libraryURL) {
             var results: [ASRModelVersion: ModelIntegrityStatus] = [:]
-            for version in ASRModelVersion.allCases where config.availability(for: version).isInstalled {
+            for version in ASRModelVersion.allCases {
                 let dir = version.directory(in: libraryURL)
-                results[version] = verifyForLaunch(modelDirectory: dir, libraryURL: nil, version: version)
+                // Reject a linked parent before even probing the nested model layout.
+                if Self.hasUnsafePath(dir, under: libraryURL) {
+                    results[version] = .tampered(reason: "Unsafe model path.", mismatchedPaths: [])
+                } else if ModelsConfiguration.availability(for: version, libraryURL: libraryURL).isInstalled {
+                    results[version] = verifyForLaunch(modelDirectory: dir, libraryURL: libraryURL, version: version)
+                }
             }
             return results
         }
@@ -472,7 +480,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 } else {
                     pinStillValid = true
                 }
-                if pinStillValid, metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata).isEmpty {
+                if pinStillValid, compareMetadata(expected: record.manifest.entries, actual: metadata) == .current {
                     let elapsedMs = Int(started.duration(to: .now).millisecondsDouble)
                     logger.debug("Model fast-check passed version=\(version.rawValue, privacy: .public) files=\(record.manifest.entries.count, privacy: .public) ms=\(elapsedMs, privacy: .public)")
                     return .verified(
@@ -511,15 +519,15 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                     }
                 }
                 let mismatches = record.manifest.mismatchedPaths(against: computed)
-                if !mismatches.isEmpty {
+                if !mismatches.isEmpty || record.manifest.manifestDigest != computed.manifestDigest {
                     logger.warning("Model integrity tamper detected version=\(version.rawValue, privacy: .public) mismatches=\(mismatches.count, privacy: .public) ms=\(elapsedMs, privacy: .public)")
                     return .tampered(
                         reason: "Model files were modified after verification.",
                         mismatchedPaths: mismatches
                     )
                 }
-                // Refresh mtime cache if only timestamps changed (e.g. Finder copy).
-                if metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata).isEmpty == false {
+                // Upgrade legacy identity fields only after comparing the original digests.
+                if compareMetadata(expected: record.manifest.entries, actual: metadata) != .current {
                     var updated = record
                     updated.manifest = computed
                     store.save(updated, forDirectory: standardizedDir, version: version)
@@ -690,8 +698,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 return .unverifiedCustom(fileCount: metadata.count, hasSidecarManifest: false)
             }
 
-            let diffPaths = metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata)
-            if diffPaths.isEmpty {
+            switch compareMetadata(expected: record.manifest.entries, actual: metadata) {
+            case .legacy:
+                return .needsVerification
+            case .changed(let paths):
+                return .tampered(reason: "Model files changed on disk since last verification.", mismatchedPaths: paths)
+            case .current:
                 return .verified(
                     provenance: .upstreamPinned,
                     manifestDigest: record.manifest.manifestDigest,
@@ -699,10 +711,6 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                     fastCheckOnly: true
                 )
             }
-            return .tampered(
-                reason: "Model files changed on disk since last verification.",
-                mismatchedPaths: diffPaths
-            )
         }
     }
 
@@ -748,7 +756,7 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                let record = existingRecord,
                record.provenance == .upstreamPinned,
                record.manifest.matchesPin(pinnedManifest),
-               metadataMismatchedPaths(expected: record.manifest.entries, actual: metadata).isEmpty {
+               compareMetadata(expected: record.manifest.entries, actual: metadata) == .current {
                 return .verified(
                     provenance: .upstreamPinned,
                     manifestDigest: record.manifest.manifestDigest,
@@ -879,14 +887,19 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         return items.sorted { $0.relativePath < $1.relativePath }
     }
 
-    private func metadataMismatchedPaths(
+    private enum Freshness: Equatable {
+        case current, legacy, changed([String])
+    }
+
+    private func compareMetadata(
         expected: [ModelIntegrityManifest.Entry],
         actual: [FileMetadata]
-    ) -> [String] {
+    ) -> Freshness {
         guard Set(expected.map(\.relativePath)).count == expected.count,
               Set(actual.map(\.relativePath)).count == actual.count else {
-            return ["duplicate path"]
+            return .changed(["duplicate path"])
         }
+        var missingMetadata = false
         let expectedByPath = Dictionary(uniqueKeysWithValues: expected.map { ($0.relativePath, $0) })
         let actualByPath = Dictionary(uniqueKeysWithValues: actual.map { ($0.relativePath, $0) })
         let allPaths = Set(expectedByPath.keys).union(actualByPath.keys).sorted()
@@ -896,8 +909,12 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 mismatches.append(path)
                 continue
             }
-            if e.byteCount != a.byteCount || e.fileID != a.fileID ||
-                e.changeSeconds != a.changeSeconds || e.changeNanoseconds != a.changeNanoseconds {
+            if e.fileID == nil || e.changeSeconds == nil || e.changeNanoseconds == nil {
+                missingMetadata = true
+            }
+            if e.byteCount != a.byteCount || (e.fileID != nil && e.fileID != a.fileID) ||
+                (e.changeSeconds != nil && e.changeSeconds != a.changeSeconds) ||
+                (e.changeNanoseconds != nil && e.changeNanoseconds != a.changeNanoseconds) {
                 mismatches.append(path)
                 continue
             }
@@ -906,11 +923,14 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
                 if abs(expectedTime - actualTime) > 0.001 {
                     mismatches.append(path)
                 }
-            } else if (e.modificationTimeIntervalSince1970 == nil) != (a.modificationTimeIntervalSince1970 == nil) {
+            } else if e.modificationTimeIntervalSince1970 != nil {
                 mismatches.append(path)
+            } else if a.modificationTimeIntervalSince1970 != nil {
+                missingMetadata = true
             }
         }
-        return mismatches
+        if !mismatches.isEmpty { return .changed(mismatches) }
+        return missingMetadata ? .legacy : .current
     }
 
     private func withOptionalSecurityScopedAccess<T>(_ libraryURL: URL?, _ work: () throws -> T) rethrows -> T {

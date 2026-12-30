@@ -49,6 +49,7 @@ enum HexCleanupModelSupport {
         case modelLibraryNotConfigured
         case missing
         case incomplete
+        case needsVerification
         case tampered(reason: String)
         case verified(manifestDigest: String)
 
@@ -65,6 +66,7 @@ enum HexCleanupModelSupport {
             switch self {
             case .modelLibraryNotConfigured: "no-library"
             case .missing: "missing"
+            case .needsVerification: "needs-verification"
             case .incomplete: "incomplete"
             case .tampered: "tampered"
             case .verified: "verified"
@@ -75,6 +77,7 @@ enum HexCleanupModelSupport {
             switch self {
             case .modelLibraryNotConfigured: "No folder"
             case .missing: "Not installed"
+            case .needsVerification: "Needs verification"
             case .incomplete: "Incomplete"
             case .tampered: "Mismatch"
             case .verified: "Verified"
@@ -180,6 +183,8 @@ enum HexCleanupModelSupport {
             return .tampered(reason: "Model provenance does not match the upstream Hex manifest.")
         case .tampered(let reason, _):
             return .tampered(reason: reason)
+        case .needsVerification:
+            return .needsVerification
         case .unverifiedCustom:
             // First check before full hash has run — caller should run `verify(...)` before loading.
             return .incomplete

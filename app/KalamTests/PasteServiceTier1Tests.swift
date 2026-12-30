@@ -9,6 +9,23 @@ import ApplicationServices
 
 @MainActor
 final class PasteServiceTier1Tests: XCTestCase {
+    func testRefusedWriteTimeoutHoldsWithoutDispatchingAnyPaste() async throws {
+        let board = isolatedPasteboard()
+        let originalCount = board.changeCount
+        var strategies = axStrategies(element: AXUIElementCreateSystemWide(), pasteboard: board)
+        strategies.contentKind = { _ in .native }
+        strategies.setMessagingTimeout = { _, _ in }
+        var backend = AccessibilityWorker.Backend()
+        backend.setMessagingTimeout = { _, _ in false }
+        backend.setSelectedText = { _, _ in XCTFail("Unexpected insert"); return .success }
+        strategies.accessibilityWorker = AccessibilityWorker(backend: backend)
+        do {
+            try await PasteService(strategies: strategies).paste("updated", preferPid: 42, pidPostingEnabled: false)
+            XCTFail("A refused timeout must stop before dispatch")
+        } catch PasteServiceError.uncertainContent {}
+        XCTAssertEqual(board.changeCount, originalCount)
+    }
+
     func testIdenticalSelectionConfirmedOnlyAfterCaretCollapses() async throws {
         let element = AXUIElementCreateSystemWide()
         var s = axStrategies(element: element, pasteboard: isolatedPasteboard())
