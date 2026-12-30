@@ -4,6 +4,23 @@ import XCTest
 
 @MainActor
 final class CaptureDrainTests: XCTestCase {
+    func testSupersededCompletionCannotReleaseNewCaptureOwners() {
+        let coordinator = AudioCaptureCoordinator<NSObject>()
+        let old = NSObject(), current = NSObject()
+        coordinator.beginDrain(old)
+        coordinator.beginStart(current)
+        XCTAssertFalse(coordinator.endStart(old))
+        XCTAssertTrue(coordinator.pendingStart === current)
+        XCTAssertTrue(coordinator.endDrain(old))
+        XCTAssertTrue(coordinator.endStart(current))
+        coordinator.beginDrain(current)
+        XCTAssertFalse(coordinator.endDrain(old))
+        XCTAssertTrue(coordinator.drainingSession === current)
+        XCTAssertFalse(coordinator.isIdle(recording: false, pending: false))
+        XCTAssertTrue(coordinator.endDrain(current))
+        XCTAssertTrue(coordinator.isIdle(recording: false, pending: false))
+    }
+
     func testResetDuringContendedCopyFencesBothCaptureInputs() throws {
         for sink in [false, true] {
             for rebuild in [false, true] {

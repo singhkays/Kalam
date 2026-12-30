@@ -98,7 +98,7 @@ enum AccessibilityFocusResolver {
         // Bound the query like the per-app element below: without an explicit
         // timeout this inherits the AX default (seconds) and a wedged AX peer
         // can stall the press path.
-        _ = AXUIElementSetMessagingTimeout(systemWideElement, messagingTimeoutSeconds)
+        _ = AXBoundary.applyTimeout(to: systemWideElement, seconds: messagingTimeoutSeconds)
         if let focusedElement = copyElementAttribute(
             kAXFocusedUIElementAttribute as CFString,
             from: systemWideElement,
@@ -122,7 +122,7 @@ enum AccessibilityFocusResolver {
         }
 
         let appElement = AXUIElementCreateApplication(appSnapshot.pid)
-        _ = AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
+        _ = AXBoundary.applyTimeout(to: appElement, seconds: messagingTimeoutSeconds)
 
         if let focusedElement = copyElementAttribute(
             kAXFocusedUIElementAttribute as CFString,
@@ -139,7 +139,7 @@ enum AccessibilityFocusResolver {
             label: "Frontmost app focused window",
             diagnostics: &diagnostics
         ) {
-            _ = AXUIElementSetMessagingTimeout(windowElement, messagingTimeoutSeconds)
+            _ = AXBoundary.applyTimeout(to: windowElement, seconds: messagingTimeoutSeconds)
 
             if let focusedElement = copyElementAttribute(
                 kAXFocusedUIElementAttribute as CFString,
@@ -210,7 +210,7 @@ enum AccessibilityFocusResolver {
     /// so downstream attribute reads (overlay placement, paste-time focus use)
     /// can never inherit the framework default (6 s/message) from a wedged app.
     private static func boundMessagingTimeout(_ element: AXUIElement) -> AXUIElement {
-        _ = AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+        _ = AXBoundary.applyTimeout(to: element, seconds: messagingTimeoutSeconds)
         return element
     }
 
@@ -246,7 +246,7 @@ enum AccessibilityFocusResolver {
            let children = childrenRef as? [AXUIElement] {
             for child in children {
                 if !hasRemainingDescendantBudget(remainingNodes: remainingNodes, now: now(), deadline: deadline) { break }
-                _ = AXUIElementSetMessagingTimeout(child, messagingTimeoutSeconds)
+                _ = AXBoundary.applyTimeout(to: child, seconds: messagingTimeoutSeconds)
                 if let focusedElement = findFocusedDescendant(
                     in: child,
                     depth: depth + 1,

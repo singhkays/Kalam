@@ -73,7 +73,7 @@ actor AccessibilityWorker {
             AXUIElementSetAttributeValue(token.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
         }
         var setMessagingTimeout: @Sendable (AXElementToken, Float) -> Bool = { token, seconds in
-            AXUIElementSetMessagingTimeout(token.element, seconds) == .success
+            AXBoundary.applyTimeout(to: token.element, seconds: seconds)
         }
 
         init() {}
@@ -159,25 +159,18 @@ actor AccessibilityWorker {
         backend.elementSelection(token)
     }
 
-    func setMessagingTimeout(_ token: AXElementToken, seconds: Float) {
-        _ = backend.setMessagingTimeout(token, seconds)
+    func setMessagingTimeout(_ token: AXElementToken, seconds: Float) -> Bool {
+        backend.setMessagingTimeout(token, seconds)
     }
 
     func prepareInsert(
         token: AXElementToken,
         timeoutOverrideSeconds: Float?
-    ) -> AccessibilityInsertBaseline {
-        if let timeoutOverrideSeconds {
-            _ = backend.setMessagingTimeout(token, timeoutOverrideSeconds)
+    ) -> AccessibilityInsertBaseline? {
+        if let timeoutOverrideSeconds, !backend.setMessagingTimeout(token, timeoutOverrideSeconds) {
+            return nil
         }
-        guard var before = backend.elementValue(token) else {
-            return AccessibilityInsertBaseline(value: nil, selection: backend.elementSelection(token))
-        }
-        let selection = backend.elementSelection(token)
-        if selection != nil {
-            PasteService.makeAXValueContiguous(&before)
-        }
-        return AccessibilityInsertBaseline(value: before, selection: selection)
+        return AXBoundary.baseline(backend.elementValue(token), backend.elementSelection(token))
     }
 
     /// AX offsets are UTF-16 units. A truncated reply may end before the caret.
@@ -201,27 +194,9 @@ actor AccessibilityWorker {
         selection: NSRange?,
         text: String
     ) -> Bool {
-        guard var after = backend.elementValue(token) else {
-            return false
+        AXBoundary.verify(before: before, selection: selection, text: text, after: backend.elementValue(token)) {
+            backend.elementSelection(token)
         }
-        if selection != nil {
-            PasteService.makeAXValueContiguous(&after)
-        }
-        if after == before {
-            guard let selection, let range = Range(selection, in: before),
-                  !range.isEmpty, before[range] == text else { return false }
-            return backend.elementSelection(token) == NSRange(location: NSMaxRange(selection), length: 0)
-        }
-        if let selection, let range = Range(selection, in: before) {
-            if PasteService.matchesEditBytes(before: before, range: range, text: text, after: after) {
-                return true
-            }
-            if after == before.replacingCharacters(in: range, with: text) {
-                return true
-            }
-            return false
-        }
-        return after == text
     }
 
     /// Absence of an optional AX attribute is distinct from failed IPC.

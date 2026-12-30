@@ -82,7 +82,7 @@ actor ScreenVocabularyWorker {
         }
         var systemFocusedElement: @Sendable (pid_t) -> AXElementToken? = { expectedPID in
             let systemWide = AXUIElementCreateSystemWide()
-            _ = AXUIElementSetMessagingTimeout(systemWide, ScreenVocabularyWorker.perMessageTimeoutSeconds)
+            _ = AXBoundary.applyTimeout(to: systemWide, seconds: ScreenVocabularyWorker.perMessageTimeoutSeconds)
             guard let element = ScreenVocabularyWorker.elementAttribute(kAXFocusedUIElementAttribute, of: systemWide) else {
                 return nil
             }
@@ -127,7 +127,7 @@ actor ScreenVocabularyWorker {
             ScreenVocabularyWorker.childrenAttribute(of: token.element).map(AXElementToken.init)
         }
         var setMessagingTimeout: @Sendable (AXElementToken, Float) -> Void = { token, seconds in
-            _ = AXUIElementSetMessagingTimeout(token.element, seconds)
+            _ = AXBoundary.applyTimeout(to: token.element, seconds: seconds)
         }
 
         init() {}
