@@ -5,6 +5,65 @@ import XCTest
 
 @MainActor
 final class ASRServiceWarmUpTests: XCTestCase {
+    func testCancellingOneWaiterLeavesSharedLoadAvailable() async throws {
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfig(in: library)
+        let loader = WarmUpControlledLoader(), cancelled = WarmUpFlag()
+        let service = ASRService(
+            loadModel: { try await loader.load($0, $1, $2, $3) },
+            warmUpHook: { _ in },
+            integrityVerifier: makeIsolatedVerifier(suiteName: UUID().uuidString)
+        )
+        let first = Task {
+            do { try await service.initialize(using: config) }
+            catch is CancellationError { await cancelled.mark() }
+        }
+        try await loader.waitForStart(.v2)
+        let second = Task { try await service.initialize(using: config) }
+        first.cancel()
+        await cancelled.waitUntilTrue()
+        let returnedBeforeLoad = await cancelled.value
+        XCTAssertTrue(returnedBeforeLoad)
+        await loader.finish(.v2)
+        try await first.value
+        try await second.value
+    }
+
+    func testUnwindingWarmupCannotHideReplacementFromCapture() async throws {
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfig(in: library)
+        let calls = WarmUpCounter(), cancelled = WarmUpFlag()
+        let release = AsyncStream<Void>.makeStream()
+        let gate = Task { for await _ in release.stream { break } }
+        let stop = AsyncStream<Void>.makeStream()
+        let service = ASRService(
+            loadModel: { _, _, _, cfg in ParakeetASRBackend(manager: AsrManager(config: cfg)) },
+            warmUpHook: { _ in
+                await calls.increment()
+                if await calls.value == 1 { await gate.value }
+                else {
+                    for await _ in stop.stream { break }
+                    if Task.isCancelled { await cancelled.mark() }
+                }
+            },
+            warmUpEnvironment: { (.nominal, false) },
+            integrityVerifier: makeIsolatedVerifier(suiteName: UUID().uuidString)
+        )
+        try await service.initialize(using: config)
+        await calls.waitUntil(atLeast: 1)
+        _ = await service.recordingAvailability(for: config.asrSelection)
+        await service.reWarmIfIdle()
+        release.continuation.finish()
+        await calls.waitUntil(atLeast: 2)
+        _ = await service.recordingAvailability(for: config.asrSelection)
+        await cancelled.waitUntilTrue()
+        stop.continuation.finish()
+        let interrupted = await cancelled.value
+        XCTAssertTrue(interrupted)
+    }
+
     func testOneEncoderProbeDrivesBothLoadStrategyAndWarmUp() {
         let ladder = EncoderFunctions(names: ["enc_7000ms", "enc_3000ms", "enc_3000ms", "main"])
         XCTAssertTrue(ladder.requiresStandardLoader)

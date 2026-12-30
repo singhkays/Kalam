@@ -10,6 +10,19 @@ import KalamTextEngine
 
 
 // MARK: - App
+struct ModelRefreshBatch {
+    private var pendingModelConfigReload = false
+
+    mutating func enqueue(_ name: Notification.Name) {
+        if name == .modelsConfigurationDidChange { pendingModelConfigReload = true }
+    }
+
+    mutating func takeReload() -> Bool {
+        defer { pendingModelConfigReload = false }
+        return pendingModelConfigReload
+    }
+}
+
 @main
 struct KalamApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -48,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     private var onboardingWC: NSWindowController?
     private var onboardingController: OnboardingFlowController?
     private var notificationObservers: [NSObjectProtocol] = []
+    private var refreshBatch = ModelRefreshBatch()
     private var modelsConfigCoalesceTask: Task<Void, Never>?
     private var localKeyDownMonitor: Any?
     private var globalKeyDownMonitor: Any?
@@ -179,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                     // on this path.
                     self.invalidateOnboardingSnapshot()
                     if name == .modelsConfigurationDidChange { self.dictation.modelConfigurationDidChange() }
+                    self.refreshBatch.enqueue(name)
                     self.modelsConfigCoalesceTask?.cancel()
                     let run = Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -188,7 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
                         // (availability is a fast disk check); ASR prep runs in the
                         // background, then a final refresh flips isASRReady.
                         self.refreshOnboardingState(reopenIfNeeded: false)
-                        if name == .modelsConfigurationDidChange || !self.dictation.isASRReady {
+                        if self.refreshBatch.takeReload() || !self.dictation.isASRReady {
                             await self.dictation.prepareRuntimeIfPossible()
                         }
                         guard !Task.isCancelled else { return }

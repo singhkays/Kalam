@@ -4,6 +4,38 @@ import XCTest
 
 @MainActor
 final class CaptureDrainTests: XCTestCase {
+    func testDeferredContentionAfterStopIsNotADrop() throws {
+        let exchange = AudioCaptureExchange()
+        exchange.resetForNewSession()
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let busy = DispatchSemaphore(value: 0), unlock = DispatchSemaphore(value: 0)
+        Thread {
+            exchange.withExclusiveAccess { _ in
+                held.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+        }.start()
+        XCTAssertEqual(held.wait(timeout: .now() + 3), .success)
+        exchange.afterDeferredCopyForTesting = { [weak exchange] in
+            guard let exchange else { return }
+            release.signal()
+            _ = exchange.stopCapture()
+            Thread {
+                exchange.withDeferredLockForTesting {
+                    busy.signal()
+                    XCTAssertEqual(unlock.wait(timeout: .now() + 3), .success)
+                }
+            }.start()
+            XCTAssertEqual(busy.wait(timeout: .now() + 3), .success)
+        }
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: exchange.targetFormat, frameCapacity: 960))
+        buffer.frameLength = 960
+        buffer.floatChannelData![0].update(repeating: 0, count: 960)
+        XCTAssertTrue(exchange.publish(buffer))
+        unlock.signal()
+        XCTAssertEqual(exchange.stats().dropped, 0)
+    }
+
     func testSupersededCompletionCannotReleaseNewCaptureOwners() {
         let coordinator = AudioCaptureCoordinator<NSObject>()
         let old = NSObject(), current = NSObject()

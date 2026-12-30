@@ -101,11 +101,12 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
     }
 
-    private func recordDrop(_ epoch: UInt64) {
+    /// A late failure counts as a skipped callback once collection closes.
+    private func recordDrop(_ epoch: UInt64) -> Bool {
         while true {
             let current = drops.value
-            guard current & Self.epochMask == epoch else { return }
-            if drops.replace(current, with: current &+ 1) { return }
+            guard current & Self.epochMask == epoch, admission.value & Self.epochMask == epoch else { return false }
+            if drops.replace(current, with: current &+ 1) { return true }
         }
     }
 
@@ -208,6 +209,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
 
     #if DEBUG
     var onDeferredAllocationForTesting: (@Sendable () -> Void)?
+    func withDeferredLockForTesting(_ body: @Sendable () -> Void) {
+        deferred.withLock { _ in body() }
+    }
     var afterDeferredCopyForTesting: (@Sendable () -> Void)?
     #endif
 
@@ -264,8 +268,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
         guard deferAudioBufferList(buffer.audioBufferList, frameCount: buffer.frameLength,
                                    format: buffer.format, epoch: epoch) else {
-            recordDrop(epoch)
-            return false
+            return !recordDrop(epoch)
         }
         return true
     }
@@ -291,15 +294,13 @@ final class AudioCaptureExchange: @unchecked Sendable {
         let expectedPlaneChannels: UInt32 = format.isInterleaved ? format.channelCount : 1
         let bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
         guard srcList.count == expectedPlanes, bytesPerFrame > 0 else {
-            recordDrop(epoch)
-            return false
+            return !recordDrop(epoch)
         }
         var availableFrames = frameCount
         for plane in srcList {
             guard plane.mData != nil else { return true }
             if plane.mNumberChannels != 0 && plane.mNumberChannels != expectedPlaneChannels {
-                recordDrop(epoch)
-                return false
+                return !recordDrop(epoch)
             }
             availableFrames = min(availableFrames, plane.mDataByteSize / bytesPerFrame)
         }
@@ -346,8 +347,7 @@ final class AudioCaptureExchange: @unchecked Sendable {
         }
 
         guard deferAudioBufferList(audioBufferList, frameCount: clampedFrames, format: format, epoch: epoch) else {
-            recordDrop(epoch)
-            return false
+            return !recordDrop(epoch)
         }
         return true
     }
@@ -780,6 +780,9 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     }
                     return (nil, max(1, Int(count)))
                 }
+                // Fence an in-flight drop CAS while preserving the final count
+                // for diagnostics. Only a new collecting interval resets it.
+                drops.value = nextEpoch | (drops.value & ~Self.epochMask)
                 self.clearWaveform(&state)
                 let result = update(&state)
                 if state.collecting {

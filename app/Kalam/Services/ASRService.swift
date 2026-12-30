@@ -259,7 +259,7 @@ actor ASRService {
     private var lastASRError: ASRError?
     private var lastASRErrorSelection: ASRModelSelection?
     private var lastActiveAt: ContinuousClock.Instant?
-    private var warmupTask: Task<Void, Never>?
+    private var warmupTask: (id: UUID, task: Task<Void, Never>)?
     var encoderLadderBucketSeconds: [Double] { registry.encoderLadderSeconds }
     
     typealias ModelLoader = @Sendable (URL, URL, ASRModelVersion, ASRConfig) async throws -> any ASRBackend
@@ -413,7 +413,7 @@ actor ASRService {
     }
 
     func preemptWarmUpForCapture() {
-        warmupTask?.cancel()
+        warmupTask?.task.cancel()
         warmupTask = nil
     }
 
@@ -490,17 +490,15 @@ actor ASRService {
         let selection = config.asrSelection
         if registry.currentSelection == selection, isReady { return }
 
-        if let pendingLoad = registry.pendingLoad, pendingLoad.selection == selection {
-            try await waitForLoad(pendingLoad.task, generation: registry.loadGeneration)
-            return
+        try Task.checkCancellation()
+        if registry.pendingLoad?.selection != selection {
+            _ = startLoad(using: config, selection: selection)
         }
-
-        let load = startLoad(using: config, selection: selection)
-        try await waitForLoad(load.task, generation: registry.loadGeneration)
+        try await waitForLoad(generation: registry.loadGeneration)
     }
 
     private func startLoad(using config: ModelsConfiguration, selection: ASRModelSelection) -> ASRModelRegistry.PendingLoad {
-        warmupTask?.cancel()
+        warmupTask?.task.cancel()
         warmupTask = nil
         lastInitializationErrorDescription = nil
         isSetupIssue = false
@@ -509,15 +507,41 @@ actor ASRService {
         let generation = registry.beginLoad()
         let lifetime = ASRModelRegistry.LoadLifetime()
         let task = Task {
-            try await self.loadAndActivate(using: config, selection: selection, generation: generation, lifetime: lifetime)
+            do {
+                try await self.loadAndActivate(using: config, selection: selection, generation: generation, lifetime: lifetime)
+                self.finishLoad(generation, result: .success(()))
+            } catch {
+                self.finishLoad(generation, result: .failure(error))
+                throw error
+            }
         }
         let load = ASRModelRegistry.PendingLoad(selection: selection, task: task, lifetime: lifetime)
         registry.pendingLoad = load
         return load
     }
 
-    private func waitForLoad(_ task: Task<Void, Error>, generation: Int) async throws {
-        let result = await task.result
+    // Registration and completion are serialized on this actor. Each caller
+    // owns only its continuation, never the loader shared with recordings.
+    private var loadWaiters: [Int: [UUID: CheckedContinuation<Result<Void, Error>, Never>]] = [:]
+
+    private func finishLoad(_ generation: Int, result: Result<Void, Error>) {
+        guard let waiters = loadWaiters.removeValue(forKey: generation) else { return }
+        for waiter in waiters.values { waiter.resume(returning: result) }
+    }
+
+    private func cancelLoadWaiter(_ id: UUID, generation: Int) {
+        loadWaiters[generation]?.removeValue(forKey: id)?.resume(returning: .failure(CancellationError()))
+    }
+
+    private func waitForLoad(generation: Int) async throws {
+        let id = UUID()
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                loadWaiters[generation, default: [:]][id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelLoadWaiter(id, generation: generation) }
+        }
         try Task.checkCancellation()
         guard generation == registry.loadGeneration else { throw CancellationError() }
         try result.get()
@@ -609,9 +633,7 @@ actor ASRService {
             case .skip(let reason):
                 logger.info("ASR warm-up skipped reason=\(reason.rawValue, privacy: .public)")
             case .run:
-                warmupTask = Task(priority: .utility) {
-                    await self.runWarmUp(backend: loadedBackend, generation: generation)
-                }
+                scheduleWarmUp(backend: loadedBackend, generation: generation)
             }
             await lifetime.recordingModel?.complete(with: loadedBackend)
         } catch {
@@ -858,12 +880,16 @@ actor ASRService {
         inference.cancel(id)
     }
 
-    private func runWarmUp(backend loadedBackend: any ASRBackend, generation: Int) async {
-        defer {
-            if registry.loadGeneration == generation {
-                warmupTask = nil
-            }
+    private func scheduleWarmUp(backend: any ASRBackend, generation: Int) {
+        let id = UUID()
+        let task = Task(priority: .utility) {
+            await self.runWarmUp(backend: backend, generation: generation)
+            if self.warmupTask?.id == id { self.warmupTask = nil }
         }
+        warmupTask = (id, task)
+    }
+
+    private func runWarmUp(backend loadedBackend: any ASRBackend, generation: Int) async {
         do { try await acquireInference(background: true) } catch { return }
         defer { inference.release() }
         guard !Task.isCancelled, registry.loadGeneration == generation else { return }
@@ -895,10 +921,7 @@ actor ASRService {
             hasActiveRecording: hasActiveRecording
         ))
         guard case .run = decision else { return }
-        let generation = registry.loadGeneration
-        warmupTask = Task(priority: .utility) {
-            await self.runWarmUp(backend: loadedBackend, generation: generation)
-        }
+        scheduleWarmUp(backend: loadedBackend, generation: registry.loadGeneration)
     }
 
     #if DEBUG
@@ -1003,7 +1026,7 @@ actor ASRService {
         try Task.checkCancellation()
         // An older recording must not cancel the replacement model's warmup.
         if backend === registry.backend {
-            warmupTask?.cancel()
+            warmupTask?.task.cancel()
             warmupTask = nil
         }
         try await acquireInference(background: options.isPriming)
