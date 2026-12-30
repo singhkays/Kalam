@@ -453,6 +453,13 @@ struct PTTHotkeyConfiguration: Equatable {
             )
         }
 
+        if customChord == nil,
+           keyComboRaw == nil,
+           inferredCombo == .notSpecified,
+           keyRaw != nil || defaults.object(forKey: userDefaultsModifiersKey) != nil {
+            customChord = KeyChordFormatter.chord(key: key, modifiers: flags)
+        }
+
         let loaded = PTTHotkeyConfiguration(
             activationMode: activationMode,
             keyCombination: inferredCombo,

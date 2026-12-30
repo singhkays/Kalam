@@ -11,7 +11,14 @@ final class AudioCaptureExchangeTests: XCTestCase {
         list[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: 0, mData: nil)
         list[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 0, mData: nil)
         list[2] = AudioBuffer(mNumberChannels: 4, mDataByteSize: 0, mData: nil)
-        XCTAssertEqual(AudioDeviceDebug.totalChannelCount(in: list.unsafeMutablePointer), 7)
+        let fullByteCount = AudioBufferList.sizeInBytes(maximumBuffers: 3)
+        XCTAssertEqual(AudioDeviceDebug.totalChannelCount(in: list.unsafeMutablePointer, byteCount: fullByteCount), 7)
+        XCTAssertEqual(AudioDeviceDebug.totalChannelCount(in: list.unsafeMutablePointer, byteCount: fullByteCount - 1), 0)
+
+        let emptyList = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(emptyList.unsafeMutablePointer) }
+        emptyList.unsafeMutablePointer.pointee.mNumberBuffers = 0
+        XCTAssertEqual(AudioDeviceDebug.totalChannelCount(in: emptyList.unsafeMutablePointer, byteCount: MemoryLayout<AudioBufferList>.size), 0)
     }
 
     func testPrebuiltDiscreteArrayConverterPreservesChannelZero() throws {

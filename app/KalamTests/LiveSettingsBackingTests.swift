@@ -222,6 +222,66 @@ final class LiveSettingsBackingTests: XCTestCase {
         XCTAssertEqual(PTTHotkeyConfiguration.load(from: suite).displayString, "Not specified")
     }
 
+    func testLegacyNonPresetShortcutMigratesOnLoadAndRegisters() {
+        suite.removeObject(forKey: "pttHotkey.keyCombination")
+        suite.set("k", forKey: "pttHotkey.key")
+        suite.set(NSEvent.ModifierFlags.command.rawValue, forKey: "pttHotkey.modifiers")
+
+        let loaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertFalse(loaded.isUnset)
+        XCTAssertEqual(loaded.customChord?.keyCode, PTTHotkeyKey.k.keyCode)
+        XCTAssertEqual(loaded.customChord?.modifiersRaw, NSEvent.ModifierFlags.command.rawValue)
+        XCTAssertEqual(loaded.customChord?.displayCompact, "⌘ K")
+
+        let registrar = SyntheticHotkeyRegistrar()
+        let registration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: registrar.register(_:onChange:))
+        )
+        registration.start()
+        XCTAssertEqual(registrar.attempts.count, 1)
+        XCTAssertEqual(registrar.attempts.first?.keyCode, 40)
+        XCTAssertEqual(registrar.attempts.first?.modifiers, NSEvent.ModifierFlags.command.carbonFlags)
+        XCTAssertNil(registration.registrationError)
+
+        // Invalid bare non-function legacy key must not invent a modifier.
+        suite.set(UInt(0), forKey: "pttHotkey.modifiers")
+        let invalidLegacy = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertNil(invalidLegacy.customChord)
+        XCTAssertTrue(invalidLegacy.isUnset)
+    }
+
+    func testExplicitlyClearedShortcutStaysDisabledAfterReload() {
+        let initialRegistrar = SyntheticHotkeyRegistrar()
+        let initialRegistration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: initialRegistrar.register(_:onChange:))
+        )
+        let backing = LiveSettingsBacking(
+            manager: manager, defaults: suite, hotkeyRegistration: initialRegistration
+        )
+        var preset = PTTHotkeyConfiguration.defaults
+        preset.apply(keyCombination: .rightOption)
+        preset.save(to: suite)
+        initialRegistration.start()
+
+        backing.hotkey = nil
+        let reloaded = PTTHotkeyConfiguration.load(from: suite)
+        XCTAssertTrue(reloaded.isUnset)
+        XCTAssertEqual(reloaded.displayString, "Not specified")
+
+        let reloadRegistrar = SyntheticHotkeyRegistrar()
+        let reloadRegistration = HotkeyRegistrationController(
+            defaults: suite,
+            listener: HotkeyListener(registerChord: reloadRegistrar.register(_:onChange:))
+        )
+        reloadRegistration.start()
+        XCTAssertTrue(reloadRegistrar.attempts.isEmpty)
+        XCTAssertTrue(reloadRegistrar.active.isEmpty)
+        XCTAssertNil(reloadRegistration.activeConfiguration)
+        XCTAssertNil(reloadRegistration.registrationError)
+    }
+
     func testCustomChordPersistsAndWins() {
         let chord = KeyChord(
             keyCode: 1,
