@@ -7,8 +7,8 @@ Use symbol names to navigate. File lengths change as services are extracted.
 
 ## The one-sentence version
 
-Global hotkey → record 16 kHz mono audio → on-device Parakeet ASR (FluidAudio)
-→ deterministic cleanup → optional ITN → custom dictionary → paste into the
+Global hotkey → record 16 kHz mono audio → on-device Parakeet or Cohere Nano ASR
+→ optional cleanup and ITN → screen vocabulary → custom dictionary → paste into the
 frontmost app. Everything local; the sandbox has no network-client entitlement.
 
 ## Repo top level
@@ -34,7 +34,7 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                                             │
                               bounded start / independent capture drain
                                             │
-        AudioRecorder (AVAudioEngine tap)   │
+        AudioRecorder (engine or HAL)   │
           └► AudioCaptureExchange  ◄────────┘   render thread never blocks (render-thread audio lock fix)
             publish() try-lock, drop+count on contention
                                             │
@@ -46,14 +46,15 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                                             │
                      TranscriptPostProcessor.process     [Sendable, off-main] (off-main post-processing)
                        ├─ LanguageAllowlist.filter       [Ultra, before either cleanup path]
-                       ├─ TextCleanupEngine.clean        [KalamTextEngine]
+                       ├─ Verified Hex or deterministic cleanup, then ValidationGate
                        ├─ ITN via NemoTextProcessing + ITNSpanProtector (ITN span protection)
                        │    ITN answers to cleanup master switch (cleanup master toggle gating ITN);
                        │    dictionary stays independent of it
+                       ├─ ScreenVocabularyMatcher (explicit triggers protected)
                        └─ ReplacementCompiler.compile(entries).apply
                                             │
                      PasteService.paste / paste(into:)   [@MainActor]
-                       CGEvent unicode → Cmd+V (guarded clipboard restore) → AX insert
+                       Eligible AX insert → CGEvent Unicode → Cmd+V (guarded restore)
                        PasteRouting.target decides frontmost vs captured element (record-time paste target capture)
                                             │
                      DictationOverlayController (status, held-transcript actions)

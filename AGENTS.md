@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Kalam is a privacy-first macOS menu bar dictation app (Swift 6, deployment target macOS 14.6, AppKit + SwiftUI). Flow: global hotkey (push-to-talk) → record audio → on-device ASR (FluidAudio / Parakeet TDT CoreML models, user-provisioned from local disk) → deterministic text cleanup → optional ITN normalization → custom dictionary replacements → paste into the frontmost app (CGEvent unicode → Cmd+V via clipboard → Accessibility fallback). **All processing is on-device; the app has NO network entitlement by design.** The repo also contains a Vite/React landing page (`landing-page/`, deployed to singhkays.github.io/kalam) and project docs in `app/docs/`.
+Kalam is a privacy-first macOS menu bar dictation app (Swift 6, deployment target macOS 14.6, AppKit + SwiftUI). Global hotkeys start capture. The app recognizes speech locally with Parakeet or Cohere Nano, processes text on device, and delivers it through eligible AX insertion, Unicode events or a guarded clipboard transaction. **All processing is on-device; the app has NO network entitlement by design.** The repo also contains a Vite/React landing page (`landing-page/`, deployed to singhkays.github.io/kalam) and project docs in `app/docs/`.
 
 ## Before repeating a recognition, latency or cleanup experiment
 

@@ -20,7 +20,7 @@ Kalam is a macOS menu bar dictation app that records audio with push-to-talk, ru
 - Custom dictionary with phrase-first then word replacement
 - Deterministic text cleanup stage before dictionary replacement:
   - Filler word removal (`um`, `uh`, `you know`, `i mean`, etc.)
-  - Backtrack cues (`scratch that`, `ignore that`, `delete that`, `actually`, `no`)
+  - Backtrack cues (`scratch that`, `ignore that`, `delete that`)
   - Spoken numbered list formatting (`one ... two ... three ...` -> numbered lines)
   - Punctuation/spacing cleanup
 - Cleanup configuration persisted in UserDefaults

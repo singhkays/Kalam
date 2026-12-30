@@ -17,7 +17,6 @@ xcuserdata/
 profile
 *.orig
 *~
-EOF
 
 # SwiftPM build artifacts
 .build/
@@ -43,10 +42,14 @@ build_log.txt
 app/build_log.txt
 *.py
 !scripts/export-parakeet-v2-encoder-ladder.py
+!app/docs/experiments/ending-replay/*.py
+!scripts/language-replay-fixtures.py
 
 # Local agent session artifacts (never commit)
 .grok/
 .hermes/
+.worktrees/
+video/
 
 # Local real-model library (RealModelSmokeTests fixtures; user-provisioned)
 Models/

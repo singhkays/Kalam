@@ -83,7 +83,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         dictation.prepareForLaunch()
 
         UserDefaults.standard.register(defaults: [
-            "duckEnabled": true,
             GeneralSettingsKeys.launchAtLogin: GeneralSettingsConfiguration.defaults.launchAtLogin,
             GeneralSettingsKeys.showInDock: GeneralSettingsConfiguration.defaults.showInDock,
             GeneralSettingsKeys.escapeCancelsRecording: GeneralSettingsConfiguration.defaults.escapeCancelsRecording,

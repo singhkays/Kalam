@@ -174,7 +174,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
 
     private enum ModelPTT: Hashable { case idle, pending, recording }
     private enum ModelOverlayVis: Hashable { case hidden, visible, fadingOut }
-    private enum ModelPresented: Hashable { case idle, recording, transcribing, held, infoError }
+    private enum ModelPresented: Hashable { case idle, starting, recording, transcribing, held, infoError }
 
     private struct ProductState: Hashable {
         var lifecycle: ModelLifecycle = .idle
@@ -218,6 +218,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
             if ptt == .idle {
                 var s = self
                 s.ptt = .pending
+                if lifecycle.isResting && presented != .held { s.showOverlay(.starting) }
                 s.escapeMonitorInstalled = true
                 out.append(s)
             }
@@ -247,6 +248,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 silent.engineRunning = false
                 silent.ptt = .idle
                 silent.escapeMonitorInstalled = false
+                if presented == .starting { silent.beginHideOverlay() }
                 out.append(silent)
 
                 var errored = silent
@@ -259,6 +261,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var s = self
                 s.ptt = .idle
                 s.escapeMonitorInstalled = false
+                if presented == .starting { s.beginHideOverlay() }
                 out.append(s)
             }
 
@@ -290,9 +293,6 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 var s = self
                 s.stopInFlight = false
                 s.engineRunning = false
-                if lifecycle == .cancelled {
-                    s.showOverlay(.infoError)
-                }
                 out.append(s)
             }
 
@@ -332,12 +332,14 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                     var s = self
                     s.ptt = .idle
                     s.escapeMonitorInstalled = false
+                    if presented == .starting { s.beginHideOverlay() }
                     out.append(s)
                 } else if ptt == .recording && lifecycle == .recording {
                     var s = self
                     s.ptt = .idle
                     s.escapeMonitorInstalled = false
                     s.lifecycle = .cancelled
+                    s.showOverlay(.infoError)
                     s.stopInFlight = true
                     out.append(s)
                 }
@@ -354,7 +356,7 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
                 if wasRecording {
                     s.stopInFlight = true
                 }
-                if wasActive {
+                if wasActive || presented == .starting {
                     s.beginHideOverlay()
                 }
                 out.append(s)
@@ -416,7 +418,12 @@ final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
 
             let indicator = IndicatorPresentationState()
             if current.overlayVis != .hidden {
-                indicator.publish(presentation: .init(), session: .init(style: .whisper, reduceMotion: false))
+                var content = IndicatorPresentationState.Presentation()
+                content.isStarting = current.presented == .starting
+                content.isRecording = current.presented == .recording
+                indicator.publishElapsed("00:10")
+                indicator.publish(presentation: content, session: .init(style: .whisper, reduceMotion: false))
+                if content.isStarting { XCTAssertEqual(indicator.elapsed, "00:00") }
                 if current.overlayVis == .fadingOut { indicator.pauseAnimations() }
             }
             XCTAssertEqual(indicator.isVisible, current.overlayVis != .hidden)

@@ -4,7 +4,7 @@ import XCTest
 import KalamTextEngine
 @testable import Kalam_test
 
-/// Run docs/experiments/language-allowlist/fixtures.py first. Only counts leave the test.
+/// Run scripts/language-replay-fixtures.py first. Only counts leave the test.
 final class LanguageAllowlistReplayTests: XCTestCase {
     private let root = URL(fileURLWithPath: "/tmp/kalam23-replay")
 

@@ -282,6 +282,10 @@ Next ==
     \/ CommitFinalization
     \/ AbortSession
     \/ ReturnToIdle
+    \/ /\ activeGen = MaxGen
+       /\ sessionPhase = "idle"
+       /\ staleWorkerGen = 0
+       /\ UNCHANGED vars
 
 Spec ==
     Init /\ [][Next]_vars

@@ -10,7 +10,7 @@ VARIABLES
     overlayGen,              \* Monotonic visibility generation (mod MaxGen + 1)
     hideGen,                 \* Generation captured by the active hide() fade
     staleFadePending,        \* TRUE when an older fade-out completion callback is still in flight
-    presentedState,          \* IndicatorPresentationState payload: idle | recording | transcribing | held | infoError
+    presentedState,          \* IndicatorPresentationState payload: idle | starting | recording | transcribing | held | infoError
     animationsActive,        \* IndicatorPresentationState.isAnimating (TimelineView / repeatForever)
     engineRunning,           \* AudioRecorder AVAudioEngine.isRunning
     startInFlight,           \* AudioRecorder bounded off-main start in flight
@@ -33,7 +33,7 @@ TypeOK ==
     /\ overlayGen \in 0..MaxGen
     /\ hideGen \in 0..MaxGen
     /\ staleFadePending \in BOOLEAN
-    /\ presentedState \in {"idle", "recording", "transcribing", "held", "infoError"}
+    /\ presentedState \in {"idle", "starting", "recording", "transcribing", "held", "infoError"}
     /\ animationsActive \in BOOLEAN
     /\ engineRunning \in BOOLEAN
     /\ startInFlight \in BOOLEAN
@@ -80,16 +80,20 @@ BeginHideOverlay ==
            /\ presentedState' = "idle"
            /\ animationsActive' = FALSE
 
-(* 1. User presses hotkey while idle -> enters pending bounded start, installs Esc monitor *)
+KeepOverlay ==
+    UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
+
+HideIfStarting == IF presentedState = "starting" THEN BeginHideOverlay ELSE KeepOverlay
+
+(* 1. The press shows a starting pill unless delivery or held text owns the overlay. *)
 KeyDown ==
     /\ pttState = "idle"
     /\ pttState' = "pending"
     /\ escapeMonitorInstalled' = TRUE
-    /\ UNCHANGED <<
-        lifecycle, overlayVis, overlayGen, hideGen, staleFadePending,
-        presentedState, animationsActive, engineRunning, startInFlight,
-        stopInFlight
-    >>
+    /\ IF lifecycle \in RestingLifecycles /\ presentedState # "held"
+       THEN ShowOverlay("starting")
+       ELSE KeepOverlay
+    /\ UNCHANGED <<lifecycle, engineRunning, startInFlight, stopInFlight>>
 
 (* 2. Pending start begins off-main engine start once prior stop finishes *)
 BeginBoundedStart ==
@@ -101,7 +105,7 @@ BeginBoundedStart ==
         lifecycle, pttState, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 (* 3. Off-main engine start succeeds while pending was not rolled back *)
 StartSucceeded ==
@@ -122,7 +126,7 @@ StartFailedOrAbandoned ==
     /\ pttState' = "idle"
     /\ escapeMonitorInstalled' = FALSE
     /\ \/ ShowOverlay("infoError")
-       \/ UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
+       \/ HideIfStarting
     /\ UNCHANGED <<lifecycle, stopInFlight>>
 
 (* 5a. KeyUp / second toggle press during pending start aborts the pending start *)
@@ -130,11 +134,8 @@ KeyUpDuringPending ==
     /\ pttState = "pending"
     /\ pttState' = "idle"
     /\ escapeMonitorInstalled' = FALSE
-    /\ UNCHANGED <<
-        lifecycle, overlayVis, overlayGen, hideGen, staleFadePending,
-        presentedState, animationsActive, engineRunning, startInFlight,
-        stopInFlight
-    >>
+    /\ HideIfStarting
+    /\ UNCHANGED <<lifecycle, engineRunning, startInFlight, stopInFlight>>
 
 (* 5b. KeyUp / second toggle press during recording begins post-roll stop & transcribing overlay *)
 KeyUpRecording ==
@@ -157,7 +158,7 @@ StopCompletedDelivered ==
     /\ UNCHANGED <<
         pttState, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, startInFlight, escapeMonitorInstalled
-    >>
+       >>
 
 StopCompletedEmpty ==
     /\ stopInFlight
@@ -173,10 +174,7 @@ CancelStopCompleted ==
     /\ lifecycle \in {"cancelled", "idle"}
     /\ stopInFlight' = FALSE
     /\ engineRunning' = FALSE
-    /\ IF lifecycle = "cancelled" THEN
-           ShowOverlay("infoError")
-       ELSE
-           UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
+    /\ KeepOverlay
     /\ UNCHANGED <<lifecycle, pttState, startInFlight, escapeMonitorInstalled>>
 
 (* 7. ASR finishes *)
@@ -187,7 +185,7 @@ ASRDelivered ==
         pttState, overlayVis, overlayGen, hideGen, staleFadePending,
         presentedState, animationsActive, engineRunning, startInFlight,
         stopInFlight, escapeMonitorInstalled
-    >>
+       >>
 
 ASREmptyOrFailed ==
     /\ lifecycle = "transcribing"
@@ -196,7 +194,7 @@ ASREmptyOrFailed ==
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 (* 8. Paste outcome *)
 PasteSucceeded ==
@@ -206,7 +204,7 @@ PasteSucceeded ==
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 PasteHeldOrError ==
     /\ lifecycle = "inserting"
@@ -215,7 +213,7 @@ PasteHeldOrError ==
     /\ UNCHANGED <<
         pttState, engineRunning, startInFlight, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 (* 9. Escape pressed while Esc monitor is active (pending or recording) *)
 EscPressed ==
@@ -227,11 +225,8 @@ EscPressed ==
             /\ escapeMonitorInstalled' = FALSE
             /\ lifecycle' = "cancelled"
             /\ stopInFlight' = TRUE
-            /\ UNCHANGED <<
-                 overlayVis, overlayGen, hideGen, staleFadePending,
-                 presentedState, animationsActive, engineRunning,
-                 startInFlight
-               >> )
+            /\ ShowOverlay("infoError")
+            /\ UNCHANGED <<engineRunning, startInFlight>> )
 
 (* 10. System wake clears active/pending session and hides active overlay *)
 SystemWake ==
@@ -248,7 +243,7 @@ SystemWake ==
            /\ BeginHideOverlay
        ELSE
            /\ stopInFlight' = stopInFlight
-           /\ UNCHANGED <<overlayVis, overlayGen, hideGen, staleFadePending, presentedState, animationsActive>>
+           /\ HideIfStarting
     /\ UNCHANGED <<engineRunning, startInFlight>>
 
 (* 11. Overlay fade-out completion & auto-hide timer *)
@@ -261,7 +256,7 @@ HideFadeCompleted ==
         lifecycle, pttState, overlayGen, hideGen, staleFadePending,
         engineRunning, startInFlight, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 StaleHideFadeCompleted ==
     /\ staleFadePending
@@ -270,7 +265,7 @@ StaleHideFadeCompleted ==
         lifecycle, pttState, overlayVis, overlayGen, hideGen,
         presentedState, animationsActive, engineRunning, startInFlight,
         stopInFlight, escapeMonitorInstalled
-    >>
+       >>
 
 AutoHideFired ==
     /\ overlayVis = "visible"
@@ -279,7 +274,7 @@ AutoHideFired ==
     /\ UNCHANGED <<
         lifecycle, pttState, engineRunning, startInFlight, stopInFlight,
         escapeMonitorInstalled
-    >>
+       >>
 
 Next ==
     \/ KeyDown
@@ -327,7 +322,7 @@ RecordingVisibleInvariant ==
 NoAudioOverlapInvariant ==
     ~(startInFlight /\ stopInFlight)
 
-\* 5. Resting idle system holds no running engine or global Esc monitor
+\* 4. Resting idle system holds no running engine or global Esc monitor
 IdleResourcesReleasedInvariant ==
     (lifecycle \in RestingLifecycles /\ ~startInFlight /\ ~stopInFlight /\ pttState = "idle")
         => (~engineRunning /\ ~escapeMonitorInstalled)
