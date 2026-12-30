@@ -368,7 +368,7 @@ public enum ScreenVocabularyExtractor {
             guard !looksLikeSecretOrNoise(token) else { return true }
 
             let isNamedEntity = nameTag == .personalName || nameTag == .placeName || nameTag == .organizationName
-            let (lemmaTag, _) = tagger.tag(at: tokenRange.lowerBound, unit: .word, scheme: .lemma)
+            let lemmaTag = tagger.wordTag(atUTF16Offset: tokenRange.lowerBound.utf16Offset(in: sanitizedText), scheme: .lemma)
             let lemma = lemmaTag?.rawValue
             let isSentenceStart = sentenceStartOffsets.contains(tokenRange.lowerBound)
 

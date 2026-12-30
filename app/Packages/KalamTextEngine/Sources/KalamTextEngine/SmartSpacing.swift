@@ -311,7 +311,7 @@ public enum SmartSpacing {
         guard !afterWindow.isEmpty else { return (text, nil) }
 
         let joined = beforeWindow + " " + afterWindow
-        let targetIndex = joined.index(joined.startIndex, offsetBy: beforeWindow.count + 1)
+        let targetOffset = beforeWindow.utf16.count + 1
 
         let tagger = sharedTagger ?? {
             let created = NLTagger(tagSchemes: [.lemma, .nameType, .nameTypeOrLexicalClass])
@@ -321,12 +321,12 @@ public enum SmartSpacing {
         tagger.string = joined
         tagger.setLanguage(.english, range: joined.startIndex..<joined.endIndex)
 
-        let (nameTag, _) = tagger.tag(at: targetIndex, unit: .word, scheme: .nameType)
+        let nameTag = tagger.wordTag(atUTF16Offset: targetOffset, scheme: .nameType)
         if nameTag == .personalName || nameTag == .organizationName || nameTag == .placeName {
             return (text, nil)
         }
 
-        let (lemmaTag, _) = tagger.tag(at: targetIndex, unit: .word, scheme: .lemma)
+        let lemmaTag = tagger.wordTag(atUTF16Offset: targetOffset, scheme: .lemma)
         guard let lemma = lemmaTag?.rawValue, let lemmaFirst = lemma.first, lemmaFirst.isLowercase else {
             return (text, nil)
         }

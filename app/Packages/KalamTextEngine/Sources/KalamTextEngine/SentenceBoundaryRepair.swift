@@ -82,9 +82,8 @@ struct SentenceBoundaryRepair {
         func tag(_ capture: Int) -> NLTag? {
             var word = match.range(at: capture)
             word.location -= match.range.location
-            guard let range = Range(word, in: fragment) else { return nil }
-            let (tag, token) = tagger.tag(at: range.lowerBound, unit: .word, scheme: .nameTypeOrLexicalClass)
-            return token == range ? tag : nil
+            guard Range(word, in: fragment) != nil else { return nil }
+            return tagger.wordTag(atUTF16Offset: word.location, scheme: .nameTypeOrLexicalClass, matching: word)
         }
         guard tag(1) == .verb else { return false }
         switch tag(2) {
@@ -242,7 +241,7 @@ struct SentenceBoundaryRepair {
                 taggerBoundToText = true
             }
 
-            let (prevTag, _) = tagger.tag(at: prevSwiftRange.lowerBound, unit: .word, scheme: .nameTypeOrLexicalClass)
+            let prevTag = tagger.wordTag(atUTF16Offset: prevRange.location, scheme: .nameTypeOrLexicalClass)
             let classMatches: Bool
             if prevLower == "to" {
                 // Leave infinitive "to." (tagged .particle) to the dedicated infinitive pass.
@@ -257,7 +256,7 @@ struct SentenceBoundaryRepair {
             guard classMatches else { continue }
 
             if prevLower == "to" {
-                let (nextTag, _) = tagger.tag(at: nextSwiftRange.lowerBound, unit: .word, scheme: .nameTypeOrLexicalClass)
+                let nextTag = tagger.wordTag(atUTF16Offset: nextRange.location, scheme: .nameTypeOrLexicalClass)
                 if nextTag == .verb { continue }
             }
 

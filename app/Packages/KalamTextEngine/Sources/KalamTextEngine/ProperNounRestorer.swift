@@ -48,7 +48,7 @@ public enum ProperNounRestorer {
 
         let hasBlockedSpans = !protectedSpans.isEmpty && protectedSpans.contains { blockedKinds.contains($0.kind) }
         var replacements: [(nsRange: NSRange, capitalized: String)] = []
-        var nonAllowlistCandidates: [(range: Range<String.Index>, nsRange: NSRange, word: String)] = []
+        var nonAllowlistCandidates: [(nsRange: NSRange, word: String)] = []
 
         // Lightweight direct word-span scan avoids NLTokenizer allocation per call.
         var cursor = text.startIndex
@@ -87,7 +87,7 @@ public enum ProperNounRestorer {
             if unambiguousProperNouns.contains(word) {
                 replacements.append((nsRange, capitalizeFirst(word)))
             } else if word.count >= 3 {
-                nonAllowlistCandidates.append((range, nsRange, word))
+                nonAllowlistCandidates.append((nsRange, word))
             }
         }
 
@@ -101,7 +101,7 @@ public enum ProperNounRestorer {
             sharedTagger.setLanguage(.english, range: text.startIndex..<text.endIndex)
 
             let placeCandidates = nonAllowlistCandidates.filter { candidate in
-                let (lemmaTag, _) = sharedTagger.tag(at: candidate.range.lowerBound, unit: .word, scheme: .lemma)
+                let lemmaTag = sharedTagger.wordTag(atUTF16Offset: candidate.nsRange.location, scheme: .lemma)
                 guard let lemma = lemmaTag?.rawValue,
                       let first = lemma.first,
                       first.isUppercase,
@@ -116,7 +116,7 @@ public enum ProperNounRestorer {
             var workingText = text
             while acceptedAnyInPass && !pending.isEmpty {
                 acceptedAnyInPass = false
-                var stillPending: [(range: Range<String.Index>, nsRange: NSRange, word: String)] = []
+                var stillPending: [(nsRange: NSRange, word: String)] = []
                 var newlyAccepted: [(nsRange: NSRange, capitalized: String)] = []
                 for candidate in pending {
                     if let currentRange = Range(candidate.nsRange, in: workingText),
@@ -192,8 +192,7 @@ public enum ProperNounRestorer {
 
         tagger.string = window
         tagger.setLanguage(.english, range: window.startIndex..<window.endIndex)
-        let targetIndex = window.index(window.startIndex, offsetBy: prefix.count)
-        let (nameTag, _) = tagger.tag(at: targetIndex, unit: .word, scheme: .nameType)
+        let nameTag = tagger.wordTag(atUTF16Offset: prefix.utf16.count, scheme: .nameType)
         return nameTag == .placeName
     }
 

@@ -258,7 +258,7 @@ public enum HexRepunctuationPreparer {
         shared = tagger
         tagger.string = probe
         guard let wordRange = probe.range(of: word) else { return false }
-        let (tag, _) = tagger.tag(at: wordRange.lowerBound, unit: .word, scheme: .nameType)
+        let tag = tagger.wordTag(atUTF16Offset: wordRange.lowerBound.utf16Offset(in: probe), scheme: .nameType)
         guard let tag else { return false }
         return tag == .personalName || tag == .placeName || tag == .organizationName
     }
