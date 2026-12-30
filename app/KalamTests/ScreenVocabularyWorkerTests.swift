@@ -347,6 +347,7 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
     @MainActor
     func testSlowBackendRunsOffMainWithoutStallingRunLoop() async {
         let ranOffMain = LockedState(true)
+        let mainResponded = LockedState(false)
         let appToken = makeAppElement()
         var backend = ScreenVocabularyWorker.Backend.testingStub()
         backend.isProcessTrusted = {
@@ -357,7 +358,10 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         backend.secureInputOwnerPID = { nil }
         backend.makeAppElement = { _ in
             if Thread.isMainThread { ranOffMain.withLock { $0 = false } }
-            Thread.sleep(forTimeInterval: 0.25)
+            let reply = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async { reply.signal() }
+            let responsive = reply.wait(timeout: .now() + 5) == .success
+            mainResponded.withLock { $0 = responsive }
             return appToken
         }
         backend.focusedElement = { _ in nil }
@@ -369,31 +373,13 @@ final class ScreenVocabularyWorkerTests: XCTestCase {
         backend.elementParent = { _ in nil }
 
         let worker = ScreenVocabularyWorker(backend: backend)
-        var ticks = 0
-        var lastTick = CFAbsoluteTimeGetCurrent()
-        var maxGapMs = 0.0
-        var active = true
-        let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
-            guard active else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            maxGapMs = max(maxGapMs, (now - lastTick) * 1000.0)
-            lastTick = now
-            ticks += 1
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        defer {
-            active = false
-            timer.invalidate()
-        }
-
         _ = await worker.capture(
             appSnapshot: AccessibilityAppSnapshot(pid: getpid(), localizedName: "SlowApp"),
             generation: 9
         )
 
         XCTAssertTrue(ranOffMain.withLock { $0 })
-        XCTAssertGreaterThanOrEqual(ticks, 10)
-        XCTAssertLessThan(maxGapMs, 100.0, "Main thread stalled for \(maxGapMs) ms")
+        XCTAssertTrue(mainResponded.withLock { $0 }, "Main queue must progress while AX is waiting")
     }
 
     func testWindowFallbacksResolveWhenFocusedWindowIsNil() async {

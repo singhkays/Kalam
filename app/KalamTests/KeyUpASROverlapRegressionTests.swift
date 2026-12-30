@@ -7,9 +7,8 @@ import XCTest
 /// Deterministic headless regression tests for click-gated key-up ASR overlap
 /// and non-destructive speculative candidate parking.
 ///
-/// Uses only public/internal `SpeculativeASRPolicy`, `SpeculativeASRSession`,
-/// and `DictationRuntime` APIs that also exist on `origin/main`, so revert-to-fail
-/// verification can run directly against a reverted `SpeculativeASR.swift`.
+/// Feed synthetic post-roll after the key-up snapshot and before polling.
+/// A slow main queue must not silently drop fixture samples.
 @MainActor
 final class KeyUpASROverlapRegressionTests: XCTestCase {
 
@@ -749,27 +748,22 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         )
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.001, seconds: 0.12)))
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.35, seconds: 0.55)))
+        let armDeadline = ContinuousClock.now + .seconds(3)
+        while !runtime.recordingWatcherArmedForTesting, .now < armDeadline { await Task.yield() }
+        XCTAssertTrue(runtime.recordingWatcherArmedForTesting)
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.001, seconds: 0.10)))
-        try await Task.sleep(for: .milliseconds(80)) // let mid-hold speculative decode trigger
-
-        // Release so watchPostRoll inspects the clean key-up ring first, then stream a
-        // genuine low-level trailing word (-32 dBFS, 120 ms) during post-roll before drain settles.
-        let postRollFeeder = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(5))
-            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.035, seconds: 0.040)))
-            try? await Task.sleep(for: .milliseconds(10))
-            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.035, seconds: 0.080)))
-            for _ in 0..<25 {
-                try? await Task.sleep(for: .milliseconds(10))
-                if Task.isCancelled { return }
-                runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.015)))
-            }
-        }
-        defer { postRollFeeder.cancel() }
-
-        let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        let deadline = ContinuousClock.now + .seconds(3)
+        while decodeSampleCounts.withLock({ $0.isEmpty }), .now < deadline { await Task.yield() }
+        XCTAssertFalse(decodeSampleCounts.withLock { $0.isEmpty })
+        let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(postRoll: {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !runtime.keyUpInspectedForTesting, .now < deadline { await Task.yield() }
+            XCTAssertTrue(runtime.keyUpInspectedForTesting)
+            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.035, seconds: 0.120)))
+            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.120)))
+        }))
         await work.value
-        postRollFeeder.cancel()
+        XCTAssertGreaterThan(decodeSampleCounts.withLock { $0.last ?? 0 }, 14_500)
 
         XCTAssertEqual(pasted, ["ship it not today"], "Soft trailing negation after key-up must reject speculative hit and decode full buffer")
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.speculative, .miss)
@@ -996,23 +990,19 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.35, seconds: 0.55)))
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.001, seconds: 0.045)))
 
-        let feeder = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(10))
-            // Mechanical key-up click at +10 ms during post-roll (after t=0 overlap already launched)
+        @MainActor func waitForOverlap() async {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while asrCalls.withLock({ $0 == 0 }), .now < deadline { await Task.yield() }
+            XCTAssertEqual(asrCalls.withLock { $0 }, 1, "Overlap must start before feeding the tail")
+        }
+        let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(postRoll: {
+            await waitForOverlap()
             runtime.feedSyntheticBufferForTesting(self.makeBuffer(from:
                 self.mechanicalKeyUpClick(peak: 0.038, durationMs: 10, decayTauMs: 2.0, floorAmplitude: 0.001)
             ))
-            for _ in 0..<25 {
-                try? await Task.sleep(for: .milliseconds(10))
-                if Task.isCancelled { return }
-                runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.015)))
-            }
-        }
-        defer { feeder.cancel() }
-
-        let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.120)))
+        }))
         await work.value
-        feeder.cancel()
 
         let metrics = try XCTUnwrap(runtime.lastInteractionStageMetrics)
         XCTAssertEqual(pasted, ["schedule the meeting tomorrow"])
@@ -1034,18 +1024,11 @@ final class KeyUpASROverlapRegressionTests: XCTestCase {
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.35, seconds: 0.55)))
         runtime.feedSyntheticBufferForTesting(makeBuffer(from: sine(amplitude: 0.001, seconds: 0.012)))
 
-        let cleanFeeder = Task { @MainActor in
-            for _ in 0..<25 {
-                try? await Task.sleep(for: .milliseconds(10))
-                if Task.isCancelled { return }
-                runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.015)))
-            }
-        }
-        defer { cleanFeeder.cancel() }
-
-        let cleanWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        let cleanWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting(postRoll: {
+            await waitForOverlap()
+            runtime.feedSyntheticBufferForTesting(self.makeBuffer(from: self.sine(amplitude: 0.001, seconds: 0.120)))
+        }))
         await cleanWork.value
-        cleanFeeder.cancel()
 
         let cleanMetrics = try XCTUnwrap(runtime.lastInteractionStageMetrics)
         XCTAssertEqual(pasted, ["schedule the meeting tomorrow"])

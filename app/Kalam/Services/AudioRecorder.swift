@@ -2373,6 +2373,13 @@ final class AudioRecorder: @unchecked Sendable {
             if KalamDiagnosticFlags.verboseAudio { logger.debug("PostRoll fixed start minMs=\(config.minMs, privacy: .public) maxMs=\(config.maxMs, privacy: .public) pollMs=\(config.pollIntervalMs, privacy: .public) requiredSilentPolls=\(config.requiredSilentPolls, privacy: .public)") }
         }
 
+        #if DEBUG
+        let feed = syntheticPostRoll.withLock { slot in
+            defer { slot = nil }
+            return slot
+        }
+        await feed?()
+        #endif
         let maxMs = snrContext.map {
             PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
         } ?? config.maxMs
@@ -2548,6 +2555,8 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     #if DEBUG
+    let syntheticPostRoll = OSAllocatedUnfairLock<(@MainActor @Sendable () async -> Void)?>(initialState: nil)
+
     var hasBufferedAudioForTesting: Bool {
         exchange.hasBufferedAudioForTesting
     }
