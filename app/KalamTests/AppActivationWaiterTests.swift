@@ -552,9 +552,14 @@ final class AppActivationWaiterTests: XCTestCase {
         let targetPID: pid_t = 42
         let activationDelay = Duration.milliseconds(2)
 
-        // Event-driven wakeup latency
+        // Keep the activation request pending so only the notification can win.
         let harness = Harness(frontmostPID: 100)
         harness.timeout = .seconds(1)
+        let (reply, completion) = AsyncStream<Bool>.makeStream()
+        harness.activateResult = { _ in
+            var iterator = reply.makeAsyncIterator()
+            return await iterator.next() ?? false
+        }
         let waiter = harness.makeWaiter()
         let destination = PasteService.Destination(pid: targetPID, name: "Editor", isAlive: { true })
 
@@ -563,31 +568,31 @@ final class AppActivationWaiterTests: XCTestCase {
             await waiter.bringToFront(destination)
         }
         await harness.waitUntilArmed()
-        try? await Task.sleep(for: activationDelay)
+        // Charge exactly 2 ms for the simulated app switch. A real fixture
+        // sleep can overrun the entire budget before it posts the notification.
+        harness.currentTime += activationDelay
         let notificationPostedAt = ContinuousClock.now
         harness.postActivation(pid: targetPID)
         let eventSucceeded = await eventTask.value
-        let eventTotalElapsed = eventStarted.duration(to: .now)
-        let notifyToWakeupElapsed = notificationPostedAt.duration(to: .now)
+        let eventFinished = ContinuousClock.now
+        completion.finish()
+        let eventTotalElapsed = eventStarted.duration(to: eventFinished) + activationDelay
+        let notifyToWakeupElapsed = notificationPostedAt.duration(to: eventFinished)
 
-        // Old 50 ms polling cadence baseline (app activates at 2 ms, poller misses initial check and sleeps 50 ms)
-        var polledFrontmost: pid_t = 100
+        // Sample the same simulated switch at t=0 and after each real poll.
+        // The first miss cannot race a second task changing the frontmost PID.
         let pollStarted = ContinuousClock.now
-        let pollTask = Task { @MainActor in
-            var activated = false
-            for _ in 0..<20 {
-                if polledFrontmost == targetPID {
-                    activated = true
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(50))
+        var pollElapsed = Duration.zero
+        var pollSucceeded = false
+        for _ in 0..<20 {
+            let polledFrontmost: pid_t = pollElapsed >= activationDelay ? targetPID : 100
+            if polledFrontmost == targetPID {
+                pollSucceeded = true
+                break
             }
-            return activated
+            try? await Task.sleep(for: .milliseconds(50))
+            pollElapsed = pollStarted.duration(to: .now)
         }
-        try? await Task.sleep(for: activationDelay)
-        polledFrontmost = targetPID
-        let pollSucceeded = await pollTask.value
-        let pollElapsed = pollStarted.duration(to: .now)
 
         let toMs: (Duration) -> Double = { d in
             let c = d.components
@@ -603,6 +608,8 @@ final class AppActivationWaiterTests: XCTestCase {
         )
 
         XCTAssertTrue(eventSucceeded)
+        XCTAssertEqual(harness.stats.removedCount, 1)
+        XCTAssertEqual(harness.stats.activeCount, 0)
         XCTAssertTrue(pollSucceeded)
         XCTAssertLessThan(eventTotalElapsed, .milliseconds(25), "Event-driven path took \(eventTotalElapsed)")
         XCTAssertGreaterThanOrEqual(pollElapsed, .milliseconds(45), "50 ms polling baseline took \(pollElapsed)")
