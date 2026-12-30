@@ -322,7 +322,7 @@ actor ASRService {
         fileprivate private(set) var backend: (any ASRBackend)?
         fileprivate let testTranscriber: OptionedTranscriber?
         private var loadFailed = false
-        private var waiters: [UUID: AsyncStream<RecordingLoadResult>.Continuation] = [:]
+        private var waiters: [UUID: @Sendable (RecordingLoadResult) -> Void] = [:]
 
         fileprivate init(
             selection: ASRModelSelection,
@@ -348,7 +348,7 @@ actor ASRService {
         }
 
         /// Cancellation and timeout release only the recording's waiter.
-        func waitUntilReady(timeout: Duration? = nil) async -> RecordingLoadResult {
+        func waitUntilReady(timeout: Duration? = nil, clock: SessionClock = .continuous) async -> RecordingLoadResult {
             let resolvedTimeout = timeout ?? defaultWaitTimeout
             guard !Task.isCancelled else { return .cancelled }
             if isReady { return .ready }
@@ -359,7 +359,13 @@ actor ASRService {
             let (events, continuation) = AsyncStream.makeStream(
                 of: RecordingLoadResult.self, bufferingPolicy: .bufferingNewest(1)
             )
-            waiters[id] = continuation
+            // One load may serve several recordings with different deadlines.
+            // Check at completion too, in case the timeout task has not run yet.
+            let deadline = clock.now() + resolvedTimeout
+            waiters[id] = { result in
+                continuation.yield(clock.now() >= deadline ? .timedOut : result)
+                continuation.finish()
+            }
             defer {
                 waiters[id] = nil
                 continuation.finish()
@@ -372,7 +378,7 @@ actor ASRService {
                 }
                 group.addTask {
                     do {
-                        try await Task.sleep(for: resolvedTimeout)
+                        try await clock.sleepUntil(deadline)
                         return .timedOut
                     } catch {
                         return .cancelled
@@ -388,8 +394,7 @@ actor ASRService {
             self.backend = backend
             loadFailed = backend == nil
             for waiter in waiters.values {
-                waiter.yield(loadFailed ? .failed : .ready)
-                waiter.finish()
+                waiter(loadFailed ? .failed : .ready)
             }
             waiters.removeAll()
         }

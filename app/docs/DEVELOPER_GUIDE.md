@@ -342,9 +342,16 @@ for the shared load. A recording that reaches the limit is discarded instead
 of producing a partial transcript. Escape (when enabled), an interrupted
 capture, system wake, and a new dictation discard untranscribed early
 audio. Load failure and timeout also wipe the buffered audio. The shared model
-load continues when a dictation is canceled or times out.
+load continues when a dictation is canceled or times out. Each recording has
+its own monotonic deadline. The load checks that deadline on completion so a
+late timer cannot let an expired recording proceed or cancel a newer wait.
 
 ## Dictation session ownership
+
+Overlay auto-hide and the idle watchdog use the monotonic time of the presentation
+or lifecycle event. A delay before their tasks start counts toward the deadline.
+Replacing a presentation invalidates its pending hide. The watchdog still skips
+live recording and transcription work.
 
 A hotkey press creates a session and latches the PTT machine into pending start.
 The start task can promote that session once bounded microphone start succeeds.
@@ -378,9 +385,10 @@ held text if that app is unavailable or delivery fails. An unconfirmed write
 requires the user to check the editor before retrying. Held transcripts are
 strictly memory-resident and obey an explicit disposal policy
 (`SessionRecoveryPolicy.HeldTranscriptLifetime`): they expire automatically after
-5 minutes (`300 s`) of inactivity on a monotonic `ContinuousClock` (with a
-generation guard so a replaced or retried held transcript resets the timer
-without race-clearing from an earlier timer) and are cleared immediately on
+5 minutes (`300 s`) of inactivity. Parking or retry failure sets a monotonic
+deadline. Retry checks that same deadline before starting delivery, even when
+the expiry task has yet to run. A generation guard keeps an old timer from
+clearing a replacement. Held transcripts are also cleared immediately on
 screen lock (`com.apple.screenIsLocked`), system sleep, screen sleep
 (`NSWorkspace.screensDidSleepNotification`), user switching / session resignation
 (`NSWorkspace.sessionDidResignActiveNotification`), app termination, or manual

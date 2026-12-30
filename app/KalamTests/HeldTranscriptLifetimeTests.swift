@@ -1,9 +1,42 @@
 import AppKit
+import os
 import XCTest
 @testable import Kalam_test
 
 @MainActor
 final class HeldTranscriptLifetimeTests: XCTestCase {
+    func testFiveMinuteDeadlineWinsEvenIfExpiryTaskHasNotRun() throws {
+        let start = ContinuousClock.now
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let clock = SessionClock(now: { time.withLock { $0 } })
+        let vault = HeldTranscriptVault(distributed: NotificationCenter(), workspace: NotificationCenter(),
+                                        clock: clock)
+        let held = PasteService.HeldTranscript(session: UUID(), text: "fixture", destination: nil)
+        XCTAssertTrue(vault.park(held, afterSecurityEpoch: 0))
+        time.withLock { $0 = start + .seconds(300) - .nanoseconds(1) }
+        let retry = try XCTUnwrap(vault.beginDelivery())
+        vault.retryFailed(CancellationError(), attempt: retry)
+        time.withLock { $0 += .seconds(300) }
+        XCTAssertNil(vault.beginDelivery())
+        XCTAssertNil(vault.heldTranscript)
+        XCTAssertNil(vault.heldDeliveryID)
+    }
+
+    func testRetryCannotBeatAnAlreadyExpiredTimerOnTheSameActorTurn() {
+        let runtime = DictationRuntime(paster: makeFailingPaster(), heldTranscriptTimeout: .zero,
+                                       distributedNotificationCenter: NotificationCenter(),
+                                       workspaceNotificationCenter: NotificationCenter())
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "fixture", destination: destination)
+        XCTAssertTrue(runtime.hasHeldTranscript)
+        // Don't yield to the expiry task. The runtime must clear the notice
+        // and refuse to launch a delivery task in this same actor turn.
+        runtime.pasteHeldTranscript()
+        XCTAssertFalse(runtime.hasHeldTranscript)
+        XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
+        XCTAssertNil(runtime.heldDeliveryForTesting)
+    }
+
     func testLateSameSessionWarningDoesNotRestartExpiryDuringRetry() {
         let vault = HeldTranscriptVault(distributed: NotificationCenter(), workspace: NotificationCenter())
         var held = PasteService.HeldTranscript(session: UUID(), text: "held", destination: nil)
@@ -181,7 +214,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
 
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: sleepRecorder.sleep,
+            heldTranscriptClock: sleepRecorder.clock,
             distributedNotificationCenter: distributedCenter,
             workspaceNotificationCenter: workspaceCenter
         )
@@ -249,7 +282,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let workspaceCenter = NotificationCenter()
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: ControllableSleep().sleep,
+            heldTranscriptClock: ControllableSleep().clock,
             distributedNotificationCenter: distributedCenter,
             workspaceNotificationCenter: workspaceCenter
         )
@@ -302,7 +335,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let workspaceCenter = NotificationCenter()
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: ControllableSleep().sleep,
+            heldTranscriptClock: ControllableSleep().clock,
             distributedNotificationCenter: distributedCenter,
             workspaceNotificationCenter: workspaceCenter
         )
@@ -322,7 +355,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let workspaceCenter = NotificationCenter()
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: ControllableSleep().sleep,
+            heldTranscriptClock: ControllableSleep().clock,
             distributedNotificationCenter: distributedCenter,
             workspaceNotificationCenter: workspaceCenter
         )
@@ -342,7 +375,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
         let runtime = DictationRuntime(
             paster: makeRecordingPaster(posts: { posts.append($0) }),
-            heldTranscriptSleep: ControllableSleep().sleep,
+            heldTranscriptClock: ControllableSleep().clock,
             distributedNotificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter()
         )
@@ -386,7 +419,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let sleepRecorder = ControllableSleep()
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: sleepRecorder.sleep,
+            heldTranscriptClock: sleepRecorder.clock,
             distributedNotificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter()
         )
@@ -442,7 +475,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
 
         let runtime = DictationRuntime(
             paster: PasteService(strategies: strategies),
-            heldTranscriptSleep: sleepRecorder.sleep,
+            heldTranscriptClock: sleepRecorder.clock,
             distributedNotificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter()
         )
@@ -508,7 +541,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         let workspaceCenter = NotificationCenter()
         var runtime: DictationRuntime? = DictationRuntime(
             paster: makeFailingPaster(),
-            heldTranscriptSleep: ControllableSleep().sleep,
+            heldTranscriptClock: ControllableSleep().clock,
             distributedNotificationCenter: distributedCenter,
             workspaceNotificationCenter: workspaceCenter
         )
@@ -683,7 +716,13 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         private let lock = NSLock()
         private var queued: [Waiter] = []
 
-        var sleep: @Sendable (Duration) async throws -> Void {
+        var clock: SessionClock {
+            let origin = ContinuousClock.now
+            let sleep = self.sleep
+            return SessionClock(now: { origin }, sleepUntil: { try await sleep(origin.duration(to: $0)) })
+        }
+
+        private var sleep: @Sendable (Duration) async throws -> Void {
             { [weak self] duration in
                 let waiter = Waiter(duration: duration)
                 try await withTaskCancellationHandler {
