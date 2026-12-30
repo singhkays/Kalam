@@ -57,7 +57,7 @@ def verify_dmg(image, tag):
                 raise ValueError("Missing hardened runtime")
             raw = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", app])
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-            subprocess.run(["lipo", "-verify_arch", "arm64", app / "Contents/MacOS/Kalam"], check=True)
+            subprocess.run(["lipo", app / "Contents/MacOS/Kalam", "-verify_arch", "arm64"], check=True)
             tag = tag or "v" + info["CFBundleShortVersionString"]
             verify_metadata(info, plistlib.loads(raw), tag)
             print(f"Verified Kalam {tag} build {info['CFBundleVersion']}")
