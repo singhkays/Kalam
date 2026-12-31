@@ -311,18 +311,36 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
     func testInactivityTimeoutWithRealContinuousClockClearsHeldTextQuickly() async throws {
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
+            overlay: DictationOverlayController(frontmostAppSnapshotProvider: { nil }),
             heldTranscriptTimeout: .milliseconds(40),
             distributedNotificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter()
         )
+        defer { runtime.terminate() }
+        runtime.overlay.prewarm()
+        let ui = RecordingRuntimeUI()
+        runtime.ui = ui
         let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
         _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Ephemeral text", destination: destination)
         XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
 
-        let cleared = await waitUntil(timeoutSeconds: 0.3) {
-            runtime.heldTranscriptForTesting == nil
+        // Measure the clear notification itself. A delayed poll can observe an
+        // empty vault after the deadline even if the expiry was too late.
+        var clearedAt: ContinuousClock.Instant?
+        defer { ui.onHeldTranscriptStateChanged = nil }
+        ui.onHeldTranscriptStateChanged = { [weak runtime] in
+            if runtime?.heldTranscriptForTesting == nil, clearedAt == nil {
+                clearedAt = .now
+            }
         }
-        XCTAssertTrue(cleared, "Real ContinuousClock inactivity timeout must expire held transcript")
+        let started = ContinuousClock.now
+        let limit = Duration.milliseconds(300)
+        try await waitUntil(timeout: limit) { clearedAt != nil }
+        let elapsed = started.duration(to: clearedAt ?? .now)
+        XCTAssertNotNil(clearedAt, "No expiry notification after \(elapsed)")
+        XCTAssertLessThanOrEqual(elapsed, limit, "Held text expired late")
+        XCTAssertNil(runtime.heldTranscriptForTesting)
         XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
     }
 
@@ -676,15 +694,6 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
             return true
         }
         return PasteService(strategies: strategies)
-    }
-
-    private func waitUntil(timeoutSeconds: TimeInterval, condition: @escaping @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        return condition()
     }
 
     private final class RecordingRuntimeUI: DictationRuntimeUI {
