@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import SwiftUI
 import XCTest
 @preconcurrency import FluidAudio
 @testable import Kalam_test
@@ -62,6 +64,8 @@ final class RealModelSmokeTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["KALAM_SWITCH_REPLAY"] == "1" else {
             throw XCTSkip("Set TEST_RUNNER_KALAM_SWITCH_REPLAY=1 to exercise repeated model changes.")
         }
+        XCTAssertEqual(NSApp.activationPolicy(), .prohibited, "The replay host must not activate Kalam")
+        XCTAssertFalse(NSApp.windows.contains { $0.contentViewController is NSHostingController<OnboardingDeckView> })
         do {
             try Self.requireModel(.ultra)
             try await checkBackupTranscripts(for: [.v2, .ultra, .v2, .ultra])
@@ -92,7 +96,9 @@ final class RealModelSmokeTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "internal.latency.speculativeAsrEnabled")
         let service = ASRService(integrityVerifier: ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
-        let runtime = DictationRuntime(asr: service, selectedASRModel: { selection }, defaults: defaults)
+        let runtime = DictationRuntime(
+            asr: service, selectedASRModel: { selection }, overlay: .offlineReplay(), defaults: defaults
+        )
         defer { runtime.terminate() }
         var baselines = [ASRModelVersion: String]()
         for version in versions {
@@ -165,6 +171,8 @@ final class RealModelSmokeTests: XCTestCase {
             if failover { XCTAssertEqual(runtime.lastInteractionStageMetrics?.postRollExit, .quietSettled) }
             let held = try XCTUnwrap(runtime.heldTranscriptForTesting)
             XCTAssertEqual(held.session, session)
+            XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
+            XCTAssertNil(runtime.overlay.windowFrameForTesting)
             XCTAssertNil(runtime.earlyPCMForTesting)
             XCTAssertNil(runtime.overlayWatchdogForTesting)
             XCTAssertNil(runtime.heldDeliveryForTesting)

@@ -2,8 +2,60 @@ import AVFoundation
 import XCTest
 @testable import Kalam_test
 
+extension DictationOverlayController {
+    // Long-running XCTest replays do not drain AppKit events like the app.
+    // Exercise the real presentation state without sending window transactions.
+    static func offlineReplay() -> DictationOverlayController {
+        DictationOverlayController(
+            screensProvider: { [] }, mainScreenProvider: { nil }, frontmostAppSnapshotProvider: { nil }
+        )
+    }
+}
+
 @MainActor
 final class RecordingFeedbackTests: XCTestCase {
+    func testOfflineReplayPublishesHeldStateWithoutCreatingAWindow() {
+        let overlay = DictationOverlayController.offlineReplay()
+        defer { overlay.hide() }
+        overlay.prewarm()
+        XCTAssertNil(overlay.windowFrameForTesting)
+        for _ in 0..<3 {
+            overlay.showTranscribing()
+            XCTAssertEqual(overlay.presentationStateForTesting.presentation.canonicalState, .transcribing)
+            overlay.showHeldTranscript(message: "Ready")
+            XCTAssertTrue(overlay.isShowingHeldTranscriptForTesting)
+            XCTAssertEqual(overlay.presentationStateForTesting.presentation.message, "Ready")
+            XCTAssertNil(overlay.windowFrameForTesting)
+            XCTAssertNil(overlay.placementTaskForTesting)
+            overlay.hide()
+            XCTAssertFalse(overlay.isShowingHeldTranscriptForTesting)
+            XCTAssertFalse(overlay.presentationStateForTesting.isVisible)
+        }
+    }
+
+    func testOverlayFollowsDisplayAvailabilityBetweenTransitions() {
+        let frame = CGRect(x: 0, y: 0, width: 1_440, height: 900)
+        let screen = DictationOverlayController.PlacementScreen(id: "screen", frame: frame, visibleFrame: frame)
+        var screens: [DictationOverlayController.PlacementScreen] = []
+        let overlay = DictationOverlayController(
+            screensProvider: { screens }, mainScreenProvider: { screens.first }, frontmostAppSnapshotProvider: { nil }
+        )
+        defer { overlay.hide() }
+        overlay.showTranscribing()
+        XCTAssertNil(overlay.windowFrameForTesting)
+        screens = [screen]
+        overlay.showHeldTranscript(message: "Ready")
+        XCTAssertTrue(overlay.isWindowVisibleForTesting)
+        XCTAssertTrue(overlay.isShowingHeldTranscriptForTesting)
+        screens = []
+        overlay.showTranscribing()
+        XCTAssertFalse(overlay.isWindowVisibleForTesting)
+        XCTAssertEqual(overlay.presentationStateForTesting.presentation.canonicalState, .transcribing)
+        screens = [screen]
+        overlay.showHeldTranscript(message: "Ready")
+        XCTAssertTrue(overlay.isWindowVisibleForTesting)
+    }
+
     func testToggleAcknowledgedBeforeAnyAsyncStartupWork() {
         let overlay = DictationOverlayController()
         let runtime = DictationRuntime(overlay: overlay)
