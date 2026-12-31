@@ -324,6 +324,12 @@ corrupt data or the user clears it. Version and chunking edits write their
 own keys. A scan or folder picker may update the selection only while the
 original bookmark and version still match.
 
+Before renewing a stale bookmark that contains a volume UUID, Kalam checks
+that the resolved folder is still on that volume. If the volume differs or
+cannot be identified, Kalam keeps the original bookmark and withholds the
+URL until the drive returns. This protects against an empty folder recreated
+at the old mount point after an eject.
+
 ASR uses local trust on first import, optionally checked against a sidecar.
 Hex uses an embedded source manifest, verifies the JSON bytes it decodes
 and checks the compiled cache against a local digest before reuse. A missing
