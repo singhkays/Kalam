@@ -1043,7 +1043,11 @@ To check repeated model changes, run
 This requires V2, Ultra and the fixture. The same runtime switches from V2 to
 Ultra twice, comparing complete primary and backup results after every load.
 It checks that no inference is queued and that the previous recording's audio
-and watchdog have been released. Text stays in memory.
+and watchdog have been released. Text stays in memory. Offline backup and
+switch replays supply an empty display list. They check the held message
+state without creating an AppKit window. Even a hidden window can accumulate
+events during a long XCTest run and distort memory measurements. The overlay
+tests cover rendering when a display is available or returns.
 
 Exit 0 requires a successful build and at least one passing smoke case with no failed cases. Exit 1 covers build, host and test failures, including failures after a pass. Exit 2 means the build succeeded but no smoke case ran. Check the skip count for missing versions. The runner reports case outcomes without printing transcripts. Run `python3 -B scripts/test-parakeet-smoke.py` to check reporting without loading models.
 

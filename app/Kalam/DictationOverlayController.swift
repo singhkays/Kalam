@@ -145,10 +145,10 @@ final class DictationOverlayController {
     /// Builds the overlay window once at launch so the first recording start
     /// never pays window construction. The window stays unordered (invisible).
     func prewarm() {
-        guard !isOverlayActive else { return }
+        guard !isOverlayActive, let screen = fallbackScreen() else { return }
         ensureWindow()
         // Prewarm has no destination. Resolve focus when the first session starts.
-        if let screen = fallbackScreen() { positionWindow(on: screen) }
+        positionWindow(on: screen)
         placementScreen = nil
         window?.alphaValue = 0.0
     }
@@ -304,7 +304,6 @@ final class DictationOverlayController {
             isPresentingHeldTranscript = false
         }
         if !continuesStart { cancelPlacement() }
-        ensureWindow()
         let showsWaveform = isRecordingState(state)
         // K-48: whisper shrinks listening+transcribing to the pill; everything else keeps the deck.
         let compact = usesCompactSurface(for: state)
@@ -333,19 +332,19 @@ final class DictationOverlayController {
                 }
             }
         }
-        if validatedPlacementScreen() == nil {
-            placementScreen = fallbackScreen()
-            if placementTask == nil { schedulePlacementResolution() }
-        }
-        if let screen = validatedPlacementScreen() ?? fallbackScreen() {
+        // Keep publishing state and scheduling deadlines even without a display.
+        let previousScreen = validatedPlacementScreen()
+        let screen = previousScreen ?? fallbackScreen()
+        placementScreen = screen
+        if let screen {
+            ensureWindow()
+            if previousScreen == nil, placementTask == nil { schedulePlacementResolution() }
             positionWindow(on: screen)
+        } else {
+            cancelPlacement()
+            window?.orderOut(nil)
         }
-        guard let w = window else { return }
         let presentedAt = clock.now()
-        // overlay action buttons unclickable: the overlay is click-through EXCEPT while an actionable state
-        // (held-transcript "Paste", error "Open") is presented — with
-        // ignoresMouseEvents stuck on, those buttons can never be clicked.
-        w.ignoresMouseEvents = (presentation.primaryAction == nil && presentation.secondaryAction == nil)
         presentationState.publish(
             presentation: presentation,
             session: IndicatorPresentationState.Session(
@@ -353,24 +352,8 @@ final class DictationOverlayController {
                 reduceMotion: sessionReduceMotion
             )
         )
-        // Telemetry (DEBUG, Xcode console): confirms the transition reached the
-        // SwiftUI surfaces. The ring/glow law is the published state's: ringPeriod
-        // is non-nil only for transcribing; listening/pausing/held/blocked
-        // carry no ring and no glow in ANY style (owner ruling 2026-09-09).
-        let canonical = presentation.canonicalState
-        let ringOn = IndicatorTokens.ringPeriod(style: sessionStyle, canonicalState: canonical) != nil
-        let glowOn = IndicatorTokens.ringGlowVisible(style: sessionStyle, canonicalState: canonical)
-        indicatorDiag.debug("SwiftUI indicator presented style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public) ring=\(ringOn, privacy: .public) glow=\(glowOn, privacy: .public)")
-        // Show starting and recording states immediately with zero fade-in.
-        let instant = presentation.isStarting || showsWaveform
-        w.alphaValue = instant ? 1 : 0
-        w.orderFrontRegardless()
-        // Log geometry at INFO for local troubleshooting of a stuck overlay.
-        let f = w.frame
-        indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = instant ? 0 : fadeDuration
-            w.animator().alphaValue = 1.0
+        if screen != nil, let window {
+            showWindow(window, presentation: presentation, showsWaveform: showsWaveform)
         }
         if let autoHideAfter {
             let deadline = presentedAt + minStateDwell + .secondsInterval(autoHideAfter)
@@ -389,6 +372,32 @@ final class DictationOverlayController {
             stopWaveformUpdates()
             stopTimerUpdates()
             presentationState.waveform.reset()
+        }
+    }
+
+    private func showWindow(
+        _ w: NSWindow, presentation: IndicatorPresentationState.Presentation, showsWaveform: Bool
+    ) {
+        // Only actionable states such as Paste or Open should intercept clicks.
+        w.ignoresMouseEvents = presentation.primaryAction == nil && presentation.secondaryAction == nil
+        // Telemetry (DEBUG, Xcode console): confirms the transition reached the
+        // SwiftUI surfaces. The ring/glow law is the published state's: ringPeriod
+        // is non-nil only for transcribing; listening/pausing/held/blocked
+        // carry no ring and no glow in ANY style (owner ruling 2026-09-09).
+        let canonical = presentation.canonicalState
+        let ringOn = IndicatorTokens.ringPeriod(style: sessionStyle, canonicalState: canonical) != nil
+        let glowOn = IndicatorTokens.ringGlowVisible(style: sessionStyle, canonicalState: canonical)
+        indicatorDiag.debug("SwiftUI indicator presented style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public) ring=\(ringOn, privacy: .public) glow=\(glowOn, privacy: .public)")
+        // Show starting and recording states immediately with zero fade-in.
+        let instant = presentation.isStarting || showsWaveform
+        w.alphaValue = instant ? 1 : 0
+        w.orderFrontRegardless()
+        // Log geometry at INFO for local troubleshooting of a stuck overlay.
+        let f = w.frame
+        indicatorDiag.info("Indicator visible frameX=\(Int(f.origin.x), privacy: .public) frameY=\(Int(f.origin.y), privacy: .public) frameW=\(Int(f.size.width), privacy: .public) frameH=\(Int(f.size.height), privacy: .public) alpha=\(w.alphaValue, privacy: .public) isVisible=\(w.isVisible, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public) style=\(self.sessionStyle.rawValue, privacy: .public) state=\(String(describing: canonical), privacy: .public)")
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = instant ? 0 : fadeDuration
+            w.animator().alphaValue = 1.0
         }
     }
 
