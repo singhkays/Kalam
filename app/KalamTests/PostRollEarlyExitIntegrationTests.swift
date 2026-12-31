@@ -1,10 +1,25 @@
+import AppKit
 import XCTest
 import AVFoundation
 @testable import Kalam_test
 
+// Direct recorder tests bypass the activity held by DictationRuntime.
+@MainActor
+func beginAudioTimingTest() -> AppNapActivityGuard {
+    if ProcessInfo.processInfo.environment["KALAM_AUDIO_TIMING"] == "1" {
+        XCTAssertEqual(NSApp.activationPolicy(), .prohibited, "Expected an isolated audio test host")
+    }
+    let activity = AppNapActivityGuard()
+    activity.sync(active: true, keepAlwaysAwake: false)
+    return activity
+}
+
 final class PostRollEarlyExitIntegrationTests: XCTestCase {
     @MainActor
     func testStalledBackupStopsAtRelativeCapAndKeepsOriginalWorkerEntry() async throws {
+        let activity = beginAudioTimingTest()
+        defer { activity.endIfNeeded() }
+
         let recorder = AudioRecorder()
         recorder.beginCollectingForTesting()
         recorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
@@ -22,13 +37,14 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         )
         let pcm = await backup.finish(config: config, segmentMs: 500, trace: trace)
         defer { pcm?.discard() }
-        let elapsed = start.duration(to: .now)
+        let received = ContinuousClock.now
+        let elapsed = start.duration(to: received)
         XCTAssertGreaterThan(pcm?.count ?? 0, 0)
         XCTAssertEqual(recorder.lastPostRollDiagnostics.exitReason, .relativeCap)
         XCTAssertNil(trace.marks.fresh)
         XCTAssertEqual(trace.fields(received: .now).queueUs, 2_000)
         XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
-        XCTAssertLessThan(elapsed, .milliseconds(750))
+        XCTAssertLessThan(elapsed, .milliseconds(750), "\(trace.fields(received: received)), \(trace.contentionFields())")
     }
 
     @MainActor
@@ -61,6 +77,47 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    private func feed(
+        _ recorder: AudioRecorder, seconds: Double, amplitude: Float,
+        count: Int, every interval: Duration, delay: Duration = .zero
+    ) -> Task<Void, Never> {
+        let frame = buffer(seconds: seconds, amplitude: amplitude)
+        let task = Task { @MainActor in
+            do {
+                if delay > .zero { try await Task.sleep(for: delay) }
+                for _ in 0..<count {
+                    try Task.checkCancellation()
+                    recorder.process(buffer: frame)
+                    try await Task.sleep(for: interval)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                XCTFail("Unexpected feeder error")
+            }
+        }
+        addTeardownBlock {
+            task.cancel()
+            await task.value
+        }
+        return task
+    }
+
+    @MainActor
+    func testCancelledFeederDoesNotFloodTheNextRecording() async {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        let feeder = feed(recorder, seconds: 0.03, amplitude: 0, count: 400, every: .milliseconds(8))
+        // Both run on MainActor. Cancel before the first suspension and start
+        // a new generation before giving the stale producer a turn.
+        feeder.cancel()
+        recorder.beginCollectingForTesting()
+        await feeder.value
+        XCTAssertEqual(recorder.publishedCallbackCount(), 0)
+        recorder.discardBufferedCapture()
+    }
+
+    @MainActor
     func testSilentTailFinishesBeforeTheOldFixedSleepWould() async throws {
         let recorder = AudioRecorder()
         recorder.beginCollectingForTesting()
@@ -72,12 +129,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         // synthetic buffer (a lone follow-up buffer can be swallowed by
         // AVAudioConverter inter-buffer priming, which never happens on a
         // live stream).
-        let feeder = Task { [weak recorder] in
-            for _ in 0..<400 {
-                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
-        }
+        let feeder = feed(recorder, seconds: 0.03, amplitude: 0, count: 400, every: .milliseconds(8))
         defer { feeder.cancel() }
         // Give the feeder enough beats for the ring's 960-sample tail to be
         // genuinely zeros: AVAudioConverter batches small inputs and can
@@ -120,12 +172,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         let generation = recorder.captureGeneration
 
         // Keep the tail loud for longer than the ceiling.
-        let feeder = Task { [weak recorder] in
-            for _ in 0..<40 {
-                recorder?.process(buffer: buffer(seconds: 0.06, amplitude: 0.4))
-                try? await Task.sleep(nanoseconds: 30_000_000)
-            }
-        }
+        let feeder = feed(recorder, seconds: 0.06, amplitude: 0.4, count: 40, every: .milliseconds(30))
         defer { feeder.cancel() }
 
         let config = PostRollDecision.Config(minMs: 40, maxMs: 150)
@@ -168,12 +215,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
         XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(expectedGeneration: generation), 12)
 
-        let feeder = Task { [weak recorder] in
-            for _ in 0..<200 {
-                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
-        }
+        let feeder = feed(recorder, seconds: 0.03, amplitude: 0.0, count: 200, every: .milliseconds(8))
         defer { feeder.cancel() }
 
         let config = PostRollDecision.Config(
@@ -209,14 +251,10 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
         XCTAssertGreaterThanOrEqual(recorder.estimateRoomSNR(expectedGeneration: generation), 12)
 
-        let feeder = Task { [weak recorder] in
-            // Let stopWithEarlyExit sample the active-speech key-up ring before post-key-up silence arrives.
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            for _ in 0..<200 {
-                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
-        }
+        // Sample the active speech at key-up before feeding silence.
+        let feeder = feed(
+            recorder, seconds: 0.03, amplitude: 0.0, count: 200, every: .milliseconds(8), delay: .milliseconds(20)
+        )
         defer { feeder.cancel() }
 
         let config = PostRollDecision.Config(
@@ -269,7 +307,6 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
                     try? await Task.sleep(nanoseconds: 8_000_000)
                 }
             }
-            defer { feeder.cancel() }
 
             let config = PostRollDecision.Config(
                 minMs: 60,
@@ -282,8 +319,11 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
                 config: config,
                 segmentEstimateMs: 2000
             )
+            let elapsedMs = start.duration(to: .now).millisecondsDouble
+            feeder.cancel()
+            await feeder.value
             return (
-                elapsedMs: start.duration(to: .now).millisecondsDouble,
+                elapsedMs: elapsedMs,
                 diagnostics: recorder.lastPostRollDiagnostics
             )
         }
@@ -314,13 +354,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         quietRecorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
         quietRecorder.process(buffer: buffer(seconds: 0.10, amplitude: 0.0))
 
-        let quietFeeder = Task { [weak quietRecorder] in
-            for _ in 0..<200 {
-                quietRecorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.0))
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
-        }
-        defer { quietFeeder.cancel() }
+        let quietFeeder = feed(quietRecorder, seconds: 0.03, amplitude: 0.0, count: 200, every: .milliseconds(8))
 
         let snrConfig = PostRollDecision.Config(
             minMs: 60,
@@ -332,6 +366,8 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
             config: snrConfig,
             segmentEstimateMs: 2000
         )
+        quietFeeder.cancel()
+        await quietFeeder.value
         let settledDiag = quietRecorder.lastPostRollDiagnostics
         XCTAssertEqual(settledDiag.exitReason, .quietSettled)
         XCTAssertGreaterThanOrEqual(settledDiag.keyUpSnrDb, 12)
@@ -342,12 +378,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         noisyRecorder.beginCollectingForTesting()
         let noisyGen = noisyRecorder.captureGeneration
         noisyRecorder.process(buffer: buffer(seconds: 0.25, amplitude: 0.3))
-        let noisyFeeder = Task { [weak noisyRecorder] in
-            for _ in 0..<40 {
-                noisyRecorder?.process(buffer: buffer(seconds: 0.06, amplitude: 0.3))
-                try? await Task.sleep(nanoseconds: 25_000_000)
-            }
-        }
+        let noisyFeeder = feed(noisyRecorder, seconds: 0.06, amplitude: 0.3, count: 40, every: .milliseconds(25))
         defer { noisyFeeder.cancel() }
 
         var fastCapConstants = PostRollDecision.ExtensionConstants()
@@ -381,12 +412,7 @@ final class PostRollEarlyExitIntegrationTests: XCTestCase {
         defer { ringSnapshot.samples.secureZero() }
         XCTAssertGreaterThan(ringSnapshot.sessionPeakDb ?? -120, -20)
 
-        let feeder = Task { [weak recorder] in
-            for _ in 0..<200 {
-                recorder?.process(buffer: buffer(seconds: 0.03, amplitude: 0.008))
-                try? await Task.sleep(nanoseconds: 8_000_000)
-            }
-        }
+        let feeder = feed(recorder, seconds: 0.03, amplitude: 0.008, count: 200, every: .milliseconds(8))
         defer { feeder.cancel() }
 
         let config = PostRollDecision.Config(

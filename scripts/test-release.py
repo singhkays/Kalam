@@ -10,6 +10,23 @@ import verify_release as release
 
 
 class ReleaseTests(unittest.TestCase):
+    timing_cases = [
+        "PostRollEarlyExitIntegrationTests/testStalledBackupStopsAtRelativeCapAndKeepsOriginalWorkerEntry",
+        "ResumedSpeechEarlyStopTests/testInsertedPauseWithLateTimerWakes",
+        "ResumedSpeechEarlyStopTests/testPostKeyUpInsertedPauseExceedingHighSnrGateStopsEarlyWithinEffectiveMax",
+    ]
+
+    def timing_report(self, outcome="passed"):
+        nodes = [dict(nodeType="Test Case", nodeIdentifier=name + "()", result="Passed")
+                 for name in self.timing_cases]
+        if outcome == "missing":
+            nodes.pop()
+        if outcome == "skipped":
+            nodes[0]["result"] = "Skipped"
+        if outcome == "duplicate":
+            nodes.append(nodes[0])
+        return json.dumps({"testNodes": [{"children": nodes}]})
+
     def test_candidate_has_notes(self):
         project = release.NOTES.parents[1] / "Kalam.xcodeproj/project.pbxproj"
         raw = subprocess.check_output(["plutil", "-convert", "json", "-o", "-", project])
@@ -20,7 +37,8 @@ class ReleaseTests(unittest.TestCase):
     def test_ci_preserves_xcode_and_formatter_failures(self):
         runner = Path(__file__).resolve().with_name("ci-xcode-tests.sh")
         with tempfile.TemporaryDirectory() as folder:
-            for name, command in [("xcodebuild", 'exit "$BUILD_STATUS"'),
+            for name, command in [("xcrun", 'echo "$REPORT"'),
+                                  ("xcodebuild", 'exit "$BUILD_STATUS"'),
                                   ("xcbeautify", 'cat; exit "$FORMAT_STATUS"')]:
                 stub = Path(folder) / name
                 stub.write_text("#!/bin/bash\n" + command + "\n")
@@ -28,12 +46,42 @@ class ReleaseTests(unittest.TestCase):
             for build, formatter in [(0, 0), (65, 0), (0, 1), (65, 1)]:
                 with self.subTest(build=build, formatter=formatter):
                     env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"],
-                               BUILD_STATUS=str(build), FORMAT_STATUS=str(formatter))
+                               REPORT=self.timing_report(), BUILD_STATUS=str(build), FORMAT_STATUS=str(formatter))
                     result = subprocess.run([str(runner)], cwd=folder, env=env,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, build == formatter == 0)
                     if result.returncode:
                         self.assertIn(f"xcodebuild={build}, xcbeautify={formatter}", result.stdout)
+
+    def test_audio_deadlines_run_once_in_a_fresh_host_and_must_all_pass(self):
+        runner = Path(__file__).resolve().with_name("ci-xcode-tests.sh")
+        with tempfile.TemporaryDirectory() as folder:
+            calls = Path(folder) / "calls"
+            for name, command in [
+                ("xcodebuild", 'echo "${TEST_RUNNER_KALAM_AUDIO_TIMING:-normal} $*" >> calls\n'
+                               'if [[ -z "$TEST_RUNNER_KALAM_AUDIO_TIMING" ]]; then exit "$REGULAR"; fi'),
+                ("xcbeautify", "cat"),
+                ("xcrun", 'echo "$REPORT"'),
+            ]:
+                stub = Path(folder) / name
+                stub.write_text("#!/bin/bash\n" + command + "\n")
+                stub.chmod(0o755)
+            for outcome in ["passed", "missing", "skipped", "duplicate", "regular_failure"]:
+                with self.subTest(outcome=outcome):
+                    calls.write_text("")
+                    env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"],
+                               REGULAR="65" if outcome == "regular_failure" else "0",
+                               REPORT=self.timing_report(outcome))
+                    result = subprocess.run([str(runner)], cwd=folder, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, outcome == "passed", result.stdout)
+                    if outcome == "passed":
+                        timing, regular = calls.read_text().splitlines()
+                        self.assertTrue(timing.startswith("1 "))
+                        self.assertTrue(regular.startswith("normal "))
+                        self.assertEqual([a for a in timing.split() if a.startswith("-only-testing:")],
+                                         ["-only-testing:KalamTests/" + c for c in self.timing_cases])
+                        self.assertEqual([a for a in regular.split() if a.startswith("-skip-testing:")],
+                                         ["-skip-testing:KalamTests/" + c for c in self.timing_cases])
 
     def test_missing_blank_placeholder_and_invalid_name(self):
         with tempfile.TemporaryDirectory() as folder:
