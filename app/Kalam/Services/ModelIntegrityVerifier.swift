@@ -945,7 +945,9 @@ final class ModelIntegrityVerifier: @unchecked Sendable {
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
-            let chunk = try handle.read(upToCount: streamChunkSize)
+            // FileHandle can leave each read buffer in the caller's autorelease
+            // pool until the whole model has been checked. Drain it per read.
+            let chunk = try autoreleasepool { try handle.read(upToCount: streamChunkSize) }
             guard let chunk, !chunk.isEmpty else { break }
             hasher.update(data: chunk)
         }
