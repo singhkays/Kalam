@@ -13,19 +13,20 @@ final class HeldTranscriptVault {
     var pendingHeldNotice = false
     private(set) var heldTranscriptGeneration: UInt64 = 0
     private var heldExpiryTask: Task<Void, Never>?
+    private var expiryDeadline: SessionClock.Instant?
     private let heldTranscriptTimeout: Duration
-    private let heldTranscriptSleep: @Sendable (Duration) async throws -> Void
+    private let clock: SessionClock
     private let distributedNotificationCenter: NotificationCenter
     private let workspaceNotificationCenter: NotificationCenter
 
 
     init(distributed: NotificationCenter, workspace: NotificationCenter,
          timeout: Duration = SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout,
-         sleep: (@Sendable (Duration) async throws -> Void)? = nil) {
+         clock: SessionClock = .continuous) {
         distributedNotificationCenter = distributed
         workspaceNotificationCenter = workspace
         heldTranscriptTimeout = timeout
-        heldTranscriptSleep = sleep ?? { try await ContinuousClock().sleep(for: $0) }
+        self.clock = clock
         startHeldTranscriptObservers()
     }
 
@@ -51,6 +52,11 @@ final class HeldTranscriptVault {
 
     func beginDelivery() -> UUID? {
         guard heldTranscript != nil, heldDeliveryID == nil else { return nil }
+        // A retry can reach the main actor before an overdue expiry task.
+        if let expiryDeadline, clock.now() >= expiryDeadline {
+            expireHeldTranscriptIfCurrent(generation: heldTranscriptGeneration)
+            return nil
+        }
         cancelHeldTranscriptExpiry()
         let id = UUID()
         heldDeliveryID = id
@@ -96,11 +102,12 @@ final class HeldTranscriptVault {
         cancelHeldTranscriptExpiry()
         guard heldTranscript != nil else { return }
         let generation = heldTranscriptGeneration
-        let timeout = heldTranscriptTimeout
-        let sleep = heldTranscriptSleep
+        let clock = self.clock
+        let deadline = clock.now() + heldTranscriptTimeout
+        expiryDeadline = deadline
         let task = Task { [weak self] in
             do {
-                try await sleep(timeout)
+                try await clock.sleepUntil(deadline)
             } catch {
                 return
             }
@@ -111,6 +118,7 @@ final class HeldTranscriptVault {
     }
 
     private func cancelHeldTranscriptExpiry() {
+        expiryDeadline = nil
         heldExpiryTask?.cancel()
         heldExpiryTask = nil
     }

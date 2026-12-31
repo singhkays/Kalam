@@ -1,4 +1,5 @@
 import AppKit
+import os
 import AVFoundation
 import Foundation
 @preconcurrency import FluidAudio
@@ -444,6 +445,44 @@ final class ASRModelSelectionTests: XCTestCase {
         try await initialization.value
         await work?.value
         XCTAssertNil(runtime.heldTranscriptForTesting)
+    }
+
+    func testLateModelCompletionRespectsEachRecordingDeadlineBeforeTimersRun() async throws {
+        let library = try makeEmptyLibrary()
+        defer { try? FileManager.default.removeItem(at: library) }
+        let config = try makeConfiguration(.v2, in: library)
+        let loader = ControlledModelLoader()
+        let service = ASRService(loadModel: loader.load, warmUpHook: { _ in })
+        let initialization = Task { try await service.initialize(using: config) }
+        try await loader.waitForStart(.v2)
+        guard case .loading(let load) = await service.recordingAvailability(for: config.asrSelection) else {
+            await loader.finish(.v2, fails: true)
+            return XCTFail("Expected an in-flight load")
+        }
+
+        let start = ContinuousClock.now
+        let time = OSAllocatedUnfairLock(initialState: start)
+        // Keep both timers suspended. Only the shared loader can finish the waits.
+        let clock = SessionClock(now: { time.withLock { $0 } }, sleepUntil: { _ in
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            defer { continuation.finish() }
+            for await _ in stream {}
+            try Task.checkCancellation()
+        })
+        let first = Task { await load.waitUntilReady(clock: clock) }
+        await waitForRecordingWaiter(on: load)
+        time.withLock { $0 += .seconds(1) }
+        let second = Task { await load.waitUntilReady(clock: clock) }
+        await waitForRecordingWaiter(on: load, count: 2)
+        time.withLock { $0 = start + .seconds(30) }
+        await loader.finish(.v2, fails: false)
+        try await initialization.value
+        let expired = await first.value
+        let ready = await second.value
+        let remaining = await load.waiterCountForTesting
+        XCTAssertEqual(expired, .timedOut)
+        XCTAssertEqual(ready, .ready)
+        XCTAssertEqual(remaining, 0)
     }
 
     func testRecordingWaitTimesOutWithoutStartingAnotherLoad() async throws {

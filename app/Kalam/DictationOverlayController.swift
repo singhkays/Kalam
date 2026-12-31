@@ -78,7 +78,6 @@ final class DictationOverlayController {
     /// K-52 discard: injected by the app — clears the held transcript slot.
     private var destroyHeldTranscriptAction: (() -> Void)?
     private var recordingStartTime: ContinuousClock.Instant?
-    private var currentStateSetTime: ContinuousClock.Instant?
     private let minStateDwell: Duration = .milliseconds(250)
     private let fadeDuration: TimeInterval = 0.18
     /// Near-instant appearance for recording states; the general fade stays for
@@ -98,9 +97,11 @@ final class DictationOverlayController {
     private var isPresentingHeldTranscript = false
     private var isOverlayActive = false
     private var ceilingAdaptHoldUntil: ContinuousClock.Instant?
+    let clock: SessionClock
 
     init(
         accessibilityWorker: AccessibilityWorker = .shared,
+        clock: SessionClock = .continuous,
         screensProvider: @escaping () -> [PlacementScreen] = { PlacementScreen.liveScreens() },
         mainScreenProvider: @escaping () -> PlacementScreen? = { NSScreen.main.map { PlacementScreen($0) } },
         frontmostAppSnapshotProvider: @escaping () -> AccessibilityAppSnapshot? = {
@@ -108,6 +109,7 @@ final class DictationOverlayController {
         }
     ) {
         self.accessibilityWorker = accessibilityWorker
+        self.clock = clock
         self.screensProvider = screensProvider
         self.mainScreenProvider = mainScreenProvider
         self.frontmostAppSnapshotProvider = frontmostAppSnapshotProvider
@@ -278,9 +280,9 @@ final class DictationOverlayController {
         }
         // AppKit can defer animation completions when the display is asleep.
         // Use the same deadline for cleanup even when no frames are presented.
-        let deadline = ContinuousClock.now + .secondsInterval(fadeDuration)
-        stateTask = Task { [weak self] in
-            do { try await ContinuousClock().sleep(until: deadline) }
+        let deadline = clock.now() + .secondsInterval(fadeDuration)
+        stateTask = Task { [weak self, clock] in
+            do { try await clock.sleepUntil(deadline) }
             catch { return }
             guard let self, self.visibilityGeneration == hideGeneration else { return }
             self.window?.orderOut(nil)
@@ -339,7 +341,7 @@ final class DictationOverlayController {
             positionWindow(on: screen)
         }
         guard let w = window else { return }
-        currentStateSetTime = ContinuousClock.now
+        let presentedAt = clock.now()
         // overlay action buttons unclickable: the overlay is click-through EXCEPT while an actionable state
         // (held-transcript "Paste", error "Open") is presented — with
         // ignoresMouseEvents stuck on, those buttons can never be clicked.
@@ -371,19 +373,12 @@ final class DictationOverlayController {
             w.animator().alphaValue = 1.0
         }
         if let autoHideAfter {
-            stateTask = Task { [weak self] in
-                guard let self else { return }
-                if let setTime = self.currentStateSetTime {
-                    let elapsed = setTime.duration(to: .now)
-                    let remainDwell = self.minStateDwell - elapsed
-                    if remainDwell > .zero {
-                        try? await Task.sleep(for: remainDwell)
-                    }
-                }
-                if autoHideAfter > 0 {
-                    try? await Task.sleep(for: .secondsInterval(autoHideAfter))
-                }
-                guard !Task.isCancelled else { return }
+            let deadline = presentedAt + minStateDwell + .secondsInterval(autoHideAfter)
+            let generation = visibilityGeneration
+            stateTask = Task { [weak self, clock] in
+                do { try await clock.sleepUntil(deadline) }
+                catch { return }
+                guard !Task.isCancelled, let self, self.visibilityGeneration == generation else { return }
                 self.hide()
             }
         }

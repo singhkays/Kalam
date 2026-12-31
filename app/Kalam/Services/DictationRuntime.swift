@@ -368,7 +368,7 @@ final class DictationRuntime {
         screenVocabularyWorker: ScreenVocabularyWorker = .shared,
         activationWaiter: AppActivationWaiter = AppActivationWaiter(),
         heldTranscriptTimeout: Duration = SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout,
-        heldTranscriptSleep: (@Sendable (Duration) async throws -> Void)? = nil,
+        heldTranscriptClock: SessionClock = .continuous,
         distributedNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         defaults: UserDefaults = .standard,
@@ -383,7 +383,7 @@ final class DictationRuntime {
         self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
         vault = HeldTranscriptVault(distributed: distributedNotificationCenter, workspace: workspaceNotificationCenter,
-                                    timeout: heldTranscriptTimeout, sleep: heldTranscriptSleep)
+                                    timeout: heldTranscriptTimeout, clock: heldTranscriptClock)
         self.defaults = defaults
         self.dictionaryEngine = dictionaryEngine
         vault.onBoundary = { [weak self] in self?.discardAtSecurityBoundary($0) }
@@ -1281,17 +1281,17 @@ final class DictationRuntime {
         session.overlayWatchdogTask?.cancel()
         session.overlayWatchdogTask = nil
         guard lifecycle.isActive else { return }
-        let started = ContinuousClock.now
-        let timeout = SessionRecoveryPolicy.OverlayWatchdog.timeoutSeconds
+        let clock = overlay.clock
+        let started = clock.now()
+        let deadline = started + .seconds(SessionRecoveryPolicy.OverlayWatchdog.timeoutSeconds)
         session.overlayWatchdogTask = Task { [weak self, weak session] in
             do {
-                try await Task.sleep(for: .seconds(timeout))
+                try await clock.sleepUntil(deadline)
             } catch {
                 return
             }
-            guard let self, let session, self.activeSession === session else { return }
-            let elapsed = started.duration(to: .now).components
-            let idleSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            guard !Task.isCancelled, let self, let session, self.activeSession === session else { return }
+            let idleSeconds = started.duration(to: clock.now()).secondsDouble
             guard SessionRecoveryPolicy.OverlayWatchdog.shouldReset(
                 isTerminalState: !self.lifecycle.isActive,
                 isRecording: self.isRecording,
@@ -2765,6 +2765,7 @@ extension DictationRuntime {
     }
 
     var overlayMessageForTesting: String { overlay.presentationStateForTesting.presentation.message }
+    var overlayWatchdogForTesting: Task<Void, Never>? { activeSession?.overlayWatchdogTask }
     var heldDeliveryForTesting: Task<Void, Never>? { vault.heldDeliveryTask }
     var startWorkForTesting: Task<Void, Never>? { coordinator.pendingStart?.startTask }
     var earlyPCMForTesting: CapturedPCM? { activeSession?.bufferedPCM }

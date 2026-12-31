@@ -1,8 +1,49 @@
 import XCTest
+import os
 @testable import Kalam_test
 
 @MainActor
 final class IdleQuietAndLifecycleInvariantTests: XCTestCase {
+    func testWatchdogCountsTimeBeforeItsFirstScheduledTurn() async throws {
+        let start = ContinuousClock.now
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let clock = SessionClock(now: { time.withLock { $0 } }, sleepUntil: { deadline in
+            try Task.checkCancellation()
+            if deadline > time.withLock({ $0 }) { throw CancellationError() }
+        })
+        let runtime = DictationRuntime(overlay: DictationOverlayController(clock: clock))
+        _ = runtime.beginDictationForTesting(phase: .transcribing)
+        let watchdog = try XCTUnwrap(runtime.overlayWatchdogForTesting)
+        // No transcription task owns this session. Simulate a busy main actor.
+        time.withLock { $0 += .seconds(10) }
+        await watchdog.value
+        XCTAssertEqual(runtime.dictationStateForTesting, .idle)
+        XCTAssertNil(runtime.overlayWatchdogForTesting)
+    }
+
+    func testLateAutoHideUsesTheOriginalPresentationDeadline() async {
+        let start = ContinuousClock.now
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let scheduled = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+        let armed = expectation(description: "Scheduled hide")
+        let clock = SessionClock(now: { time.withLock { $0 } }, sleepUntil: { deadline in
+            let first = scheduled.withLock {
+                guard $0 == nil else { return false }
+                $0 = deadline
+                return true
+            }
+            if first { armed.fulfill() }
+            throw CancellationError()
+        })
+        let overlay = DictationOverlayController(clock: clock)
+        overlay.showInfoAndAutoHide("Fixture")
+        // The main actor can't start its timer until after the dwell interval.
+        time.withLock { $0 += .milliseconds(400) }
+        await fulfillment(of: [armed], timeout: 3)
+        XCTAssertEqual(scheduled.withLock { $0 }, start + .milliseconds(950))
+        overlay.hide()
+    }
+
     func testNewPressResetsElapsedBeforeFirstTimerTick() {
         let state = IndicatorPresentationState()
         state.publishElapsed("02:35")
