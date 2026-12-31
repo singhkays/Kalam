@@ -115,3 +115,38 @@ xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=ma
   -only-testing:KalamTests/HexCleanupModelSupportTests/testProfileVerifiedHexWhenLocalLibraryProvided \
   -only-testing:KalamTests/PasteServiceTier1Tests
 ```
+
+## December 31, 2026 · Dictation quality after v1.5
+
+Keep the current defaults while reviewing comma placement. The new evidence
+is a paired comparison of v1.5 with `03de892` through both text paths, using
+the same audio and separate spoken and intended references. This tests the
+effect of removing commas before Hex sees the text. It leaves the earlier
+deletion guards and speculative timing policies alone.
+
+Across 151 Voice Arena clips, raw recognition had 631 word edits for V2 and
+680 for Ultra against 7,193 spoken words on both builds. On 200 LibriSpeech
+clips the respective counts were 118 and 113 against 4,072 words on both
+builds. Word scoring here splits on nonletters and nonnumbers. Compare
+within this run because earlier reports used different scoring conventions.
+
+| Voice Arena configuration | Word edits against 6,716 intended words (V2 / Ultra) | Matching punctuation sequences out of 151 (V2 / Ultra) |
+| --- | ---: | ---: |
+| v1.5 with Hex | 507 / 498 | 30 / 36 |
+| Current deterministic cleanup | 588 / 606 | 21 / 28 |
+| Current with Hex | 505 / 500 | 21 / 22 |
+| Current with Hex, bypass repunctuation in a test build | 507 / 496 | 30 / 36 |
+| Current with Hex, keep commas during preparation in a test build | 498 / 492 | 29 / 33 |
+
+Both test variants ran on the same clips that revealed the problem. The
+second variant changed only the comma in the preparer's list of removable
+marks. It retained split-sentence repair but produced 413 and 372 commas
+against 350 intended, up from 158 and 159. Punctuation sequence matching
+ignores word positions. Before changing the policy, check comma placement
+on held-out messages as well as split questions, code, lists, word edits
+and endings. The current model paths retained the intended last word on
+the same 137 of 151 clips per model as v1.5.
+
+See the [local quality replay](../DEVELOPER_GUIDE.md#local-dictation-quality-comparison)
+for the input format and how to run the production paths without bundling
+recordings or models.
