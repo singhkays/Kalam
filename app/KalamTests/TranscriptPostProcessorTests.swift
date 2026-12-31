@@ -453,6 +453,23 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(out.screenVocabMatches, 2)
     }
 
+    func testVocabularyAndSoundAlikeCanCorrectDifferentWordsTogether() {
+        var config = TextCleanupConfiguration.defaults
+        config.hexCleanupEnabled = false
+        let processor = makeProcessor(entries: [
+            DictionaryEntry(trigger: "mandy", replacement: "Mandy"),
+            DictionaryEntry(trigger: "geoff", replacement: "Geoff"),
+            DictionaryEntry(trigger: "hivemind", replacement: "HiveMind")
+        ], config: config)
+        let output = processor.process(
+            "open accessibility worker with grpc on Monday for Jeff and hive mind",
+            screenVocabulary: makeScreenVocab()
+        )
+        XCTAssertEqual(output.text, "open AccessibilityWorker with GRPC on Monday for Geoff and HiveMind")
+        XCTAssertEqual(output.screenVocabMatches, 2)
+        XCTAssertEqual(output.replacements, 2)
+    }
+
     func testCustomDictionaryTakesPrecedenceOverScreenVocabulary() {
         var config = TextCleanupConfiguration.defaults
         config.hexCleanupEnabled = false
@@ -553,6 +570,13 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(result.text, raw)
         XCTAssertTrue(result.gateRawFallback)
         XCTAssertEqual(result.replacements, 0)
+
+        let command = "Do not launch accessibility worker or amber gate."
+        let withContext = await processor.processOffMain(command, screenVocabulary: makeScreenVocab())
+        XCTAssertEqual(withContext.text, command)
+        XCTAssertTrue(withContext.gateRawFallback)
+        XCTAssertEqual(withContext.screenVocabMatches, 0)
+        XCTAssertEqual(withContext.replacements, 0)
     }
 
     func testHexCleanerReceivesScreenVocabularyAfterDictionaryProtectedTerms() async {
