@@ -23,7 +23,7 @@ enum AppRelauncher {
         /// `completion` exactly once; `nil` means the launch was accepted.
         var launchNewInstance: @Sendable (URL, @escaping @Sendable (NSError?) -> Void) -> Void
         /// Orderly termination of the current instance.
-        var terminate: @Sendable () -> Void
+        var terminate: @MainActor @Sendable () -> Void
         var prepareForLaunch: @MainActor @Sendable () -> Bool = { true }
     }
 
@@ -62,15 +62,18 @@ enum AppRelauncher {
         }
         let bundleURL = Bundle.main.bundleURL
         strategy.launchNewInstance(bundleURL) { error in
-            // NSWorkspace does not document the completion thread; hop to
-            // main before touching NSApp or MainActor callbacks.
-            DispatchQueue.main.async {
-                if let error {
-                    logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
-                    onLaunchFailure()
-                    return
+            // AppKit can enter a nested loop waiting for the speaker restore reply.
+            // Terminating inside a main-queue block would keep that queue occupied
+            // and prevent both the reply and its deadline from running.
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    if let error {
+                        logger.error("Failed to relaunch app automatically errorSummary=\(privacySafeErrorSummary(error), privacy: .public)")
+                        onLaunchFailure()
+                        return
+                    }
+                    strategy.terminate()
                 }
-                strategy.terminate()
             }
         }
     }

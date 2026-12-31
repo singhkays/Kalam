@@ -6,7 +6,25 @@ import XCTest
 
 @MainActor
 final class SystemAudioDuckerTests: XCTestCase {
+    func testRelaunchAllowsQuitReplyInsideAppKitModalLoop() {
+        let returned = expectation(description: "Relaunch received its quit reply")
+        AppRelauncher.relaunch(strategy: .init(
+            launchNewInstance: { _, complete in complete(nil) },
+            terminate: {
+                MainActor.assumeIsolated {
+                    Self.checkModalQuitReply()
+                    returned.fulfill()
+                }
+            }
+        ))
+        wait(for: [returned], timeout: 2)
+    }
+
     func testQuitDeadlineRunsInAppKitModalMode() {
+        Self.checkModalQuitReply()
+    }
+
+    private static func checkModalQuitReply() {
         let output = VolumeFixture()
         let ducker = output.makeDucker(restore: { _, _ in })
         ducker.startDucking()
