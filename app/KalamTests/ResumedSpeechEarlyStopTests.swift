@@ -152,6 +152,9 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
     }
 
     private func checkInsertedPause(replayLateWakes: Bool) async {
+        let activity = beginAudioTimingTest()
+        defer { activity.endIfNeeded() }
+
         // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
         // followed by a 200 ms inserted pause before resumed speech.
         let recorder = AudioRecorder()
@@ -189,7 +192,6 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             )
             feeder = Task { await input.play(into: recorder, after: ready.stream) }
         }
-        defer { feeder?.cancel() }
 
         let config = PostRollDecision.Config(
             minMs: 60,
@@ -205,15 +207,18 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             trace: trace
         )
         let received = ContinuousClock.now
+        feeder?.cancel()
+        await feeder?.value
         let wallMs = start.duration(to: received).millisecondsDouble
         let elapsedMs = replay.map { Double($0.elapsedMs) } ?? wallMs
         defer { captured.secureZero() }
 
+        let timing = "\(trace.fields(received: received)), \(trace.contentionFields())"
         // The replay must finish on the fifth callback, before overdue frames catch up.
         if let replay {
             XCTAssertEqual(replay.elapsedMs, 130)
             XCTAssertEqual(captured.count - preKeyUpSamples, 5 * 320)
-            XCTAssertLessThan(wallMs, 220)
+            XCTAssertLessThan(wallMs, 220, timing)
         }
         let diagnostics = recorder.lastPostRollDiagnostics
         XCTAssertEqual(diagnostics.exitReason, .quietSettled)
@@ -221,7 +226,7 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(diagnostics.keyUpSnrDb, Int(PostRollDecision.ExtensionConstants().highSnrDb))
         print("Gate elapsedMs=\(Int(elapsedMs)) tailFrames=\(captured.count - preKeyUpSamples) resets=\(diagnostics.quietResetCount)")
         XCTAssertGreaterThanOrEqual(elapsedMs, 55)
-        XCTAssertLessThan(elapsedMs, 220, "Tail frames=\(captured.count - preKeyUpSamples), \(trace.fields(received: received))")
+        XCTAssertLessThan(elapsedMs, 220, "Tail frames=\(captured.count - preKeyUpSamples), \(timing)")
         let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
         XCTAssertGreaterThanOrEqual(postKeyUpTail.count, 5 * 320, "Clear the 60 ms tail and observe three fresh quiet callbacks")
         XCTAssertLessThanOrEqual(postKeyUpTail.count, 10 * 320)

@@ -1014,6 +1014,14 @@ Local CI/test command (does not require a personal signing identity):
 xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
 ```
 
+For the CI run, use `./scripts/ci-xcode-tests.sh` from the repository root
+with xcbeautify installed. CI runs three recorder deadline tests first in a
+fresh debug XCTest host (`TEST_RUNNER_KALAM_AUDIO_TIMING=1`). This keeps
+onboarding, app activation and device monitoring off the main actor during
+measurement. Each test holds the same activity as active dictation. The
+script checks the result bundle for exactly one pass per case before
+running the remaining tests with normal startup. Neither run retries failures.
+
 On a signed developer machine, repeat without `CODE_SIGNING_ALLOWED=NO` before release signing.
 
 The engine suite exercises 128 repeatable Unicode cases, including the sequence

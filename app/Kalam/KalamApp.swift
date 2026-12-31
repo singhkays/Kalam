@@ -92,10 +92,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         // (see ASRService.enforceOfflineMode and the adoption dev-design doc).
         ASRService.enforceOfflineMode()
         #if DEBUG
-        // Keep the same timing defaults for the opt-in replay without starting
-        // setup, creating windows or registering global shortcuts.
-        if ProcessInfo.processInfo.environment["KALAM_SWITCH_REPLAY"] == "1",
-           NSClassFromString("XCTestCase") != nil {
+        // Timing tests and model replays own their recorders. App activation,
+        // onboarding and device monitoring would share their MainActor.
+        let environment = ProcessInfo.processInfo.environment
+        if NSClassFromString("XCTestCase") != nil,
+           environment["KALAM_SWITCH_REPLAY"] == "1" || environment["KALAM_AUDIO_TIMING"] == "1" {
             dictation.registerRuntimeDefaults()
             NSApp.setActivationPolicy(.prohibited)
             return
