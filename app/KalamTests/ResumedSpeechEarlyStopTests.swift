@@ -12,7 +12,7 @@ import XCTest
 /// the explicit quiet-room latency tradeoff of extending the post-roll silence gate.
 @MainActor
 final class ResumedSpeechEarlyStopTests: XCTestCase {
-    private func buffer(seconds: Double, amplitude: Float, sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
+    private func buffer(seconds: Double, amplitude: Float, sampleRate: Double = 16_000) -> sending AVAudioPCMBuffer {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
         let frames = AVAudioFrameCount(sampleRate * seconds)
         let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
@@ -124,6 +124,33 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         }
     }
 
+    // Real microphone callbacks continue while the main actor handles UI work.
+    // Keep the simulated input off MainActor and give it sole ownership of its buffers.
+    private actor PauseInput {
+        let silence: AVAudioPCMBuffer
+        let speech: AVAudioPCMBuffer
+
+        init(silence: sending AVAudioPCMBuffer, speech: sending AVAudioPCMBuffer) {
+            self.silence = silence
+            self.speech = speech
+        }
+
+        func play(into recorder: AudioRecorder, after ready: AsyncStream<ContinuousClock.Instant>) async {
+            for await origin in ready {
+                let clock = ContinuousClock()
+                for frame in 0..<30 {
+                    if frame > 0 {
+                        do { try await clock.sleep(until: origin + .milliseconds(frame * 20)) }
+                        catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    XCTAssertFalse(Thread.isMainThread, "Microphone callbacks must be independent of UI work")
+                    recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
+                }
+            }
+        }
+    }
+
     private func checkInsertedPause(replayLateWakes: Bool) async {
         // Active speech right up to key-up (0 ms pre-key-up credit, effectiveMaxMs = 450 ms),
         // followed by a 200 ms inserted pause before resumed speech.
@@ -134,9 +161,10 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         recorder.process(buffer: buffer(seconds: 0.18, amplitude: 0.4))
         let preKeyUpSamples = recorder.capturedSampleCount(expectedGeneration: generation)
 
-        let silence = buffer(seconds: 0.02, amplitude: 0)
-        let speech = buffer(seconds: 0.02, amplitude: 0.4)
-        let replay = replayLateWakes ? LateWakeReplay(silence: silence, speech: speech) : nil
+        let replay = replayLateWakes ? LateWakeReplay(
+            silence: buffer(seconds: 0.02, amplitude: 0),
+            speech: buffer(seconds: 0.02, amplitude: 0.4)
+        ) : nil
         var feeder: Task<Void, Never>?
         if let replay {
             // A stalled runner can deliver all overdue frames in one burst.
@@ -155,19 +183,11 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             recorder.syntheticPostRoll.withLock { hook in
                 hook = { ready.continuation.yield(.now); ready.continuation.finish() }
             }
-            feeder = Task { @MainActor in
-                for await origin in ready.stream {
-                    let clock = ContinuousClock()
-                    for frame in 0..<30 {
-                        if frame > 0 {
-                            do { try await clock.sleep(until: origin + .milliseconds(frame * 20)) }
-                            catch { return }
-                        }
-                        guard !Task.isCancelled else { return }
-                        recorder.process(buffer: (10..<22).contains(frame) ? speech : silence)
-                    }
-                }
-            }
+            let input = PauseInput(
+                silence: buffer(seconds: 0.02, amplitude: 0),
+                speech: buffer(seconds: 0.02, amplitude: 0.4)
+            )
+            feeder = Task { await input.play(into: recorder, after: ready.stream) }
         }
         defer { feeder?.cancel() }
 
@@ -177,12 +197,15 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
             extensionPolicy: .snrAware(PostRollDecision.ExtensionConstants())
         )
         let start = ContinuousClock.now
+        let trace = CaptureDrainTrace(released: start)
         var captured = await recorder.stopWithEarlyExit(
             pinnedGeneration: generation,
             config: config,
-            segmentEstimateMs: 1500
+            segmentEstimateMs: 1500,
+            trace: trace
         )
-        let wallMs = start.duration(to: .now).millisecondsDouble
+        let received = ContinuousClock.now
+        let wallMs = start.duration(to: received).millisecondsDouble
         let elapsedMs = replay.map { Double($0.elapsedMs) } ?? wallMs
         defer { captured.secureZero() }
 
@@ -198,7 +221,7 @@ final class ResumedSpeechEarlyStopTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(diagnostics.keyUpSnrDb, Int(PostRollDecision.ExtensionConstants().highSnrDb))
         print("Gate elapsedMs=\(Int(elapsedMs)) tailFrames=\(captured.count - preKeyUpSamples) resets=\(diagnostics.quietResetCount)")
         XCTAssertGreaterThanOrEqual(elapsedMs, 55)
-        XCTAssertLessThan(elapsedMs, 220)
+        XCTAssertLessThan(elapsedMs, 220, "Tail frames=\(captured.count - preKeyUpSamples), \(trace.fields(received: received))")
         let postKeyUpTail = captured.dropFirst(preKeyUpSamples)
         XCTAssertGreaterThanOrEqual(postKeyUpTail.count, 5 * 320, "Clear the 60 ms tail and observe three fresh quiet callbacks")
         XCTAssertLessThanOrEqual(postKeyUpTail.count, 10 * 320)

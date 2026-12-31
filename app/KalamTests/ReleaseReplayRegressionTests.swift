@@ -362,6 +362,22 @@ final class ReleaseReplayRegressionTests: XCTestCase {
         XCTAssertFalse(backup.hasBufferedAudioForTesting)
     }
 
+    private func feedPhraseAndPause(
+        into runtime: DictationRuntime,
+        pause: Double,
+        decodeStarted: () -> Bool
+    ) async {
+        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.10, amplitude: 0.001))
+        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.55, amplitude: 0.35))
+        // The watcher takes its initial callback count when its task first runs.
+        // Publish the pause after that baseline so it sees a new buffer.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !runtime.recordingWatcherArmedForTesting, .now < deadline { await Task.yield() }
+        XCTAssertTrue(runtime.recordingWatcherArmedForTesting)
+        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: pause, amplitude: 0))
+        while !decodeStarted(), .now < deadline { await Task.yield() }
+    }
+
     func testReplay_ImmediateReleaseActiveAndQuietTailBothDeliver() async throws {
         let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
         let element = AXUIElementCreateSystemWide()
@@ -375,7 +391,9 @@ final class ReleaseReplayRegressionTests: XCTestCase {
             return .success
         }
 
+        let decodeCount = OSAllocatedUnfairLock(initialState: 0)
         let asr = ASRService(testingSelection: selection) { samples, _ in
+            decodeCount.withLock { $0 += 1 }
             XCTAssertGreaterThanOrEqual(samples.count, 4_800)
             return ASRTranscript(text: "immediate release ok")
         }
@@ -403,6 +421,7 @@ final class ReleaseReplayRegressionTests: XCTestCase {
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.outcome, .pasted)
 
         // (b) Trailing quiet at key-up -> speculative recording watcher hits and is reused
+        decodeCount.withLock { $0 = 0 }
         currentDocument = ""
         _ = runtime.beginSyntheticRecordingForTesting(
             destination: destination,
@@ -410,15 +429,14 @@ final class ReleaseReplayRegressionTests: XCTestCase {
             transportTag: "builtin",
             watchSpeculative: true
         )
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.10, amplitude: 0.001))
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.55, amplitude: 0.35))
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.14, amplitude: 0.0))
-        try await Task.sleep(for: .milliseconds(90))
+        await feedPhraseAndPause(into: runtime, pause: 0.14) { decodeCount.withLock { $0 > 0 } }
+        XCTAssertEqual(decodeCount.withLock { $0 }, 1, "The quiet tail must trigger recognition before key-up")
         let specWork = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
         await specWork.value
         XCTAssertEqual(currentDocument, "immediate release ok")
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.speculative, .hit)
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.audioPrepMs, 0)
+        XCTAssertEqual(decodeCount.withLock { $0 }, 1, "Key-up must reuse the recording decode")
     }
 
     // MARK: 2. Resumed speech after pause invalidates stale speculative decode
@@ -458,10 +476,8 @@ final class ReleaseReplayRegressionTests: XCTestCase {
             watchSpeculative: true
         )
         // First phrase (with leading quiet floor) + 120 ms pause -> triggers pre-release speculative decode
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.10, amplitude: 0.001))
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.55, amplitude: 0.35))
-        runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.12, amplitude: 0.0))
-        try await Task.sleep(for: .milliseconds(90))
+        await feedPhraseAndPause(into: runtime, pause: 0.12) { decodeCounts.withLock { !$0.isEmpty } }
+        XCTAssertEqual(decodeCounts.withLock { $0.count }, 1, "Recognition must start before speech resumes")
         // Resumed speech arrives before key-up -> forces invalidation + full-clip decode
         runtime.feedSyntheticBufferForTesting(makeBuffer(seconds: 0.45, amplitude: 0.35))
         let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
@@ -469,7 +485,10 @@ final class ReleaseReplayRegressionTests: XCTestCase {
 
         XCTAssertEqual(currentDocument, "alpha phrase and resumed phrase")
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.outcome, .pasted)
-        XCTAssertGreaterThanOrEqual(decodeCounts.withLock { $0.count }, 1)
+        let lengths = decodeCounts.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(lengths.count, 2)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(lengths.first), 16_500)
+        XCTAssertGreaterThan(try XCTUnwrap(lengths.last), 16_500)
     }
 
     // MARK: 3. Rapid back-to-back sessions preserve superseded transcript for original destination
