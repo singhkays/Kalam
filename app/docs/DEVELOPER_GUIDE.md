@@ -200,6 +200,7 @@ Current ordering in code:
 
    Before using Hex, Kalam checks the user-installed `cleanup-v3/` model against the pinned SHA-256 manifest. For eligible input, the following stages run.
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
+   - With punctuation enabled, the Hex preparer keeps an internal comma after a word made entirely of lowercase letters. This gives Hex a cue for phrases and lists. The existing rules for protected tokens, capitalized leads, acronyms, line endings and split sentences still apply.
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` mode for re-punctuation or unpunctuated ASR and `.qwen3` to preserve existing ASR punctuation, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
    - Deterministic numbered-list formatting, punctuation/spacing normalization, `EnglishSentencePolish.afterHex` question/fragment repair (run **before** capitalization so Hex's lowercase continuation cues are preserved), and leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands) run on the tagger output.
    - Decoder masks honor filler, correction and punctuation settings. Multilingual non-English input retains fillers even when Hex is off. Post-Hex formatting applies the production spelling and casing protections.
@@ -414,6 +415,12 @@ capture generation before suspension and drains via
 `finishStop(expectedGeneration:)`. Escape during active recording tears down
 capture immediately. During post-roll it interrupts the wait and leaves the
 existing stop task responsible for draining and stopping the engine.
+
+Each wait uses the earlier of the next poll and the original stop deadline.
+The deadline is shared across quiet retries. A scheduled timer can still resume
+late under load. The drain trace measures queue time up to the worker's first
+entry. If a backup takes over, the primary coverage check and handoff are part
+of setup, and the backup's first poll starts the measured polling interval.
 
 **SNR-aware carry-over (K-54 / Track 1E).** When `internal.latency.snrAwareEnabled` (default ON)
 the ceiling and quiet gate extend per estimated room SNR and segment duration
@@ -1069,8 +1076,12 @@ Each `Quality` row gives the model, zero-based manifest index, stage, word count
 edit count and match flags for the first word, last word, punctuation sequence,
 numeric sequences, English month and day, and clock times. Format flags are
 −1 for absent targets, 0 for a mismatch and 1 for a match. Punctuation
-comparison ignores positions relative to words. This test excludes capture,
-speculation and delivery to other apps.
+comparison ignores positions relative to words. The separate summary field
+`commas=matched/produced/reference` counts a match only after the same word
+in the minimum-edit alignment. Case is ignored. Commas between digits are
+excluded on both sides. Divide matches by produced commas for precision and
+by reference commas for recall. A zero denominator gives no estimate.
+This test excludes capture, speculation and delivery to other apps.
 
 ## Release verification
 

@@ -4,6 +4,34 @@ import AVFoundation
 
 final class PostRollEarlyExitIntegrationTests: XCTestCase {
     @MainActor
+    func testStalledBackupStopsAtRelativeCapAndKeepsOriginalWorkerEntry() async throws {
+        let recorder = AudioRecorder()
+        recorder.beginCollectingForTesting()
+        recorder.process(buffer: buffer(seconds: 0.15, amplitude: 0.4))
+        recorder.process(buffer: buffer(seconds: 0.10, amplitude: 0))
+        let backup = BackupMicrophone(synthetic: recorder)
+        let start = ContinuousClock.now
+        let trace = CaptureDrainTrace(released: start - .milliseconds(25))
+        let entry = start - .milliseconds(20)
+        trace.mark { $0.submitted = start - .milliseconds(22); $0.entered = entry }
+
+        // No more callbacks. Exaggerate the interval so waiting a full extra
+        // poll is distinguishable from normal scheduler jitter at the cap.
+        let config = PostRollDecision.Config(
+            minMs: 60, maxMs: 150, pollIntervalMs: 1_500, extensionPolicy: .snrAware(.init())
+        )
+        let pcm = await backup.finish(config: config, segmentMs: 500, trace: trace)
+        defer { pcm?.discard() }
+        let elapsed = start.duration(to: .now)
+        XCTAssertGreaterThan(pcm?.count ?? 0, 0)
+        XCTAssertEqual(recorder.lastPostRollDiagnostics.exitReason, .relativeCap)
+        XCTAssertNil(trace.marks.fresh)
+        XCTAssertEqual(trace.fields(received: .now).queueUs, 2_000)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
+        XCTAssertLessThan(elapsed, .milliseconds(750))
+    }
+
+    @MainActor
     func testPostRollBoundsRespectEarlyExitFloorAndInjectedDefaults() throws {
         let name = "PostRoll.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
