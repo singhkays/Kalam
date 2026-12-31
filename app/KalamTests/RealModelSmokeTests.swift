@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import SwiftUI
 import XCTest
 @preconcurrency import FluidAudio
 @testable import Kalam_test
@@ -62,6 +64,8 @@ final class RealModelSmokeTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["KALAM_SWITCH_REPLAY"] == "1" else {
             throw XCTSkip("Set TEST_RUNNER_KALAM_SWITCH_REPLAY=1 to exercise repeated model changes.")
         }
+        XCTAssertEqual(NSApp.activationPolicy(), .prohibited, "The replay host must not activate Kalam")
+        XCTAssertFalse(NSApp.windows.contains { $0.contentViewController is NSHostingController<OnboardingDeckView> })
         do {
             try Self.requireModel(.ultra)
             try await checkBackupTranscripts(for: [.v2, .ultra, .v2, .ultra])

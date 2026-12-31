@@ -91,6 +91,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
         // No-network invariant: set before any FluidAudio loader can run
         // (see ASRService.enforceOfflineMode and the adoption dev-design doc).
         ASRService.enforceOfflineMode()
+        #if DEBUG
+        // Keep the same timing defaults for the opt-in replay without starting
+        // setup, creating windows or registering global shortcuts.
+        if ProcessInfo.processInfo.environment["KALAM_SWITCH_REPLAY"] == "1",
+           NSClassFromString("XCTestCase") != nil {
+            dictation.registerRuntimeDefaults()
+            NSApp.setActivationPolicy(.prohibited)
+            return
+        }
+        #endif
         let generalSettings = GeneralSettingsConfiguration.load()
         NSApp.setActivationPolicy(generalSettings.showInDock ? .regular : .accessory)
         dictation.ui = self

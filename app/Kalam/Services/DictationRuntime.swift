@@ -397,6 +397,12 @@ final class DictationRuntime {
 
     func prepareForLaunch() {
         prepareRecordingChime()
+        registerRuntimeDefaults()
+        syncAppNapActivity()
+        SystemAudioDucker.shared.initialize()
+    }
+
+    func registerRuntimeDefaults() {
         defaults.register(defaults: [
             LatencyTuningOptions.postRollMinMsKey: LatencyTuningOptions.defaultPostRollMinMs,
             LatencyTuningOptions.postRollMaxMsKey: LatencyTuningOptions.defaultPostRollMaxMs,
@@ -414,8 +420,6 @@ final class DictationRuntime {
             LatencyTuningOptions.speculativeAsrEnabledKey: LatencyTuningOptions.defaultSpeculativeAsrEnabled,
             AppNapActivityGuard.keepAlwaysAwakeDefaultsKey: false
         ])
-        syncAppNapActivity()
-        SystemAudioDucker.shared.initialize()
     }
 
     func recentWaveform() -> [Float] {
