@@ -164,11 +164,11 @@ public enum HexRepunctuationPreparer {
             return false
         }
 
-        // Hex rarely restores a removed clause or list separator. Keep that cue
-        // inside prose, leaving line endings, acronyms and capitalized leads
-        // to the existing repunctuation policy.
+        // Keep clause and list separators in prose. Commas around a hesitation
+        // can steer the tagger even when it later removes the filler itself.
         if last == ",", index + 1 < tokens.count, stem.allSatisfy(\.isLowercase) {
-            return false
+            let fillers = TextCleanupEngine.singleWordFillerSet
+            return fillers.contains(stem) || fillers.contains(bareWord(tokens[index + 1]).lowercased())
         }
 
         if last == "." {

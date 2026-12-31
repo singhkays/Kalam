@@ -220,6 +220,13 @@ import Testing
     }
 }
 
+@Test func repunctuationDoesNotLockCommasAroundHesitations() {
+    #expect(HexRepunctuationPreparer.prepare("Um, so I think we should, uh, ship the release tomorrow morning.")
+        == "Um so I think we should uh ship the release tomorrow morning")
+    #expect(HexRepunctuationPreparer.prepare("We can, UMM, ask mum, then go.")
+        == "We can UMM ask mum, then go")
+}
+
 @Test func repunctuationKeepsInternalProseCommasForHex() {
     #expect(HexRepunctuationPreparer.prepare("Let's eat, Grandma.")
         == "Let's eat, Grandma")

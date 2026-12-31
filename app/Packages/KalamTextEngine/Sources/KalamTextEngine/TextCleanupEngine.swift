@@ -713,7 +713,7 @@ public struct TextCleanupEngine: Sendable {
     /// Previously used a character-set heuristic (`allSatisfy { $0 == "u" || $0 == "m" }`)
     /// that matched real words like "mum", "huh", and "muumuu". Replaced with an
     /// explicit set to eliminate false positives on common nouns.
-    private static let singleWordFillerSet: Set<String> = [
+    static let singleWordFillerSet: Set<String> = [
         "um", "umm", "uh", "uhh", "uhm", "erm", "ah"
     ]
 

@@ -147,7 +147,9 @@ the same 137 of 151 clips per model as v1.5.
 ### Which commas to keep
 
 Keep a comma after a lowercase word when another token follows on the same
-line. This preserves a cue for Hex in ordinary clauses and lists. Keep the
+line, except beside a known single-word filler. The real Hex archive test
+showed that keeping commas around “uh” changed punctuation earlier in the
+sentence even after the model removed the hesitation. Keep the
 existing rules for capitalized words, acronyms, technical tokens, line endings
 and split questions. All other settings stay the same.
 
