@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 import XCTest
@@ -6,6 +7,36 @@ import XCTest
 
 @MainActor
 final class ModelIntegrityTests: XCTestCase {
+    func testHashingLargeWeightsReleasesReadBuffersBeforeCallerPoolDrains() throws {
+        let file = try makeTempLibrary().appendingPathComponent("weights")
+        let block = Data(repeating: 0x3A, count: 1 << 20)
+        let tail = Data([1, 2, 3])
+        try Data().write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        var expected = SHA256()
+        for _ in 0..<32 {
+            try writer.write(contentsOf: block)
+            expected.update(data: block)
+        }
+        try writer.write(contentsOf: tail)
+        try writer.close()
+        expected.update(data: tail)
+
+        func liveBytes() -> Int {
+            var stats = malloc_statistics_t()
+            malloc_zone_statistics(nil, &stats)
+            return Int(stats.size_in_use)
+        }
+        // Measure inside the caller's pool. After it drains the regression is invisible.
+        let (digest, retained) = try autoreleasepool {
+            let before = liveBytes()
+            let result = try ModelIntegrityVerifier.streamingSHA256Hex(for: file)
+            return (result, liveBytes() - before)
+        }
+        XCTAssertEqual(digest, expected.finalize().map { String(format: "%02x", $0) }.joined())
+        XCTAssertLessThan(retained, 16 << 20, "The read buffers must not accumulate with the file size")
+    }
+
     func testLegacyMigrationCannotReplaceInconsistentDigest() throws {
         let root = try makeTempLibrary()
         let file = root.appendingPathComponent("weights")
