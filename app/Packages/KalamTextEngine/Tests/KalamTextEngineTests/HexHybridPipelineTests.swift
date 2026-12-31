@@ -220,6 +220,17 @@ import Testing
     }
 }
 
+@Test func repunctuationKeepsInternalProseCommasForHex() {
+    #expect(HexRepunctuationPreparer.prepare("Let's eat, Grandma.")
+        == "Let's eat, Grandma")
+    #expect(HexRepunctuationPreparer.prepare("When it rains, bring boots, gloves, and a coat.")
+        == "When it rains, bring boots, gloves, and a coat")
+    #expect(HexRepunctuationPreparer.prepare("I called, but they didn't. Answer the phone.")
+        == "I called, but they didn't answer the phone")
+    #expect(HexRepunctuationPreparer.prepare("I was saying,\nplease stop,")
+        == "I was saying\nplease stop")
+}
+
 @Test func repunctuationPreparerPreservesProperNounsURLsAbbreviationsAndBoundaries() {
     // Split question tail gets stripped and lowercased for Hex .parakeet re-punctuation.
     #expect(

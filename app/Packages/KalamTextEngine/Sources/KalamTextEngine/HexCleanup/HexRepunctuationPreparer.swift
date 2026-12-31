@@ -164,6 +164,13 @@ public enum HexRepunctuationPreparer {
             return false
         }
 
+        // Hex rarely restores a removed clause or list separator. Keep that cue
+        // inside prose, leaving line endings, acronyms and capitalized leads
+        // to the existing repunctuation policy.
+        if last == ",", index + 1 < tokens.count, stem.allSatisfy(\.isLowercase) {
+            return false
+        }
+
         if last == "." {
             let lowerStem = stem.lowercased()
             if abbreviations.contains(lowerStem) {

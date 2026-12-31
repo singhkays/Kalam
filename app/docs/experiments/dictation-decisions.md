@@ -118,11 +118,10 @@ xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=ma
 
 ## December 31, 2026 · Dictation quality after v1.5
 
-Keep the current defaults while reviewing comma placement. The new evidence
-is a paired comparison of v1.5 with `03de892` through both text paths, using
-the same audio and separate spoken and intended references. This tests the
-effect of removing commas before Hex sees the text. It leaves the earlier
-deletion guards and speculative timing policies alone.
+We compared v1.5 with `03de892` through both text paths, using the same
+audio and separate spoken and intended references. We tested the effect
+of removing commas before Hex sees the text. The deletion guards and
+speculative timing policies stayed the same.
 
 Across 151 Voice Arena clips, raw recognition had 631 word edits for V2 and
 680 for Ultra against 7,193 spoken words on both builds. On 200 LibriSpeech
@@ -142,10 +141,40 @@ Both test variants ran on the same clips that revealed the problem. The
 second variant changed only the comma in the preparer's list of removable
 marks. It retained split-sentence repair but produced 413 and 372 commas
 against 350 intended, up from 158 and 159. Punctuation sequence matching
-ignores word positions. Before changing the policy, check comma placement
-on held-out messages as well as split questions, code, lists, word edits
-and endings. The current model paths retained the intended last word on
+ignores word positions. Both model paths retained the intended last word on
 the same 137 of 151 clips per model as v1.5.
+
+### Which commas to keep
+
+Keep a comma after a lowercase word when another token follows on the same
+line. This preserves a cue for Hex in ordinary clauses and lists. Keep the
+existing rules for capitalized words, acronyms, technical tokens, line endings
+and split questions. All other settings stay the same.
+
+We compared merged `d58c771` with this rule on Voice Arena and a fresh
+200-clip LibriSpeech sample. The second set uses 100 test-clean and 100
+test-other recordings from 72 speakers, with punctuated LibriSpeech-PC
+references. It excludes the first 200 recording IDs and reference texts.
+The selection favors recordings with commas and multiple sentences. It
+tests read speech, so it cannot establish a typical dictation error rate.
+
+Commas count only when they follow the same aligned word. The scoring
+excludes commas inside numbers, leaving 324 of 350 Voice Arena commas.
+Each column shows the baseline followed by the candidate. All clips ran
+through Hex in both builds.
+
+| Set and model | Correctly placed | All produced | Precision | Recall | Word edits |
+|---|---:|---:|---:|---:|---:|
+| Voice Arena V2 | 61 → 165 | 137 → 325 | 44.5% → 50.8% | 18.8% → 50.9% | 505 → 501 |
+| Voice Arena Ultra | 61 → 164 | 138 → 293 | 44.2% → 56.0% | 18.8% → 50.6% | 500 → 494 |
+| LibriSpeech V2 | 65 → 191 | 125 → 273 | 52.0% → 70.0% | 24.8% → 72.9% | 133 → 133 |
+| LibriSpeech Ultra | 63 → 187 | 129 → 275 | 48.8% → 68.0% | 24.0% → 71.4% | 141 → 141 |
+
+No clip lost a previously matching first or last word. Ultra recovered
+one opening. Extra commas remain a tradeoff. V2 produced 160 unmatched
+commas on Voice Arena, up from 76. Ultra produced 129, up from 77.
+Some individual messages also had more word edits (three on V2 and one
+on Ultra). Check both precision and recall before extending the rule.
 
 See the [local quality replay](../DEVELOPER_GUIDE.md#local-dictation-quality-comparison)
 for the input format and how to run the production paths without bundling
