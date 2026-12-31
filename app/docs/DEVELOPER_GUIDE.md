@@ -1009,13 +1009,18 @@ xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=ma
 
 On a signed developer machine, repeat without `CODE_SIGNING_ALLOWED=NO` before release signing.
 
+The engine suite exercises 128 repeatable Unicode cases, including the sequence
+that previously crashed the language tagger. Run the longer set locally with
+`KALAM_EXTENDED_TEXT_TESTS=1 ./scripts/test-engine.sh --filter MixedInputTests`.
+It covers 4,096 inputs using the same seed.
+
 ## Real-model ASR smoke tests
 
 `RealModelSmokeTests` loads the actual Parakeet CoreML model folders and transcribes a fixed TTS-generated fixture through the same `AsrModels`/`AsrManager` path `ASRService` uses — verifying the FluidAudio load path, transcription output, and the `ModelHub.offlineMode` invariant (no network entitlement) end-to-end.
 
 Requirements:
 
-- Model folders in `<repo>/Models/` (`parakeet-tdt-0.6b-v2`, `parakeet-ultra`, `parakeet-tdt-ctc-110m`), or any directory via the `KALAM_MODEL_LIBRARY` env var. Only the versions present are tested; missing versions are skipped, never failed.
+- Model folders in `<repo>/Models/` (`parakeet-tdt-0.6b-v2`, `parakeet-ultra`, `parakeet-tdt-ctc-110m`), or any directory via the `KALAM_MODEL_LIBRARY` env var. The default run skips missing versions.
 - The Ultra smoke test uses `ASRService` to verify offline initialization, speech after silence, and a longer clip with pauses.
 - `fixtures/dictation_fixture.wav` (committed; regenerate with `say -v Albert "…" && afconvert … -f WAVE -d LEI16@16000 -c 1`).
 - A Mac capable of running CoreML (load times vary; VMs run on CPU).
@@ -1026,7 +1031,46 @@ Run:
 ./scripts/parakeet-smoke.sh
 ```
 
+To check repeated model changes, run
+`TEST_RUNNER_KALAM_SWITCH_REPLAY=1 ./scripts/parakeet-smoke.sh`.
+This requires V2, Ultra and the fixture. The same runtime switches from V2 to
+Ultra twice, comparing complete primary and backup results after every load.
+It checks that no inference is queued and that the previous recording's audio
+and watchdog have been released. Text stays in memory.
+
 Exit 0 requires a successful build and at least one passing smoke case with no failed cases. Exit 1 covers build, host and test failures, including failures after a pass. Exit 2 means the build succeeded but no smoke case ran. Check the skip count for missing versions. The runner reports case outcomes without printing transcripts. Run `python3 -B scripts/test-parakeet-smoke.py` to check reporting without loading models.
+
+## Local dictation quality comparison
+
+Run the same local corpus on both builds from the repository root. The corpus
+directory contains numeric filenames such as `001.wav` (mono 16 kHz) and a
+`manifest.jsonl` with one object per recording. Use `wav` for the filename,
+`ref` for the spoken reference and `intended_text` for the written target.
+Keep recordings and references outside Git. Use a local Hex library containing
+the verified `cleanup-v3` directory and a local ASR library with both V2 and Ultra.
+
+```bash
+TEST_RUNNER_KALAM_QUALITY_CORPUS=/path/to/corpus \
+TEST_RUNNER_KALAM_MODEL_LIBRARY=/path/to/Models \
+TEST_RUNNER_KALAM_HEX_LIBRARY=/path/to/hex-library \
+xcodebuild test -project app/Kalam.xcodeproj -scheme Kalam \
+  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
+  -parallel-testing-enabled NO -only-testing:KalamTests/OfflineQualityReplayTests
+```
+
+Check for two model summaries and the expected clip count. A skipped test gives
+no quality result. The test reports counts only and fails if Hex never runs.
+Stage 0 compares recognition with the spoken reference. Stages 1 and 2 compare
+deterministic cleanup and Hex respectively with the written target. Both use
+an empty dictionary. Compare like stages using total edits divided by total
+reference words. A rejected clip counts as a deletion of every reference word.
+
+Each `Quality` row gives the model, zero-based manifest index, stage, word count,
+edit count and match flags for the first word, last word, punctuation sequence,
+numeric sequences, English month and day, and clock times. Format flags are
+−1 for absent targets, 0 for a mismatch and 1 for a match. Punctuation
+comparison ignores positions relative to words. This test excludes capture,
+speculation and delivery to other apps.
 
 ## Release verification
 
