@@ -220,6 +220,24 @@ import Testing
     }
 }
 
+@Test func repunctuationDoesNotLockCommasAroundHesitations() {
+    #expect(HexRepunctuationPreparer.prepare("Um, so I think we should, uh, ship the release tomorrow morning.")
+        == "Um so I think we should uh ship the release tomorrow morning")
+    #expect(HexRepunctuationPreparer.prepare("We can, UMM, ask mum, then go.")
+        == "We can UMM ask mum, then go")
+}
+
+@Test func repunctuationKeepsInternalProseCommasForHex() {
+    #expect(HexRepunctuationPreparer.prepare("Let's eat, Grandma.")
+        == "Let's eat, Grandma")
+    #expect(HexRepunctuationPreparer.prepare("When it rains, bring boots, gloves, and a coat.")
+        == "When it rains, bring boots, gloves, and a coat")
+    #expect(HexRepunctuationPreparer.prepare("I called, but they didn't. Answer the phone.")
+        == "I called, but they didn't answer the phone")
+    #expect(HexRepunctuationPreparer.prepare("I was saying,\nplease stop,")
+        == "I was saying\nplease stop")
+}
+
 @Test func repunctuationPreparerPreservesProperNounsURLsAbbreviationsAndBoundaries() {
     // Split question tail gets stripped and lowercased for Hex .parakeet re-punctuation.
     #expect(

@@ -164,6 +164,13 @@ public enum HexRepunctuationPreparer {
             return false
         }
 
+        // Keep clause and list separators in prose. Commas around a hesitation
+        // can steer the tagger even when it later removes the filler itself.
+        if last == ",", index + 1 < tokens.count, stem.allSatisfy(\.isLowercase) {
+            let fillers = TextCleanupEngine.singleWordFillerSet
+            return fillers.contains(stem) || fillers.contains(bareWord(tokens[index + 1]).lowercased())
+        }
+
         if last == "." {
             let lowerStem = stem.lowercased()
             if abbreviations.contains(lowerStem) {

@@ -4,6 +4,18 @@ import XCTest
 @testable import Kalam_test
 
 final class OfflineQualityReplayTests: XCTestCase {
+    func testCommaPlacementFollowsAlignedWordsRatherThanCommaTotals() {
+        let moved = ReplayScore("Let's eat Grandma, now.", reference: "Let's eat, Grandma now.")
+        XCTAssertTrue(moved.punctuation)
+        XCTAssertTrue(ReplayScore.summary([moved]).contains("commas=0/1/1"))
+        let inserted = ReplayScore("Well then, buy 1,000 apples.", reference: "Then, buy 1,000 apples.")
+        XCTAssertEqual(inserted.edits, 1)
+        XCTAssertTrue(ReplayScore.summary([inserted]).contains("commas=1/1/1"))
+        let extra = ReplayScore("One, two, three.", reference: "One two three.")
+        let missing = ReplayScore("", reference: "Yes, please.")
+        XCTAssertTrue(ReplayScore.summary([moved, inserted, extra, missing]).contains("commas=1/4/3"))
+    }
+
     func testScoringCountsEditsAndMissingEndsIncludingRejectedAudio() {
         let score = ReplayScore("Middle two three!", reference: "One middle two three.")
         XCTAssertEqual(score.words, 4)
@@ -25,7 +37,7 @@ final class OfflineQualityReplayTests: XCTestCase {
             ReplayScore("", reference: "today")
         ]
         XCTAssertEqual(ReplayScore.summary(scores),
-            "clips=2 edits=1 words=4 first=1 last=1 punctuation=1 numbers=1/1 dates=0/0 times=1/1")
+            "clips=2 edits=1 words=4 first=1 last=1 punctuation=1 numbers=1/1 dates=0/0 times=1/1 commas=0/0/0")
     }
 
     func testFormattingScoresCompareWholeSequencesAndExcludeAbsentTargets() {
@@ -55,6 +67,7 @@ private struct ReplayScore {
     let first: Bool
     let last: Bool
     let punctuation: Bool
+    let commas: (matched: Int, produced: Int, expected: Int)
     let numbers: Bool?
     let dates: Bool?
     let times: Bool?
@@ -63,7 +76,9 @@ private struct ReplayScore {
         let actual = Self.tokens(text)
         let expected = Self.tokens(reference)
         words = expected.count
-        edits = Self.distance(actual, expected)
+        let alignment = Self.align(actual, expected)
+        edits = alignment.edits
+        commas = (alignment.matches, Self.commaCount(text), Self.commaCount(reference))
         first = !actual.isEmpty && actual.first == expected.first
         last = !actual.isEmpty && actual.last == expected.last
         punctuation = !actual.isEmpty && text.filter(\.isPunctuation) == reference.filter(\.isPunctuation)
@@ -85,23 +100,58 @@ private struct ReplayScore {
             let eligible = scores.compactMap { $0[keyPath: field] }
             return "\(eligible.filter { $0 }.count)/\(eligible.count)"
         }
+        let totals = scores.reduce(into: (0, 0, 0)) { sum, score in
+            sum.0 += score.commas.matched
+            sum.1 += score.commas.produced
+            sum.2 += score.commas.expected
+        }
         return "clips=\(scores.count) edits=\(scores.map(\.edits).reduce(0, +)) words=\(scores.map(\.words).reduce(0, +)) " +
             "first=\(scores.filter(\.first).count) last=\(scores.filter(\.last).count) " +
             "punctuation=\(scores.filter(\.punctuation).count) " +
-            "numbers=\(hits(\.numbers)) dates=\(hits(\.dates)) times=\(hits(\.times))"
+            "numbers=\(hits(\.numbers)) dates=\(hits(\.dates)) times=\(hits(\.times)) " +
+            "commas=\(totals.0)/\(totals.1)/\(totals.2)"
     }
 
     static func tokens(_ text: String) -> [Substring] {
         text.lowercased().split { !$0.isNumber && !$0.isLetter }
     }
 
-    private static func distance(_ actual: [Substring], _ expected: [Substring]) -> Int {
-        var row = Array(0...expected.count)
+    // A comma inside a number is formatting, not a clause boundary.
+    private static func isComma(in text: String, at index: String.Index) -> Bool {
+        guard index < text.endIndex, text[index] == "," else { return false }
+        let next = text.index(after: index)
+        return index == text.startIndex || next == text.endIndex ||
+            !text[text.index(before: index)].isNumber || !text[next].isNumber
+    }
+
+    private static func commaCount(_ text: String) -> Int {
+        text.indices.count { isComma(in: text, at: $0) }
+    }
+
+    private struct Alignment {
+        var edits: Int
+        var matches = 0
+    }
+
+    // Score a comma only after the same aligned word. Resolve equal-cost paths
+    // in favor of the diagonal so punctuation cannot influence word alignment.
+    private static func align(_ actual: [Substring], _ expected: [Substring]) -> Alignment {
+        let targets = expected.map { isComma(in: $0.base, at: $0.endIndex) }
+        var row = (0...expected.count).map { Alignment(edits: $0) }
         for (i, word) in actual.enumerated() {
-            var next = [i + 1]
+            let comma = isComma(in: word.base, at: word.endIndex)
+            var next = [Alignment(edits: i + 1)]
             for (j, target) in expected.enumerated() {
-                let substitution = row[j] + (word == target ? 0 : 1)
-                next.append(min(substitution, next[j] + 1, row[j + 1] + 1))
+                let equal = word == target
+                var best = row[j]
+                if !equal { best.edits += 1 }
+                if equal && comma && targets[j] { best.matches += 1 }
+                let gap = next[j].edits <= row[j + 1].edits ? next[j] : row[j + 1]
+                if gap.edits + 1 < best.edits {
+                    best = gap
+                    best.edits += 1
+                }
+                next.append(best)
             }
             row = next
         }

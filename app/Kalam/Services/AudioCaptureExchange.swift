@@ -817,12 +817,13 @@ final class AudioCaptureExchange: @unchecked Sendable {
     }
 
     /// Suspends until a new audio buffer increments `callbackCount` past
-    /// `afterCallbackCount`, `timeoutNanoseconds` elapses, or the task is
+    /// `afterCallbackCount`, the timeout or earlier deadline expires, or the task is
     /// canceled. Each consumer is registered independently so the post-roll
     /// recorder and speculative watcher can await the same buffer.
     func waitForNextBufferOrTimeout(
         afterCallbackCount: Int,
         timeoutNanoseconds: UInt64,
+        deadline: ContinuousClock.Instant? = nil,
         onRegistered: (@Sendable () -> Void)? = nil
     ) async {
         guard !Task.isCancelled else { return }
@@ -839,8 +840,12 @@ final class AudioCaptureExchange: @unchecked Sendable {
                     waiter.resolve()
                     return
                 }
+                // Anchor the wait before scheduling the timer. A late timer
+                // must not start another full interval at the end of a drain.
+                let nextPoll = ContinuousClock.now + .nanoseconds(timeoutNanoseconds)
+                let wake = min(nextPoll, deadline ?? nextPoll)
                 let timeoutTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    try? await Task.sleep(until: wake, clock: .continuous)
                     guard !Task.isCancelled else { return }
                     self?.removeArrivalWaiter(id)
                     waiter.resolve()

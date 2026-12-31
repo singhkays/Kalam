@@ -6,6 +6,39 @@ import XCTest
 
 @MainActor
 final class ASRServiceWarmUpTests: XCTestCase {
+    func testSwitchingModelsReleasesRetiredBackendsAfterRecordingEnds() async throws {
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let v2 = try makeConfig(.v2, in: library)
+        let ultra = try makeConfig(.ultra, in: library)
+        let backends = NSHashTable<ParakeetASRBackend>.weakObjects()
+        let track: @MainActor @Sendable (ParakeetASRBackend) -> Void = { backends.add($0) }
+        let service = ASRService(
+            loadModel: { _, _, version, config in
+                let backend = ParakeetASRBackend(manager: AsrManager(config: config), version: version)
+                await track(backend)
+                return backend
+            },
+            warmUpEnvironment: { (.serious, false) },
+            integrityVerifier: makeIsolatedVerifier(suiteName: "Retirement.\(UUID())")
+        )
+        try await service.initialize(using: v2)
+        func switchDuringRecording() async throws {
+            guard case .ready(let recording) = await service.recordingAvailability(for: v2.asrSelection) else {
+                return XCTFail("Expected a recording on the first model")
+            }
+            try await service.initialize(using: ultra)
+            withExtendedLifetime(recording) {
+                XCTAssertEqual(backends.allObjects.count, 2)
+            }
+        }
+        try await switchDuringRecording()
+        for config in [v2, ultra, v2, ultra] {
+            try await service.initialize(using: config)
+            XCTAssertEqual(backends.allObjects.count, 1)
+        }
+    }
+
     func testInferenceOrdersWorkByPurposeThenFIFOAndSkipsCancelledWaiters() async throws {
         let entered = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()

@@ -1693,6 +1693,7 @@ final class AudioRecorder: @unchecked Sendable {
     ) -> Task<CapturedPCM, Never> {
         trace?.mark { $0.submitted = .now }
         return Task(priority: .userInitiated) { [self] in
+            trace?.mark { $0.entered = .now }
             // Scan long captures on the drain worker, never in the hotkey handler.
             let pollBackup = backupCoverageMs.map {
                 needsBackupPostRoll(generation: generation, expectedMs: $0)
@@ -1704,7 +1705,6 @@ final class AudioRecorder: @unchecked Sendable {
                     segmentEstimateMs: segmentEstimateMs, trace: trace
                 )
             } else {
-                trace?.mark { $0.entered = .now }
                 samples = await finishStop(expectedGeneration: generation, trace: pollBackup ? nil : trace)
             }
             return await complete(CapturedPCM(samples), pollBackup)
@@ -1958,7 +1958,9 @@ final class AudioRecorder: @unchecked Sendable {
     /// policy falls back to the fixed path (backward compat for tests).
     func stopWithEarlyExit(pinnedGeneration: Int, config: PostRollDecision.Config, segmentEstimateMs: Int? = nil,
                            trace: CaptureDrainTrace? = nil, reuseInput: Bool = true) async -> [Float] {
-        trace?.mark { $0.entered = .now }
+        // A backup takes over the same drain after the primary has closed.
+        // Preserve the worker's original entry time across that handoff.
+        trace?.mark { if $0.entered == nil { $0.entered = .now } }
         setLastPostRollDiagnostics(.empty)
         struct SNRPollingContext {
             let constants: PostRollDecision.ExtensionConstants
@@ -2035,6 +2037,7 @@ final class AudioRecorder: @unchecked Sendable {
             PostRollDecision.effectiveMaxMs(config: config, segmentEstimateMs: $0.segmentMs, snrDb: $0.snrDb)
         } ?? config.maxMs
         let start = ContinuousClock.now
+        let deadline = start + .milliseconds(maxMs)
         trace?.mark { $0.polling = start }
         var awaitingFresh = trace != nil
         var quietSince: ContinuousClock.Instant? = (snrContext?.creditedQuietMs ?? 0) > 0 ? start : nil
@@ -2055,7 +2058,8 @@ final class AudioRecorder: @unchecked Sendable {
             #endif
             await exchange.waitForNextBufferOrTimeout(
                 afterCallbackCount: lastObservedCallbacks,
-                timeoutNanoseconds: config.minIntervalNanos
+                timeoutNanoseconds: config.minIntervalNanos,
+                deadline: deadline
             )
             if Task.isCancelled { break }
             pollCount += 1
