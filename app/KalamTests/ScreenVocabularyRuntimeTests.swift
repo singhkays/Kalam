@@ -270,33 +270,55 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         let asr = ASRService(testingSelection: selection) { _, _ in
             ASRTranscript(text: "quick dictation")
         }
-        let worker = makeWorker(delay: 1.0)
+        let stalled = LockedState(false)
+        let worker = makeWorker(onEnter: {
+            stalled.withLock { $0 = true }
+            Thread.sleep(forTimeInterval: 1)
+            stalled.withLock { $0 = false }
+        })
         let runtime = DictationRuntime(
             asr: asr,
             selectedASRModel: { selection },
             paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
+            overlay: DictationOverlayController(frontmostAppSnapshotProvider: { nil }),
             screenVocabularyWorker: worker,
             defaults: makeDefaults()
         )
+        defer { runtime.terminate() }
         runtime.frontmostPIDOverrideForTesting = { pid }
         let destination = PasteService.Destination(pid: pid, name: "Editor", isAlive: { true })
         let appSnapshot = AccessibilityAppSnapshot(pid: pid, localizedName: "Editor")
 
         let sessionID = runtime.beginSyntheticRecordingForTesting(destination: destination, targetElement: element, transportTag: "builtin")
-        runtime.beginScreenVocabularyCaptureForTesting(session: sessionID, appSnapshot: appSnapshot)
+        // Real key-up follows a visible recording. Start the actual worker before
+        // stopping, otherwise cancellation can prevent it from ever entering AX.
+        runtime.overlay.showRecording(isHoldMode: true)
         runtime.feedSyntheticBufferForTesting(makeSpeechBuffer())
-
+        runtime.beginScreenVocabularyCaptureForTesting(session: sessionID, appSnapshot: appSnapshot)
+        let capture = try XCTUnwrap(runtime.screenVocabularyCaptureForTesting)
+        try await waitUntil { stalled.withLock { $0 } }
+        XCTAssertTrue(stalled.withLock { $0 }, "The vocabulary worker must already be stalled at key-up")
+        XCTAssertTrue(runtime.overlay.isWindowVisibleForTesting, "Recording must already be visible at key-up")
         let started = ContinuousClock.now
         let task = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        let returned = ContinuousClock.now
         await task.value
         let elapsed = started.duration(to: .now)
 
-        XCTAssertLessThan(elapsed, .milliseconds(600), "Key-up must not wait on stalled 1s screen vocab worker")
+        let metrics = runtime.lastInteractionStageMetrics
+        let detail = "stopMs=\(started.duration(to: returned).millisecondsDouble) totalMs=\(elapsed.millisecondsDouble) " +
+            "drainMs=\(metrics?.captureDrainedMs ?? -1) asrMs=\(metrics?.asrMs ?? -1) " +
+            "postMs=\(metrics?.postProcessMs ?? -1) mainStallMs=\(metrics?.longestMainThreadStallMs ?? -1)"
+        XCTAssertTrue(stalled.withLock { $0 }, "Delivery must finish while the worker is blocked. \(detail)")
+        XCTAssertTrue(capture.isCancelled)
+        XCTAssertLessThan(elapsed, .milliseconds(600), "Key-up must not wait on stalled 1s screen vocab worker. \(detail)")
         XCTAssertEqual(pasted.withLock { $0 }, "quick dictation")
         XCTAssertNil(runtime.screenVocabularyCaptureForTesting)
         XCTAssertNil(runtime.activeSessionScreenVocabularyForTesting)
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.screenVocabTerms, 0)
         XCTAssertEqual(runtime.lastInteractionStageMetrics?.screenVocabMatches, 0)
+        await capture.value
+        XCTAssertNil(runtime.activeSessionScreenVocabularyForTesting)
     }
 
     func testSpeculativePreprocessWithoutVocabIsDiscardedWhenVocabArrives() async throws {

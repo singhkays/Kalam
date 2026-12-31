@@ -78,6 +78,9 @@ public struct ITNSpanProtector: Sendable {
         var masked = ""
         var cursor = text.startIndex
         var nextTokenIndex = 0
+        // A token's final letter may share a grapheme with a trailing joiner.
+        // Check literal UTF-16 ranges, just as restore does, even inside a grapheme.
+        let source = text as NSString
         for item in merged {
             guard let swiftRange = Range(item.range, in: text) else { continue }
             masked += text[cursor..<swiftRange.lowerBound]
@@ -86,7 +89,7 @@ public struct ITNSpanProtector: Sendable {
             repeat {
                 token = "XXKALAMSPAN\(nextTokenIndex)XX"
                 nextTokenIndex += 1
-            } while text.contains(token)
+            } while source.range(of: token, options: .literal).location != NSNotFound
             // An overlapping conjunction can extend beyond the clock expression.
             var rendered = original
             if item.temporal {
@@ -108,7 +111,7 @@ public struct ITNSpanProtector: Sendable {
     public func restore(_ text: String, spans: [ProtectedSpan]) -> String {
         var out = text
         for span in spans {
-            out = out.replacingOccurrences(of: span.token, with: span.rendered)
+            out = out.replacingOccurrences(of: span.token, with: span.rendered, options: .literal)
         }
         return out
     }

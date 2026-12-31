@@ -14,8 +14,8 @@ import XCTest
 ///
 /// Setup: place model folders (`parakeet-tdt-0.6b-v2`, `parakeet-ultra`, `parakeet-tdt-ctc-110m`) in
 /// `<repo>/Models/`, or point `KALAM_MODEL_LIBRARY` at a directory containing
-/// them. Tests for absent/incomplete models are SKIPPED (never fail), so the
-/// suite stays green on machines without models. Run via
+/// them. Missing models skip the default smoke tests. Explicit switch replay
+/// requires both V2 and Ultra. Run via
 /// `./scripts/parakeet-smoke.sh`.
 ///
 /// Report only counts and timings for the synthesized fixture.
@@ -49,17 +49,30 @@ final class RealModelSmokeTests: XCTestCase {
 
     @MainActor
     func testV2BackupMatchesPrimaryTranscript() async throws {
-        try await checkBackupTranscript(for: .v2)
+        try await checkBackupTranscripts(for: [.v2])
     }
 
     @MainActor
     func testUltraBackupMatchesPrimaryTranscript() async throws {
-        try await checkBackupTranscript(for: .ultra)
+        try await checkBackupTranscripts(for: [.ultra])
     }
 
     @MainActor
-    private func checkBackupTranscript(for version: ASRModelVersion) async throws {
-        var samples = try Self.fixtureSamples(for: version)
+    func testAlternatingModelsKeepBackupOutputStable() async throws {
+        guard ProcessInfo.processInfo.environment["KALAM_SWITCH_REPLAY"] == "1" else {
+            throw XCTSkip("Set TEST_RUNNER_KALAM_SWITCH_REPLAY=1 to exercise repeated model changes.")
+        }
+        do {
+            try Self.requireModel(.ultra)
+            try await checkBackupTranscripts(for: [.v2, .ultra, .v2, .ultra])
+        } catch is XCTSkip {
+            XCTFail("Switch replay requires both V2 and Ultra models and the local fixture")
+        }
+    }
+
+    @MainActor
+    private func checkBackupTranscripts(for versions: [ASRModelVersion]) async throws {
+        var samples = try Self.fixtureSamples(for: XCTUnwrap(versions.first))
         defer { samples.secureZero() }
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
         let frames = AVAudioFrameCount(samples.count)
@@ -72,23 +85,53 @@ final class RealModelSmokeTests: XCTestCase {
         silence.floatChannelData![0].update(repeating: 0, count: samples.count)
 
         var config = ModelsConfiguration.defaults
-        config.asrVersion = version
         try config.setModelLibraryURL(Self.modelLibrary)
-        let service = ASRService()
-        try await service.initialize(using: config)
-        let selection = config.asrSelection
-        guard case .ready(let model) = await service.recordingAvailability(for: selection) else {
-            return XCTFail("Expected initialized recording model")
-        }
+        var selection = config.asrSelection
         let suite = "BackupReplay.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "internal.latency.speculativeAsrEnabled")
+        let service = ASRService(integrityVerifier: ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
         let runtime = DictationRuntime(asr: service, selectedASRModel: { selection }, defaults: defaults)
+        defer { runtime.terminate() }
+        var baselines = [ASRModelVersion: String]()
+        for version in versions {
+            config.asrVersion = version
+            selection = config.asrSelection
+            try await service.initialize(using: config)
+            guard case .ready(let model) = await service.recordingAvailability(for: selection) else {
+                return XCTFail("Expected initialized recording model")
+            }
+            let loaded = await service.currentModelVersion
+            XCTAssertEqual(loaded, version)
+            let text = try await compareRoutes(runtime: runtime, model: model, speech: speech, silence: silence)
+            if let previous = baselines[version] {
+                XCTAssertTrue(text == previous, "Switching away and back changed the transcript")
+            }
+            baselines[version] = text
+            let queued = await service.queuedInferenceCountForTesting
+            XCTAssertEqual(queued, 0)
+        }
+    }
+
+    @MainActor
+    private final class QuietFrame {
+        let buffer: AVAudioPCMBuffer
+
+        init(format: AVAudioFormat) throws {
+            buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
+            buffer.frameLength = 160
+            buffer.floatChannelData![0].update(repeating: 0, count: 160)
+        }
+    }
+
+    @MainActor
+    private func compareRoutes(
+        runtime: DictationRuntime, model: ASRService.RecordingModel,
+        speech: AVAudioPCMBuffer, silence: AVAudioPCMBuffer
+    ) async throws -> String {
         let destination = PasteService.Destination(pid: -1, name: "Replay", isAlive: { false })
-        let quiet = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
-        quiet.frameLength = 160
-        quiet.floatChannelData![0].update(repeating: 0, count: 160)
+        let quiet = try QuietFrame(format: speech.format)
         var baseline: String?
         for failover in [false, true] {
             let backup = AudioRecorder()
@@ -99,24 +142,32 @@ final class RealModelSmokeTests: XCTestCase {
                 watchSpeculative: true, backup: backup
             )
             runtime.feedSyntheticBufferForTesting(failover ? silence : speech)
-            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
-            // A silent receiver keeps sending buffers after release. Without
-            // callbacks this would instead exercise the stalled-device timeout.
-            // A late timer must not shift every later buffer. Exercise four
-            // late wakes on the backup path, then catch up to the sample clock.
-            let clock = ContinuousClock()
-            let origin = clock.now
-            for frame in 1...50 {
-                let delay = failover && frame <= 4 ? 45 : 0
-                try await clock.sleep(until: origin + .milliseconds(frame * 10 + delay))
-                guard backup.capturedSampleCount(expectedGeneration: backup.captureGeneration) > 0 else { break }
-                runtime.feedSyntheticBufferForTesting(quiet)
-                backup.process(buffer: quiet)
+            // Advance from the selected recorder's first poll. A wall-clock feeder
+            // can publish before key-up analysis or miss the entire drain under load.
+            if failover {
+                backup.replayPostRollFrame.withLock { hook in
+                    hook = { [weak backup] poll in
+                        backup?.process(buffer: quiet.buffer)
+                        // Four callbacks arrive 45 ms late, then catch up without
+                        // moving the clock backwards from the fourth arrival at 85 ms.
+                        let frame = poll + 1
+                        return .milliseconds(frame <= 4 ? frame * 10 + 45 : max(85, frame * 10))
+                    }
+                }
+            } else {
+                runtime.replayPrimaryPostRollForTesting { [weak runtime] poll in
+                    runtime?.feedSyntheticBufferForTesting(quiet.buffer)
+                    return .milliseconds((poll + 1) * 10)
+                }
             }
+            let work = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
             await work.value
             if failover { XCTAssertEqual(runtime.lastInteractionStageMetrics?.postRollExit, .quietSettled) }
             let held = try XCTUnwrap(runtime.heldTranscriptForTesting)
             XCTAssertEqual(held.session, session)
+            XCTAssertNil(runtime.earlyPCMForTesting)
+            XCTAssertNil(runtime.overlayWatchdogForTesting)
+            XCTAssertNil(runtime.heldDeliveryForTesting)
             XCTAssertTrue(held.text.localizedCaseInsensitiveContains("quick"))
             XCTAssertTrue(held.text.localizedCaseInsensitiveContains("meeting"))
             if let baseline {
@@ -125,6 +176,7 @@ final class RealModelSmokeTests: XCTestCase {
                 baseline = held.text
             }
         }
+        return try XCTUnwrap(baseline)
     }
 
     @MainActor
@@ -257,7 +309,7 @@ final class RealModelSmokeTests: XCTestCase {
 
     // MARK: - Core
 
-    private static func fixtureSamples(for version: ASRModelVersion) throws -> [Float] {
+    private static func requireModel(_ version: ASRModelVersion) throws {
         let folder = version.directory(in: modelLibrary)
         guard FileManager.default.fileExists(atPath: folder.path) else {
             throw XCTSkip(
@@ -268,6 +320,10 @@ final class RealModelSmokeTests: XCTestCase {
               AsrModels.modelsExist(at: folder, version: fluidVersion) else {
             throw XCTSkip("Incomplete model folder at \(folder.path).")
         }
+    }
+
+    private static func fixtureSamples(for version: ASRModelVersion) throws -> [Float] {
+        try requireModel(version)
         guard let fixture = Self.fixtureURL() else {
             throw XCTSkip("Missing fixture at fixtures/dictation_fixture.wav.")
         }

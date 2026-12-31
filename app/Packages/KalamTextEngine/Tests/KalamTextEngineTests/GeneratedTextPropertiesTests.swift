@@ -46,7 +46,10 @@ struct GeneratedTextPropertiesTests {
 
     @Test func unmodifiedITNPlaceholdersRoundTripAlongsideLiteralTokens() {
         let protector = ITNSpanProtector()
-        for literal in ["XXKALAMSPAN0XX", "XXKALAMSPAN1XX", "XXKALAMSPAN0XX XXKALAMSPAN1XX"] {
+        for literal in [
+            "XXKALAMSPAN0XX", "XXKALAMSPAN1XX", "XXKALAMSPAN0XX XXKALAMSPAN1XX",
+            "XXKALAMSPAN0XX\u{200D}", "XXKALAMSPAN1XX\u{FE0F}", "XX\u{212A}ALAMSPAN0XX"
+        ] {
             for separator in [" ", " — ", "\n", " 👩🏽‍💻 ", " e\u{301} ", " 東京 ", " مرحبا "] {
                 let text = ["two to three", literal, "twelve through fourteen"].joined(separator: separator)
                 let protected = protector.protect(text)

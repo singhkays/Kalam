@@ -100,16 +100,7 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
             board.clearContents()
             board.setString("prior", forType: .string)
             var resume: CheckedContinuation<Void, Never>?
-            var s = PasteService.PasteStrategies()
-            s.pasteboard = board
-            s.frontmostPID = { 42 }
-            s.isProcessTrusted = { true }
-            s.isSecureEventInputEnabled = { false }
-            s.secureInputOwnerPID = { nil }
-            s.activeModifierFlags = { [] }
-            s.resolveFocusedElementWithoutDescendantSearch = { _ in .failure(.init(reason: "partial AX")) }
-            s.postUnicodeText = { _ in false }
-            s.postCmdV = { _ in XCTFail("Posted after lock"); return true }
+            var s = interruptedPasteStrategies(board)
             s.afterClipboardWrite = { await withCheckedContinuation { resume = $0 } }
             let center = NotificationCenter()
             let runtime = DictationRuntime(paster: PasteService(strategies: s), distributedNotificationCenter: center,
@@ -138,6 +129,64 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         }
     }
 
+
+    func testInterruptedSessionsRespectClipboardOwnershipAcrossRecordings() async throws {
+        let board = NSPasteboard(name: .init("Interruptions.\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let center = NotificationCenter()
+        let boundaries = [
+            SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
+            NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        // A new owner can copy even the exact text we wrote.
+        let owners: [String?] = [nil, "external", "fixture"]
+        var writes = 0
+        var strategies = interruptedPasteStrategies(board)
+        strategies.afterClipboardWrite = {
+            let index = writes
+            writes += 1
+            center.post(name: boundaries[(index / owners.count) % boundaries.count], object: nil)
+            if let external = owners[index % owners.count] {
+                board.clearContents()
+                XCTAssertTrue(board.setString(external, forType: .string))
+            }
+        }
+        let runtime = DictationRuntime(
+            paster: PasteService(strategies: strategies),
+            distributedNotificationCenter: center, workspaceNotificationCenter: center,
+            defaults: makeDefaults(escapeCancels: true)
+        )
+        defer { runtime.terminate() }
+        let destination = PasteService.Destination(pid: 42, name: "Editor", isAlive: { true })
+        var previous: SessionID?
+        for index in 0..<(2 * boundaries.count * owners.count) {
+            board.clearContents()
+            XCTAssertTrue(board.setString("prior", forType: .string))
+            let id = runtime.beginDictationForTesting(phase: .transcribing)
+            let transcribing = try XCTUnwrap(runtime.overlayWatchdogForTesting)
+            if let previous {
+                XCTAssertFalse(runtime.acceptTranscribedText("late", session: previous, destination: destination))
+            }
+            XCTAssertTrue(runtime.acceptTranscribedText("fixture", session: id, destination: destination))
+            let inserting = try XCTUnwrap(runtime.overlayWatchdogForTesting)
+            let delivery = Task { @MainActor in
+                await runtime.deliverTranscriptForTesting("fixture", session: id, destination: destination)
+            }
+            runtime.setDictationWorkForTesting(session: id, transcription: delivery)
+            await delivery.value
+            XCTAssertTrue(delivery.isCancelled)
+            XCTAssertTrue(transcribing.isCancelled)
+            XCTAssertTrue(inserting.isCancelled)
+            XCTAssertEqual(writes, index + 1)
+            XCTAssertEqual(board.string(forType: .string), owners[index % owners.count] ?? "prior")
+            XCTAssertNil(runtime.dictationStateForTesting.phase)
+            XCTAssertNil(runtime.overlayWatchdogForTesting)
+            XCTAssertFalse(runtime.hasHeldTranscript)
+            XCTAssertFalse(runtime.hasPendingPreservationForTesting)
+            previous = id
+        }
+    }
 
     func testSecurityBoundaryDiscardsInsertingAndLateResults() async throws {
         for name in [SessionRecoveryPolicy.HeldTranscriptLifetime.screenLockedNotificationName,
@@ -262,18 +311,36 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
     func testInactivityTimeoutWithRealContinuousClockClearsHeldTextQuickly() async throws {
         let runtime = DictationRuntime(
             paster: makeFailingPaster(),
+            overlay: DictationOverlayController(frontmostAppSnapshotProvider: { nil }),
             heldTranscriptTimeout: .milliseconds(40),
             distributedNotificationCenter: NotificationCenter(),
             workspaceNotificationCenter: NotificationCenter()
         )
+        defer { runtime.terminate() }
+        runtime.overlay.prewarm()
+        let ui = RecordingRuntimeUI()
+        runtime.ui = ui
         let destination = PasteService.Destination(pid: 42, name: "Notes", isAlive: { true })
         _ = holdTranscriptViaSupersededASR(runtime: runtime, text: "Ephemeral text", destination: destination)
         XCTAssertNotNil(runtime.heldTranscriptForTesting)
+        XCTAssertTrue(runtime.overlay.isShowingHeldTranscriptForTesting)
 
-        let cleared = await waitUntil(timeoutSeconds: 0.3) {
-            runtime.heldTranscriptForTesting == nil
+        // Measure the clear notification itself. A delayed poll can observe an
+        // empty vault after the deadline even if the expiry was too late.
+        var clearedAt: ContinuousClock.Instant?
+        defer { ui.onHeldTranscriptStateChanged = nil }
+        ui.onHeldTranscriptStateChanged = { [weak runtime] in
+            if runtime?.heldTranscriptForTesting == nil, clearedAt == nil {
+                clearedAt = .now
+            }
         }
-        XCTAssertTrue(cleared, "Real ContinuousClock inactivity timeout must expire held transcript")
+        let started = ContinuousClock.now
+        let limit = Duration.milliseconds(300)
+        try await waitUntil(timeout: limit) { clearedAt != nil }
+        let elapsed = started.duration(to: clearedAt ?? .now)
+        XCTAssertNotNil(clearedAt, "No expiry notification after \(elapsed)")
+        XCTAssertLessThanOrEqual(elapsed, limit, "Held text expired late")
+        XCTAssertNil(runtime.heldTranscriptForTesting)
         XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
     }
 
@@ -590,6 +657,22 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         return defaults
     }
 
+    private func interruptedPasteStrategies(_ board: NSPasteboard) -> PasteService.PasteStrategies {
+        var strategies = PasteService.PasteStrategies()
+        strategies.pasteboard = board
+        strategies.frontmostPID = { 42 }
+        strategies.frontmostBundleID = { nil }
+        strategies.isProcessTrusted = { true }
+        strategies.isSecureEventInputEnabled = { false }
+        strategies.secureInputOwnerPID = { nil }
+        strategies.activeModifierFlags = { [] }
+        strategies.resolveFocusedElement = { _ in .failure(.init(reason: "partial AX")) }
+        strategies.resolveFocusedElementWithoutDescendantSearch = strategies.resolveFocusedElement
+        strategies.postUnicodeText = { _ in false }
+        strategies.postCmdV = { _ in XCTFail("Posted after interruption"); return true }
+        return strategies
+    }
+
     private func makeFailingPaster() -> PasteService {
         var strategies = PasteService.PasteStrategies()
         strategies.frontmostPID = { 999 }
@@ -611,15 +694,6 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
             return true
         }
         return PasteService(strategies: strategies)
-    }
-
-    private func waitUntil(timeoutSeconds: TimeInterval, condition: @escaping @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        return condition()
     }
 
     private final class RecordingRuntimeUI: DictationRuntimeUI {

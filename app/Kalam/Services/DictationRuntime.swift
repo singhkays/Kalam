@@ -2747,6 +2747,10 @@ extension DictationRuntime {
         coordinator.audio.process(buffer: buffer)
     }
 
+    func replayPrimaryPostRollForTesting(_ frame: @escaping @MainActor @Sendable (Int) -> Duration) {
+        coordinator.audio.replayPostRollFrame.withLock { $0 = frame }
+    }
+
     func stopSyntheticRecordingForTesting(
         interrupted: Bool = false, elapsedMs: Int? = nil,
         postRoll: (@MainActor @Sendable () async -> Void)? = nil

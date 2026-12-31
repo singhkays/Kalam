@@ -160,18 +160,28 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         return defaults
     }
 
-    private func measureMainThreadTicks(while running: @escaping @MainActor () async throws -> Void) async throws -> (ticks: Int, maxGapMs: Double) {
+    func testMainThreadMetricsIncludeTheFinalGapWithoutAnotherTimerFire() async throws {
+        let time = LockedState(ContinuousClock.now)
+        let metrics = try await measureMainThreadTicks(now: { time.withLock { $0 } }) {
+            time.withLock { $0 += .milliseconds(75) }
+        }
+        XCTAssertEqual(metrics.maxGapMs, 75, accuracy: 0.001)
+    }
+
+    private func measureMainThreadTicks(
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        while running: @MainActor () async throws -> Void
+    ) async throws -> (ticks: Int, maxGapMs: Double) {
         var ticks = 0
-        var lastTick = CFAbsoluteTimeGetCurrent()
+        var lastTick = now()
         var maxGapMs = 0.0
         var active = true
 
         let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
             guard active else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            let gapMs = (now - lastTick) * 1000.0
-            if gapMs > maxGapMs { maxGapMs = gapMs }
-            lastTick = now
+            let tick = now()
+            maxGapMs = max(maxGapMs, lastTick.duration(to: tick).millisecondsDouble)
+            lastTick = tick
             ticks += 1
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -181,7 +191,9 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         }
 
         try await running()
-        return (ticks, maxGapMs)
+        // The measured operation may finish before the overdue timer gets another turn.
+        let finalGapMs = lastTick.duration(to: now()).millisecondsDouble
+        return (ticks, max(maxGapMs, finalGapMs))
     }
 
     func testStalledAXResolveAndReadKeepMainActorResponsiveAndRespectEscape() async throws {
@@ -262,12 +274,12 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         XCTAssertLessThan(metrics.maxGapMs, 100.0, "MainActor must not experience the 450ms AX IPC stall")
 
         // Now verify Escape cancellation during an in-flight stalled AX resolve (< 25ms response).
-        let (enteredStream, enteredContinuation) = AsyncStream<CFAbsoluteTime>.makeStream()
+        let (enteredStream, enteredContinuation) = AsyncStream<ContinuousClock.Instant>.makeStream()
         let pasteErrorBox = LockedState<Error?>(nil)
         state.withLock {
             $0.document = "before"
             $0.setCalls = 0
-            $0.onResolveEnter = { enteredContinuation.yield(CFAbsoluteTimeGetCurrent()) }
+            $0.onResolveEnter = { enteredContinuation.yield(.now) }
         }
         let runtime = DictationRuntime(paster: paster, overlay: makeSessionOverlay(), accessibilityWorker: worker)
         defer { runtime.overlay.hide() }
@@ -293,11 +305,11 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
 
         XCTAssertTrue(runtime.overlay.isWindowVisibleForTesting)
         XCTAssertEqual(runtime.overlay.presentationStateForTesting.presentation.canonicalState, .transcribing)
-        let escStart = CFAbsoluteTimeGetCurrent()
+        let escStart = ContinuousClock.now
         runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
-        let escNow = CFAbsoluteTimeGetCurrent()
-        let escElapsedMs = (escNow - escStart) * 1000.0
-        let sinceAXEnterMs = (escNow - axEnteredAt) * 1000.0
+        let escNow = ContinuousClock.now
+        let escElapsedMs = escStart.duration(to: escNow).millisecondsDouble
+        let sinceAXEnterMs = axEnteredAt.duration(to: escNow).millisecondsDouble
         print("[1.2-Metric] paste-escape-latencyMs=\(String(format: "%.2f", escElapsedMs)) sinceAXEnterMs=\(String(format: "%.2f", sinceAXEnterMs))")
 
         XCTAssertLessThan(escElapsedMs, 25.0, "Escape handling on @MainActor must complete promptly without waiting for stalled AX IPC")
@@ -324,13 +336,13 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
     }
 
     func testStalledRecordingFocusCaptureDoesNotBlockMainActorOrEscape() async throws {
-        let (enteredStream, enteredContinuation) = AsyncStream<CFAbsoluteTime>.makeStream()
+        let (enteredStream, enteredContinuation) = AsyncStream<ContinuousClock.Instant>.makeStream()
         let ranOffMain = LockedState(true)
 
         var backend = AccessibilityWorker.Backend()
         backend.resolveFocusedElement = { snapshot, _ in
             if Thread.isMainThread { ranOffMain.withLock { $0 = false } }
-            enteredContinuation.yield(CFAbsoluteTimeGetCurrent())
+            enteredContinuation.yield(.now)
             Thread.sleep(forTimeInterval: 0.45)
             return .success(AccessibilityFocusedElementResolution(
                 element: AXUIElementCreateSystemWide(),
@@ -357,24 +369,31 @@ final class AccessibilityWorkerOffMainTests: XCTestCase {
         let maybeEnteredAt = await iterator.next()
         let axEnteredAt = try XCTUnwrap(maybeEnteredAt)
 
+        let observationStart = ContinuousClock.now
         let metrics = try await measureMainThreadTicks {
             try await Task.sleep(for: .milliseconds(120))
         }
-        print("[1.2-Metric] recording-focus-stalled-ax ticks=\(metrics.ticks) maxMainGapMs=\(String(format: "%.2f", metrics.maxGapMs))")
-        XCTAssertGreaterThanOrEqual(metrics.ticks, 5, "MainActor ticks must continue while recording focus capture is stalled")
-        XCTAssertLessThan(metrics.maxGapMs, 50.0)
-
-        XCTAssertTrue(runtime.overlay.isWindowVisibleForTesting)
-        XCTAssertEqual(runtime.overlay.presentationStateForTesting.presentation.canonicalState, .listening)
-        let escStart = CFAbsoluteTimeGetCurrent()
+        let observed = ContinuousClock.now
+        // Snapshot before Escape. Reporting a failed assertion here can itself stall the main actor.
+        let wasVisible = runtime.overlay.isWindowVisibleForTesting
+        let state = runtime.overlay.presentationStateForTesting.presentation.canonicalState
+        let escStart = ContinuousClock.now
         runtime.handleEscapeEvent(try makeEscapeKeyDown(), defaults: defaults)
-        let escNow = CFAbsoluteTimeGetCurrent()
-        let escElapsedMs = (escNow - escStart) * 1000.0
-        let sinceAXEnterMs = (escNow - axEnteredAt) * 1000.0
-        print("[1.2-Metric] recording-escape-latencyMs=\(String(format: "%.2f", escElapsedMs)) sinceAXEnterMs=\(String(format: "%.2f", sinceAXEnterMs))")
-
-        XCTAssertLessThan(escElapsedMs, 25.0, "Escape during stalled recording focus capture must not wait for AX IPC")
-        XCTAssertLessThan(sinceAXEnterMs, 250.0, "Escape must complete before the 450ms AX IPC unblocks")
+        let escNow = ContinuousClock.now
+        let escElapsedMs = escStart.duration(to: escNow).millisecondsDouble
+        let sinceAXEnterMs = axEnteredAt.duration(to: escNow).millisecondsDouble
+        let detail = "ticks=\(metrics.ticks) maxMainGapMs=\(metrics.maxGapMs) " +
+            "resumeMs=\(axEnteredAt.duration(to: observationStart).millisecondsDouble) " +
+            "observeMs=\(observationStart.duration(to: observed).millisecondsDouble) " +
+            "snapshotMs=\(observed.duration(to: escStart).millisecondsDouble) " +
+            "escapeMs=\(escElapsedMs) sinceAXEnterMs=\(sinceAXEnterMs)"
+        print("[1.2-Metric] recording-focus-stalled-ax \(detail)")
+        XCTAssertGreaterThanOrEqual(metrics.ticks, 5, detail)
+        XCTAssertLessThan(metrics.maxGapMs, 50.0, detail)
+        XCTAssertTrue(wasVisible)
+        XCTAssertEqual(state, .listening)
+        XCTAssertLessThan(escElapsedMs, 25.0, detail)
+        XCTAssertLessThan(sinceAXEnterMs, 250.0, detail)
         XCTAssertEqual(runtime.dictationStateForTesting, .cancelled(session: session, reason: .userEsc))
         XCTAssertEqual(runtime.overlayMessageForTesting, "Recording canceled")
         XCTAssertTrue(focusTask.isCancelled)

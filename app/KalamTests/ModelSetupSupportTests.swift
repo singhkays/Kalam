@@ -47,6 +47,25 @@ final class ModelSetupSupportTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: key))
     }
 
+    func testStaleFolderOnDifferentVolumeCannotReplaceModelBookmark() throws {
+        let folder = FileManager.default.temporaryDirectory
+        let current = try XCTUnwrap(folder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        let original = Data([1])
+        let renewed = Data([2])
+        let otherVolume = UUID().uuidString
+        for (saved, shouldRenew) in [(otherVolume, false), (current, true)] {
+            var renewals = 0
+            let resolved = try? ModelsConfiguration.resolveAndRenew(
+                original,
+                resolveBookmark: { _ in (folder, true) },
+                makeBookmark: { _ in renewals += 1; return renewed },
+                storedVolumeID: { _ in saved }
+            )
+            XCTAssertEqual(renewals, shouldRenew ? 1 : 0)
+            XCTAssertEqual(resolved?.bookmarkData, shouldRenew ? renewed : nil)
+        }
+    }
+
     func testRenewalPreservesResolvedBookmarkAndConcurrentSelection() {
         let key = "models.modelLibraryBookmark"
         let folder = FileManager.default.temporaryDirectory

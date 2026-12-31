@@ -458,13 +458,24 @@ struct ModelsConfiguration: Equatable, Sendable {
         return try? resolveAndRenew(bookmarkData, resolveBookmark: resolveBookmark, makeBookmark: makeBookmark)
     }
 
-    private static func resolveAndRenew(
-        _ data: Data, resolveBookmark: BookmarkResolver, makeBookmark: BookmarkCreator
+    static func resolveAndRenew(
+        _ data: Data, resolveBookmark: BookmarkResolver, makeBookmark: BookmarkCreator,
+        storedVolumeID: (Data) -> String? = {
+            URL.resourceValues(forKeys: [.volumeUUIDStringKey], fromBookmarkData: $0)?.volumeUUIDString
+        }
     ) throws -> ResolvedModelLibraryBookmark {
         let resolved = try resolveBookmark(data)
         var updated = data
         if resolved.isStale {
-            updated = (try? withSecurityScopedAccess(to: resolved.url) { try makeBookmark(resolved.url) }) ?? data
+            updated = try withSecurityScopedAccess(to: resolved.url) {
+                // An ejected volume's mount point can be recreated on the host disk.
+                // A stale path alone must not transfer the user's folder selection.
+                if let expected = storedVolumeID(data) {
+                    let actual = try? resolved.url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+                    guard actual == expected else { throw CocoaError(.fileNoSuchFile) }
+                }
+                return (try? makeBookmark(resolved.url)) ?? data
+            }
         }
         return ResolvedModelLibraryBookmark(url: resolved.url, bookmarkData: updated)
     }
