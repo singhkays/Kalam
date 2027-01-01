@@ -1,3 +1,5 @@
+import { release } from "../release";
+
 export function Header() {
   return (
     <header
@@ -37,7 +39,7 @@ export function Header() {
           lineHeight: 1,
         }}
       >
-        v1.0.0 / MAR 2026
+        {`v${release.version} / ${release.month}`}
       </span>
     </header>
   );

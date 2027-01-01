@@ -1,5 +1,6 @@
 import { renderToString } from "react-dom/server";
 import App from "./app/App";
+import { release } from "./app/release";
 import { faqs } from "./app/components/FAQ";
 
 const SITE_URL = "https://singhkays.com/kalam/";
@@ -47,7 +48,7 @@ export function jsonLd() {
       isAccessibleForFree: true,
       license: "https://opensource.org/licenses/MIT",
       downloadUrl: "https://github.com/singhkays/Kalam/releases/latest",
-      softwareVersion: "1.0.0",
+      softwareVersion: release.version,
       author: {
         "@type": "Person",
         name: "Kay Singh",
