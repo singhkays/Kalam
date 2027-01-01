@@ -56,6 +56,31 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
     #expect(atoms.items[0].trailingSep == "—")
 }
 
+@Test func decoderKeepsAnOpeningSubjectWithAdverbialRather() throws {
+    // Force the tagger's observed repair decision. The last word of the
+    // proposed deletion was labelled as the correction cue.
+    let config = makeMinimalRuntimeConfig()
+    for (input, labels, expected) in [
+        ("Once, I rather enjoyed painting", [11, 12, 13], "Once, I rather enjoyed painting"),
+        ("We rather liked it", [11, 13], "We rather liked it"),
+        ("Still, I’d rather stay home", [11, 12, 13], "Still, I’d rather stay home"),
+        ("Blue, or rather green", [11, 13, 14], "Green"),
+        ("Tuesday, I mean Wednesday", [11, 13, 14], "Wednesday"),
+        ("Once, I rather once, I rather enjoyed painting", [11, 12, 13], "Once, I rather enjoyed painting"),
+    ] {
+        let atoms = CleanupV3Atoms(input)
+        var logits = Array(repeating: CleanupV3Logits(), count: atoms.items.count)
+        for i in logits.indices {
+            logits[i].action[i < labels.count ? labels[i] : 0] = 30
+        }
+        let decoded = try CleanupV3Decoder.decode(
+            atoms: atoms, logits: logits, config: config, asr: .parakeet,
+            protectedTerms: .init(), features: .init(punctuation: false)
+        )
+        #expect(decoded.rendered == expected)
+    }
+}
+
 @Test func safetyPreservesOpeningBeforeDirectAddress() {
     for (phrase, expected) in [
         ("Listen, Dr. Patel, we can help", CleanupV3Action.keep),
