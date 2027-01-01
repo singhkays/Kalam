@@ -551,6 +551,9 @@ import Testing
 }
 
 @Test func postHexRepairsPauseCommasWithoutRewritingListsOrQuestions() async {
+    let afterHesitation = "So, I think we should wait."
+    let hesitant = TranscriptInput(text: "Um, so I think we should, uh, wait.")
+    #expect(EnglishSentencePolish.afterHex(afterHesitation, input: hesitant) == afterHesitation)
     let cases = [
         ("We met at, a small cafe.", "We met at a small cafe."),
         ("So, I sent it. So, we met at, the station.", "So I sent it. So we met at the station."),
