@@ -1112,7 +1112,9 @@ numeric sequences, English month and day, and clock times. Format flags are
 −1 for absent targets, 0 for a mismatch and 1 for a match. Punctuation
 comparison ignores positions relative to words. The separate summary field
 `commas=matched/produced/reference` counts a match only after the same word
-in the minimum-edit alignment. Case is ignored. Commas between digits are
+in the minimum-edit alignment. A comma immediately after closing quotes or
+brackets belongs to the preceding word. Whitespace ends that search.
+Case is ignored. Commas between digits are
 excluded on both sides. Divide matches by produced commas for precision and
 by reference commas for recall. A zero denominator gives no estimate.
 

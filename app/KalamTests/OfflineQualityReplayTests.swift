@@ -16,6 +16,21 @@ final class OfflineQualityReplayTests: XCTestCase {
         XCTAssertTrue(ReplayScore.summary([moved, inserted, extra, missing]).contains("commas=1/4/3"))
     }
 
+    func testCommaAfterClosingDelimitersBelongsToTheLastWord() {
+        for phrase in ["“wait”, please", "\"wait\", please", "(wait), please", "[wait], please",
+                       "‘wait’, please", "«wait», please", "(“wait”), please", "“wait,” please"] {
+            let score = ReplayScore(phrase, reference: phrase)
+            XCTAssertEqual(score.commas.matched, 1)
+            XCTAssertEqual(score.commas.produced, 1)
+            XCTAssertEqual(score.commas.expected, 1)
+        }
+        XCTAssertEqual(ReplayScore("“wait”, please", reference: "wait, please").commas.matched, 1)
+        XCTAssertEqual(ReplayScore("wait, please", reference: "(wait), please").commas.matched, 1)
+        XCTAssertEqual(ReplayScore("(wait) please,", reference: "(wait), please").commas.matched, 0)
+        XCTAssertEqual(ReplayScore("wait , please", reference: "wait, please").commas.matched, 0)
+        XCTAssertEqual(ReplayScore("1,200", reference: "1,200").commas.produced, 0)
+    }
+
     func testScoringCountsEditsAndMissingEndsIncludingRejectedAudio() {
         let score = ReplayScore("Middle two three!", reference: "One middle two three.")
         XCTAssertEqual(score.words, 4)
@@ -171,6 +186,17 @@ private struct ReplayScore {
         text.indices.count { isComma(in: text, at: $0) }
     }
 
+    // The comma may follow closing delimiters, including nested ones.
+    // Stay on the same word so punctuation cannot migrate across whitespace.
+    private static func followedByComma(_ word: Substring) -> Bool {
+        let text = word.base
+        var index = word.endIndex
+        while index < text.endIndex, "\"'”’»)]}".contains(text[index]) {
+            text.formIndex(after: &index)
+        }
+        return isComma(in: text, at: index)
+    }
+
     private struct Alignment {
         var edits: Int
         var matches = 0
@@ -179,10 +205,10 @@ private struct ReplayScore {
     // Score a comma only after the same aligned word. Resolve equal-cost paths
     // in favor of the diagonal so punctuation cannot influence word alignment.
     private static func align(_ actual: [Substring], _ expected: [Substring]) -> Alignment {
-        let targets = expected.map { isComma(in: $0.base, at: $0.endIndex) }
+        let targets = expected.map(followedByComma)
         var row = (0...expected.count).map { Alignment(edits: $0) }
         for (i, word) in actual.enumerated() {
-            let comma = isComma(in: word.base, at: word.endIndex)
+            let comma = followedByComma(word)
             var next = [Alignment(edits: i + 1)]
             for (j, target) in expected.enumerated() {
                 let equal = word == target
