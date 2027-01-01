@@ -162,6 +162,16 @@ public enum CleanupV3Safety {
         return quotativeRight.contains(right)
     }
 
+    // A command before a name ("Listen, Dr. Patel, ...") can look like
+    // a disposable opener. Keep genuine hesitations eligible for removal.
+    private static func startsWithDirectAddress(_ words: [String]) -> Bool {
+        guard words.count >= 3, words[0].hasSuffix(","),
+              !TextCleanupEngine.singleWordFillerSet.contains(norm(words[0])) else { return false }
+        let name = words[1].hasSuffix(".") ? 2 : 1
+        return name + 1 < words.count && words[name].first?.isUppercase == true
+            && words[name].contains(where: \.isLowercase) && words[name].hasSuffix(",")
+    }
+
     @discardableResult
     public static func enforce(
         words: [String],
@@ -208,7 +218,9 @@ public enum CleanupV3Safety {
                     return true
                 }
                 let inRepeat = repeatEnd.map { i < $0 } ?? false
-                return !paired[i] && !inRepeat && isProtected(words[i], terms: terms)
+                guard !paired[i], !inRepeat else { return false }
+                return isProtected(words[i], terms: terms)
+                    || (i == 0 && len == 1 && startsWithDirectAddress(words))
             }
             if veto {
                 for index in start..<end {

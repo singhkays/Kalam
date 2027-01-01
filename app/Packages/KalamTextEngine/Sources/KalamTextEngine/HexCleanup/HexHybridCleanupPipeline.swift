@@ -43,7 +43,7 @@ public enum HexHybridCleanupPipeline {
         }
 
         let shouldRepunctuate = configuration.punctuation
-        let hexInput = shouldRepunctuate
+        let hexInput = shouldRepunctuate && HexRepunctuationPreparer.needsRepunctuation(candidateInput)
             ? HexRepunctuationPreparer.prepare(candidateInput, protectedTerms: protectedTerms)
             : candidateInput
 
