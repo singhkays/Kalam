@@ -253,6 +253,12 @@ public enum HexRepunctuationPreparer {
                 return false
             }
 
+            // A restarted answer still begins a new sentence. Removing
+            // the question mark can make Hex retain both starts.
+            if last == "?", nextPhrase.wholeMatch(of: /(I|We|You|They|She|He|It) (\w+) \1 \2/) != nil {
+                return false
+            }
+
             if last == "?",
                answerLeadRegex.firstMatch(in: nextPhrase, range: range) != nil,
                finiteVerbRegex.firstMatch(in: nextPhrase, range: range) != nil {

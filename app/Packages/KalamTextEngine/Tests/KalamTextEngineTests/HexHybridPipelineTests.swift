@@ -494,3 +494,55 @@ import Testing
         #expect(engine.clean(input, configuration: config).text == input)
     }
 }
+
+@Test func correctedCountsKeepTheReplacementAndItsUnit() async {
+    let config = TextCleanupConfiguration.defaults
+    for (input, expected) in [
+        ("Limit traffic to ten calls a minute, make that five per client.",
+         "Limit traffic to five calls a minute per client."),
+        ("Allow 12 requests a second, make that 6 per account.",
+         "Allow 6 requests a second per account."),
+        ("We spent about 2,500 pounds. Sorry, no, 2,300 pounds, on equipment.",
+         "We spent about 2,300 pounds, on equipment."),
+        ("We sold 480 tickets, sorry, no, 440 tickets yesterday.",
+         "We sold 440 tickets yesterday.")
+    ] {
+        let result = TextCleanupEngine.production().clean(input, configuration: config)
+        #expect(result.text == expected)
+        #expect(result.stats.backtrackEdits == 0)
+        #expect(ValidationGate.verdict(raw: input, cleaned: expected) == .accept)
+        let hybrid = await HexHybridCleanupPipeline.clean(
+            TranscriptInput(text: input), configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+        ) { candidate, _ in
+            #expect(candidate == HexRepunctuationPreparer.prepare(expected))
+            return candidate
+        }
+        #expect(hybrid.text == expected)
+        #expect(hybrid.stats.backtrackEdits == 0)
+    }
+}
+
+@Test func correctionGuardsKeepUnrelatedNumbers() {
+    let engine = TextCleanupEngine()
+    var config = TextCleanupConfiguration.defaults
+    for input in [
+        "Allow 12 calls a minute, make that 6 hours.",
+        "Allow 12 calls a minute, make that twenty five per client.",
+        "Allow 2.5 calls a minute, make that 3 per client.",
+        "They spent 500 pounds, sorry, no, 400 euros.",
+        "They spent 500 pounds, sorry, no, 400 poundsworth.",
+        "They shipped 10–20 units, sorry, no, 40 units.",
+        "They shipped 1/2 units, sorry, no, 40 units.",
+        "I am sorry, no, the meeting is tomorrow."
+    ] {
+        #expect(engine.clean(input, configuration: config).text == input)
+    }
+    config.backtrack = false
+    let input = "Allow 12 calls a minute, make that 6 per client."
+    #expect(engine.clean(input, configuration: config).text == input)
+}
+
+@Test func questionBeforeRepeatedSubjectKeepsRestartContext() {
+    #expect(HexRepunctuationPreparer.prepare("Can you help me? I plan I plan to finish soon.")
+        == "Can you help me? I plan I plan to finish soon")
+}

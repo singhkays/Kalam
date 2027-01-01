@@ -329,7 +329,23 @@ public struct TextCleanupEngine: Sendable {
     // preposition, replacement spelling and sentence punctuation.
     private static let partySize = #"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[1-9]|1[0-2])"#
     private static let weekday = #"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"#
+    // The replacement supplies a new count, while the rate and unit
+    // belong to the original phrase. Require a complete replacement.
+    private static let rateCount = #"(?:[2-9]|[1-9][0-9]{1,3}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"#
+    private static let rateCorrection = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:to|allow|limit|use)\h+("# + rateCount
+            + #")(\h+\p{L}+s\h+(?:a|per)\h+(?:second|minute|day|week|month|year))(,\h+make\h+that\h+("#
+            + rateCount + #"))(?=\h+per\h+\p{L}|[.!?]?$)"#
+    )
+    private static let quantity = #"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)"#
+    private static let correctedQuantity = try! NSRegularExpression(
+        pattern: #"(?i)(?<!\S)("# + quantity
+            + #"\h+(pounds|dollars|euros|tickets|people|units|items|orders|copies|miles|meters)[.,]\h+sorry,\h+no,\h+)"#
+            + quantity + #"\h+\2\b"#
+    )
+
     private static let commandCorrections = [
+        correctedQuantity,
         try! NSRegularExpression(
             pattern: #"^(?i:send|forward)\h+(?i:it|this|that)\h+to\h+(\p{Lu}\p{Ll}+,\h+sorry,\h+to\h+)\p{Lu}\p{Ll}+[.!]?$"#
         ),
@@ -344,6 +360,15 @@ public struct TextCleanupEngine: Sendable {
     private static func repairChoice(in text: inout String, pauses: inout TranscriptPauses) {
         guard text.contains(",") else { return }
         let range = NSRange(text.startIndex..., in: text)
+        if let match = rateCorrection.firstMatch(in: text, range: range),
+           let unit = Range(match.range(at: 2), in: text),
+           let phrase = Range(NSUnionRange(match.range(at: 1), match.range(at: 3)), in: text),
+           let value = Range(match.range(at: 4), in: text) {
+            let replacement = String(text[value] + text[unit])
+            pauses.replace(NSRange(phrase, in: text), withLength: replacement.utf16.count)
+            text.replaceSubrange(phrase, with: replacement)
+            return
+        }
         for pattern in commandCorrections {
             if let match = pattern.firstMatch(in: text, range: range),
                let deletion = Range(match.range(at: 1), in: text) {
