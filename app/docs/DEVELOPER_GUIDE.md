@@ -93,6 +93,7 @@ Core files:
 - `Services/TranscriptPostProcessor.swift`
   - off-main post-processing: pure post-ASR stages (cleanup → ITN → dictionary), Sendable snapshots (with frozen ITN span limit), off-main; ITN answers to the cleanup master switch (cleanup master toggle gating ITN)
 - `Services/ScreenVocabularyWorker.swift`
+  - Disabled by default in 1.6. Only tests inject an enabled worker. Targeting, cursor formatting and verification remain independent.
   - Dedicated `.utility` serial-queue actor performing bounded (`400 ms` wall-clock, `0.25 s` per-message timeout, max depth `6`, max `48` nodes, max `12,000` chars), fail-closed Accessibility reads for per-dictation focused-window screen vocabulary (§2.1); never persists or logs extracted text
 - `Services/AudioDeviceMonitor.swift`
   - CoreAudio input listeners defer graph rebuilds during recording and finish captured audio if the active input stops
@@ -149,7 +150,7 @@ Core files:
    - If capture started during model initialization, wait for the same load and show “Preparing model…” until it is ready
    - Silence trimming + peak normalization
    - ASR transcription
-   - Text cleanup, validation, ITN and screen vocabulary restoration
+   - Text cleanup, validation, ITN and optional screen vocabulary restoration (disabled in 1.6)
    - Dictionary replacements before committing the text, including when a new press causes the previous transcript to be held
    - Deliver to the recording’s destination or hold the transcript for explicit retry
    - Clipboard restore (if unchanged externally)
@@ -207,7 +208,7 @@ Current ordering in code:
    - Hex's own ITN (`CleanupV3ITN`, clock, developer-filename, and email regexes) is deliberately omitted so Kalam enforces a single ITN pass.
 3. `ValidationGate` compares filtered ASR input with cleanup output (with the `backtrackEdits > 0` exemption). Compound joins happen only after acceptance. A rejected result returns the filtered input and skips ITN, screen vocabulary and dictionary processing.
 4. `NemoTextProcessing.normalizeSentence(...)` (if ITN enabled + available), wrapped by `ITNSpanProtector` so ranges ("two to three"), idioms ("one of us"), digit-by-digit sequences, and literal uses of “period” survive normalization (ITN span protection).
-5. `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
+5. With explicit test enablement only, `ScreenVocabularyMatcher.apply(...)` (when a generation-matched `ScreenVocabularySnapshot` arrived before key-up) restores exact casing and rejoins split identifiers and `<stem> dot <ext>` / `<stem>.<ext>` / `<stem>. <ext>` filenames, excluding any term conflicting with a `CustomDictionary` trigger or replacement. Screen terms are also appended after dictionary `protectedTerms` for `HexCleanupService` (keeping Custom Dictionary first-write-wins precedence) and merged into `protectedLeadingWords` for `TextCleanupEngine.production`, `SmartSpacing`, and `ChunkTranscriptJoiner`.
 6. Explicit dictionary triggers reserve their full ranges before screen matching, including spoken and attached filename extensions. The compiled dictionary applies literal replacements last, then sound-alike matching skips ranges already edited by screen vocabulary or literal rules.
 7. Deliver to the original destination. `AccessibilityWorker.classify` distinguishes native, web and uncertain targets. Web targets and explicit retries of unconfirmed writes skip initial AX insertion. Uncertain targets skip all AX writes and formatting reads. Held retries exclude screen vocabulary.
 
@@ -942,7 +943,7 @@ ITN is enabled by default and converts spoken forms to written forms.
 Kalam's `NemoTextProcessing.swift` wrapper calls the C API from FluidAudio's bundled XCFramework.
 If the module is unavailable, the app skips ITN and continues with cleanup and dictionary processing.
 
-ASR → optional deterministic or verified Hex cleanup → optional ITN → screen vocabulary with explicit dictionary triggers protected → dictionary replacements → caret formatting and delivery. Cleanup controls ITN. A saved Hex opt-out wins even with verified assets.
+ASR → optional deterministic or verified Hex cleanup → optional ITN → optional screen vocabulary (disabled in 1.6) → dictionary replacements → caret formatting and delivery. Cleanup controls ITN. A saved Hex opt-out wins even with verified assets.
 
 ## Onboarding State And Reset
 

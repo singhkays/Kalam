@@ -149,6 +149,49 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         }
     }
 
+    func testDefaultDictationPastesWithoutReadingWindowVocabulary() async throws {
+        let pasted = LockedState<String?>(nil)
+        let element = AXUIElementCreateSystemWide()
+        let pid: pid_t = 4242
+        let selection = ASRModelSelection(version: .v2, library: nil, ultraAlternateChunking: false)
+        let asr = ASRService(testingSelection: selection) { _, _ in
+            ASRTranscript(text: "check accessibility worker in dictation runtime dot swift")
+        }
+        let worker = makeWorker()
+        let runtime = DictationRuntime(
+            asr: asr,
+            selectedASRModel: { selection },
+            paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
+            screenVocabularyWorker: worker,
+            defaults: makeDefaults()
+        )
+        runtime.frontmostPIDOverrideForTesting = { pid }
+        let destination = PasteService.Destination(pid: pid, name: "Editor", isAlive: { true })
+        let appSnapshot = AccessibilityAppSnapshot(pid: pid, localizedName: "Editor")
+
+        let sessionID = runtime.beginSyntheticRecordingForTesting(
+            destination: destination,
+            targetElement: element,
+            transportTag: "builtin"
+        )
+        runtime.beginScreenVocabularyCaptureForTesting(session: sessionID, appSnapshot: appSnapshot)
+        let capture = runtime.screenVocabularyCaptureForTesting
+        XCTAssertNil(capture)
+        await capture?.value
+        XCTAssertNil(worker.lastCaptureDiagnosticsForTesting)
+        XCTAssertTrue(runtime.activeSessionScreenVocabularyForTesting == nil)
+
+        runtime.feedSyntheticBufferForTesting(makeSpeechBuffer())
+        let task = try XCTUnwrap(runtime.stopSyntheticRecordingForTesting())
+        await task.value
+
+        let result = try XCTUnwrap(pasted.withLock { $0 })
+        XCTAssertFalse(result.isEmpty)
+        XCTAssertFalse(result.contains("AccessibilityWorker"))
+        XCTAssertFalse(result.contains("DictationRuntime.swift"))
+        XCTAssertEqual(runtime.lastInteractionStageMetrics?.screenVocabMatches, 0)
+    }
+
     func testEndToEndScreenVocabularyRestoresIdentifiersAndClearsAfterCommit() async throws {
         let pasted = LockedState<String?>(nil)
         let element = AXUIElementCreateSystemWide()
@@ -163,6 +206,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
             selectedASRModel: { selection },
             paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             defaults: makeDefaults()
         )
         runtime.frontmostPIDOverrideForTesting = { pid }
@@ -232,6 +276,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
             selectedASRModel: { selection },
             paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             defaults: makeDefaults()
         )
         runtime.frontmostPIDOverrideForTesting = { pid }
@@ -282,6 +327,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
             paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
             overlay: DictationOverlayController(frontmostAppSnapshotProvider: { nil }),
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             defaults: makeDefaults()
         )
         defer { runtime.terminate() }
@@ -338,6 +384,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
             selectedASRModel: { selection },
             paster: PasteService(strategies: makeAXStrategies(element: element, pid: pid, captured: pasted)),
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             defaults: defaults
         )
         runtime.frontmostPIDOverrideForTesting = { pid }
@@ -366,6 +413,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
     func testSecureFieldStoresNoVocabulary() async throws {
         let runtime = DictationRuntime(
             screenVocabularyWorker: makeWorker(secureFocused: true),
+            screenVocabularyEnabled: true,
             defaults: makeDefaults()
         )
         let destination = PasteService.Destination(pid: 4246, name: "PasswordApp", isAlive: { true })
@@ -394,6 +442,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
         let worker = makeWorker(document: "file:///repo/DictationRuntime.swift", text: "Supabase Kalam")
         let runtime = DictationRuntime(
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             distributedNotificationCenter: distributed,
             workspaceNotificationCenter: workspace,
             defaults: makeDefaults()
@@ -443,6 +492,7 @@ final class ScreenVocabularyRuntimeTests: XCTestCase {
             selectedASRModel: { selection },
             paster: PasteService(strategies: failingStrategies),
             screenVocabularyWorker: worker,
+            screenVocabularyEnabled: true,
             defaults: makeDefaults()
         )
         failingRuntime.frontmostPIDOverrideForTesting = { 4247 }
