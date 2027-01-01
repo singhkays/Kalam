@@ -48,6 +48,22 @@ public enum HexRepunctuationPreparer {
         pattern: #"[A-Za-z0-9-]+\.[A-Za-z]{2,}$"#
     )
 
+    // Hex uses the entire punctuation pattern to decide which words to
+    // delete. Stripping even the final period can turn a valid opening
+    // clause into a false start. Keep a single punctuated statement intact
+    // unless it looks like a question or has a hesitation or numeric span.
+    static func needsRepunctuation(_ text: String) -> Bool {
+        guard text.last == ".", text.contains(/,\s/),
+              !text.dropLast().contains(where: { $0.isNewline || $0.isNumber || ".?!".contains($0) }) else {
+            return true
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        if questionLeadRegex.firstMatch(in: text, range: range) != nil { return true }
+        return text.split(whereSeparator: \.isWhitespace).contains {
+            TextCleanupEngine.singleWordFillerSet.contains(bareWord(String($0)).lowercased())
+        }
+    }
+
     public static func prepare(_ text: String, protectedTerms: [String] = []) -> String {
         guard !text.isEmpty else { return text }
 
@@ -164,11 +180,16 @@ public enum HexRepunctuationPreparer {
             return false
         }
 
-        // Keep clause and list separators in prose. Commas around a hesitation
-        // can steer the tagger even when it later removes the filler itself.
-        if last == ",", index + 1 < tokens.count, stem.allSatisfy(\.isLowercase) {
+        // An internal comma can separate clauses, names or contractions.
+        // Leave acronym runs and short replies after a question to Hex.
+        if last == ",", index + 1 < tokens.count, stem.contains(where: \.isLowercase) {
+            let word = bareWord(stem).lowercased()
             let fillers = TextCleanupEngine.singleWordFillerSet
-            return fillers.contains(stem) || fillers.contains(bareWord(tokens[index + 1]).lowercased())
+            if fillers.contains(word) || fillers.contains(bareWord(tokens[index + 1]).lowercased()) {
+                return true
+            }
+            return index > 0 && tokens[index - 1].hasSuffix("?")
+                && answerLeadRegex.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
         }
 
         if last == "." {

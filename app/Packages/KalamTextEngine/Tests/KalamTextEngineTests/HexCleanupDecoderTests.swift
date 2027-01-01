@@ -56,6 +56,23 @@ private func makeMinimalRuntimeConfig(useItn: Bool = true) -> CleanupV3Config {
     #expect(atoms.items[0].trailingSep == "—")
 }
 
+@Test func safetyPreservesOpeningBeforeDirectAddress() {
+    for (phrase, expected) in [
+        ("Listen, Dr. Patel, we can help", CleanupV3Action.keep),
+        ("Please, Maria, come home", .keep),
+        ("Um, Dr. Patel, we can help", .deleteFiller),
+        ("Well, we can help", .deleteFiller),
+        ("Wait, Wait, what happened?", .deleteFiller),
+    ] {
+        let words = CleanupV3Atoms(phrase).items.map(\.core)
+        var actions = Array(repeating: CleanupV3Action.keep, count: words.count)
+        actions[0] = .deleteFiller
+        let paired = Array(repeating: false, count: words.count)
+        _ = CleanupV3Safety.enforce(words: words, actions: &actions, paired: paired, terms: .init([]))
+        #expect(actions[0] == expected)
+    }
+}
+
 @Test func safetyKernelProtectsNegationsQuotativeAndCustomTerms() {
     let words = ["I", "do", "not", "like", "Kalam", "was", "like", "wow"]
     var actions: [CleanupV3Action] = [

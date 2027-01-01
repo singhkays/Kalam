@@ -220,6 +220,58 @@ import Testing
     }
 }
 
+@Test func hybridKeepsPunctuationContextForCompleteProse() async {
+    // The tagger uses punctuation at both ends of a sentence to decide
+    // whether an opening clause is a false start.
+    for input in [
+        "Now, I remember the station, the bridge and the road home.",
+        "After lunch, we visited Paris, Lyon and Nice.",
+        "If they don't, we'll call tomorrow.",
+    ] {
+        let result = await HexHybridCleanupPipeline.clean(
+            TranscriptInput(text: input), configuration: .defaults,
+            isEnglishOnlyModel: true, protectedTerms: []
+        ) { candidate, _ in
+            #expect(candidate == input)
+            return candidate
+        }
+        #expect(result.stats.hexCleanupApplied)
+        #expect(result.text == input)
+    }
+}
+
+@Test func hybridStillRepairsPausesInPunctuatedSpeech() async {
+    let examples = [
+        ("Um, I think we should, uh, leave.", "Um I think we should uh leave"),
+        ("I called, but they didn't. Answer the phone.", "I called, but they didn't answer the phone"),
+        ("We counted 1,200 pieces.", "We counted 1,200 pieces"),
+        ("Meet at 9 AM, then at 11 AM.", "Meet at 9 AM then at 11 AM"),
+        ("Can we ship today, please.", "Can we ship today, please"),
+        ("Can we ship today, please? With the new screens?", "Can we ship today, please with the new screens"),
+    ]
+    for (input, expected) in examples {
+        let result = await HexHybridCleanupPipeline.clean(
+            TranscriptInput(text: input), configuration: .defaults,
+            isEnglishOnlyModel: true, protectedTerms: []
+        ) { candidate, _ in
+            #expect(candidate == expected)
+            return candidate
+        }
+        #expect(result.stats.hexCleanupApplied)
+    }
+}
+
+@Test func repunctuationKeepsNamesContractionsAndOpeningCommasAcrossPauses() {
+    #expect(HexRepunctuationPreparer.prepare("Later, we visited Paris, Lyon, and Nice. With our cousins.")
+        == "Later, we visited Paris, Lyon, and Nice with our cousins")
+    #expect(HexRepunctuationPreparer.prepare("If they don't, we'll call. After work.")
+        == "If they don't, we'll call after work")
+    #expect(HexRepunctuationPreparer.prepare("If they don’t, we’ll call. After work.")
+        == "If they don’t, we’ll call after work")
+    #expect(HexRepunctuationPreparer.prepare("Maria, um, can you help?")
+        == "Maria um can you help")
+}
+
 @Test func repunctuationDoesNotLockCommasAroundHesitations() {
     #expect(HexRepunctuationPreparer.prepare("Um, so I think we should, uh, ship the release tomorrow morning.")
         == "Um so I think we should uh ship the release tomorrow morning")
