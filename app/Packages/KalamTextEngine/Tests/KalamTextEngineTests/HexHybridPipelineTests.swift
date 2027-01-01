@@ -546,3 +546,29 @@ import Testing
     #expect(HexRepunctuationPreparer.prepare("Can you help me? I plan I plan to finish soon.")
         == "Can you help me? I plan I plan to finish soon")
 }
+
+@Test func postHexRepairsPauseCommasWithoutRewritingListsOrQuestions() async {
+    let cases = [
+        ("We met at, a small cafe.", "We met at a small cafe."),
+        ("So, I sent it. So, we met at, the station.", "So I sent it. So we met at the station."),
+        ("So, I called, and she answered.", "So I called, and she answered."),
+        ("So, I should leave?", "So, I should leave?"),
+        ("So, if it rains, stay home.", "So, if it rains, stay home."),
+        ("So, Maria, let's go.", "So, Maria, let's go."),
+        ("We met at, ahem, the station.", "We met at, ahem, the station."),
+        ("In 2024, we bought pens, ink, and paper.", "In 2024, we bought pens, ink, and paper."),
+        ("`So, I sent it.`", "`So, I sent it.`")
+    ]
+    for (raw, expected) in cases {
+        let input = TranscriptInput(text: raw)
+        let polished = EnglishSentencePolish.afterHex(raw, input: input)
+        #expect(polished == expected)
+        #expect(EnglishSentencePolish.afterHex(polished, input: input) == expected)
+        var config = TextCleanupConfiguration.defaults
+        config.punctuation = false
+        let result = await HexHybridCleanupPipeline.clean(
+            input, configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+        ) { _, _ in raw }
+        #expect(result.text == raw)
+    }
+}

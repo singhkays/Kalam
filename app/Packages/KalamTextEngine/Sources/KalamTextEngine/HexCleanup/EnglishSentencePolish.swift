@@ -3,7 +3,7 @@ import Foundation
 /// Inspect original case before capitalizing anything, since lowercase
 /// continuations carry evidence. Limit edits to plain English prose.
 public enum EnglishSentencePolish {
-    /// Keep Hex's casing and wording. Only repair questions and their detached fragments.
+    /// Keep Hex's wording while repairing questions, detached fragments and pause commas.
     public static func afterHex(_ text: String, input: TranscriptInput) -> String {
         apply(text, input: input, questionsOnly: true).0
     }
@@ -99,6 +99,12 @@ public enum EnglishSentencePolish {
                         edits += 1
                     }
                 }
+            }
+            // Only edit the rendered statement. Changing the tagger input
+            // can change which words survive, even for a single comma.
+            if questionsOnly, current.contains(","), !current.hasSuffix("?"), !current.hasSuffix("!") {
+                current = current.replacing(/^So, (?=(?:I|we|you|they|he|she|it) [a-z])/, with: "So ")
+                current = current.replacing(/[ ]at, (?=(?:a|an|the) [a-z])/, with: " at ")
             }
             output += current
             previous = current
