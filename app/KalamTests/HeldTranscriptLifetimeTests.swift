@@ -1,5 +1,6 @@
 import AppKit
 import os
+import SwiftUI
 import XCTest
 @testable import Kalam_test
 
@@ -591,6 +592,61 @@ final class HeldTranscriptLifetimeTests: XCTestCase {
         XCTAssertFalse(runtime.overlay.isShowingHeldTranscriptForTesting)
         XCTAssertTrue(menu.pasteItem.isHidden)
         XCTAssertTrue(menu.discardItem.isHidden)
+    }
+
+    private func heldOverlay(screenWidth: CGFloat) -> DictationOverlayController {
+        let frame = CGRect(x: 0, y: 0, width: screenWidth, height: 768)
+        let screen = DictationOverlayController.PlacementScreen(id: "test", frame: frame, visibleFrame: frame)
+        return DictationOverlayController(screensProvider: { [screen] }, mainScreenProvider: { screen },
+                                         frontmostAppSnapshotProvider: { nil })
+    }
+
+    func testHeldOverlayWrapsInsteadOfClippingWhenWidthIsCapped() throws {
+        let controller = heldOverlay(screenWidth: 640)
+        defer { controller.hide() }
+        controller.showHeldTranscript(message: "Release the modifier keys, then retry pasting into Visual Studio Code.")
+        let size = try XCTUnwrap(controller.windowFrameForTesting).size
+        let view = IndicatorCapsuleRootView(state: controller.presentationStateForTesting)
+        try attachNotice(view.frame(width: size.width, height: size.height), name: "wrapped")
+        XCTAssertLessThanOrEqual(size.width, 448)
+        XCTAssertGreaterThan(size.height, IndicatorTokens.compactHeight)
+    }
+
+    private func attachNotice(_ view: some View, name: String) throws {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let attachment = XCTAttachment(image: try XCTUnwrap(renderer.nsImage))
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testHeldOverlayFitsDestinationAndShowsContrastingPaste() throws {
+        let controller = heldOverlay(screenWidth: 1280)
+        defer { controller.hide() }
+        controller.showHeldTranscript(message: "Release the modifier keys, then retry pasting into Google Chrome.")
+        let size = try XCTUnwrap(controller.windowFrameForTesting).size
+        for scheme in [ColorScheme.light, .dark] {
+            let view = IndicatorCapsuleRootView(state: controller.presentationStateForTesting)
+                .environment(\.colorScheme, scheme)
+            let ideal = NSHostingView(rootView: view.fixedSize()).fittingSize
+            XCTAssertGreaterThanOrEqual(size.width, ideal.width, "Destination must fit at natural width")
+            try attachNotice(view.frame(width: size.width, height: size.height), name: String(describing: scheme))
+            let renderer = ImageRenderer(content: view.frame(width: size.width, height: size.height))
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            // Sample the centre of the trailing action, away from the capsule rim.
+            var light = 0
+            var dark = 0
+            for y in (bitmap.pixelsHigh / 2 - 6)..<(bitmap.pixelsHigh / 2 + 6) {
+                for x in (bitmap.pixelsWide - 52)..<(bitmap.pixelsWide - 20) {
+                    let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.genericGray))
+                    if color.whiteComponent > 0.85 { light += 1 }
+                    if color.whiteComponent < 0.25 { dark += 1 }
+                }
+            }
+            XCTAssertGreaterThan(light, 190, "Paste needs a visible light fill in both appearances")
+            XCTAssertGreaterThan(dark, 15, "Paste needs dark lettering")
+        }
     }
 
     func testHeldOverlayButtonsExposeClearAccessibilityLabels() {

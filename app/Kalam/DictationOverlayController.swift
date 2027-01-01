@@ -222,24 +222,6 @@ final class DictationOverlayController {
         transition(to: .error(message: message, action: .pasteHeldTranscript), autoHideAfter: nil)
     }
 
-    /// Text measurement for the held-transcript grow, using the same point
-    /// sizes as IndicatorTokens (deck message 13pt semibold, buttons 11pt
-    /// semibold) plus row padding, so the window fits the full line exactly
-    /// where Auto Layout used to decide it.
-    private static func heldRowWidth(message: String, primaryTitle: String?, secondaryTitle: String?) -> CGFloat {
-        let messageFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        let buttonFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        var width = (message as NSString).size(withAttributes: [.font: messageFont]).width
-        width += 2 * 12 // horizontal padding (IndicatorTokens.hPadding)
-        if let secondaryTitle {
-            width += ((secondaryTitle as NSString).size(withAttributes: [.font: buttonFont]).width) + 12
-        }
-        if let primaryTitle {
-            width += ((primaryTitle as NSString).size(withAttributes: [.font: buttonFont]).width) + 16
-        }
-        return ceil(width)
-    }
-
     func hideIfShowingHeldTranscript() {
         guard isPresentingHeldTranscript else { return }
         hide()
@@ -315,21 +297,12 @@ final class DictationOverlayController {
             currentWindowSize = NSSize(width: IndicatorStateModel.compactWidth(state: mapped), height: Metrics.pillHeight)
         } else {
             currentWindowSize = showsWaveform || presentation.isStarting ? recordingWindowSize : compactWindowSize
-            // K-52 UX: the held-transcript notice must show its full line, app
-            // name included. Grow the deck to fit message + Paste (+ Discard)
-            // (capped to the screen) instead of clipping the tail. Recording
-            // surfaces keep the canonical machined width.
-            if !showsWaveform, presentation.primaryActionTitle != nil || presentation.secondaryActionTitle != nil {
-                let needed = Self.heldRowWidth(
-                    message: presentation.message,
-                    primaryTitle: presentation.primaryActionTitle,
-                    secondaryTitle: presentation.secondaryActionTitle
+            if presentation.primaryActionTitle != nil {
+                let screen = validatedPlacementScreen() ?? fallbackScreen()
+                currentWindowSize = IndicatorNoticeRow(presentation: presentation).windowSize(
+                    minimum: compactWindowSize,
+                    maxWidth: floor((screen?.visibleFrame.width ?? Metrics.overlayWidth) * 0.7)
                 )
-                let maxWidth = ((validatedPlacementScreen() ?? fallbackScreen())?.visibleFrame.width ?? Metrics.overlayWidth) * 0.7
-                let width = min(max(needed, Metrics.overlayWidth), maxWidth)
-                if width > Metrics.overlayWidth {
-                    currentWindowSize = NSSize(width: width, height: Metrics.compactHeight)
-                }
             }
         }
         // Keep publishing state and scheduling deadlines even without a display.
