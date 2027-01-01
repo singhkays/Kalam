@@ -115,6 +115,10 @@ final class HexRealModelValidationTests: XCTestCase {
             }
         )
         let repunctCases: [(String, String)] = [
+            ("In 2024, sales grew.", "In 2024, sales grew."),
+            ("The build is ready. We can ship it.", "The build is ready. We can ship it."),
+            ("We need QA, API, and README updates. We can start today.",
+             "We need QA, API, and README updates. We can start today."),
             (
                 "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss. Updating it.",
                 "I still see the same blurry pioneer town photo. Is there a caching issue or did you miss updating it?"

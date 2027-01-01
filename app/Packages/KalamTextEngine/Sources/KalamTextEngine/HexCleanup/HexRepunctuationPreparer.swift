@@ -131,6 +131,7 @@ public enum HexRepunctuationPreparer {
         let rawTokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !rawTokens.isEmpty else { return line }
 
+        let listCommas = acronymListCommas(in: rawTokens)
         var outputTokens: [String] = []
         outputTokens.reserveCapacity(rawTokens.count)
         var previousStrippedSentenceStop = false
@@ -143,7 +144,7 @@ public enum HexRepunctuationPreparer {
             }
 
             var strippedSentenceStop = false
-            if shouldStripTrailingPunctuation(token, at: index, in: rawTokens) {
+            if !listCommas.contains(index), shouldStripTrailingPunctuation(token, at: index, in: rawTokens) {
                 if let last = token.last {
                     strippedSentenceStop = (last == "." || last == "?")
                     token.removeLast()
@@ -155,6 +156,37 @@ public enum HexRepunctuationPreparer {
         }
 
         return outputTokens.joined(separator: " ")
+    }
+
+    // Only protect runs with a final all-caps item after "and" or "or".
+    // Walk back from the conjunction once, even for long lists.
+    private static func acronymListCommas(in tokens: [String]) -> Set<Int> {
+        var commas = Set<Int>()
+        for i in tokens.indices where tokens[i] == "and" || tokens[i] == "or" {
+            guard i + 1 < tokens.count,
+                  bareWord(tokens[i + 1]).wholeMatch(of: /[A-Z]{2,}/) != nil else { continue }
+            var start = i
+            while start > 0, tokens[start - 1].wholeMatch(of: /[A-Z]{2,},/) != nil {
+                start -= 1
+            }
+            if i - start >= 2 { commas.formUnion(start..<i) }
+        }
+        return commas
+    }
+
+    // A short status statement before a new subject and auxiliary is a
+    // stronger boundary than a pause after "I think" or "When it is ready".
+    private static func separatesStatements(_ tokens: [String], at index: Int, nextPhrase: String) -> Bool {
+        let subject = /(?:I|We|You|He|She|It|They) (?:am|is|are|was|were|can|could|will|would|should|have|has|had)\b/
+        guard nextPhrase.prefixMatch(of: subject) != nil else { return false }
+
+        let left = tokens[..<index].suffix(6)
+        let boundary = left.lastIndex { $0.last.map(terminalKeepers.contains) == true }
+        let start = boundary.map { $0 + 1 } ?? left.startIndex
+        guard start == 0 || boundary != nil else { return false }
+        let statement = tokens[start...index].joined(separator: " ")
+        let status = /(?:The|A|An|I|We|You|He|She|It|They|This|That)(?: \w+){0,3} (?:am|is|are|was|were) (?:ready|done|finished|complete|fixed|working|broken|open|closed|available|late|early)\./
+        return statement.wholeMatch(of: status) != nil
     }
 
     private static func shouldStripTrailingPunctuation(
@@ -181,8 +213,9 @@ public enum HexRepunctuationPreparer {
         }
 
         // An internal comma can separate clauses, names or contractions.
-        // Leave acronym runs and short replies after a question to Hex.
-        if last == ",", index + 1 < tokens.count, stem.contains(where: \.isLowercase) {
+        // Include standalone counts and years but leave grouped digits alone.
+        if last == ",", index + 1 < tokens.count,
+           stem.contains(where: \.isLowercase) || stem.allSatisfy(\.isNumber) {
             let word = bareWord(stem).lowercased()
             let fillers = TextCleanupEngine.singleWordFillerSet
             if fillers.contains(word) || fillers.contains(bareWord(tokens[index + 1]).lowercased()) {
@@ -213,6 +246,10 @@ public enum HexRepunctuationPreparer {
             let range = NSRange(nextPhrase.startIndex..<nextPhrase.endIndex, in: nextPhrase)
 
             if questionLeadRegex.firstMatch(in: nextPhrase, range: range) != nil {
+                return false
+            }
+
+            if last == ".", separatesStatements(tokens, at: index, nextPhrase: nextPhrase) {
                 return false
             }
 
