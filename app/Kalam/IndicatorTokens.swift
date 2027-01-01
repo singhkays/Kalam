@@ -77,6 +77,8 @@ enum IndicatorTokens {
         .system(size: compact ? 10.5 : 11, weight: .medium).monospacedDigit()
     }
 
-    static let messageFont = Font.system(size: 13, weight: .semibold)
-    static let buttonFont = Font.system(size: 11, weight: .semibold)
+    @MainActor static let noticeMessageFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    @MainActor static let noticeButtonFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    @MainActor static let messageFont = Font(noticeMessageFont)
+    @MainActor static let buttonFont = Font(noticeButtonFont)
 }

@@ -749,30 +749,76 @@ struct IndicatorDeckSurface: View {
                     isAnimating: isAnimating
                 )
             } else {
-                HStack(spacing: 8) {
-                    Text(presentation.message)
-                        .font(IndicatorTokens.messageFont)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 8)
-                    if let title = presentation.secondaryActionTitle, let action = presentation.secondaryAction {
-                        Button(title) { action() }
-                            .font(IndicatorTokens.buttonFont)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(presentation.secondaryActionAccessibilityLabel ?? title)
-                    }
-                    if let title = presentation.primaryActionTitle, let action = presentation.primaryAction {
-                        Button(title) { action() }
-                            .font(IndicatorTokens.buttonFont)
-                            .buttonStyle(.automatic)
-                            .accessibilityLabel(presentation.primaryActionAccessibilityLabel ?? title)
-                    }
-                }
-                .padding(.horizontal, IndicatorTokens.hPadding)
+                IndicatorNoticeRow(presentation: presentation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+}
+
+/// Shared by the deck and its window measurement so button sizes and spacing agree.
+struct IndicatorNoticeRow: View {
+    let presentation: IndicatorPresentationState.Presentation
+
+    private static let spacing: CGFloat = 10
+    private static let actionPadding: CGFloat = 11
+
+    // Escape can park a transcript synchronously. Avoid creating a second SwiftUI
+    // host on that path unless the screen cap actually requires wrapping.
+    func windowSize(minimum: CGSize, maxWidth: CGFloat) -> CGSize {
+        func width(_ text: String, _ font: NSFont) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        }
+        var natural = 2 * IndicatorTokens.hPadding + width(presentation.message, IndicatorTokens.noticeMessageFont)
+        if let title = presentation.secondaryActionTitle {
+            natural += Self.spacing + width(title, IndicatorTokens.noticeButtonFont)
+        }
+        if let title = presentation.primaryActionTitle {
+            natural += Self.spacing + width(title, IndicatorTokens.noticeButtonFont) + 2 * Self.actionPadding
+        }
+        if natural <= maxWidth {
+            return CGSize(width: max(minimum.width, natural), height: minimum.height)
+        }
+        let wrapped = NSHostingView(rootView: frame(width: maxWidth).fixedSize()).fittingSize
+        return CGSize(width: maxWidth, height: max(minimum.height, ceil(wrapped.height)))
+    }
+
+    var body: some View {
+        HStack(spacing: Self.spacing) {
+            Text(presentation.message)
+                .font(IndicatorTokens.messageFont)
+                .foregroundStyle(.white)
+                .lineLimit(presentation.primaryActionTitle == nil ? 1 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let title = presentation.secondaryActionTitle, let action = presentation.secondaryAction {
+                Button(title) { action() }
+                    .font(IndicatorTokens.buttonFont)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel(presentation.secondaryActionAccessibilityLabel ?? title)
+            }
+            if let title = presentation.primaryActionTitle, let action = presentation.primaryAction {
+                Button(title) { action() }
+                    .buttonStyle(NoticeActionStyle())
+                    .fixedSize()
+                    .accessibilityLabel(presentation.primaryActionAccessibilityLabel ?? title)
+            }
+        }
+        .padding(.horizontal, IndicatorTokens.hPadding)
+        .padding(.vertical, 5)
+    }
+
+    private struct NoticeActionStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .font(IndicatorTokens.buttonFont)
+                .foregroundStyle(IndicatorTokens.obsidian)
+                .padding(.horizontal, IndicatorNoticeRow.actionPadding)
+                .frame(minHeight: 24)
+                .background(Color.white.opacity(configuration.isPressed ? 0.8 : 1), in: Capsule())
+                .contentShape(Capsule())
         }
     }
 }
