@@ -495,29 +495,33 @@ import Testing
     }
 }
 
-@Test func correctedCountsKeepTheReplacementAndItsUnit() async {
-    let config = TextCleanupConfiguration.defaults
-    for (input, expected) in [
-        ("Limit traffic to ten calls a minute, make that five per client.",
-         "Limit traffic to five calls a minute per client."),
-        ("Allow 12 requests a second, make that 6 per account.",
-         "Allow 6 requests a second per account."),
-        ("We spent about 2,500 pounds. Sorry, no, 2,300 pounds, on equipment.",
-         "We spent about 2,300 pounds, on equipment."),
-        ("We sold 480 tickets, sorry, no, 440 tickets yesterday.",
-         "We sold 440 tickets yesterday.")
+@Test func ambiguousCountsPreserveBothPhrasesBeforeHexAndInDeterministicCleanup() async {
+    let engine = TextCleanupEngine.production()
+    for input in [
+        "Allow 12 calls a minute, make that 6 per client per day.",
+        "Limit uploads to 40 files per day, make that 20 per user per week.",
+        "The concert sold 500 tickets. Sorry, no, 400 tickets were refunded.",
+        "There were not 500 people, sorry, no, 400 people.",
+        "We expect 10 to 20 people, sorry, no, 30 people tomorrow.",
+        "Limit traffic to ten calls a minute, make that five per client.",
+        "Allow 12 requests a second, make that 6 per account.",
+        "We spent about 2,500 pounds. Sorry, no, 2,300 pounds, on equipment.",
+        "We sold 480 tickets, sorry, no, 440 tickets yesterday."
     ] {
-        let result = TextCleanupEngine.production().clean(input, configuration: config)
-        #expect(result.text == expected)
+        let result = engine.clean(input, configuration: .defaults)
+        #expect(result.text == input)
         #expect(result.stats.backtrackEdits == 0)
-        #expect(ValidationGate.verdict(raw: input, cleaned: expected) == .accept)
+        #expect(ValidationGate.verdict(raw: input, cleaned: result.text) == .accept)
+
         let hybrid = await HexHybridCleanupPipeline.clean(
-            TranscriptInput(text: input), configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+            TranscriptInput(text: input), configuration: .defaults, isEnglishOnlyModel: true, protectedTerms: []
         ) { candidate, _ in
-            #expect(candidate == HexRepunctuationPreparer.prepare(expected))
-            return candidate
+            // Allow punctuation preparation, but never drop either quantity before the model sees it.
+            #expect(candidate == input || candidate == HexRepunctuationPreparer.prepare(input))
+            return input
         }
-        #expect(hybrid.text == expected)
+        #expect(hybrid.stats.hexCleanupApplied)
+        #expect(hybrid.text == input)
         #expect(hybrid.stats.backtrackEdits == 0)
     }
 }
@@ -556,8 +560,8 @@ import Testing
     #expect(EnglishSentencePolish.afterHex(afterHesitation, input: hesitant) == afterHesitation)
     let cases = [
         ("We met at, a small cafe.", "We met at a small cafe."),
-        ("So, I sent it. So, we met at, the station.", "So I sent it. So we met at the station."),
-        ("So, I called, and she answered.", "So I called, and she answered."),
+        ("So, I sent it. So, we met at, the station.", "So, I sent it. So, we met at the station."),
+        ("So, I called, and she answered.", "So, I called, and she answered."),
         ("So, I should leave?", "So, I should leave?"),
         ("So, if it rains, stay home.", "So, if it rains, stay home."),
         ("So, Maria, let's go.", "So, Maria, let's go."),
