@@ -1114,6 +1114,14 @@ comparison ignores positions relative to words. The separate summary field
 in the minimum-edit alignment. Case is ignored. Commas between digits are
 excluded on both sides. Divide matches by produced commas for precision and
 by reference commas for recall. A zero denominator gives no estimate.
+
+Each `Formatting` row compares the output against the **written** target at
+every stage, including raw recognition. It gives the manifest index, stage
+and three flags for numeric sequences, dates and clock times. These use the
+same flag values and allow thousands separators, month case, day suffixes
+and a leading zero on the clock hour to differ. Treat these as diagnostics.
+The strict scores above remain the comparison baseline.
+
 This test excludes capture, speculation and delivery to other apps.
 
 ## Release verification

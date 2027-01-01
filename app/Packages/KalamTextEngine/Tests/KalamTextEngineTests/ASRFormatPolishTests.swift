@@ -99,6 +99,8 @@ struct ASRFormatPolishTests {
                 "Call between 9:30 a.m. and 12:45 p.m.",
                 2
             ),
+            ("Meet at 9.15\u{202F}am on Friday.", "Meet at 9:15 am on Friday.", 1),
+            ("Call at 10\u{00A0}30 p.m.", "Call at 10:30 p.m.", 1),
             (
                 "Alarm set for 7.05pm.",
                 "Alarm set for 7:05 pm.",
@@ -120,6 +122,9 @@ struct ASRFormatPolishTests {
         arguments: [
             "It costs $3.50 today.",
             "It costs $3.50 am.",
+            "It costs £3.50 am.",
+            "It costs €3.50 am.",
+            "It costs ₹3.50 am.",
             "Update to version 2.5 please.",
             "Release v2.50 am build.",
             "Version 1.2.30 am.",
