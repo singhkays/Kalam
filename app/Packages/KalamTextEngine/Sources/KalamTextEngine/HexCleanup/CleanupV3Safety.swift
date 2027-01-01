@@ -172,6 +172,23 @@ public enum CleanupV3Safety {
             && words[name].contains(where: \.isLowercase) && words[name].hasSuffix(",")
     }
 
+    // Hex can label "I rather" as a correction and drop the subject
+    // together with its modifier. "Or rather" is a genuine correction.
+    private static func startsWithAdverbialRather(_ words: [String], end: Int) -> Bool {
+        guard end < words.count, end == 2 || (end == 3 && words[0].hasSuffix(",")),
+              words[end - 1].lowercased() == "rather", norm(words[end]) != "than" else {
+            return false
+        }
+        let subject = words[end - 2].lowercased().replacingOccurrences(of: "’", with: "'")
+        switch subject {
+        case "i", "we", "you", "he", "she", "they", "it",
+             "i'd", "we'd", "you'd", "he'd", "she'd", "they'd":
+            return true
+        default:
+            return false
+        }
+    }
+
     @discardableResult
     public static func enforce(
         words: [String],
@@ -213,7 +230,10 @@ public enum CleanupV3Safety {
                 break
             }
 
-            let veto = (start..<end).contains { i in
+            let falseCorrection = start == 0 && repeatEnd == nil
+                && startsWithAdverbialRather(words, end: end)
+                && actions[start..<end].allSatisfy { $0 == .deleteCorrection }
+            let veto = falseCorrection || (start..<end).contains { i in
                 if isQuotative(words, at: i) && actions[i] == .deleteFiller {
                     return true
                 }
