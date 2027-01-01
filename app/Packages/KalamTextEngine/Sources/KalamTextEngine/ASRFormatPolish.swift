@@ -30,7 +30,7 @@ public enum ASRFormatPolish {
     ]
 
     private static let clockTimePattern = try! NSRegularExpression(
-        pattern: #"(?<![\p{L}\p{N}\p{Sc}./#@_-])(1[0-2]|0?[1-9])(?:\.|\p{Zs})([0-5][0-9])\p{Zs}?(a\.m\.|p\.m\.|am|pm)(?![\p{L}\p{N}])"#,
+        pattern: #"(?<![\p{L}\p{N}\p{Sc}./#@_:+−-])(1[0-2]|0?[1-9])(?:\.|\p{Zs})([0-5][0-9])\p{Zs}?(a\.m\.|p\.m\.|am|pm)(?![\p{L}\p{N}])"#,
         options: .caseInsensitive
     )
 
@@ -168,6 +168,13 @@ public enum ASRFormatPolish {
         var editsToApply: [(range: NSRange, replacement: String)] = []
 
         for match in matches {
+            // Prices may have spaces (including narrow no-break spaces)
+            // between the currency symbol and the amount.
+            guard let range = Range(match.range, in: text) else { continue }
+            let prefix = text[..<range.lowerBound].unicodeScalars
+            if prefix.last(where: { $0.properties.generalCategory != .spaceSeparator })?
+                .properties.generalCategory == .currencySymbol { continue }
+
             let spans = ensureSpans(for: text, cache: &protectedSpans)
             // Deliberately allow .date spans because NSDataDetector tags "10.30 a.m." as .date.
             guard !ProtectedSpanDetector.containsIntersection(spans, with: match.range, kinds: linkAndPhoneKinds) else {

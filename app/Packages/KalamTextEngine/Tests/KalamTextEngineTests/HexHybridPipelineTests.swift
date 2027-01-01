@@ -494,3 +494,87 @@ import Testing
         #expect(engine.clean(input, configuration: config).text == input)
     }
 }
+
+@Test func correctedCountsKeepTheReplacementAndItsUnit() async {
+    let config = TextCleanupConfiguration.defaults
+    for (input, expected) in [
+        ("Limit traffic to ten calls a minute, make that five per client.",
+         "Limit traffic to five calls a minute per client."),
+        ("Allow 12 requests a second, make that 6 per account.",
+         "Allow 6 requests a second per account."),
+        ("We spent about 2,500 pounds. Sorry, no, 2,300 pounds, on equipment.",
+         "We spent about 2,300 pounds, on equipment."),
+        ("We sold 480 tickets, sorry, no, 440 tickets yesterday.",
+         "We sold 440 tickets yesterday.")
+    ] {
+        let result = TextCleanupEngine.production().clean(input, configuration: config)
+        #expect(result.text == expected)
+        #expect(result.stats.backtrackEdits == 0)
+        #expect(ValidationGate.verdict(raw: input, cleaned: expected) == .accept)
+        let hybrid = await HexHybridCleanupPipeline.clean(
+            TranscriptInput(text: input), configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+        ) { candidate, _ in
+            #expect(candidate == HexRepunctuationPreparer.prepare(expected))
+            return candidate
+        }
+        #expect(hybrid.text == expected)
+        #expect(hybrid.stats.backtrackEdits == 0)
+    }
+}
+
+@Test func correctionGuardsKeepUnrelatedNumbers() {
+    let engine = TextCleanupEngine()
+    var config = TextCleanupConfiguration.defaults
+    for input in [
+        "Allow 12 calls a minute, make that 6 hours.",
+        "Allow 12 calls a minute, make that 6 per second.",
+        "Allow 12 calls a minute, make that 6 per hour.",
+        "Allow 12 calls a minute, make that 6 per business day.",
+        "Allow 12 calls a minute, make that twenty five per client.",
+        "Allow 2.5 calls a minute, make that 3 per client.",
+        "They spent 500 pounds, sorry, no, 400 euros.",
+        "They spent 500 pounds, sorry, no, 400 poundsworth.",
+        "They shipped 10–20 units, sorry, no, 40 units.",
+        "They shipped 1/2 units, sorry, no, 40 units.",
+        "I am sorry, no, the meeting is tomorrow."
+    ] {
+        #expect(engine.clean(input, configuration: config).text == input)
+    }
+    config.backtrack = false
+    let input = "Allow 12 calls a minute, make that 6 per client."
+    #expect(engine.clean(input, configuration: config).text == input)
+}
+
+@Test func questionBeforeRepeatedSubjectKeepsRestartContext() {
+    #expect(HexRepunctuationPreparer.prepare("Can you help me? I plan I plan to finish soon.")
+        == "Can you help me? I plan I plan to finish soon")
+}
+
+@Test func postHexRepairsPauseCommasWithoutRewritingListsOrQuestions() async {
+    let afterHesitation = "So, I think we should wait."
+    let hesitant = TranscriptInput(text: "Um, so I think we should, uh, wait.")
+    #expect(EnglishSentencePolish.afterHex(afterHesitation, input: hesitant) == afterHesitation)
+    let cases = [
+        ("We met at, a small cafe.", "We met at a small cafe."),
+        ("So, I sent it. So, we met at, the station.", "So I sent it. So we met at the station."),
+        ("So, I called, and she answered.", "So I called, and she answered."),
+        ("So, I should leave?", "So, I should leave?"),
+        ("So, if it rains, stay home.", "So, if it rains, stay home."),
+        ("So, Maria, let's go.", "So, Maria, let's go."),
+        ("We met at, ahem, the station.", "We met at, ahem, the station."),
+        ("In 2024, we bought pens, ink, and paper.", "In 2024, we bought pens, ink, and paper."),
+        ("`So, I sent it.`", "`So, I sent it.`")
+    ]
+    for (raw, expected) in cases {
+        let input = TranscriptInput(text: raw)
+        let polished = EnglishSentencePolish.afterHex(raw, input: input)
+        #expect(polished == expected)
+        #expect(EnglishSentencePolish.afterHex(polished, input: input) == expected)
+        var config = TextCleanupConfiguration.defaults
+        config.punctuation = false
+        let result = await HexHybridCleanupPipeline.clean(
+            input, configuration: config, isEnglishOnlyModel: true, protectedTerms: []
+        ) { _, _ in raw }
+        #expect(result.text == raw)
+    }
+}
