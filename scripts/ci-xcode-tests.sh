@@ -1,6 +1,14 @@
 #!/bin/bash
 # Preserve the first failure. Serial workers avoid memory pressure on hosted Macs.
 set -euo pipefail
+
+# Never reuse or remove a prior run's bundles. Keep diagnostics private to
+# this invocation, including when a selector check or the formatter fails.
+results=$(mktemp -d "${TMPDIR:-/tmp}/kalam-tests.XXXXXXXX")
+readonly results
+trap 'rm -rf -- "$results"' EXIT
+timing_result="$results/AudioTiming.xcresult"
+
 run_tests() {
     local result="$1"
     shift
@@ -42,10 +50,10 @@ for name in "${timing_cases[@]}"; do
     remaining+=("-skip-testing:KalamTests/$name")
 done
 
-unset TEST_RUNNER_KALAM_AUDIO_TIMING
-TEST_RUNNER_KALAM_AUDIO_TIMING=1 run_tests AudioTiming.xcresult "${timing[@]}"
+unset TEST_RUNNER_KALAM_AUDIO_TIMING TEST_RUNNER_KALAM_LIVE_APP
+TEST_RUNNER_KALAM_AUDIO_TIMING=1 run_tests "$timing_result" "${timing[@]}"
 # Xcode can exit successfully when a selector is stale or a case skips.
-xcrun xcresulttool get test-results tests --path AudioTiming.xcresult | python3 -c '
+xcrun xcresulttool get test-results tests --path "$timing_result" | python3 -c '
 import json, sys
 
 def cases(nodes):
@@ -60,4 +68,4 @@ if observed != expected:
     sys.exit(f"Expected one pass per audio timing case. Observed {observed}")
 ' "${timing_cases[@]}"
 
-run_tests TestResults.xcresult "${remaining[@]}"
+run_tests "$results/TestResults.xcresult" "${remaining[@]}"

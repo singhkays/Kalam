@@ -53,6 +53,51 @@ class ReleaseTests(unittest.TestCase):
                     if result.returncode:
                         self.assertIn(f"xcodebuild={build}, xcbeautify={formatter}", result.stdout)
 
+    def test_reruns_use_private_result_bundles_and_read_the_current_run(self):
+        runner = Path(__file__).resolve().with_name("ci-xcode-tests.sh")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scratch = root / "temporary files"
+            scratch.mkdir()
+            old = [root / name for name in ("AudioTiming.xcresult", "TestResults.xcresult")]
+            for bundle in old:
+                bundle.mkdir()
+                (bundle / "marker").write_text("original")
+            for name, command in [
+                ("xcodebuild", """
+                    while [[ "$1" != -resultBundlePath && $# -gt 0 ]]; do shift; done
+                    mkdir "$2" || exit 65
+                    echo "$2" >> builds
+                    if [[ -z "$TEST_RUNNER_KALAM_AUDIO_TIMING" ]]; then exit "$REGULAR"; fi
+                """),
+                ("xcbeautify", "cat"),
+                ("xcrun", """
+                    path="${!#}"
+                    [[ -d "$path" ]] || exit 1
+                    echo "$path" >> reads
+                    echo "$REPORT"
+                """),
+            ]:
+                stub = root / name
+                stub.write_text("#!/bin/bash\n" + command + "\n")
+                stub.chmod(0o755)
+            for code in (0, 0, 65):
+                env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"],
+                           TMPDIR=str(scratch), REGULAR=str(code), REPORT=self.timing_report())
+                result = subprocess.run([str(runner)], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, code == 0, result.stdout)
+            builds = (root / "builds").read_text().splitlines()
+            self.assertEqual(len(builds), 6)
+            self.assertEqual(len(set(builds)), 6)
+            self.assertEqual((root / "reads").read_text().splitlines(), builds[::2] + [builds[-1]])
+            parents = {Path(bundle).parent for bundle in builds}
+            self.assertEqual(len(parents), 3)
+            for directory in parents:
+                self.assertEqual(directory.parent, scratch)
+                self.assertFalse(directory.exists())
+            for bundle in old:
+                self.assertEqual((bundle / "marker").read_text(), "original")
+
     def test_audio_deadlines_run_once_in_a_fresh_host_and_must_all_pass(self):
         runner = Path(__file__).resolve().with_name("ci-xcode-tests.sh")
         with tempfile.TemporaryDirectory() as folder:

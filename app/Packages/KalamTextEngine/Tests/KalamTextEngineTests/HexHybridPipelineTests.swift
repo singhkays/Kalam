@@ -261,6 +261,29 @@ import Testing
     }
 }
 
+@Test func repunctuationKeepsNumericAndCoordinatedListCommasAcrossPauses() {
+    #expect(HexRepunctuationPreparer.prepare("In 2024, sales grew.") == "In 2024, sales grew")
+    #expect(HexRepunctuationPreparer.prepare("After 12, we stopped.") == "After 12, we stopped")
+    #expect(HexRepunctuationPreparer.prepare("In 2024, um, sales grew.") == "In 2024 um sales grew")
+    #expect(HexRepunctuationPreparer.prepare("We need QA, API, and README updates. Before launch.")
+        == "We need QA, API, and README updates before launch")
+    #expect(HexRepunctuationPreparer.prepare("Try HTTP, HTTPS, or FTP. For now.")
+        == "Try HTTP, HTTPS, or FTP for now")
+}
+
+@Test func repunctuationDistinguishesIndependentStatementsFromFragments() {
+    #expect(HexRepunctuationPreparer.prepare("The build is ready. We can ship it.")
+        == "The build is ready. We can ship it")
+    #expect(HexRepunctuationPreparer.prepare("The build is ready. For the next step.")
+        == "The build is ready for the next step")
+    #expect(HexRepunctuationPreparer.prepare("The idea is that. We should wait.")
+        == "The idea is that we should wait")
+    #expect(HexRepunctuationPreparer.prepare("I think. We should wait.")
+        == "I think we should wait")
+    #expect(HexRepunctuationPreparer.prepare("When it is ready. We can ship it.")
+        == "When it is ready we can ship it")
+}
+
 @Test func repunctuationKeepsNamesContractionsAndOpeningCommasAcrossPauses() {
     #expect(HexRepunctuationPreparer.prepare("Later, we visited Paris, Lyon, and Nice. With our cousins.")
         == "Later, we visited Paris, Lyon, and Nice with our cousins")

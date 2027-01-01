@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @preconcurrency import FluidAudio
 @testable import Kalam_test
@@ -40,3 +41,18 @@ final class FluidAudioOfflineModeTests: XCTestCase {
         XCTAssertTrue(ModelHub.offlineMode)
     }
 }
+
+#if DEBUG
+final class AppLaunchTests: XCTestCase {
+    @MainActor
+    func testDebugHostLaunchPolicy() {
+        if ProcessInfo.processInfo.environment["KALAM_LIVE_APP"] == "1" {
+            XCTAssertNotEqual(NSApp.activationPolicy(), .prohibited)
+        } else {
+            XCTAssertEqual(NSApp.activationPolicy(), .prohibited)
+        }
+        XCTAssertTrue(ModelHub.offlineMode)
+        XCTAssertFalse(AppLogger.mirrorsToConsole)
+    }
+}
+#endif

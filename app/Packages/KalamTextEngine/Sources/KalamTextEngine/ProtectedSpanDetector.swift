@@ -5,6 +5,7 @@ public struct ProtectedSpan: Equatable, Sendable {
         case link
         case date
         case phoneNumber
+        case filename
     }
 
     public let range: NSRange

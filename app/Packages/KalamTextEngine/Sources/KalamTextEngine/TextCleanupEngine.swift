@@ -614,12 +614,12 @@ public struct TextCleanupEngine: Sendable {
             let matches = regex.matches(in: out, range: range)
             guard !matches.isEmpty else { continue }
 
-            let protected = protectedSpans ?? ProtectedSpanDetector.detect(in: out)
+            let protected = protectedSpans ?? Self.punctuationSpans(in: out, range: range)
+            protectedSpans = protected
             var shiftedSpans = protected
             let replacements = matches.filter { match in
                 !ProtectedSpanDetector.containsIntersection(protected, with: match.range)
             }
-            protectedSpans = protected
             guard !replacements.isEmpty else { continue }
 
             let updated = NSMutableString(string: out)
@@ -762,9 +762,26 @@ public struct TextCleanupEngine: Sendable {
     private static let prosePunctuation = #"((?!\.{1,2}/)[,.;:!?])"#
     private static let spaceBeforePunctuationPattern = try! NSRegularExpression(pattern: #"\s+"# + prosePunctuation)
     private static let repeatedPunctuationPattern = try! NSRegularExpression(pattern: prosePunctuation + "{2,}")
-    // A known extension also protects earlier dots in the same filename.
+    // Both whitespace edits must leave the leading dot and the rest of a
+    // hidden filename intact. Ordinary prose like "First.Second" still splits.
+    private static func punctuationSpans(in text: String, range: NSRange) -> [ProtectedSpan] {
+        var spans = ProtectedSpanDetector.detect(in: text)
+        if text.contains(".") {
+            spans += filenamePattern.matches(in: text, range: range).map {
+                ProtectedSpan(range: $0.range, kind: .filename)
+            }
+        }
+        return spans
+    }
+
+    private static let filenamePattern = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_.-])(?:"# +
+            #"\.[\p{L}_][\p{L}\p{N}_-]*(?:\.[\p{L}\p{N}_-]+)*"# +
+            #"|(?:[\p{L}\p{N}_-]+\.)+(?:swift|md|json|csv|txt|pdf|py|js|ts|html|css|xml|yaml|yml|png|jpg|zip|tsx|jsx|rs|toml|sh|dmg|app|plist|xcodeproj|gz)\b)"#,
+        options: .caseInsensitive
+    )
     private static let missingSpaceAfterPunctuationPattern = try! NSRegularExpression(
-        pattern: #"(?<!\p{N})(?!\.(?:[\p{L}\p{N}_-]+\.)*(?:swift|md|json|csv|txt|pdf|py|js|ts|html|css|xml|yaml|yml|png|jpg|zip)\b)([,.;:!?])(?=[\p{L}\p{N}])"#
+        pattern: #"(?<!\p{N})([,.;:!?])(?=[\p{L}\p{N}])"#
     )
     private static let multiSpacePattern = try! NSRegularExpression(pattern: "[\\t ]{2,}", options: [])
     private static let spaceAroundNewlinePattern = try! NSRegularExpression(pattern: "[\\t ]*\\n[\\t ]*", options: [])

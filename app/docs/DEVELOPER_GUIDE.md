@@ -202,7 +202,7 @@ Current ordering in code:
    Before using Hex, Kalam checks the user-installed `cleanup-v3/` model against the pinned SHA-256 manifest. For eligible input, the following stages run.
    - Deterministic pause-aware explicit backtracks (`scratch that`, `ignore that`, `delete that`) run first.
    - With punctuation enabled, a single comma-bearing statement ending in a period goes to Hex intact unless it contains numbers, a hesitation, another sentence boundary or a possible question lead. Removing just the final period can make Hex drop a valid opening phrase.
-   - During pause repair, the preparer preserves internal commas after names and contractions as well as lowercase words. It still lets Hex reconsider commas around hesitations, acronym runs and short answers to questions. The decoder protects a single opening word before a comma-delimited name, as in “Listen, Dr. Patel, we can help.” Fillers, exact repeats and paired corrections remain eligible for removal.
+   - During pause repair, the preparer preserves internal commas after words, standalone numbers and in lists such as “QA, API, and README”. It keeps a short status statement separate from a new sentence such as “We can ship it.” Hex still reconsiders hesitations, unstructured acronym runs, sentence fragments and short answers to questions. The decoder protects a single opening word before a comma-delimited name, as in “Listen, Dr. Patel, we can help.” Fillers, exact repeats and paired corrections remain eligible for removal.
    - `HexCleanupService` (Swift 6 `actor`, `.cpuOnly` correctness lock, `.parakeet` mode for re-punctuation or unpunctuated ASR and `.qwen3` to preserve existing ASR punctuation, dictionary `protectedTerms`, cached `.mlmodelc` under `Caches/Kalam/HexCleanup/<digest>/`) runs Hex's schema-3 `CleanupTaggerV3` tagger with deadline-bounded fail-open fallback.
    - Deterministic numbered-list formatting, punctuation/spacing normalization, `EnglishSentencePolish.afterHex` question/fragment repair (run **before** capitalization so Hex's lowercase continuation cues are preserved), and leading sentence capitalization (preserving list items, ALL CAPS, URLs/emails, and mixed-case brands) run on the tagger output.
    - Decoder masks honor filler, correction and punctuation settings. Multilingual non-English input retains fillers even when Hex is off. Post-Hex formatting applies the production spelling and casing protections.
@@ -1016,13 +1016,24 @@ Local CI/test command (does not require a personal signing identity):
 xcodebuild test -project Kalam.xcodeproj -scheme Kalam -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO
 ```
 
+The debug XCTest host registers runtime defaults and enforces offline mode
+without starting onboarding, app activation or device monitoring. For a
+separate smoke test with normal app startup, run this from `app/` on a Mac
+with a graphical session.
+
+```bash
+TEST_RUNNER_KALAM_LIVE_APP=1 xcodebuild test -project Kalam.xcodeproj -scheme Kalam \
+  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
+  -only-testing:KalamTests/AppLaunchTests -only-testing:KalamTests/FluidAudioOfflineModeTests
+```
+
 For the CI run, use `./scripts/ci-xcode-tests.sh` from the repository root
-with xcbeautify installed. CI runs three recorder deadline tests first in a
-fresh debug XCTest host (`TEST_RUNNER_KALAM_AUDIO_TIMING=1`). This keeps
-onboarding, app activation and device monitoring off the main actor during
-measurement. Each test holds the same activity as active dictation. The
-script checks the result bundle for exactly one pass per case before
-running the remaining tests with normal startup. Neither run retries failures.
+with xcbeautify installed. Each invocation creates its own temporary result
+directory and removes it after validation and failure reporting. CI still runs
+three recorder deadline tests first in a fresh host
+(`TEST_RUNNER_KALAM_AUDIO_TIMING=1`). Each test holds the same activity as
+active dictation. The script checks for exactly one pass per case before
+running the remaining tests in a second isolated host. Neither run retries failures.
 
 On a signed developer machine, repeat without `CODE_SIGNING_ALLOWED=NO` before release signing.
 
@@ -1112,7 +1123,9 @@ numeric sequences, English month and day, and clock times. Format flags are
 −1 for absent targets, 0 for a mismatch and 1 for a match. Punctuation
 comparison ignores positions relative to words. The separate summary field
 `commas=matched/produced/reference` counts a match only after the same word
-in the minimum-edit alignment. Case is ignored. Commas between digits are
+in the minimum-edit alignment. A comma immediately after closing quotes or
+brackets belongs to the preceding word. Whitespace ends that search.
+Case is ignored. Commas between digits are
 excluded on both sides. Divide matches by produced commas for precision and
 by reference commas for recall. A zero denominator gives no estimate.
 
