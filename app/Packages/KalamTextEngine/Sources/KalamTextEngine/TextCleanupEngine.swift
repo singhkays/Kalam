@@ -330,12 +330,13 @@ public struct TextCleanupEngine: Sendable {
     private static let partySize = #"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[1-9]|1[0-2])"#
     private static let weekday = #"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"#
     // The replacement supplies a new count, while the rate and unit
-    // belong to the original phrase. Require a complete replacement.
+    // belong to the original phrase. Only carry the rate across a
+    // recipient qualifier, never across a possible change of time unit.
     private static let rateCount = #"(?:[2-9]|[1-9][0-9]{1,3}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"#
     private static let rateCorrection = try! NSRegularExpression(
         pattern: #"(?i)\b(?:to|allow|limit|use)\h+("# + rateCount
             + #")(\h+\p{L}+s\h+(?:a|per)\h+(?:second|minute|day|week|month|year))(,\h+make\h+that\h+("#
-            + rateCount + #"))(?=\h+per\h+\p{L}|[.!?]?$)"#
+            + rateCount + #"))(?=\h+per\h+(?:account|client|customer|device|IP|key|person|team|tenant|user)\b|[.!?]?$)"#
     )
     private static let quantity = #"(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[0-9]+)"#
     private static let correctedQuantity = try! NSRegularExpression(

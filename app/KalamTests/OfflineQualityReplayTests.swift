@@ -74,6 +74,22 @@ final class OfflineQualityReplayTests: XCTestCase {
         XCTAssertNil(ReplayScore("02:30", reference: "no target").clockAgreement)
     }
 
+    func testPresentationComparisonKeepsExplicitValueQualifiers() {
+        for changed in ["5", "+5", "£5", "5%"] {
+            XCTAssertEqual(ReplayScore(changed, reference: "-5").numericAgreement, false)
+        }
+        XCTAssertEqual(ReplayScore("−5", reference: "-5").numericAgreement, true)
+        XCTAssertEqual(ReplayScore("£5", reference: "$5").numericAgreement, false)
+        XCTAssertEqual(ReplayScore("5", reference: "5%").numericAgreement, false)
+        XCTAssertEqual(ReplayScore("$ 1,000", reference: "$1000").numericAgreement, true)
+        XCTAssertEqual(ReplayScore("02:10 P.M.", reference: "2:10pm").clockAgreement, true)
+        XCTAssertEqual(ReplayScore("2:10 am", reference: "2:10 p.m.").clockAgreement, false)
+        XCTAssertEqual(ReplayScore("2:10", reference: "2:10 pm").clockAgreement, false)
+        XCTAssertEqual(ReplayScore("July 4th, 2027", reference: "july 04 2027").dateAgreement, true)
+        XCTAssertEqual(ReplayScore("July 4, 2026", reference: "July 4, 2027").dateAgreement, false)
+        XCTAssertEqual(ReplayScore("July 4", reference: "July 4, 2027").dateAgreement, false)
+    }
+
     func testFormattingScoresCompareWholeSequencesAndExcludeAbsentTargets() {
         let reference = "May 17th at 2:30, room 5."
         let score = ReplayScore("May 17th at 2:30, room 6.", reference: reference)
@@ -113,12 +129,15 @@ private struct ReplayScore {
     // digits and the order and multiplicity of all values intact.
     private static func presentation(_ text: String) -> String {
         text.lowercased()
+            .replacingOccurrences(of: "−", with: "-")
+            .replacing(/(\p{Sc})\h+(?=\d)/) { String($0.1) }
+            .replacing(/\b(\d{1,2}:\d{2})\h*([ap])\.?m\b\.?/) { "\($0.1) \($0.2)m" }
             .replacing(/\b0([1-9]:[0-5]\d)\b/) { String($0.1) }
             .replacing(/\b[1-9]\d{0,2}(?:,\d{3})+\b(?!,\d)/) {
                 $0.output.replacingOccurrences(of: ",", with: "")
             }
-            .replacing(/\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b/) {
-                "\($0.1) \($0.2)"
+            .replacing(/\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+0?(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\h+(\d{4})\b)?/) {
+                "\($0.1) \($0.2)" + ($0.3.map { " \($0)" } ?? "")
             }
     }
 
@@ -148,9 +167,12 @@ private struct ReplayScore {
         times = matches(clock, in: text, against: reference)
         let output = Self.presentation(text)
         let target = Self.presentation(reference)
-        numericAgreement = matches(numeric, in: output, against: target)
-        dateAgreement = matches(date.ignoresCase(), in: output, against: target)
-        clockAgreement = matches(clock, in: output, against: target)
+        let value = /[+-]?\p{Sc}?\d+(?:[.,:\/-]\d+)*%?/
+        let calendar = /\b(?:january|february|march|april|may|june|july|august|september|october|november|december) \d{1,2}\b(?: \d{4}\b)?/
+        let time = /\b\d{1,2}:\d{2}\b(?: [ap]m\b)?/
+        numericAgreement = matches(value, in: output, against: target)
+        dateAgreement = matches(calendar, in: output, against: target)
+        clockAgreement = matches(time, in: output, against: target)
     }
 
     static func summary(_ scores: [Self]) -> String {

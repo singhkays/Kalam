@@ -527,6 +527,9 @@ import Testing
     var config = TextCleanupConfiguration.defaults
     for input in [
         "Allow 12 calls a minute, make that 6 hours.",
+        "Allow 12 calls a minute, make that 6 per second.",
+        "Allow 12 calls a minute, make that 6 per hour.",
+        "Allow 12 calls a minute, make that 6 per business day.",
         "Allow 12 calls a minute, make that twenty five per client.",
         "Allow 2.5 calls a minute, make that 3 per client.",
         "They spent 500 pounds, sorry, no, 400 euros.",
