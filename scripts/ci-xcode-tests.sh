@@ -38,6 +38,26 @@ if not result.get("failedTests"):
     return 1
 }
 
+# Xcode can exit successfully when a selector is stale or a case skips.
+require_exact_passes() {
+    local result="$1"
+    shift
+    xcrun xcresulttool get test-results tests --path "$result" | python3 -c '
+import json, sys
+
+def cases(nodes):
+    for node in nodes:
+        if node.get("nodeType") == "Test Case":
+            yield node["nodeIdentifier"], node["result"]
+        yield from cases(node.get("children", []))
+
+observed = sorted(cases(json.load(sys.stdin)["testNodes"]))
+expected = sorted((name + "()", "Passed") for name in sys.argv[1:])
+if observed != expected:
+    sys.exit(f"Expected one pass per selected case. Observed {observed}")
+' "$@"
+}
+
 # Give the wall-clock tests a clean host before any UI, model or audio fixtures.
 # Derive both selections from one list so each case runs exactly once.
 timing_cases=(
@@ -50,22 +70,16 @@ for name in "${timing_cases[@]}"; do
     remaining+=("-skip-testing:KalamTests/$name")
 done
 
+launch_case="LiveAppLaunchTests/testLaunchInstallsSettingsAction"
+remaining+=("-skip-testing:KalamTests/$launch_case")
+
 unset TEST_RUNNER_KALAM_AUDIO_TIMING TEST_RUNNER_KALAM_LIVE_APP
 TEST_RUNNER_KALAM_AUDIO_TIMING=1 run_tests "$timing_result" "${timing[@]}"
-# Xcode can exit successfully when a selector is stale or a case skips.
-xcrun xcresulttool get test-results tests --path "$timing_result" | python3 -c '
-import json, sys
-
-def cases(nodes):
-    for node in nodes:
-        if node.get("nodeType") == "Test Case":
-            yield node["nodeIdentifier"], node["result"]
-        yield from cases(node.get("children", []))
-
-observed = sorted(cases(json.load(sys.stdin)["testNodes"]))
-expected = sorted((name + "()", "Passed") for name in sys.argv[1:])
-if observed != expected:
-    sys.exit(f"Expected one pass per audio timing case. Observed {observed}")
-' "${timing_cases[@]}"
+require_exact_passes "$timing_result" "${timing_cases[@]}"
 
 run_tests "$results/TestResults.xcresult" "${remaining[@]}"
+
+# Start the actual menu and monitors only in the final, dedicated host.
+launch_result="$results/LiveApp.xcresult"
+TEST_RUNNER_KALAM_LIVE_APP=1 run_tests "$launch_result" "-only-testing:KalamTests/$launch_case"
+require_exact_passes "$launch_result" "$launch_case"

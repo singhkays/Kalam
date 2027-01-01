@@ -1026,7 +1026,7 @@ with a graphical session.
 ```bash
 TEST_RUNNER_KALAM_LIVE_APP=1 xcodebuild test -project Kalam.xcodeproj -scheme Kalam \
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO \
-  -only-testing:KalamTests/AppLaunchTests -only-testing:KalamTests/FluidAudioOfflineModeTests
+  -only-testing:KalamTests/LiveAppLaunchTests/testLaunchInstallsSettingsAction
 ```
 
 For the CI run, use `./scripts/ci-xcode-tests.sh` from the repository root
@@ -1035,7 +1035,12 @@ directory and removes it after validation and failure reporting. CI still runs
 three recorder deadline tests first in a fresh host
 (`TEST_RUNNER_KALAM_AUDIO_TIMING=1`). Each test holds the same activity as
 active dictation. The script checks for exactly one pass per case before
-running the remaining tests in a second isolated host. Neither run retries failures.
+running the remaining isolated tests in a second host. A third host opts into
+normal startup and must report exactly one passing launch test. It checks
+offline mode, activation and the Settings action on the installed status menu
+at the end of synchronous launch. It does not require microphone access or a
+working global shortcut. A missing flag, skip or stale selector fails CI.
+None of these runs retries failures.
 
 On a signed developer machine, repeat without `CODE_SIGNING_ALLOWED=NO` before release signing.
 

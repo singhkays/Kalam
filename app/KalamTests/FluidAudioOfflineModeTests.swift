@@ -55,4 +55,22 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(AppLogger.mirrorsToConsole)
     }
 }
+
+final class LiveAppLaunchTests: XCTestCase {
+    @MainActor
+    func testLaunchInstallsSettingsAction() throws {
+        // Local full-suite runs use the isolated host. CI requires a pass in a separate process.
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["KALAM_LIVE_APP"] == "1")
+        XCTAssertTrue(ModelHub.offlineMode)
+        XCTAssertFalse(AppLogger.mirrorsToConsole)
+        XCTAssertNotEqual(NSApp.activationPolicy(), .prohibited)
+        let statusItem = try XCTUnwrap(AppDelegate.launchedStatusItemForTesting)
+        let menu = try XCTUnwrap(statusItem.menu)
+        let settings = try XCTUnwrap(menu.items.first { $0.keyEquivalent == "," })
+        let delegate = try XCTUnwrap(settings.target as? AppDelegate)
+        let action = try XCTUnwrap(settings.action)
+        XCTAssertEqual(action, NSSelectorFromString("openSettings"))
+        XCTAssertTrue(delegate.responds(to: action))
+    }
+}
 #endif

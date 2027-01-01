@@ -53,6 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
     private var onboardingSnapshotCache = OnboardingSnapshotCache()
     private var onboardingBackgroundRefreshTask: Task<Void, Never>?
     private var statusItem: NSStatusItem!
+    #if DEBUG
+    private(set) static weak var launchedStatusItemForTesting: NSStatusItem?
+    #endif
     private var heldTranscriptMenuSection: HeldTranscriptMenuSection!
     private var setupMenuItem: NSMenuItem!
     private let logger = Logger(subsystem: "singhkays.Kalam", category: "DictationRuntime")
@@ -316,7 +319,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Dictat
             }
             self.refreshOnboardingState(reopenIfNeeded: true)
         }
-
+        #if DEBUG
+        Self.launchedStatusItemForTesting = statusItem
+        #endif
     }
 
     @objc private func quit() {
