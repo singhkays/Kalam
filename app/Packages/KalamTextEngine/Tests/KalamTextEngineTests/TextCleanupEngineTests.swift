@@ -586,3 +586,16 @@ private func timedPieces(_ pieces: [String], pauseBefore: Set<Int>) -> [Transcri
     }
     #expect(TextCleanupEngine().clean("First.Second", configuration: .defaults).text == "First. Second")
 }
+
+@Test func punctuationPreservesDotfilesAndMixedCaseExtensions() {
+    let engine = TextCleanupEngine.production()
+    for file in [".gitignore", ".env", ".env.local", ".github/workflows/release.yml",
+                 ".config/karabiner", "README.MD", "PHOTO.JPG", "Kalam.dmg", "Cargo.toml",
+                 "Kalam.xcodeproj", "Info.plist", "Kalam.app", "main.rs", "index.tsx",
+                 "test.jsx", "run.sh", "archive.tar.Gz", "src/.hidden", "input.SwIfT"] {
+        let input = "Please check \(file), then stop."
+        #expect(engine.clean(input, configuration: .defaults).text == input)
+    }
+    #expect(TextCleanupEngine().clean("First.Second . Third,then go.", configuration: .defaults).text
+        == "First. Second. Third, then go.")
+}
