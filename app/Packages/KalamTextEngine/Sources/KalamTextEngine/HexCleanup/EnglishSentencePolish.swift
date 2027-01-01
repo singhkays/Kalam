@@ -103,11 +103,6 @@ public enum EnglishSentencePolish {
             // Only edit the rendered statement. Changing the tagger input
             // can change which words survive, even for a single comma.
             if questionsOnly, current.contains(","), !current.hasSuffix("?"), !current.hasSuffix("!") {
-                // If Hex removed a leading hesitation, preserve the
-                // introductory pause it chose for the new opening.
-                if match.range.location != 0 || input.text.hasPrefix("So, ") {
-                    current = current.replacing(/^So, (?=(?:I|we|you|they|he|she|it) [a-z])/, with: "So ")
-                }
                 current = current.replacing(/[ ]at, (?=(?:a|an|the) [a-z])/, with: " at ")
             }
             output += current
