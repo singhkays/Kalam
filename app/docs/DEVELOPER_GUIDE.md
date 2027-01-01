@@ -1031,6 +1031,21 @@ It covers 4,096 inputs using the same seed.
 
 ## Real-model ASR smoke tests
 
+For the end-to-end fixture check, pass both `TEST_RUNNER_KALAM_AUDIO_SMOKE_FIXTURE`
+and `TEST_RUNNER_KALAM_MODEL_LIBRARY` to xcodebuild. This runs the supplied
+audio through V2 with an isolated integrity store and empty dictionary.
+An explicit fixture that cannot load its model fails the test.
+
+With local V2 or Ultra models, the dictionary replay renders 18 synthetic
+prompts using the installed Samantha voice into a private temporary folder.
+It compares exact and Smart rules on identical recognition output, reports
+counts and removes the files. For the optional language polish comparison,
+set `TEST_RUNNER_KALAM_NL_POLISH_BENCH=1` and point
+`TEST_RUNNER_KALAM_FLUIDAUDIO_FIXTURES` at FluidAudio's
+`Tests/FluidAudioTests/ASR/Parakeet/SlidingWindow/Fixtures`. An optional
+`TEST_RUNNER_KALAM_NL_POLISH_REPORT` file records metrics without transcripts.
+
+
 `RealModelSmokeTests` loads the actual Parakeet CoreML model folders and transcribes a fixed TTS-generated fixture through the same `AsrModels`/`AsrManager` path `ASRService` uses — verifying the FluidAudio load path, transcription output, and the `ModelHub.offlineMode` invariant (no network entitlement) end-to-end.
 
 Requirements:

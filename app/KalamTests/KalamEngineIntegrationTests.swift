@@ -52,20 +52,27 @@ final class KalamEngineIntegrationTests: XCTestCase {
         }
 
         let fixtureURL = URL(fileURLWithPath: fixturePath)
-        let samples = try loadMono16kSamples(from: fixtureURL)
-
-        let asr = ASRService()
-        do {
-            try await asr.initialize()
-        } catch {
-            throw XCTSkip("Skipping audio smoke test because ASR is not configured on this machine: \(error.localizedDescription)")
+        var samples = try loadMono16kSamples(from: fixtureURL)
+        defer { samples.secureZero() }
+        let suite = "KalamSmoke.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = ASRService(integrityVerifier: ModelIntegrityVerifier(store: ModelIntegrityStore(defaults: defaults)))
+        let transcript: ASRTranscript
+        if let path = environment["KALAM_MODEL_LIBRARY"], !path.isEmpty {
+            // An explicitly requested offline run must fail if the model cannot load.
+            var config = ModelsConfiguration.defaults
+            config.asrVersion = .v2
+            try config.setModelLibraryURL(URL(fileURLWithPath: path, isDirectory: true))
+            try await service.initialize(using: config)
+            transcript = try await service.transcribe(samples: samples, using: config)
+        } else {
+            try await service.initialize()
+            transcript = try await service.transcribe(samples: samples)
         }
-
-        let transcript = try await asr.transcribe(samples: samples)
         let rawText = transcript.text
         let processor = TranscriptPostProcessor(
-            cleanupConfig: TextCleanupConfiguration.load(from: .standard),
-            dictionaryEngine: CustomDictionaryManager.shared.currentCompiledEngine
+            cleanupConfig: .defaults, dictionaryEngine: .empty, defaults: defaults
         )
         let post = processor.process(rawText, timings: transcript.timings)
         XCTAssertFalse(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -74,7 +81,7 @@ final class KalamEngineIntegrationTests: XCTestCase {
         if let expectedSubstring = environment["KALAM_AUDIO_SMOKE_EXPECTED"], !expectedSubstring.isEmpty {
             XCTAssertTrue(
                 post.text.localizedCaseInsensitiveContains(expectedSubstring),
-                "Expected final transcript to contain '\(expectedSubstring)'."
+                "Expected phrase missing from smoke fixture."
             )
         }
     }

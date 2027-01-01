@@ -11,7 +11,7 @@ import XCTest
 /// - Tier B: macOS `say`-synthesized targeted pause-period, proper-noun, date/time/phone,
 ///   and adversarial negative-control `.wav` clips
 ///
-/// Set KALAM_NL_POLISH_REPORT to explicitly retain a local comparison report.
+/// Set KALAM_NL_POLISH_REPORT to explicitly retain a local metrics report.
 final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
     private struct Clip {
         let tier: String
@@ -25,7 +25,6 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         let tier: String
         let id: String
         let note: String
-        let raw: String
         let timingCount: Int
         let baseline: TextCleanupResult
         let polishTimed: TextCleanupResult
@@ -68,7 +67,6 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         var reportLines: [String] = []
         reportLines.append("# §2.4 Real-ASR A/B Benchmark Report")
         reportLines.append("Generated: \(ISO8601DateFormatter().string(from: Date()))")
-        reportLines.append("Model library: \(Self.modelLibrary.path)")
         reportLines.append("Clips: \(clips.count)")
         reportLines.append("")
 
@@ -104,13 +102,7 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
             )
 
             let loadStart = ContinuousClock.now
-            do {
-                try await service.initialize(using: config)
-            } catch {
-                reportLines.append("## \(version.rawValue): SKIPPED (initialize failed: \(error.localizedDescription))")
-                reportLines.append("")
-                continue
-            }
+            try await service.initialize(using: config)
             let loadSec = loadStart.duration(to: .now).millisecondsDouble / 1_000.0
             testedModels += 1
 
@@ -139,7 +131,6 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
                     tier: clip.tier,
                     id: clip.id,
                     note: clip.note,
-                    raw: raw,
                     timingCount: timings.count,
                     baseline: baseline,
                     polishTimed: polishTimed,
@@ -153,6 +144,9 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
         }
 
         let report = reportLines.joined(separator: "\n") + "\n"
+        guard !report.contains("  RAW:"), !report.contains("  ARM_"), !report.contains("  B_UNTIMED:") else {
+            return XCTFail("Polish report contains transcript fields")
+        }
         if let path = ProcessInfo.processInfo.environment["KALAM_NL_POLISH_REPORT"], !path.isEmpty {
             try report.write(toFile: path, atomically: true, encoding: .utf8)
         }
@@ -292,16 +286,6 @@ final class NaturalLanguagePolishRealModelBenchmarkTests: XCTestCase {
                 status = "UNCHANGED"
             }
             lines.append("### [\(r.tier)] \(r.id) (\(r.note)) — \(status) [timings=\(r.timingCount), b=\(r.polishTimed.stats.sentenceBoundaryEdits)/\(r.polishUntimed.stats.sentenceBoundaryEdits), pn=\(r.polishTimed.stats.properNounEdits), punc=\(r.baseline.stats.punctuationEdits)->\(r.polishTimed.stats.punctuationEdits)]")
-            lines.append("  RAW:       \(r.raw)")
-            if r.baseline.text != r.raw {
-                lines.append("  ARM_A:     \(r.baseline.text)")
-            }
-            if r.polishTimed.text != r.baseline.text {
-                lines.append("  ARM_B:     \(r.polishTimed.text)")
-            }
-            if r.polishUntimed.text != r.polishTimed.text {
-                lines.append("  B_UNTIMED: \(r.polishUntimed.text)")
-            }
         }
         lines.append("")
     }
