@@ -8,7 +8,7 @@ Use symbol names to navigate. File lengths change as services are extracted.
 ## The one-sentence version
 
 Global hotkey → record 16 kHz mono audio → on-device Parakeet or Cohere Nano ASR
-→ optional cleanup and ITN → screen vocabulary → custom dictionary → paste into the
+→ optional cleanup and ITN → optional screen vocabulary (off in 1.6) → custom dictionary → paste into the
 frontmost app. Everything local; the sandbox has no network-client entitlement.
 
 ## Repo top level
@@ -50,7 +50,7 @@ HotkeyListener ──► AppDelegate ──► DictationRuntime (PTTStateMachine
                        ├─ ITN via NemoTextProcessing + ITNSpanProtector (ITN span protection)
                        │    ITN answers to cleanup master switch (cleanup master toggle gating ITN);
                        │    dictionary stays independent of it
-                       ├─ ScreenVocabularyMatcher (explicit triggers protected)
+                       ├─ ScreenVocabularyMatcher (test opt-in only)
                        └─ ReplacementCompiler.compile(entries).apply
                                             │
                      PasteService.paste / paste(into:)   [@MainActor]
@@ -113,7 +113,7 @@ Supporting cast:
 | `ASRService.swift` | **Actor** wrapping FluidAudio via `ASRBackend` (`ParakeetASRBackend` / `CohereASRBackend`). `initialize(using:)`, warmup, `transcribe(samples:)`. `enforceOfflineMode()` pins `ModelHub.offlineMode` (no-network invariant). Runs `ModelIntegrityVerifier.verifyForLaunch` before CoreML load. |
 | `ModelIntegrityVerifier.swift` | Offline `CryptoKit` SHA-256 manifest verifier + `UserDefaults` trust store (`ModelIntegrityStore`), `kalam-manifest.json` sidecar support, symlink rejection, fast metadata launch check (0 ms hashing on unchanged files), and upstream-pin vs custom-local provenance distinction. |
 | `RecordingProcessingConfiguration.swift` | Captures one frozen `ASRService.RecordingModel`, `ASRTranscriptionOptions`, and `TranscriptPostProcessor` (Ultra language selection, cleanup config, ITN span limit, compiled dictionary) per committed recording so mid-recording edits apply on the next recording. |
-| `TranscriptPostProcessor.swift` | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → screen vocabulary → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
+| `TranscriptPostProcessor.swift` | off-main post-processing: pure post-ASR stages (script filtering → cleanup → ITN → optional screen vocabulary (off in 1.6) → dictionary) off-main. Holds only Sendable snapshots (including frozen ITN span limit). Never logs transcript text. cleanup master toggle gating ITN: ITN keyed to cleanup master switch. |
 | `ClipboardTransaction.swift`, `AXBoundary.swift` | Clipboard ownership through restoration, AX timeout configuration and shared Unicode edit verification. |
 | `PasteService.swift` | `@MainActor`. Eligible native AX insertion → CGEvent Unicode → Cmd+V with guarded clipboard restoration (AX IPC offloaded to `AccessibilityWorker`, serialized in FIFO paste turn order). `PasteboardSnapshot`/restore guarded by changeCount + content equality. `PasteRouting.target` picks frontmost vs captured-element paste (record-time paste target capture). Tier-1 verified AX SET + read-back; `AppQuirks.forcePaste` bundle-ID table; secure-field hold via `SecureInput`. |
 | `AppActivationWaiter.swift` | `@MainActor`. Event-driven destination app activator awaiting `NSWorkspace.didActivateApplicationNotification` (immediate frontmost check, bounded timeout, structured cancellation cleanup, final PID validation). |
@@ -123,7 +123,7 @@ Supporting cast:
 | `CarbonHotkeyRegistrar.swift`, `HotkeyRegistrationController.swift` | Register and persist working shortcuts. |
 | `MicrophoneSetupCheck`, `OnboardingSnapshotCache` | Input meter and cached setup readiness. |
 | `HexCleanupService`, `HexCleanupModelSupport`, `ValidationGate` | Verified optional Hex cleanup and transcript validation after Parakeet or Cohere Nano recognition. |
-| `ScreenVocabularyWorker`, `ScreenVocabularyMatcher` | Capture eligible terms and match within one session. |
+| `ScreenVocabularyWorker`, `ScreenVocabularyMatcher` | Disabled in 1.6. Tests can enable collection and matching within one session. |
 | `DiagnosticsSnapshot.swift` | Collects and formats the structured versions, counts, and flags for the Updates pane’s Copy diagnostics action. |
 | `AccessibilityWaker.swift` | Prefetches AX access for the dictation target PID while the user is still speaking (executed off-main via `AccessibilityWorker`). |
 | `AccessibilityWorker.swift` | Dedicated off-main `actor` backed by a `DispatchSerialQueue` executor owning all cross-process AX IPC calls (focus resolution, wake prefetch, frame queries, element metadata, Tier-1 read/set/verify) in FIFO order. |

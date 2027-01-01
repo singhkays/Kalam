@@ -30,7 +30,7 @@ public enum ASRFormatPolish {
     ]
 
     private static let clockTimePattern = try! NSRegularExpression(
-        pattern: #"(?<![\p{L}\p{N}.$/#@_-])(1[0-2]|0?[1-9])(?:\.| )([0-5][0-9]) ?(a\.m\.|p\.m\.|am|pm)(?![\p{L}\p{N}])"#,
+        pattern: #"(?<![\p{L}\p{N}\p{Sc}./#@_-])(1[0-2]|0?[1-9])(?:\.|\p{Zs})([0-5][0-9])\p{Zs}?(a\.m\.|p\.m\.|am|pm)(?![\p{L}\p{N}])"#,
         options: .caseInsensitive
     )
 

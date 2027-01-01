@@ -185,7 +185,7 @@ final class DictationRuntime {
     private let coordinator = AudioCaptureCoordinator<Session>()
     private let audioPreparation = AudioPreparation()
     private let accessibilityWorker: AccessibilityWorker
-    private let screenVocabularyWorker: ScreenVocabularyWorker
+    private let screenVocabularyWorker: ScreenVocabularyWorker?
     private var nextScreenVocabularyGeneration: UInt64 = 0
     let overlay: DictationOverlayController
     private let paster: PasteService
@@ -366,6 +366,7 @@ final class DictationRuntime {
         overlay: DictationOverlayController? = nil,
         accessibilityWorker: AccessibilityWorker? = nil,
         screenVocabularyWorker: ScreenVocabularyWorker = .shared,
+        screenVocabularyEnabled: Bool = false,
         activationWaiter: AppActivationWaiter = AppActivationWaiter(),
         heldTranscriptTimeout: Duration = SessionRecoveryPolicy.HeldTranscriptLifetime.defaultInactivityTimeout,
         heldTranscriptClock: SessionClock = .continuous,
@@ -379,7 +380,8 @@ final class DictationRuntime {
         self.paster = paster
         let worker = accessibilityWorker ?? paster.accessibilityWorker
         self.accessibilityWorker = worker
-        self.screenVocabularyWorker = screenVocabularyWorker
+        // Until explicit consent is available, never schedule a window read by default.
+        self.screenVocabularyWorker = screenVocabularyEnabled ? screenVocabularyWorker : nil
         self.overlay = overlay ?? DictationOverlayController(accessibilityWorker: worker)
         self.activationWaiter = activationWaiter
         vault = HeldTranscriptVault(distributed: distributedNotificationCenter, workspace: workspaceNotificationCenter,
@@ -1077,6 +1079,7 @@ final class DictationRuntime {
         let sessionID = session.id
         let generation = session.screenVocabularyGeneration
         session.clearScreenVocabulary()
+        guard let screenVocabularyWorker else { return }
         session.screenVocabularyTask = Task(priority: .utility) { [weak self, weak session] in
             guard let self, let session else { return }
             defer {
@@ -1084,7 +1087,7 @@ final class DictationRuntime {
                     session.screenVocabularyTask = nil
                 }
             }
-            let snapshot = await self.screenVocabularyWorker.capture(
+            let snapshot = await screenVocabularyWorker.capture(
                 appSnapshot: appSnapshot,
                 generation: generation
             )

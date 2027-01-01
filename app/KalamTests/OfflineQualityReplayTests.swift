@@ -40,6 +40,25 @@ final class OfflineQualityReplayTests: XCTestCase {
             "clips=2 edits=1 words=4 first=1 last=1 punctuation=1 numbers=1/1 dates=0/0 times=1/1 commas=0/0/0")
     }
 
+    func testFormattingDiagnosticsPreserveStrictFailuresAndSeparatePresentation() {
+        let ref = "May 17th at 2:30, budget 1,200."
+        let variant = ReplayScore("may 17 at 02:30, budget 1200.", reference: ref)
+        XCTAssertEqual(variant.numbers, false)
+        XCTAssertEqual(variant.dates, false)
+        XCTAssertEqual(variant.times, false)
+        XCTAssertEqual(variant.numericAgreement, true)
+        XCTAssertEqual(variant.dateAgreement, true)
+        XCTAssertEqual(variant.clockAgreement, true)
+        let wrong = ReplayScore("May 18 at 2:03, budget 12.00.", reference: ref)
+        XCTAssertEqual(wrong.numericAgreement, false)
+        XCTAssertEqual(wrong.dateAgreement, false)
+        XCTAssertEqual(wrong.clockAgreement, false)
+        XCTAssertEqual(ReplayScore("ID 007", reference: "ID 7").numericAgreement, false)
+        XCTAssertEqual(ReplayScore("1,23", reference: "123").numericAgreement, false)
+        XCTAssertEqual(ReplayScore("1:45 and 2:30", reference: "2:30").clockAgreement, false)
+        XCTAssertNil(ReplayScore("02:30", reference: "no target").clockAgreement)
+    }
+
     func testFormattingScoresCompareWholeSequencesAndExcludeAbsentTargets() {
         let reference = "May 17th at 2:30, room 5."
         let score = ReplayScore("May 17th at 2:30, room 6.", reference: reference)
@@ -71,6 +90,22 @@ private struct ReplayScore {
     let numbers: Bool?
     let dates: Bool?
     let times: Bool?
+    let numericAgreement: Bool?
+    let dateAgreement: Bool?
+    let clockAgreement: Bool?
+
+    // Compare presentation variants separately. Keep IDs, decimals, minute
+    // digits and the order and multiplicity of all values intact.
+    private static func presentation(_ text: String) -> String {
+        text.lowercased()
+            .replacing(/\b0([1-9]:[0-5]\d)\b/) { String($0.1) }
+            .replacing(/\b[1-9]\d{0,2}(?:,\d{3})+\b(?!,\d)/) {
+                $0.output.replacingOccurrences(of: ",", with: "")
+            }
+            .replacing(/\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b/) {
+                "\($0.1) \($0.2)"
+            }
+    }
 
     init(_ text: String, reference: String) {
         let actual = Self.tokens(text)
@@ -85,14 +120,22 @@ private struct ReplayScore {
 
         // Score a category only when the target includes it. Compare every
         // occurrence in order so additional numbers also count as a mismatch.
-        func matches(_ pattern: Regex<Substring>) -> Bool? {
+        func matches(_ pattern: Regex<Substring>, in text: String, against reference: String) -> Bool? {
             let targets = reference.matches(of: pattern).map(\.output)
             guard !targets.isEmpty else { return nil }
             return targets == text.matches(of: pattern).map(\.output)
         }
-        numbers = matches(/\d+(?:[.,:\/-]\d+)*/)
-        dates = matches(/\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?\b/)
-        times = matches(/\b\d{1,2}:\d{2}\b/)
+        let numeric = /\d+(?:[.,:\/-]\d+)*/
+        let date = /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?\b/
+        let clock = /\b\d{1,2}:\d{2}\b/
+        numbers = matches(numeric, in: text, against: reference)
+        dates = matches(date, in: text, against: reference)
+        times = matches(clock, in: text, against: reference)
+        let output = Self.presentation(text)
+        let target = Self.presentation(reference)
+        numericAgreement = matches(numeric, in: output, against: target)
+        dateAgreement = matches(date.ignoresCase(), in: output, against: target)
+        clockAgreement = matches(clock, in: output, against: target)
     }
 
     static func summary(_ scores: [Self]) -> String {
@@ -234,6 +277,10 @@ extension OfflineQualityReplayTests {
                 for (stage, text) in [input, plain.text, cleaned.text].enumerated() {
                     let score = ReplayScore(text, reference: stage == 0 ? clip.ref : clip.intended_text)
                     stages[stage].append(score)
+                    let written = stage == 0 ? ReplayScore(text, reference: clip.intended_text) : score
+                    let agreement = [written.numericAgreement, written.dateAgreement, written.clockAgreement]
+                        .map { $0.map { $0 ? 1 : 0 } ?? -1 }
+                    print("Formatting \(version.rawValue) \(([index, stage] + agreement).map(String.init).joined(separator: ","))")
                     let flags = [score.first, score.last, score.punctuation].map { $0 ? 1 : 0 }
                     let formats = [score.numbers, score.dates, score.times].map { $0.map { $0 ? 1 : 0 } ?? -1 }
                     let counts = [index, stage, score.words, score.edits] + flags + formats

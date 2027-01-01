@@ -46,7 +46,10 @@ Runtime behavior still depends on macOS permission grants and target-app support
 - On delivery, expiration, or discard, Kalam releases the in-memory `HeldTranscript`, cancels any in-flight retry task, dismisses the held-transcript overlay banner, hides the menu bar recovery items, and logs only the fixed clear reason (`privacy: .public`) with no transcript text or destination identity
 
 ### Focused-Window Screen Vocabulary
-- On hotkey press, `ScreenVocabularyWorker` performs a single bounded (`400 ms` wall-clock, `0.25 s` per-message timeout, max depth `6`, max `48` nodes, max `12,000` chars) off-main Accessibility read on an isolated `.utility` serial queue to extract up to **24** filenames, code identifiers, acronyms, and uncommon proper nouns for that dictation only.
+
+Kalam 1.6 disables window vocabulary for both new and upgraded installations. The runtime skips the vocabulary task before it can read the window or collect terms. This is independent of the Accessibility checks for paste targeting, cursor formatting and delivery verification. There is no preference to enable vocabulary in this version.
+
+- In explicitly enabled tests, `ScreenVocabularyWorker` performs a single bounded (`400 ms` wall-clock, `0.25 s` per-message timeout, max depth `6`, max `48` nodes, max `12,000` chars) off-main Accessibility read on an isolated `.utility` serial queue to extract up to **24** filenames, code identifiers, acronyms, and uncommon proper nouns for that dictation only.
 - **Secure exclusion.** Capture checks Secure Input before AX work. It validates the focused element and its ancestors before reading window content. Missing roles, failed security reads and secure fields block reads of the affected subtree. An unsupported optional subrole is allowed.
 - **Strict per-dictation lifetime & privacy:** Terms are generation-tagged, held strictly in memory on the active `Session`, consumed during finalization when needed for processing, never persisted to disk, never carried into `HeldTranscript` retries, and cleared on commit, Escape cancel, supersede, screen lock, screen sleep, session resignation, wake, and app termination. `.info` diagnostics log integer counts and timings only (`screenVocabTerms`, `screenVocabMatches`, and `ScreenVocabulary capture` counts/timings).
 
